@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="2">
+<title>Flexbox: text content, nav bar, cards, baseline alignment, inline-flex</title>
+<style>
+  body { margin: 8px; font-family: sans-serif; font-size: 15px; }
+  nav { display: flex; align-items: center; gap: 16px; background: #202124; color: #fff; padding: 8px 12px; }
+  nav .logo { font-weight: bold; font-size: 20px; }
+  nav .spacer { flex: 1; }
+  nav a { color: #8ab4f8; }
+  .cards { display: flex; gap: 12px; margin-top: 12px; }
+  .card { flex: 1; background: #f1f3f4; border: 1px solid #dadce0; padding: 10px; }
+  .card h3 { margin: 0 0 6px; font-size: 16px; }
+  .base { display: flex; align-items: baseline; gap: 10px; margin-top: 12px; background: #e8f0fe; }
+  .big { font-size: 30px; } .small { font-size: 11px; }
+  .inl { display: inline-flex; gap: 4px; background: #fce8e6; padding: 4px; }
+  .inl span { background: #f28b82; padding: 2px 6px; }
+</style>
+<nav><span class="logo">Chrominos</span><a>Home</a><a>Docs</a><span class="spacer"></span><span>Sign in</span></nav>
+<div class="cards">
+  <div class="card"><h3>Layout</h3>Block, inline, floats, positioning and now flexbox.</div>
+  <div class="card"><h3>Paint</h3>Stacking contexts and images, rendered with tiny-skia.</div>
+  <div class="card"><h3>Compare</h3>Every page is checked against Chrome.</div>
+</div>
+<div class="base"><span class="big">Big</span><span>normal text</span><span class="small">small</span></div>
+<p>Text before <span class="inl"><span>one</span><span>two</span></span> and after.</p>

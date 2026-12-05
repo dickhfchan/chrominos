@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>Floats: placement, stacking, clearance, BFC containment</title>
+<style>
+  body { margin: 8px; }
+  div { box-sizing: border-box; }
+  .l { float: left; }
+  .r { float: right; }
+  .row { margin-bottom: 10px; }
+  .a { width: 120px; height: 60px; background: #1a73e8; }
+  .b { width: 80px; height: 30px; background: #34a853; margin: 5px; }
+  .c { width: 200px; height: 40px; background: #fbbc04; }
+  .d { width: 300px; height: 20px; background: #ea4335; }
+  .clear { clear: both; height: 10px; background: #000; }
+  .clear-left { clear: left; height: 10px; background: #9334e6; }
+  .root { display: flow-root; background: #eee; border: 2px solid #555; margin-top: 15px; }
+  .inner { width: 60px; height: 70px; background: #f06; }
+  .beside { display: flow-root; height: 30px; background: #0a0; }
+  .ib { display: inline-block; vertical-align: top; background: #ddd; padding: 4px; }
+</style>
+<div class="row">
+  <div class="l a"></div>
+  <div class="l b"></div>
+  <div class="r c"></div>
+  <div class="r b"></div>
+  <div class="l d"></div>
+  <div class="clear"></div>
+</div>
+<div class="l a"></div>
+<div class="r b"></div>
+<div class="clear-left"></div>
+<div class="beside"></div>
+<div class="root">
+  <div class="l inner"></div>
+  <div class="r inner"></div>
+  <div class="beside"></div>
+</div>
+<div class="ib"><div class="l b"></div><div class="r b"></div></div>

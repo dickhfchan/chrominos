@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.4">
+<title>border-radius: backgrounds, borders, elliptical and percentage radii, clipping</title>
+<style>
+  body { margin: 8px; }
+  .row { display: flex; gap: 12px; margin-bottom: 12px; align-items: flex-start; }
+  .b { width: 120px; height: 80px; background: #1a73e8; }
+  .r8 { border-radius: 8px; }
+  .r40 { border-radius: 40px; }
+  .pill { border-radius: 999px; height: 40px; }
+  .circle { border-radius: 50%; width: 80px; }
+  .ell { border-radius: 60px / 20px; }
+  .mixed { border-radius: 0 20px 40px 10px; }
+  .bord { border: 6px solid #0b3d91; background: #e8f0fe; border-radius: 16px; }
+  .bord2 { border: 8px solid #34a853; border-radius: 50%; width: 80px; background: #fff; }
+  .colors { border: 8px solid; border-color: #ea4335 #fbbc04 #34a853 #1a73e8; border-radius: 20px; background: #fff; }
+  .clip { overflow: hidden; border-radius: 24px; background: #fbbc04; }
+  .clip > div { width: 200px; height: 30px; background: #ea4335; margin-top: 10px; }
+  .img { border-radius: 50%; display: block; }
+</style>
+<div class="row"><div class="b r8"></div><div class="b r40"></div><div class="b pill"></div><div class="b circle"></div><div class="b ell"></div></div>
+<div class="row"><div class="b mixed"></div><div class="b bord"></div><div class="b bord2"></div><div class="b colors"></div></div>
+<div class="row"><div class="b clip"><div></div><div></div></div><img class="img" src="assets/quad-80x60.png" width="80" height="80"></div>

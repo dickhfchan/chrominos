@@ -1,0 +1,19 @@
+[package]
+name = "chrominos-text"
+description = "Font discovery, metrics, shaping and glyph rasterisation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fontdb.workspace = true
+rustybuzz.workspace = true
+ttf-parser.workspace = true
+
+[dev-dependencies]
+fontdb.workspace = true
+ttf-parser.workspace = true

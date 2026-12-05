@@ -1,0 +1,153 @@
+# Chrominos — Architecture
+
+This document describes the system's structure in the
+[arc42](https://arc42.org) style (sections condensed). Requirements are
+in [SRS.md](../requirements/SRS.md) and decisions in [`docs/adr/`](../adr/).
+
+## 1. Goals and constraints
+
+| Quality goal | Means |
+|---|---|
+| **Measurable Chrome compatibility** | Chrome is the test oracle ([ADR-0005](../adr/0005-chrome-as-test-oracle.md)). Each stage reproduces Blink's algorithms, *including their integer rounding* |
+| **Changeability** | Strict crate layering enforced by a test; one crate per pipeline stage; immutable stage outputs |
+| **Safety** | `#![forbid(unsafe_code)]` across the workspace; pure-Rust dependencies for text and raster |
+| **Testability** | Every stage is a pure function of its inputs; the UI is a windowing-free model |
+
+Constraints: Rust 2024 edition, stable toolchain ≥ 1.88; the reference platform is macOS
+with Google Chrome installed. The engine crates also build on Linux and Windows.
+
+## 2. Context
+
+```
+            ┌──────────── user ────────────┐
+            │ keyboard / mouse / trackpad  │
+            ▼                              │ pixels
+     ┌─────────────┐  file/data/http(s)  ┌─┴──────────┐
+     │  chrominos  │ ──────────────────▶ │  network,  │
+     │   (shell)   │ ◀────────────────── │ filesystem │
+     └─────┬───────┘                     └────────────┘
+           │ system fonts (CoreText/fontconfig dirs via fontdb)
+           ▼
+     ┌─────────────┐   headless --screenshot   ┌──────────────┐
+     │  chrominos- │ ────────────────────────▶ │ Google Chrome│ (oracle)
+     │   compare   │ ◀──────────────────────── │              │
+     └─────────────┘           PNG             └──────────────┘
+```
+
+## 3. Building blocks and layering rules
+
+```
+layer 5   chrominos-shell ─────────────┐        chrominos-compare
+              │ (winit, softbuffer)    │              │
+layer 4       └──────────▶ chrominos-engine ◀─────────┘
+                               │  Page: load → parse → style → layout → paint → raster
+layer 3                    chrominos-paint
+                       ┌───────┴──────────────┐
+layer 2           chrominos-layout       chrominos-ui
+                ┌──────┴─────┐                │
+layer 1   chrominos-style  chrominos-html  chrominos-gfx (tiny-skia)
+            │       │          │                │
+layer 0   chrominos-css  chrominos-dom   chrominos-text (fontdb, rustybuzz)   chrominos-net (ureq, url)
+```
+
+**Rules** (enforced by `crates/chrominos-engine/tests/layering.rs`):
+
+1. A crate depends only on crates in a **strictly lower** layer. Dev-dependencies are exempt.
+2. Only `chrominos-shell` may depend on a windowing toolkit.
+3. Only `chrominos-net` performs I/O for page loading; only `chrominos-text::platform` contains OS-specific font policy.
+4. A stage's output type is immutable once produced (`Document` after parsing, `StyleMap`, `LayoutResult`, `DisplayList`). Re-running a stage rebuilds its output rather than mutating it ([ADR-0003](../adr/0003-typed-values-and-immutable-stage-outputs.md)).
+5. Cross-crate abstractions follow dependency inversion: for example `chrominos-css` defines the `selectors::Element` trait, and `chrominos-style` implements it over the DOM, so the CSS crate never depends on the DOM.
+
+| Crate | Responsibility | Blink/Chromium counterpart |
+|---|---|---|
+| `chrominos-dom` | Arena DOM tree, traversal, `debug_tree` ([ADR-0001](../adr/0001-arena-dom.md)) | `core/dom` |
+| `chrominos-html` | WHATWG tokenizer, entities, tree builder | `core/html/parser` |
+| `chrominos-css` | CSS Syntax 3 tokenizer, rules, selectors, typed property values, media queries | `core/css/parser`, `core/css/properties` |
+| `chrominos-style` | Cascade, inheritance, computed values, UA sheet | `core/css/resolver`, `html.css` |
+| `chrominos-text` | Font database, family resolution, metrics, shaping, glyph outlines | `platform/fonts` (+ HarfBuzz) |
+| `chrominos-gfx` | Display list, rasteriser, glyph cache, PNG I/O, image decoding (`Bitmap`, via the `image` crate) ([ADR-0002](../adr/0002-rustybuzz-and-tiny-skia.md)) | Skia + `cc/paint`, `platform/image-decoders` |
+| `chrominos-layout` | Box tree, block formatting context, inline formatting context, fragments, hit testing | `core/layout` (LayoutNG) |
+| `chrominos-paint` | Fragments → display list in CSS 2 Appendix E order (stacking contexts, `z-index`, float and inline phases) | `core/paint` (`PaintLayerPainter`, `BoxPainter`) |
+| `chrominos-net` | URL fix-up and resource loading | `//net`, `components/url_formatter` |
+| `chrominos-engine` | `Page` facade that orchestrates the pipeline, stylesheet loading, viewport, links | `content/renderer`, `LocalFrameView` |
+| `chrominos-ui` | Browser chrome model, layout and hit testing (`lib`), painting (`paint`), vector icons (`icons`), URL display (`url_display`), calibrated `metrics` and `theme` | `chrome/browser/ui/views`, `components/url_formatter` |
+| `chrominos-shell` | `chrominos` binary: window, input, threads, headless commands | `chrome/browser`, `BrowserView` |
+| `chrominos-compare` | Chrome oracle harness and report | (Chromium's web tests / `run_web_tests.py`, pixel mode) |
+
+## 4. Runtime view: the rendering pipeline
+
+```
+bytes ─net─▶ String ─html::parse─▶ Document ─style::compute_styles─▶ StyleMap
+   ─layout::build_box_tree─▶ LayoutBox tree ─layout_document─▶ LayoutResult (fragments)
+   ─paint::paint_document─▶ DisplayList ─gfx::Canvas::draw_display_list─▶ pixels
+```
+
+`Page::update_rendering` re-runs style → layout → paint after a viewport
+change; parsing and loading happen once. Per-stage timings are in
+`Page::timings()` (`chrominos render --timings`).
+
+### 4.1 Layout model
+
+* **Box tree:** each element gets a box by its `display` value. Inline-level runs inside a block container that also has block children are wrapped in anonymous blocks. Block-in-inline is promoted (an approximation of Blink's continuation-free LayoutNG handling).
+* **Block layout:** `layout_block` takes a containing block, the current cursor and an incoming `MarginStrut` (the positive and negative maxima of adjoining margins, as in LayoutNG's `NGMarginStrut`). BFC roots resolve the strut and stop collapsing through.
+* **Inline layout:** text is collapsed per `white-space`, shaped per inline style run, and broken greedily at break opportunities. Line boxes use LayoutNG's half-leading split: the ascent side gets `floor(leading / 2)`. Inline boxes produce one fragment per line they span (`BoxKind::InlineBox{first,last}` controls which side gets borders and padding).
+* **Floats** ([ADR-0008](../adr/0008-floats-and-out-of-flow-layout.md)): each BFC owns an `ExclusionSpace` (≈ `NGExclusionSpace`) shared by all blocks in it. Block-level floats wait until the next in-flow content fixes the collapsed-margin position (LayoutNG's "unpositioned floats"); floats inside inline content are placed while lines are broken, and each line is broken against the layout opportunity beside the floats at its position. BFC roots get their own space, are narrowed to fit beside floats, and grow to contain their floats.
+* **Overflow and scrolling**: paint wraps the contents of every clipping box in `PushClip` (its padding box) and, for scroll containers, `PushOffset` (minus its scroll offset); layers painted from a stacking context's list carry the clip chain recorded while collecting them, filtered by containing-block rules. Scroll offsets live on the `Page` (≈ `PaintLayerScrollableArea`); scrolling only rebuilds the display list, not layout. Hit testing and `scroll_at` walk the fragment tree with the same offsets.
+* **Flexbox** (`flex.rs`, ≈ `FlexLayoutAlgorithm`): the box tree makes every in-flow child of a flex container an item (text runs become anonymous blocks; the cascade blockifies items). Items are laid out as independent formatting contexts through `layout_block` with width/height overrides: once to measure, then at their flexed and possibly stretched size. Reverse directions and `wrap-reverse` mirror the forward geometry.
+* **Images**: the engine fetches every `<img src>` concurrently (scoped threads, one decode per distinct URL) before style. Layout sees only natural sizes (`ImageSizes`, so `chrominos-layout` does not depend on `chrominos-gfx`); paint maps the element to its decoded `Bitmap` and emits `DisplayItem::Image` into the fragment's `replaced_content` rect. Unscaled images are drawn with nearest sampling and scaled ones bilinearly.
+* **Rounded corners and transforms**: gfx's `RRect` (radii constrained per CSS Backgrounds §5.5) backs `FillRRect`, `FillRing` (borders) and `PushClipRRect`; the clip stack keeps a running rectangle plus shapes, intersected into one mask. A translation-only `transform` is a `PushOffset`; any other transform draws its stacking context into an offscreen layer that `PopTransform` composites through the device-space matrix, outside the clips that were active before the layer.
+* **Sticky and opacity** ([ADR-0009](../adr/0009-paint-tree-follows-dom-ancestry.md)): sticky offsets are computed in paint for scroll containers and in the rasteriser (`PushSticky`) for the viewport; `opacity` < 1 paints its stacking context into an offscreen layer (`PushOpacity`) composited by gfx.
+* **Positioning**: absolutely positioned boxes become `OofCandidate`s carrying their static position and bubble up the layout recursion to the nearest positioned ancestor (`fixed`: to the viewport), which lays them out against its padding box (≈ `NGOutOfFlowLayoutPart`). Relative offsets are applied to a placed fragment without affecting flow.
+* **Fragments** carry absolute positions after layout and are the only input to paint and hit testing.
+
+### 4.2 Text and raster fidelity
+
+Pixel parity with Chrome comes down to a few exact rules, each with a
+test or a comparison page that guards it:
+
+* Font metrics rounding like `SimpleFontData` (ascent, descent and line gap each rounded), plus the macOS 15% ascent adjustment for Times, Helvetica and Courier.
+* Generic family mapping as Chrome on macOS does it (Times / Helvetica / Menlo; [ADR-0007](../adr/0007-menlo-for-generic-monospace.md)).
+* Glyph positioning at 1/4-pixel horizontal phase, with baselines snapped to whole pixels.
+* Coverage gamma 1.3 for text on macOS ([ADR-0006](../adr/0006-text-coverage-gamma.md)).
+* Pixel-snapped boxes and mitred border joins.
+
+## 5. Runtime view: the browser shell
+
+```
+ UI thread (winit event loop)                   loader threads (one per navigation)
+ ───────────────────────────                     ──────────────────────────────────
+ input ─▶ BrowserUi::hit_test ─▶ UiAction
+       ─▶ Browser (tabs, history) ─▶ LoadRequest{tab_id, nav_id, url, viewport} ──▶ execute():
+                                                                                    net + full pipeline
+ UserEvent::Loaded ◀──────────────────────────────────────────────────────────── EventLoopProxy
+       ─▶ Browser::complete (drops stale nav_id) ─▶ request_redraw
+ RedrawRequested ─▶ frame::compose(page @ scroll, UI) ─▶ softbuffer present
+```
+
+* `Browser` (≈ `NavigationController`) and `BrowserUi` (≈ `BrowserView`) contain no windowing types, so tab, history and hit-testing behaviour is unit-tested.
+* `frame::compose` is shared by the window and `chrominos screenshot-ui`. The offscreen UI screenshot is therefore exactly what the window shows.
+* HiDPI: display lists stay in CSS px; `Canvas::set_scale` applies the device scale at raster time, so text is rasterised at device resolution.
+
+## 6. Cross-cutting concepts
+
+* **Errors:** typed error enums per crate (`NetError`, `EngineError`, `GfxError`). Parsers never fail: they recover per their specs. The shell turns load errors into an error page.
+* **Global state:** a single process-wide `FontContext::global()` with interned font data ([ADR-0004](../adr/0004-interned-font-data.md)) and a glyph-mask cache. Both are `Sync`.
+* **Units:** layout runs in `f32` CSS px. Rounding follows the Blink step being reproduced and is documented at each site.
+* **Documentation:** each crate begins with a module doc giving its responsibilities, its Blink counterpart and its known gaps (`missing_docs` is enabled).
+
+## 7. Quality assurance
+
+See [TESTING.md](../testing/TESTING.md). In summary: unit tests per crate,
+pipeline integration tests in `chrominos-engine`, an architecture fitness
+test, and the Chrome comparison suite with per-page budgets run with
+`--check` in CI.
+
+## 8. Risks and technical debt
+
+| Item | Impact | Mitigation |
+|---|---|---|
+| No flexbox, images, overflow clipping or JavaScript | Many real sites render incorrectly | SRS §6 backlog order |
+| Simplified tree builder | Misnested markup differs from Chrome | Adopt html5lib-tests and implement the full insertion modes |
+| Full relayout on every change | Fine for static pages; too slow for dynamic content | Introduce dirty bits once scripting lands |
+| Pixel expectations tied to the platform's fonts | Comparison numbers differ per OS | Budgets are per page; CI runs the comparison on macOS only |
+| UI metrics are approximations of Chrome's | The UI comparison shows larger diffs than content | Calibrate `chrominos-ui::metrics` with `scripts/compare-ui.sh` |

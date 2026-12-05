@@ -1,0 +1,22 @@
+[package]
+name = "chrominos-engine"
+description = "Page pipeline façade: load → parse → style → layout → paint → raster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-dom.workspace = true
+chrominos-html.workspace = true
+chrominos-css.workspace = true
+chrominos-style.workspace = true
+chrominos-text.workspace = true
+chrominos-layout.workspace = true
+chrominos-paint.workspace = true
+chrominos-gfx.workspace = true
+chrominos-net.workspace = true
+url.workspace = true

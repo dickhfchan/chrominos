@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>Flexbox: wrapping, align-content, column direction</title>
+<style>
+  body { margin: 8px; }
+  .f { display: flex; background: #eee; margin-bottom: 8px; }
+  .f > div { width: 90px; height: 25px; background: #1a73e8; border: 2px solid #0b3d91; }
+  .f > div:nth-child(even) { background: #34a853; height: 35px; }
+  .w { flex-wrap: wrap; width: 320px; }
+  .wr { flex-wrap: wrap-reverse; width: 320px; }
+  .ac { height: 150px; align-content: center; }
+  .asb { height: 150px; align-content: space-between; }
+  .ast { height: 150px; }
+  .gap { gap: 10px 20px; }
+  .col { flex-direction: column; width: 200px; }
+  .col > div { width: auto; }
+  .colc { flex-direction: column; width: 200px; height: 140px; justify-content: center; align-items: center; }
+  .colr { flex-direction: column-reverse; width: 200px; align-items: flex-end; }
+  .colg { flex-direction: column; height: 160px; width: 120px; }
+  .colg > div:nth-child(2) { flex-grow: 1; }
+  .row { display: flex; gap: 12px; align-items: flex-start; }
+</style>
+<div class="row">
+  <div class="f w"><div></div><div></div><div></div><div></div><div></div></div>
+  <div class="f wr"><div></div><div></div><div></div><div></div><div></div></div>
+  <div class="f w gap"><div></div><div></div><div></div><div></div><div></div></div>
+</div>
+<div class="row">
+  <div class="f w ac"><div></div><div></div><div></div><div></div><div></div></div>
+  <div class="f w asb"><div></div><div></div><div></div><div></div><div></div></div>
+  <div class="f w ast"><div style="height:auto"></div><div></div><div></div><div style="height:auto"></div><div></div></div>
+</div>
+<div class="row">
+  <div class="f col"><div></div><div></div><div style="width:50px"></div></div>
+  <div class="f colc"><div></div><div></div><div></div></div>
+  <div class="f colr"><div></div><div></div><div></div></div>
+  <div class="f colg"><div></div><div></div><div></div></div>
+</div>

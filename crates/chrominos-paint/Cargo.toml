@@ -1,0 +1,18 @@
+[package]
+name = "chrominos-paint"
+description = "Paint phase: converts the layout fragment tree into a display list"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-css.workspace = true
+chrominos-dom.workspace = true
+chrominos-style.workspace = true
+chrominos-layout.workspace = true
+chrominos-gfx.workspace = true
+chrominos-text.workspace = true

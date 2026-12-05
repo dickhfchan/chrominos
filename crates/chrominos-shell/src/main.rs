@@ -1,0 +1,168 @@
+//! `chrominos` — the Chrominos browser.
+//!
+//! ```text
+//! chrominos [URL]                                  open a browser window
+//! chrominos render URL -o page.png                 render the viewport headlessly
+//! chrominos screenshot-ui URL -o window.png        render the whole window (UI + page) offscreen
+//! chrominos dump URL                               print the DOM and fragment tree
+//! ```
+
+mod app;
+mod browser;
+mod frame;
+
+use chrominos_engine::{Page, Viewport};
+use chrominos_layout::{BoxFragment, Fragment};
+use chrominos_net::Url;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "chrominos", version, about = "A Chromium-compatible browser written in Rust")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+    /// URL or file path to open in a window.
+    url: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Render a page's viewport to PNG without opening a window.
+    Render {
+        /// URL or path.
+        url: String,
+        /// Output PNG.
+        #[arg(short, long, default_value = "page.png")]
+        output: PathBuf,
+        /// Viewport width.
+        #[arg(long, default_value_t = 800)]
+        width: u32,
+        /// Viewport height.
+        #[arg(long, default_value_t = 600)]
+        height: u32,
+        /// Capture the whole document height instead of one viewport.
+        #[arg(long)]
+        full_page: bool,
+        /// Print per-stage timings.
+        #[arg(long)]
+        timings: bool,
+    },
+    /// Render the full browser window (UI + content) offscreen, for
+    /// comparison with a Chrome window capture.
+    ScreenshotUi {
+        /// URL or path.
+        url: String,
+        /// Output PNG.
+        #[arg(short, long, default_value = "window.png")]
+        output: PathBuf,
+        /// Window width (CSS px).
+        #[arg(long, default_value_t = 1200)]
+        width: u32,
+        /// Window height (CSS px).
+        #[arg(long, default_value_t = 860)]
+        height: u32,
+        /// Device scale factor.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+    },
+    /// Print the DOM tree and the laid-out fragment tree.
+    Dump {
+        /// URL or path.
+        url: String,
+        /// Viewport width.
+        #[arg(long, default_value_t = 800)]
+        width: u32,
+    },
+}
+
+fn parse_url(s: &str) -> Result<Url, String> {
+    chrominos_engine::fixup_url(s).map_err(|e| e.to_string())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        None => {
+            let url = cli.url.as_deref().map_or_else(|| Url::parse(browser::NEW_TAB_URL).map_err(|e| e.to_string()), parse_url);
+            url.and_then(|u| app::run(u).map_err(|e| e.to_string()))
+        }
+        Some(Cmd::Render { url, output, width, height, full_page, timings }) => render(&url, &output, width, height, full_page, timings),
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale }) => screenshot_ui(&url, &output, width, height, scale),
+        Some(Cmd::Dump { url, width }) => dump(&url, width),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("chrominos: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_page: bool, timings: bool) -> Result<(), String> {
+    let url = parse_url(url)?;
+    let mut page = Page::load(&url, Viewport::new(width, height)).map_err(|e| e.to_string())?;
+    if full_page {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let h = page.document_height().ceil() as u32;
+        // Keep the layout viewport; only the capture area grows.
+        let mut c = chrominos_gfx::Canvas::new(width, h.max(height)).map_err(|e| e.to_string())?;
+        c.clear(chrominos_gfx::Color::WHITE);
+        page.paint_into(&mut c, 0.0, 0.0, 0.0);
+        c.save_png(output).map_err(|e| e.to_string())?;
+    } else {
+        page.set_viewport(Viewport::new(width, height));
+        page.render_viewport(0.0).map_err(|e| e.to_string())?.save_png(output).map_err(|e| e.to_string())?;
+    }
+    if timings {
+        let t = page.timings();
+        eprintln!("parse {:?}  style {:?}  layout {:?}  paint {:?}", t.parse, t.style, t.layout, t.paint);
+    }
+    eprintln!("wrote {}", output.display());
+    Ok(())
+}
+
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32) -> Result<(), String> {
+    let url = parse_url(url)?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let top = chrominos_ui::BrowserUi::top_height() as u32;
+    let mut b = browser::Browser::new(Viewport::new(width, height.saturating_sub(top).max(1)));
+    let req = b.new_tab(url.clone());
+    let result = browser::execute(&req);
+    b.complete(req.tab_id, req.nav_id, result, &req.url);
+    let mut ui = chrominos_ui::BrowserUi::default();
+    b.sync_ui(&mut ui);
+    #[allow(clippy::cast_precision_loss)]
+    let canvas = frame::compose(&b, &ui, width as f32, height as f32, scale).map_err(|e| e.to_string())?;
+    canvas.save_png(output).map_err(|e| e.to_string())?;
+    eprintln!("wrote {}", output.display());
+    Ok(())
+}
+
+fn dump(url: &str, width: u32) -> Result<(), String> {
+    let url = parse_url(url)?;
+    let page = Page::load(&url, Viewport::new(width, 600)).map_err(|e| e.to_string())?;
+    println!("== DOM ==\n{}", page.document().debug_tree(page.document().root()));
+    println!("== Fragments ==");
+    if let Some(root) = &page.layout().root {
+        dump_fragment(page.document(), root, 0);
+    }
+    Ok(())
+}
+
+fn dump_fragment(doc: &chrominos_dom::Document, f: &BoxFragment, depth: usize) {
+    let name = f.node.and_then(|n| doc.node(n).as_element()).map_or_else(|| "(anonymous)".to_owned(), |e| format!("<{}>", e.local_name));
+    let r = f.border_box;
+    println!("{}{name} {:?} x={} y={} w={} h={}", "  ".repeat(depth), f.kind, r.x, r.y, r.width, r.height);
+    for c in &f.children {
+        match c {
+            Fragment::Box(b) => dump_fragment(doc, b, depth + 1),
+            Fragment::Text(t) => {
+                println!("{}\"{}\" @ ({:.2}, {:.2}) w={:.2}", "  ".repeat(depth + 1), t.text, t.origin.0, t.origin.1, t.run.width)
+            }
+            Fragment::Marker(m) => println!("{}marker {:?} {:?}", "  ".repeat(depth + 1), m.shape, m.rect),
+        }
+    }
+}

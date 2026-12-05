@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>Positioning: relative, absolute, fixed, z-index</title>
+<style>
+  body { margin: 8px; }
+  div { box-sizing: border-box; }
+  .flow { height: 40px; background: #ddd; margin-bottom: 10px; }
+  .rel { position: relative; left: 30px; top: 10px; width: 200px; height: 40px; background: #1a73e8; }
+  .cb { position: relative; width: 400px; height: 200px; margin: 20px 0 0 50px; background: #f4f4f4; border: 5px solid #555; }
+  .abs { position: absolute; width: 80px; height: 50px; }
+  .tl { top: 10px; left: 10px; background: #34a853; }
+  .br { bottom: 10px; right: 10px; background: #ea4335; }
+  .stretch { top: 70px; left: 120px; right: 120px; height: 30px; background: #fbbc04; }
+  .center { position: absolute; top: 0; bottom: 0; left: 0; right: 0; margin: auto; width: 60px; height: 40px; background: #9334e6; }
+  .pct { position: absolute; left: 50%; top: 50%; width: 25%; height: 10%; background: #0aa; }
+  .static { position: absolute; width: 30px; height: 30px; background: #f06; }
+  .z1 { position: absolute; top: 120px; left: 20px; width: 100px; height: 60px; background: #e91e63; z-index: 2; }
+  .z2 { position: absolute; top: 140px; left: 60px; width: 100px; height: 60px; background: #3f51b5; z-index: 1; }
+  .neg { position: absolute; top: -10px; left: 300px; width: 120px; height: 60px; background: #ff9800; z-index: -1; }
+  .fixed { position: fixed; right: 20px; top: 20px; width: 120px; height: 40px; background: #222; }
+  .noanc { position: absolute; left: 600px; top: 300px; width: 50px; height: 50px; background: #795548; }
+</style>
+<div class="flow"></div>
+<div class="rel"></div>
+<div class="flow"></div>
+<div class="cb">
+  <div class="abs tl"></div>
+  <div class="abs br"></div>
+  <div class="abs stretch"></div>
+  <div class="center"></div>
+  <div class="pct"></div>
+  <div class="z1"></div>
+  <div class="z2"></div>
+  <div class="neg"></div>
+  <div class="flow" style="margin: 0; width: 100px"></div>
+  <div class="static"></div>
+</div>
+<div class="fixed"></div>
+<div class="noanc"></div>

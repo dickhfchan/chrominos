@@ -1,0 +1,690 @@
+//! Block formatting context: block-level box widths, heights and vertical
+//! margin collapsing ([CSS 2 §10.3.3, §10.6.3, §8.3.1]).
+//!
+//! Margin collapsing is implemented with a *margin strut* (the term LayoutNG
+//! uses): the set of adjoining margins seen so far, resolved as
+//! `max(positive) + min(negative)` only once in-flow content is placed.
+//! A box whose top border and padding are zero passes the incoming strut on
+//! to its first child, so parent and child margins collapse; likewise at the
+//! bottom. Formatting-context roots (the root element, inline-blocks,
+//! floats, absolutely positioned boxes, `flow-root`, tables, flex/grid
+//! containers) stop collapsing.
+//!
+//! Floats live in the BFC's [`ExclusionSpace`]; block-level floats are
+//! placed once the position of the following in-flow content is known.
+//!
+//! [CSS 2 §10.3.3, §10.6.3, §8.3.1]: https://www.w3.org/TR/CSS2/box.html#collapsing-margins
+
+use crate::LayoutContext;
+use crate::box_tree::{LayoutBox, LayoutBoxKind, Marker};
+use crate::flex;
+use crate::float::{ExclusionSpace, FloatSide};
+use crate::fragment::{BoxFragment, BoxKind, Fragment, MarkerFragment, Rect, TextFragment};
+use crate::inline;
+use crate::positioned::{self, OofCandidate};
+use crate::replaced;
+use chrominos_css::properties::{BoxSizing, Clear, Display};
+use chrominos_style::{ComputedStyle, LengthPercentageAuto};
+use std::sync::Arc;
+
+/// A set of adjoining vertical margins.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MarginStrut {
+    positive: f32,
+    negative: f32,
+}
+
+impl MarginStrut {
+    /// A strut containing one margin.
+    #[must_use]
+    pub fn from_margin(m: f32) -> Self {
+        let mut s = Self::default();
+        s.append(m);
+        s
+    }
+
+    /// Adds a margin to the set.
+    pub fn append(&mut self, m: f32) {
+        if m >= 0.0 {
+            self.positive = self.positive.max(m);
+        } else {
+            self.negative = self.negative.min(m);
+        }
+    }
+
+    /// The collapsed margin.
+    #[must_use]
+    pub fn resolve(&self) -> f32 {
+        self.positive + self.negative
+    }
+}
+
+/// The containing block for a child.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ContainingBlock {
+    /// Content-box left edge.
+    pub x: f32,
+    /// Content-box width.
+    pub width: f32,
+    /// Content-box height, if definite.
+    pub height: Option<f32>,
+}
+
+/// Inputs to [`layout_block`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockInput {
+    /// The containing block (already narrowed by floats for BFC roots).
+    pub cb: ContainingBlock,
+    /// Where the previous sibling's border box ended.
+    pub cursor_y: f32,
+    /// Margins adjoining this box's top margin (previous sibling's bottom
+    /// margin, and the parent's top margin when it collapses).
+    pub incoming: MarginStrut,
+    /// Whether the box establishes a new block formatting context.
+    pub bfc_root: bool,
+    /// Forced content width (shrink-to-fit and absolute positioning).
+    pub width_override: Option<f32>,
+    /// Forced content height (absolute positioning).
+    pub height_override: Option<f32>,
+    /// Lowest float bottom this box must clear: its border box may not
+    /// start above it (CSS 2 §9.5.2).
+    pub clearance_y: Option<f32>,
+}
+
+/// Output of [`layout_block`].
+pub(crate) struct BlockOutput<'b> {
+    pub fragment: BoxFragment,
+    /// Bottom margin strut to collapse with what follows.
+    pub end_strut: MarginStrut,
+    /// The box is empty and all its margins collapsed through it.
+    pub collapsed_through: bool,
+    pub first_baseline: Option<f32>,
+    pub last_baseline: Option<f32>,
+    /// Absolutely positioned descendants whose containing block is further
+    /// out.
+    pub oof: Vec<OofCandidate<'b>>,
+}
+
+/// Output of [`layout_atomic`]: positioned with its *margin box* at (0, 0).
+#[derive(Clone)]
+pub(crate) struct AtomicLayout<'b> {
+    pub fragment: BoxFragment,
+    /// Margin-box width.
+    pub width: f32,
+    /// Margin-box height.
+    pub height: f32,
+    /// Baseline offset from the margin-box top.
+    pub baseline: f32,
+    /// Out-of-flow descendants (same coordinates as `fragment`).
+    pub oof: Vec<OofCandidate<'b>>,
+}
+
+/// Resolved horizontal box metrics.
+struct Horizontal {
+    margin_left: f32,
+    border_left: f32,
+    border_right: f32,
+    padding_left: f32,
+    padding_right: f32,
+    content_width: f32,
+}
+
+impl Horizontal {
+    fn border_box_width(&self) -> f32 {
+        self.border_left + self.padding_left + self.content_width + self.padding_right + self.border_right
+    }
+}
+
+/// Converts a specified `width`/`height` into a content-box size.
+fn to_content_size(style: &ComputedStyle, specified: Option<f32>, border_padding: f32) -> Option<f32> {
+    specified.map(|v| match style.box_sizing {
+        BoxSizing::ContentBox => v,
+        BoxSizing::BorderBox => (v - border_padding).max(0.0),
+    })
+}
+
+/// CSS 2 §10.3.3 (+ §10.4 min/max) for block-level, non-replaced boxes.
+fn resolve_horizontal(style: &ComputedStyle, cb_width: f32, width_override: Option<f32>) -> Horizontal {
+    let border_left = style.border_width[3];
+    let border_right = style.border_width[1];
+    let padding_left = style.padding[3].resolve(cb_width);
+    let padding_right = style.padding[1].resolve(cb_width);
+    let bp = border_left + border_right + padding_left + padding_right;
+    let ml = style.margin[3].resolve(cb_width);
+    let mr = style.margin[1].resolve(cb_width);
+
+    let clamp = |w: f32| {
+        let max = to_content_size(style, style.max_width.resolve(cb_width), bp);
+        let min = to_content_size(style, style.min_width.resolve(cb_width), bp).unwrap_or(0.0);
+        let w = max.map_or(w, |m| w.min(m));
+        w.max(min)
+    };
+
+    if let Some(w) = width_override {
+        return Horizontal { margin_left: ml.unwrap_or(0.0), border_left, border_right, padding_left, padding_right, content_width: w };
+    }
+
+    let specified = to_content_size(style, style.width.resolve(cb_width), bp);
+    match specified {
+        None => {
+            let (ml, mr) = (ml.unwrap_or(0.0), mr.unwrap_or(0.0));
+            let auto = (cb_width - ml - mr - bp).max(0.0);
+            let w = clamp(auto);
+            if (w - auto).abs() < f32::EPSILON {
+                return Horizontal { margin_left: ml, border_left, border_right, padding_left, padding_right, content_width: w };
+            }
+            // min/max changed the width: re-solve margins as if specified.
+            solve_margins(style, cb_width, w, bp, border_left, border_right, padding_left, padding_right)
+        }
+        Some(w) => solve_margins(style, cb_width, clamp(w), bp, border_left, border_right, padding_left, padding_right),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_margins(
+    style: &ComputedStyle,
+    cb_width: f32,
+    w: f32,
+    bp: f32,
+    border_left: f32,
+    border_right: f32,
+    padding_left: f32,
+    padding_right: f32,
+) -> Horizontal {
+    let ml = style.margin[3].resolve(cb_width);
+    let mr = style.margin[1].resolve(cb_width);
+    let free = cb_width - w - bp;
+    // margin-right is implied by the others (it fills the remaining space).
+    let margin_left = match (ml, mr) {
+        (None, None) => (free / 2.0).max(0.0),
+        (None, Some(r)) => free - r,
+        // One auto right margin, or over-constrained (margin-right ignored, LTR).
+        (Some(l), _) => l,
+    };
+    Horizontal { margin_left, border_left, border_right, padding_left, padding_right, content_width: w }
+}
+
+/// Whether a box establishes a new block formatting context (CSS 2
+/// §9.4.1): floats, absolutely positioned boxes, inline-blocks, table cells
+/// and captions, `flow-root`, and flex/grid/table containers.
+pub(crate) fn establishes_bfc(b: &LayoutBox) -> bool {
+    b.style.is_out_of_flow()
+        // Scroll containers (not `overflow: clip`), CSS Overflow 3 §3.
+        || (b.style.is_scroll_container() && b.kind == LayoutBoxKind::Block)
+        || matches!(
+            b.style.display,
+            Display::FlowRoot
+                | Display::Flex
+                | Display::Grid
+                | Display::Table
+                | Display::InlineBlock
+                | Display::TableCell
+                | Display::TableCaption
+        )
+}
+
+/// Places pending floats (a block-level float waits until the position of
+/// the next in-flow content is known, as LayoutNG's "unpositioned floats"
+/// do) and records their fragments.
+fn place_floats<'b>(
+    ctx: &LayoutContext<'_>,
+    pending: &mut Vec<&'b LayoutBox>,
+    y: f32,
+    cb: ContainingBlock,
+    space: &mut ExclusionSpace,
+    children: &mut Vec<Fragment>,
+    oof: &mut Vec<OofCandidate<'b>>,
+) {
+    for f in pending.drain(..) {
+        let a = layout_atomic(ctx, f, cb.width);
+        let side = FloatSide::of(f.style.float).unwrap_or(FloatSide::Left);
+        let min_y = space.clearance_y(f.style.clear).map_or(y, |c| c.max(y));
+        let r = space.place_float(side, a.width, a.height, cb.x, cb.width, min_y);
+        let mut frag = a.fragment;
+        frag.translate(r.x, r.y);
+        children.push(Fragment::Box(frag));
+        let mut more = a.oof;
+        positioned::translate_all(&mut more, r.x, r.y);
+        oof.extend(more);
+    }
+}
+
+/// Lays out a block-level box (CSS 2 §10.3.3, §10.6.3) in the block
+/// formatting context whose floats are `space` (ignored when the box is a
+/// BFC root, which gets its own).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_block<'b>(
+    ctx: &LayoutContext<'_>,
+    b: &'b LayoutBox,
+    input: BlockInput,
+    space: &mut ExclusionSpace,
+) -> BlockOutput<'b> {
+    let s = &b.style;
+    let cb = input.cb;
+    let cursor_y = input.cursor_y;
+    let replaced = b.replaced.map(|n| replaced::used_size(s, n, Some(cb.width), cb.height));
+    let h = match (input.width_override, replaced) {
+        // Block-level replaced: the used width, then §10.3.4 margins.
+        (None, Some((w, _))) => {
+            let h = resolve_horizontal(s, cb.width, Some(w));
+            let bp = h.border_left + h.border_right + h.padding_left + h.padding_right;
+            solve_margins(s, cb.width, w, bp, h.border_left, h.border_right, h.padding_left, h.padding_right)
+        }
+        _ => resolve_horizontal(s, cb.width, input.width_override),
+    };
+    let (bt, bb) = (s.border_width[0], s.border_width[2]);
+    let (pt, pb) = (s.padding[0].resolve(cb.width), s.padding[2].resolve(cb.width));
+    let mt = s.margin[0].resolve(cb.width).unwrap_or(0.0);
+    let mb = s.margin[2].resolve(cb.width).unwrap_or(0.0);
+    let bp_v = bt + bb + pt + pb;
+    let specified_h = input.height_override.or(replaced.map(|r| r.1)).or_else(|| to_content_size(s, s.height.resolve_opt(cb.height), bp_v));
+    let min_h = to_content_size(s, s.min_height.resolve_opt(cb.height), bp_v).unwrap_or(0.0);
+    let max_h = to_content_size(s, s.max_height.resolve_opt(cb.height), bp_v);
+
+    let border_x = cb.x + h.margin_left;
+    let content_x = border_x + h.border_left + h.padding_left;
+
+    let mut own_space = ExclusionSpace::default();
+    let space: &mut ExclusionSpace = if input.bfc_root { &mut own_space } else { space };
+
+    let mut strut = input.incoming;
+    strut.append(mt);
+    let mut collapse_top = !input.bfc_root && bt == 0.0 && pt == 0.0;
+    let mut border_y: Option<f32> = None;
+    let mut child_strut = MarginStrut::default();
+    match input.clearance_y {
+        // Clearance: the box starts at the float bottom, and its margin no
+        // longer collapses with the margins before it.
+        Some(clear) if cursor_y + strut.resolve() < clear => {
+            border_y = Some(clear);
+            collapse_top = false;
+        }
+        _ if collapse_top => child_strut = strut,
+        _ => border_y = Some(cursor_y + strut.resolve()),
+    }
+    let mut cursor = border_y.map_or(cursor_y, |y| y + bt + pt);
+
+    let child_cb = ContainingBlock { x: content_x, width: h.content_width, height: specified_h };
+    let mut children: Vec<Fragment> = Vec::new();
+    let mut oof: Vec<OofCandidate<'b>> = Vec::new();
+    let mut first_baseline = None;
+    let mut last_baseline = None;
+
+    if s.is_flex_container() {
+        let y = cursor + child_strut.resolve();
+        child_strut = MarginStrut::default();
+        border_y.get_or_insert(y);
+        let fi = flex::FlexInput { x: content_x, y, width: h.content_width, height: specified_h, min_height: min_h, max_height: max_h };
+        let fo = flex::layout(ctx, b, &fi);
+        children.extend(fo.fragments);
+        oof.extend(fo.oof);
+        first_baseline = fo.first_baseline;
+        last_baseline = fo.first_baseline;
+        cursor = y + fo.content_height;
+    } else if b.has_inline_children() {
+        let y = cursor + child_strut.resolve();
+        let il = inline::layout(ctx, &b.children, s, h.content_width, (content_x, y), space);
+        let has_content = il.has_content();
+        for mut f in il.fragments {
+            f.translate(content_x, y);
+            children.push(f);
+        }
+        let mut more = il.oof;
+        positioned::translate_all(&mut more, content_x, y);
+        oof.extend(more);
+        if has_content {
+            child_strut = MarginStrut::default();
+            border_y.get_or_insert(y);
+            first_baseline = il.first_baseline.map(|v| v + y);
+            last_baseline = il.last_baseline.map(|v| v + y);
+            cursor = y + il.height;
+        }
+    } else {
+        let mut pending_floats: Vec<&'b LayoutBox> = Vec::new();
+        for child in &b.children {
+            if child.style.is_absolutely_positioned() {
+                oof.push(OofCandidate { b: child, static_pos: (child_cb.x, cursor + child_strut.resolve()), parent: None });
+                continue;
+            }
+            if child.style.is_floating() {
+                pending_floats.push(child);
+                continue;
+            }
+            // Where this child's border box would start without clearance.
+            let mut hyp = child_strut;
+            hyp.append(child.style.margin[0].resolve(child_cb.width).unwrap_or(0.0));
+            let hyp_y = cursor + hyp.resolve();
+            place_floats(ctx, &mut pending_floats, hyp_y, child_cb, space, &mut children, &mut oof);
+
+            let clearance_y = space.clearance_y(child.style.clear);
+            let child_bfc = establishes_bfc(child);
+            let mut ccb = child_cb;
+            if child_bfc && !space.is_empty() {
+                // A new BFC may not overlap floats: it goes beside them.
+                let top = clearance_y.map_or(hyp_y, |c| c.max(hyp_y));
+                let (left, width) = space.opportunity(child_cb.x, child_cb.width, top, 0.0);
+                ccb.x = left;
+                ccb.width = width;
+            }
+            let child_input =
+                BlockInput { cb: ccb, cursor_y: cursor, incoming: child_strut, bfc_root: child_bfc, clearance_y, ..BlockInput::default() };
+            let mut out = layout_block(ctx, child, child_input, space);
+            child_strut = out.end_strut;
+            let (dx, dy) = positioned::relative_offset(&child.style, child_cb.width, child_cb.height);
+            out.fragment.translate(dx, dy);
+            positioned::translate_all(&mut out.oof, dx, dy);
+            oof.append(&mut out.oof);
+            if out.collapsed_through {
+                children.push(Fragment::Box(out.fragment));
+                continue;
+            }
+            border_y.get_or_insert(out.fragment.border_box.y - dy);
+            cursor = out.fragment.border_box.bottom() - dy;
+            if first_baseline.is_none() {
+                first_baseline = out.first_baseline;
+            }
+            if out.last_baseline.is_some() {
+                last_baseline = out.last_baseline;
+            }
+            children.push(Fragment::Box(out.fragment));
+        }
+        let y = cursor + child_strut.resolve();
+        place_floats(ctx, &mut pending_floats, y, child_cb, space, &mut children, &mut oof);
+    }
+
+    let auto_height = specified_h.is_none();
+    let collapse_bottom = !input.bfc_root && bb == 0.0 && pb == 0.0 && auto_height && min_h <= 0.0;
+
+    // List markers need a line even when the item is empty.
+    let needs_marker_line = b.marker.is_some() && first_baseline.is_none();
+
+    let resolved_border_y = border_y.or_else(|| {
+        // Nothing in-flow was placed.
+        if collapse_top && collapse_bottom && !needs_marker_line {
+            None
+        } else {
+            let y = cursor + child_strut.resolve();
+            child_strut = MarginStrut::default();
+            cursor = y;
+            Some(y)
+        }
+    });
+    let float_bottom = if input.bfc_root { own_space.max_bottom() } else { None };
+
+    let Some(border_y) = resolved_border_y else {
+        // Empty box: top and bottom margins collapse through it.
+        let y = cursor_y + strut.resolve();
+        let mut end = child_strut;
+        end.append(mb);
+        let mut out = BlockOutput {
+            fragment: BoxFragment {
+                node: b.node,
+                style: Arc::clone(s),
+                kind: box_kind(b),
+                border_box: Rect::new(border_x, y, h.border_box_width(), 0.0),
+                children,
+                replaced_content: None,
+            },
+            end_strut: end,
+            collapsed_through: true,
+            first_baseline: None,
+            last_baseline: None,
+            oof,
+        };
+        finish_positioned(ctx, &mut out);
+        return out;
+    };
+    let content_y = border_y + bt + pt;
+
+    if needs_marker_line {
+        let (above, below) = inline::strut(ctx, s);
+        first_baseline = Some(content_y + above);
+        cursor = cursor.max(content_y + above + below);
+    }
+    if let (Some(marker), Some(baseline)) = (&b.marker, first_baseline) {
+        children.insert(0, marker_fragment(ctx, s, marker, content_x, baseline));
+    }
+
+    let mut content_h = match specified_h {
+        Some(v) => v,
+        None if collapse_bottom => cursor - content_y,
+        None => cursor + child_strut.resolve() - content_y,
+    };
+    // BFC roots with auto height grow to contain their floats (CSS 2 §10.6.7).
+    if auto_height && let Some(fb) = float_bottom {
+        content_h = content_h.max(fb - content_y);
+    }
+    if let Some(max) = max_h {
+        content_h = content_h.min(max);
+    }
+    content_h = content_h.max(min_h).max(0.0);
+
+    let end_strut = if collapse_bottom {
+        let mut e = child_strut;
+        e.append(mb);
+        e
+    } else {
+        MarginStrut::from_margin(mb)
+    };
+
+    let mut out = BlockOutput {
+        fragment: BoxFragment {
+            node: b.node,
+            style: Arc::clone(s),
+            kind: box_kind(b),
+            border_box: Rect::new(border_x, border_y, h.border_box_width(), bp_v + content_h),
+            children,
+            replaced_content: b.replaced.map(|_| Rect::new(content_x, content_y, h.content_width, content_h)),
+        },
+        end_strut,
+        collapsed_through: false,
+        first_baseline,
+        last_baseline,
+        oof,
+    };
+    finish_positioned(ctx, &mut out);
+    out
+}
+
+/// A positioned box is the containing block of its absolutely positioned
+/// descendants: lay them out against its padding box now that its size is
+/// known. `fixed` candidates continue outwards to the viewport.
+fn finish_positioned<'b>(ctx: &LayoutContext<'_>, out: &mut BlockOutput<'b>) {
+    for c in &mut out.oof {
+        if c.parent.is_none() {
+            c.parent = out.fragment.node;
+        }
+    }
+    let s = &out.fragment.style;
+    // Positioned boxes contain absolute descendants; transformed boxes
+    // contain fixed ones too (CSS Transforms 1 §2).
+    let transformed = s.has_transform();
+    if !(s.is_positioned() || transformed) || out.oof.is_empty() {
+        return;
+    }
+    let bb = out.fragment.border_box;
+    let w = &s.border_width;
+    let padding_box = Rect::new(bb.x + w[3], bb.y + w[0], (bb.width - w[1] - w[3]).max(0.0), (bb.height - w[0] - w[2]).max(0.0));
+    let (fixed, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut out.oof).into_iter().partition(|c| c.is_fixed() && !transformed);
+    out.oof = fixed;
+    for c in &mine {
+        let (frag, more) = positioned::layout_absolute(ctx, c, padding_box);
+        positioned::attach(&mut out.fragment, c.parent, frag);
+        out.oof.extend(more);
+    }
+}
+
+fn box_kind(b: &LayoutBox) -> BoxKind {
+    match b.kind {
+        LayoutBoxKind::AnonymousBlock => BoxKind::Anonymous,
+        LayoutBoxKind::AtomicInline => BoxKind::Atomic,
+        _ => BoxKind::Block,
+    }
+}
+
+/// Blink's padding between a symbol marker and the content (`kCMarkerPaddingPx`).
+const MARKER_PADDING_PX: i32 = 7;
+
+/// An outside list marker.
+///
+/// * Ordinal markers are text whose end touches the content edge.
+/// * Symbol markers are shapes sized from the font ascent, reproducing
+///   Blink's `ListMarker::RelativeSymbolMarkerRect` and
+///   `InlineMarginsForOutside` integer arithmetic exactly.
+fn marker_fragment(ctx: &LayoutContext<'_>, style: &Arc<ComputedStyle>, marker: &Marker, content_x: f32, baseline: f32) -> Fragment {
+    let font = ctx.font_for(style);
+    let metrics = ctx.fonts.metrics(font);
+    match marker {
+        Marker::Symbol(shape) => {
+            #[allow(clippy::cast_possible_truncation)]
+            let ascent = metrics.ascent as i32;
+            let offset = ascent * 2 / 3;
+            let bullet = (offset + 1) / 2;
+            let margin_start = -offset - MARKER_PADDING_PX - 1;
+            let y_in_marker = 3 * (ascent - offset) / 2;
+            #[allow(clippy::cast_precision_loss)]
+            let rect = Rect::new(
+                content_x + margin_start as f32 + 1.0,
+                baseline - metrics.ascent + y_in_marker as f32,
+                bullet as f32,
+                bullet as f32,
+            );
+            Fragment::Marker(MarkerFragment { style: Arc::clone(style), shape: *shape, rect })
+        }
+        Marker::Text(text) => {
+            let run = ctx.fonts.shape(text, font);
+            // Markers are not decorated by the list item's text-decoration.
+            let mut marker_style = (**style).clone();
+            marker_style.applied_text_decorations = chrominos_css::properties::TextDecorationLine::NONE;
+            Fragment::Text(TextFragment {
+                style: Arc::new(marker_style),
+                font,
+                metrics,
+                origin: (content_x - run.width, baseline),
+                decoration_width: 0.0,
+                run,
+                text: text.clone(),
+            })
+        }
+    }
+}
+
+/// Lays out an atomic inline (`inline-block`) or a float with
+/// shrink-to-fit width (CSS 2 §10.3.9, §10.3.5), positioned with its margin
+/// box at (0, 0). A relative offset is already applied to the fragment.
+pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail: f32) -> AtomicLayout<'b> {
+    let s = &b.style;
+    let content_width = if let Some(n) = b.replaced {
+        Some(replaced::used_size(s, n, Some(avail), None).0)
+    } else if s.width.is_auto() {
+        let bp = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(avail) + s.padding[3].resolve(avail);
+        let margins = s.margin[1].resolve(avail).unwrap_or(0.0) + s.margin[3].resolve(avail).unwrap_or(0.0);
+        let (min, max) = content_sizes(ctx, b);
+        let fit = (avail - bp - margins).max(0.0);
+        Some(min.max(fit).min(max))
+    } else {
+        None
+    };
+    let input = BlockInput {
+        cb: ContainingBlock { x: 0.0, width: avail, height: None },
+        bfc_root: true,
+        width_override: content_width,
+        ..BlockInput::default()
+    };
+    let out = layout_block(ctx, b, input, &mut ExclusionSpace::default());
+    let mt = s.margin[0].resolve(avail).unwrap_or(0.0);
+    let mb = s.margin[2].resolve(avail).unwrap_or(0.0);
+    let ml = s.margin[3].resolve(avail).unwrap_or(0.0);
+    let mr = s.margin[1].resolve(avail).unwrap_or(0.0);
+    let bb = out.fragment.border_box;
+    let height = mt + bb.height + mb;
+    let mut fragment = out.fragment;
+    let mut oof = out.oof;
+    let (dx, dy) = positioned::relative_offset(s, avail, None);
+    fragment.translate(dx, dy);
+    positioned::translate_all(&mut oof, dx, dy);
+    AtomicLayout { baseline: out.last_baseline.unwrap_or(height), width: (ml + bb.width + mr).max(0.0), height, fragment, oof }
+}
+
+/// Min-/max-content widths of `b`'s content box.
+pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
+    if b.style.is_flex_container() {
+        return flex::intrinsic(ctx, b);
+    }
+    if let Some(n) = b.replaced {
+        let w = replaced::used_size(&b.style, n, None, None).0;
+        return (w, w);
+    }
+    if b.has_inline_children() {
+        return inline::intrinsic(ctx, &b.children);
+    }
+    // Adjacent floats sit side by side, so their max-content contributions
+    // add up until cleared (as in Blink's `ComputeBlockIntrinsicSizes`).
+    let (mut min, mut max) = (0.0f32, 0.0f32);
+    let (mut left, mut right) = (0.0f32, 0.0f32);
+    for c in b.children.iter().filter(|c| !c.style.is_absolutely_positioned()) {
+        let (cmin, cmax) = contribution(ctx, c);
+        min = min.max(cmin);
+        let clear = c.style.clear;
+        if matches!(clear, Clear::Left | Clear::Both) {
+            left = 0.0;
+        }
+        if matches!(clear, Clear::Right | Clear::Both) {
+            right = 0.0;
+        }
+        match FloatSide::of(c.style.float) {
+            Some(FloatSide::Left) => left += cmax,
+            Some(FloatSide::Right) => right += cmax,
+            None => {
+                max = max.max(cmax);
+                continue;
+            }
+        }
+        max = max.max(left + right);
+    }
+    (min, max)
+}
+
+/// Min-/max-content contributions of `b` (margin box), CSS Sizing 3 §5.
+pub(crate) fn contribution(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
+    let s = &b.style;
+    let fixed = |l: LengthPercentageAuto| match l {
+        LengthPercentageAuto::Px(v) => v,
+        _ => 0.0,
+    };
+    let pad = |i: usize| match s.padding[i] {
+        chrominos_style::LengthPercentage::Px(v) => v,
+        chrominos_style::LengthPercentage::Percent(_) => 0.0,
+    };
+    let bp = s.border_width[1] + s.border_width[3] + pad(1) + pad(3);
+    let mbp = fixed(s.margin[1]) + fixed(s.margin[3]) + bp;
+    if let LengthPercentageAuto::Px(w) = s.width {
+        let w = to_content_size(s, Some(w), bp).unwrap_or(w);
+        return (w + mbp, w + mbp);
+    }
+    let (mut min, mut max) = content_sizes(ctx, b);
+    if let LengthPercentageAuto::Px(m) = s.max_width {
+        min = min.min(m);
+        max = max.min(m);
+    }
+    if let LengthPercentageAuto::Px(m) = s.min_width {
+        min = min.max(m);
+        max = max.max(m);
+    }
+    (min + mbp, max + mbp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strut_collapses_positive_and_negative() {
+        let mut s = MarginStrut::default();
+        s.append(10.0);
+        s.append(20.0);
+        s.append(-5.0);
+        s.append(-8.0);
+        assert_eq!(s.resolve(), 12.0);
+    }
+}

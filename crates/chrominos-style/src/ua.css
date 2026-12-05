@@ -1,0 +1,128 @@
+/*
+ * Chrominos user-agent stylesheet.
+ *
+ * A subset of Chromium's third_party/blink/renderer/core/html/resources/html.css,
+ * restricted to properties Chrominos implements. Values are kept identical to
+ * Chromium's so that default rendering matches pixel-for-pixel.
+ * Logical properties (margin-block etc.) are written as their horizontal-tb
+ * physical equivalents.
+ */
+
+html, address, blockquote, body, center, dialog, div, figure, figcaption,
+footer, form, header, hr, legend, listing, main, p, plaintext, pre, search, xmp,
+article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, details, summary,
+fieldset, optgroup {
+  display: block;
+}
+
+[hidden], area, base, basefont, datalist, head, link, meta, noembed, noframes,
+param, rp, script, style, template, title {
+  display: none;
+}
+
+body { margin: 8px; }
+
+p { margin-top: 1em; margin-bottom: 1em; }
+
+address, cite, dfn, em, i, var { font-style: italic; }
+
+blockquote { margin-top: 1em; margin-bottom: 1em; margin-left: 40px; margin-right: 40px; }
+
+figure { margin-top: 1em; margin-bottom: 1em; margin-left: 40px; margin-right: 40px; }
+
+center { text-align: center; }
+
+hr {
+  color: gray;
+  border-style: inset;
+  border-width: 1px;
+  margin-top: 0.5em;
+  margin-bottom: 0.5em;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; font-weight: bold; }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; font-weight: bold; }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold; }
+h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold; }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold; }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold; }
+
+/* Headings inside sectioning content shrink (Chromium's :-webkit-any rules). */
+:is(article, aside, nav, section) h1 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; }
+:is(article, aside, nav, section) :is(article, aside, nav, section) h1 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; }
+
+ul, menu, dir {
+  display: block;
+  list-style-type: disc;
+  margin-top: 1em;
+  margin-bottom: 1em;
+  padding-left: 40px;
+}
+
+ol {
+  display: block;
+  list-style-type: decimal;
+  margin-top: 1em;
+  margin-bottom: 1em;
+  padding-left: 40px;
+}
+
+li { display: list-item; }
+
+:is(ul, ol, menu, dir) :is(ul, menu, dir) { list-style-type: circle; }
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) :is(ul, menu, dir) { list-style-type: square; }
+
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) { margin-top: 0; margin-bottom: 0; }
+
+dl { display: block; margin-top: 1em; margin-bottom: 1em; }
+dd { display: block; margin-left: 40px; }
+dt { display: block; }
+
+pre, xmp, plaintext, listing {
+  font-family: monospace;
+  white-space: pre;
+  margin-top: 1em;
+  margin-bottom: 1em;
+}
+
+code, kbd, samp, tt { font-family: monospace; }
+
+b, strong { font-weight: bolder; }
+
+u, ins { text-decoration: underline; }
+
+s, strike, del { text-decoration: line-through; }
+
+big { font-size: larger; }
+small, sub, sup { font-size: smaller; }
+
+mark { background-color: yellow; color: black; }
+
+a:link { color: #0000EE; text-decoration: underline; }
+
+table { display: table; box-sizing: border-box; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: center; }
+caption { display: table-caption; text-align: center; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
+
+fieldset {
+  margin-left: 2px;
+  margin-right: 2px;
+  padding-top: 0.35em;
+  padding-bottom: 0.625em;
+  padding-left: 0.75em;
+  padding-right: 0.75em;
+  border: 2px groove rgb(192, 192, 192);
+}
+
+legend { padding-left: 2px; padding-right: 2px; }
+
+button, input, select, textarea, img, video, canvas, iframe, svg { display: inline-block; }

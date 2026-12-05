@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="3">
+<title>Floats: text flowing around floats</title>
+<style>
+  body { margin: 10px; font-size: 16px; }
+  .fl { float: left; width: 150px; height: 90px; margin: 0 12px 6px 0; background: #1a73e8; }
+  .fr { float: right; width: 100px; height: 50px; margin: 0 0 6px 10px; background: #fbbc04; }
+  p { margin: 0 0 12px; }
+  .box { width: 520px; background: #f4f4f4; }
+  .clear { clear: both; }
+  span.f { float: right; background: #ea4335; color: #fff; padding: 2px 6px; }
+</style>
+<div class="box">
+  <div class="fl"></div>
+  <div class="fr"></div>
+  <p>A browser engine turns markup and style sheets into pixels. The pipeline is parse,
+  style, layout, paint and raster, and each stage produces an immutable product that is
+  consumed by the next stage.</p>
+  <p>Floats are taken out of normal flow and shifted to the left or right as far as
+  possible. Line boxes next to a float are shortened to make room for it, and content
+  flows down the side of the float until it clears.</p>
+  <p class="clear">This paragraph clears both floats.</p>
+  <p>An inline float <span class="f">float</span> sits at the right edge of the line on
+  which it appears, and the text before and after it wraps around it as usual.</p>
+</div>

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.0">
+<title>Margin collapsing</title>
+<style>
+  body { margin: 0; }
+  section { background: #cde; margin: 20px 0; }
+  .x { height: 20px; background: #e44; margin: 30px 0 10px; }
+  .y { height: 20px; background: #44e; margin: -5px 0 40px; }
+  .empty { margin: 25px 0; }
+  .pad { padding-top: 1px; background: #8c8; margin-top: 15px; }
+  .neg { margin-top: -10px; height: 10px; background: #333; }
+</style>
+<section><div class="x"></div><div class="y"></div></section>
+<div class="empty"></div>
+<section><div class="empty"></div><div class="x"></div></section>
+<div class="pad"><div class="x"></div></div>
+<div class="neg"></div>

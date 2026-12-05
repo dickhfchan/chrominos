@@ -1,0 +1,14 @@
+[package]
+name = "chrominos-net"
+description = "Resource loading for file:, data:, http: and https: URLs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+url.workspace = true
+ureq.workspace = true

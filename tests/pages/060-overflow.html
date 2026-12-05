@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.5">
+<title>Overflow: hidden, clip, scroll, auto; clipping of floats, inline and positioned descendants</title>
+<style>
+  body { margin: 8px; }
+  div { box-sizing: border-box; }
+  .box { width: 150px; height: 80px; background: #eee; border: 4px solid #555; margin: 0 10px 10px 0; float: left; }
+  .big { width: 220px; height: 120px; background: #1a73e8; }
+  .wide { width: 260px; height: 30px; background: #34a853; margin-top: 5px; }
+  .hidden { overflow: hidden; } .clip { overflow: clip; } .scroll { overflow: scroll; } .auto { overflow: auto; }
+  .clipx { overflow-x: clip; } .hx { overflow-x: hidden; }
+  .pad { padding: 10px; }
+  .fl { float: left; width: 200px; height: 30px; background: #fbbc04; }
+  .rel { position: relative; }
+  .abs { position: absolute; left: 100px; top: 50px; width: 120px; height: 60px; background: #ea4335; }
+  .absout { position: absolute; left: 400px; top: 300px; width: 60px; height: 30px; background: #9334e6; }
+  .relchild { position: relative; left: 90px; top: 10px; width: 100px; height: 40px; background: #0aa; }
+  .z { position: absolute; z-index: 1; left: 120px; top: -20px; width: 80px; height: 40px; background: #f06; }
+  .flexclip { display: flex; width: 300px; clear: both; background: #ddd; }
+  .flexclip > div { flex: 1; overflow: hidden; height: 30px; }
+  .flexclip > div > div { width: 200px; height: 30px; background: #795548; }
+</style>
+<div class="box"><div class="big"></div></div>
+<div class="box hidden"><div class="big"></div></div>
+<div class="box clip"><div class="big"></div></div>
+<div class="box scroll"><div class="big"></div></div>
+<div class="box auto pad"><div class="wide"></div><div class="wide"></div><div class="wide"></div></div>
+<div class="box clipx"><div class="big"></div></div>
+<div class="box hx"><div class="big"></div></div>
+<div class="box hidden"><div class="fl"></div><div class="relchild"></div></div>
+<div class="box hidden"><div class="abs"></div></div>
+<div class="box hidden rel"><div class="abs"></div><div class="z"></div></div>
+<div class="box hidden"><span style="background:#fbbc04;font-size:40px;line-height:60px">Inline text that is far too long</span></div>
+<div class="box hidden"><div class="absout"></div></div>
+<div class="flexclip"><div><div></div></div><div><div></div></div><div><div></div></div></div>

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="2">
+<title>Images: natural size, formats, inline/block/float/absolute placement</title>
+<style>
+  body { margin: 8px; font-size: 16px; }
+  .row { background: #eee; margin-bottom: 8px; }
+  .block { display: block; margin: 0 auto; border: 4px solid #333; padding: 3px; background: #fff; }
+  .fl { float: left; margin-right: 10px; }
+  .cb { position: relative; height: 70px; background: #def; }
+  .abs { position: absolute; right: 10px; bottom: 5px; }
+</style>
+<div class="row">Text <img src="assets/quad-80x60.png"> on the baseline <img src="assets/solid-40x40.png" alt="purple"> end</div>
+<div class="row"><img src="assets/solid-40x40.png"><img src="assets/solid-40x40.jpg"><img src="assets/solid-40x40.gif"><img src="assets/solid-40x40.bmp"><img src="assets/alpha-32.png"></div>
+<div class="row"><img class="block" src="assets/quad-80x60.png"></div>
+<div class="row"><img class="fl" src="assets/quad-80x60.png">A floated image with text beside it, wrapping
+  onto several lines because the container is narrow enough to need it.</div>
+<div class="cb"><img class="abs" src="assets/quad-80x60.png"><img src="nope.png" alt=""> broken, empty alt</div>

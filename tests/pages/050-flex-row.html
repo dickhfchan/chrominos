@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>Flexbox: row direction, justify-content, grow/shrink, align-items</title>
+<style>
+  body { margin: 8px; }
+  .f { display: flex; width: 600px; background: #eee; margin-bottom: 6px; }
+  .f > div { width: 80px; height: 20px; background: #1a73e8; border: 2px solid #0b3d91; }
+  .f > div:nth-child(2) { background: #34a853; height: 30px; }
+  .f > div:nth-child(3) { background: #fbbc04; }
+  .s { justify-content: flex-start; } .e { justify-content: flex-end; } .c { justify-content: center; }
+  .sb { justify-content: space-between; } .sa { justify-content: space-around; } .se { justify-content: space-evenly; }
+  .g > div { flex: 1; } .g > div:nth-child(2) { flex: 2 1 0; }
+  .basis > div { flex: 1 1 100px; } .basis > div:nth-child(3) { flex: 0 0 50px; }
+  .shrink > div { width: 300px; } .shrink > div:nth-child(2) { flex-shrink: 3; }
+  .minmax > div { flex: 1; } .minmax > div:nth-child(1) { max-width: 60px; } .minmax > div:nth-child(3) { min-width: 300px; }
+  .tall { height: 50px; }
+  .ai-c { align-items: center; } .ai-e { align-items: flex-end; } .ai-s { align-items: flex-start; }
+  .self > div:nth-child(1) { align-self: flex-end; } .self > div:nth-child(3) { align-self: center; height: auto; }
+  .auto > div:nth-child(3) { margin-left: auto; } .auto > div:nth-child(1) { margin: auto 10px; }
+  .gap { gap: 15px; } .rev { flex-direction: row-reverse; }
+  .ord > div:nth-child(1) { order: 2; }
+</style>
+<div class="f s"><div></div><div></div><div></div></div>
+<div class="f e"><div></div><div></div><div></div></div>
+<div class="f c"><div></div><div></div><div></div></div>
+<div class="f sb"><div></div><div></div><div></div></div>
+<div class="f sa"><div></div><div></div><div></div></div>
+<div class="f se"><div></div><div></div><div></div></div>
+<div class="f g"><div></div><div></div><div></div></div>
+<div class="f basis"><div></div><div></div><div></div></div>
+<div class="f shrink"><div></div><div></div><div></div></div>
+<div class="f minmax"><div></div><div></div><div></div></div>
+<div class="f tall"><div style="height:auto"></div><div></div><div></div></div>
+<div class="f tall ai-c"><div></div><div></div><div></div></div>
+<div class="f tall ai-e"><div></div><div></div><div></div></div>
+<div class="f tall ai-s self"><div></div><div></div><div></div></div>
+<div class="f tall auto"><div></div><div></div><div></div></div>
+<div class="f gap rev ord"><div></div><div></div><div></div></div>

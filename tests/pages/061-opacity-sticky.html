@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>Opacity groups and stacking; position: sticky at scroll 0</title>
+<style>
+  body { margin: 8px; }
+  div { box-sizing: border-box; }
+  .row { display: flex; gap: 10px; margin-bottom: 10px; }
+  .cell { width: 140px; height: 100px; background: #f4f4f4; position: relative; }
+  .a { width: 80px; height: 60px; background: #1a73e8; }
+  .b { width: 80px; height: 60px; background: #ea4335; margin: -30px 0 0 40px; }
+  .half { opacity: 0.5; } .q { opacity: 0.25; } .zero { opacity: 0; } .pct { opacity: 70%; }
+  .abs { position: absolute; left: 50px; top: 20px; width: 60px; height: 60px; background: #34a853; z-index: 5; }
+  .later { position: absolute; left: 70px; top: 40px; width: 60px; height: 60px; background: #fbbc04; }
+  .stick { position: sticky; top: 30px; height: 20px; background: #9334e6; }
+  .bottomstick { position: sticky; bottom: 0; height: 20px; background: #0aa; }
+  .scroller { overflow: auto; height: 100px; width: 140px; background: #eee; }
+</style>
+<div class="row">
+  <div class="cell"><div class="a half"></div></div>
+  <div class="cell half"><div class="a"></div><div class="b"></div></div>
+  <div class="cell"><div class="a q"></div><div class="b pct"></div></div>
+  <div class="cell"><div class="a zero"></div><div class="b"></div></div>
+  <div class="cell"><div class="half" style="height:100px"><div class="half"><div class="a"></div></div></div></div>
+</div>
+<div class="row">
+  <div class="cell"><div class="half"><div class="abs"></div></div><div class="later"></div></div>
+  <div class="cell"><div><div class="abs"></div></div><div class="later"></div></div>
+  <div class="cell"><div class="stick"></div></div>
+  <div class="cell" style="height:300px"><div style="height:200px"></div><div class="bottomstick"></div></div>
+  <div class="scroller"><div style="height:30px"></div><div class="stick" style="top:5px"></div><div style="height:300px"></div></div>
+</div>

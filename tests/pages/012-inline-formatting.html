@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="3">
+<title>Inline boxes</title>
+<style>
+  body { font: 16px Helvetica, sans-serif; }
+  .hl { background: #ff0; }
+  .box { border: 2px solid #c00; padding: 2px 6px; background: #fee; }
+  .chip { display: inline-block; padding: 4px 10px; background: #1a73e8; color: white; border: 1px solid #0b57d0; }
+  small { color: #555; }
+</style>
+<p>Text with <span class="hl">a highlighted span that continues for long enough to wrap across the end of the first line and onto the next one</span> and then normal text.</p>
+<p>A <span class="box">bordered inline</span> box, <small>small text</small>, <big>big text</big>, and <mark>marked</mark>.</p>
+<p><span class="chip">Chip one</span> <span class="chip">Chip two</span> <span class="chip">Chip three</span></p>
+<p>Line one<br>Line two<br><br>Line four after an empty line.</p>

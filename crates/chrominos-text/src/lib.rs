@@ -1,0 +1,421 @@
+//! # chrominos-text
+//!
+//! Fonts and text shaping — the counterpart of Blink's
+//! `platform/fonts` (font selection, `SimpleFontData` metrics, `HarfBuzzShaper`).
+//!
+//! * **Discovery & matching** — [`fontdb`] scans system fonts and implements
+//!   the CSS font-matching algorithm (family list, weight, style).
+//! * **Metrics** — [`FontMetrics`] reproduces Blink's rounding rules so that
+//!   `line-height: normal` and baselines land on the same pixels as Chromium.
+//! * **Shaping** — [`rustybuzz`], a Rust port of HarfBuzz (the shaper Chromium
+//!   uses), provides kerning, ligatures and complex scripts.
+//! * **Outlines** — glyph outlines are exposed through
+//!   [`ttf_parser::OutlineBuilder`] so the graphics layer can rasterise them.
+//!
+//! Font data is loaded lazily and interned for the life of the process (see
+//! ADR-0004); [`FontContext::global`] gives the shared instance.
+
+mod platform;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+
+pub use ttf_parser::OutlineBuilder;
+
+/// A font family request, mirroring CSS `font-family` entries.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FamilyName {
+    /// A specific family, e.g. `"Helvetica Neue"`.
+    Named(String),
+    /// `serif` (Chromium's "standard" font).
+    Serif,
+    /// `sans-serif`
+    SansSerif,
+    /// `monospace`
+    Monospace,
+    /// `cursive`
+    Cursive,
+    /// `fantasy`
+    Fantasy,
+    /// `system-ui`
+    SystemUi,
+}
+
+/// Handle to a loaded face within a [`FontContext`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FaceId(u32);
+
+/// A face at a given pixel size — what layout and paint pass around.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Font {
+    /// The primary face.
+    pub face: FaceId,
+    /// Size in CSS px (the em size).
+    pub size: f32,
+}
+
+/// Vertical metrics in CSS px, rounded the way Blink rounds them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontMetrics {
+    /// Distance from baseline to the top of the em box (positive, rounded).
+    pub ascent: f32,
+    /// Distance from baseline to the bottom (positive, rounded).
+    pub descent: f32,
+    /// Extra leading recommended by the font (rounded).
+    pub line_gap: f32,
+    /// `ascent + descent + line_gap`: the used value of `line-height: normal`.
+    pub line_spacing: f32,
+    /// Height of lowercase `x`.
+    pub x_height: f32,
+    /// Distance below the baseline to the top of an underline.
+    pub underline_offset: f32,
+    /// Underline / strike-through thickness.
+    pub underline_thickness: f32,
+}
+
+/// One positioned glyph in a [`ShapedRun`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapedGlyph {
+    /// Face the glyph id belongs to (differs from the primary on fallback).
+    pub face: FaceId,
+    /// Glyph id within `face`.
+    pub glyph_id: u16,
+    /// Pen x position relative to the run start, in px.
+    pub x: f32,
+    /// Vertical offset (positive = up), in px.
+    pub y_offset: f32,
+    /// Horizontal advance, in px.
+    pub advance: f32,
+    /// Byte offset of the source cluster in the shaped string.
+    pub cluster: u32,
+}
+
+/// The result of shaping a string with one [`Font`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapedRun {
+    /// Glyphs in visual order (LTR only for now).
+    pub glyphs: Vec<ShapedGlyph>,
+    /// Total advance width in px.
+    pub width: f32,
+}
+
+struct LoadedFace {
+    family: String,
+    hb: rustybuzz::Face<'static>,
+    /// Whether Blink's macOS ascent adjustment applies (Times, Helvetica,
+    /// Courier): see [`FontContext::metrics`].
+    mac_ascent_hack: bool,
+}
+
+impl LoadedFace {
+    /// Units per em from the `head` table (rustybuzz shadows this with an
+    /// `i32` accessor, so go through ttf-parser explicitly).
+    fn upem(&self) -> u16 {
+        ttf_parser::Face::units_per_em(&self.hb)
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    faces: Vec<Arc<LoadedFace>>,
+    by_db_id: HashMap<fontdb::ID, FaceId>,
+    data_by_path: HashMap<PathBuf, &'static [u8]>,
+    query_cache: HashMap<(Vec<FamilyName>, u16, bool), FaceId>,
+    shape_cache: HashMap<(FaceId, u32, String), Arc<ShapedRun>>,
+    fallback_cache: HashMap<(FaceId, char), FaceId>,
+}
+
+/// Font database plus caches for selection, shaping and fallback.
+///
+/// All methods take `&self`; interior caches are behind an `RwLock`, so a
+/// context can be shared across threads.
+pub struct FontContext {
+    db: fontdb::Database,
+    inner: RwLock<Inner>,
+}
+
+impl std::fmt::Debug for FontContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontContext").field("faces", &self.db.len()).finish()
+    }
+}
+
+impl FontContext {
+    /// Creates a context backed by the operating system's fonts.
+    #[must_use]
+    pub fn with_system_fonts() -> Self {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        platform::configure_generic_families(&mut db);
+        Self { db, inner: RwLock::new(Inner::default()) }
+    }
+
+    /// The process-wide context, created on first use.
+    pub fn global() -> &'static FontContext {
+        static CTX: OnceLock<FontContext> = OnceLock::new();
+        CTX.get_or_init(FontContext::with_system_fonts)
+    }
+
+    /// Number of faces known to the database.
+    #[must_use]
+    pub fn available_faces(&self) -> usize {
+        self.db.len()
+    }
+
+    fn face(&self, id: FaceId) -> Arc<LoadedFace> {
+        Arc::clone(&self.inner.read().expect("font cache poisoned").faces[id.0 as usize])
+    }
+
+    /// Loads (or returns the cached handle for) a database face.
+    fn load(&self, db_id: fontdb::ID) -> Option<FaceId> {
+        if let Some(&id) = self.inner.read().ok()?.by_db_id.get(&db_id) {
+            return Some(id);
+        }
+        let info = self.db.face(db_id)?;
+        let family = info.families.first().map(|(f, _)| f.clone()).unwrap_or_default();
+        let index = info.index;
+        let path = match &info.source {
+            fontdb::Source::File(p) => Some(p.clone()),
+            _ => None,
+        };
+
+        let mut inner = self.inner.write().ok()?;
+        // Another thread may have loaded the face since the read check;
+        // re-check under the write lock so each face gets exactly one id.
+        if let Some(&id) = inner.by_db_id.get(&db_id) {
+            return Some(id);
+        }
+        let data: &'static [u8] = match path.as_ref().and_then(|p| inner.data_by_path.get(p)) {
+            Some(d) => d,
+            None => {
+                let bytes = self.db.with_face_data(db_id, |d, _| d.to_vec())?;
+                // Interned for the process lifetime (ADR-0004).
+                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                if let Some(p) = path {
+                    inner.data_by_path.insert(p, leaked);
+                }
+                leaked
+            }
+        };
+        let hb = rustybuzz::Face::from_slice(data, index)?;
+        let mac_ascent_hack = cfg!(target_os = "macos") && matches!(family.as_str(), "Times" | "Helvetica" | "Courier");
+        let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
+        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack }));
+        inner.by_db_id.insert(db_id, id);
+        Some(id)
+    }
+
+    /// Selects the best face for a CSS font request (family list, weight,
+    /// italic), falling back to the default serif font like Chromium does.
+    ///
+    /// # Panics
+    /// Panics if the system has no usable fonts at all.
+    pub fn select(&self, families: &[FamilyName], weight: u16, italic: bool) -> FaceId {
+        let key = (families.to_vec(), weight, italic);
+        if let Some(&id) = self.inner.read().expect("font cache poisoned").query_cache.get(&key) {
+            return id;
+        }
+        let style = if italic { fontdb::Style::Italic } else { fontdb::Style::Normal };
+        let mut id = None;
+        for fam in families.iter().chain(std::iter::once(&FamilyName::Serif)) {
+            let resolved = platform::resolve_alias(fam);
+            let q_fam = match &resolved {
+                FamilyName::Named(n) => fontdb::Family::Name(n),
+                FamilyName::Serif => fontdb::Family::Serif,
+                FamilyName::SansSerif | FamilyName::SystemUi => fontdb::Family::SansSerif,
+                FamilyName::Monospace => fontdb::Family::Monospace,
+                FamilyName::Cursive => fontdb::Family::Cursive,
+                FamilyName::Fantasy => fontdb::Family::Fantasy,
+            };
+            let query = fontdb::Query { families: &[q_fam], weight: fontdb::Weight(weight), stretch: fontdb::Stretch::Normal, style };
+            if let Some(found) = self.db.query(&query).and_then(|db_id| self.load(db_id)) {
+                id = Some(found);
+                break;
+            }
+        }
+        let id = id.or_else(|| self.db.faces().find_map(|f| self.load(f.id))).expect("no usable fonts installed");
+        self.inner.write().expect("font cache poisoned").query_cache.insert(key, id);
+        id
+    }
+
+    /// The family name of a loaded face.
+    #[must_use]
+    pub fn family_name(&self, face: FaceId) -> String {
+        self.face(face).family.clone()
+    }
+
+    /// Font units per em of `face`.
+    #[must_use]
+    pub fn units_per_em(&self, face: FaceId) -> u16 {
+        self.face(face).upem()
+    }
+
+    /// Vertical metrics for `font`, following Blink's `SimpleFontData`:
+    /// ascent, descent and line gap are each rounded to whole pixels, and on
+    /// macOS Times/Helvetica/Courier get a 15% ascent boost to match their
+    /// Windows counterparts.
+    #[must_use]
+    pub fn metrics(&self, font: Font) -> FontMetrics {
+        let f = self.face(font.face);
+        let face = &f.hb;
+        let scale = font.size / f32::from(f.upem());
+        let mut ascent = (f32::from(face.ascender()) * scale).round();
+        let descent = (-f32::from(face.descender()) * scale).round();
+        let line_gap = (f32::from(face.line_gap()) * scale).round();
+        if f.mac_ascent_hack {
+            ascent += ((ascent + descent) * 0.15 + 0.5).floor();
+        }
+        let x_height = face.x_height().map_or(font.size * 0.5, |x| f32::from(x) * scale);
+        let (underline_offset, underline_thickness) = match face.underline_metrics() {
+            Some(m) => (-f32::from(m.position) * scale, (f32::from(m.thickness) * scale).max(1.0)),
+            None => (font.size / 9.0, (font.size / 16.0).max(1.0)),
+        };
+        FontMetrics {
+            ascent,
+            descent,
+            line_gap,
+            line_spacing: ascent + descent + line_gap,
+            x_height,
+            underline_offset,
+            underline_thickness,
+        }
+    }
+
+    /// Finds a face that can render `ch`, preferring `primary`.
+    fn face_for_char(&self, primary: FaceId, ch: char) -> FaceId {
+        if ch.is_whitespace() || ch.is_control() || self.face(primary).hb.glyph_index(ch).is_some() {
+            return primary;
+        }
+        if let Some(&id) = self.inner.read().expect("font cache poisoned").fallback_cache.get(&(primary, ch)) {
+            return id;
+        }
+        let found = platform::FALLBACK_FAMILIES
+            .iter()
+            .filter_map(|fam| {
+                let q = fontdb::Query { families: &[fontdb::Family::Name(fam)], ..Default::default() };
+                self.db.query(&q).and_then(|id| self.load(id))
+            })
+            .find(|&id| self.face(id).hb.glyph_index(ch).is_some())
+            .unwrap_or(primary);
+        self.inner.write().expect("font cache poisoned").fallback_cache.insert((primary, ch), found);
+        found
+    }
+
+    /// Shapes `text` with `font`, splitting into per-face sub-runs where
+    /// the primary face lacks glyphs. Results are cached.
+    pub fn shape(&self, text: &str, font: Font) -> Arc<ShapedRun> {
+        let key = (font.face, font.size.to_bits(), text.to_owned());
+        if let Some(r) = self.inner.read().expect("font cache poisoned").shape_cache.get(&key) {
+            return Arc::clone(r);
+        }
+        let mut run = ShapedRun::default();
+        // Segment by face coverage.
+        let mut seg_start = 0;
+        let mut seg_face = None;
+        for (i, ch) in text.char_indices() {
+            let f = self.face_for_char(font.face, ch);
+            match seg_face {
+                None => seg_face = Some(f),
+                Some(sf) if sf != f => {
+                    self.shape_segment(&text[seg_start..i], seg_start, sf, font.size, &mut run);
+                    seg_start = i;
+                    seg_face = Some(f);
+                }
+                _ => {}
+            }
+        }
+        if let Some(sf) = seg_face {
+            self.shape_segment(&text[seg_start..], seg_start, sf, font.size, &mut run);
+        }
+        let run = Arc::new(run);
+        let mut inner = self.inner.write().expect("font cache poisoned");
+        if inner.shape_cache.len() > 100_000 {
+            inner.shape_cache.clear(); // crude bound; an LRU is a TODO
+        }
+        inner.shape_cache.insert(key, Arc::clone(&run));
+        run
+    }
+
+    fn shape_segment(&self, text: &str, byte_offset: usize, face_id: FaceId, size: f32, run: &mut ShapedRun) {
+        let f = self.face(face_id);
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(text);
+        buf.guess_segment_properties();
+        let out = rustybuzz::shape(&f.hb, &[], buf);
+        let scale = size / f32::from(f.upem());
+        for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
+            #[allow(clippy::cast_precision_loss)]
+            let advance = pos.x_advance as f32 * scale;
+            #[allow(clippy::cast_precision_loss)]
+            run.glyphs.push(ShapedGlyph {
+                face: face_id,
+                glyph_id: u16::try_from(info.glyph_id).unwrap_or(0),
+                x: run.width + pos.x_offset as f32 * scale,
+                y_offset: pos.y_offset as f32 * scale,
+                advance,
+                cluster: info.cluster + u32::try_from(byte_offset).unwrap_or(0),
+            });
+            run.width += advance;
+        }
+    }
+
+    /// Feeds the outline of `glyph_id` (in font units, y up) to `builder`.
+    /// Returns `false` for glyphs without an outline (spaces, bitmap emoji).
+    pub fn outline_glyph(&self, face: FaceId, glyph_id: u16, builder: &mut dyn OutlineBuilder) -> bool {
+        self.face(face).hb.outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> &'static FontContext {
+        FontContext::global()
+    }
+
+    #[test]
+    fn selects_some_face_for_generics() {
+        for fam in [FamilyName::Serif, FamilyName::SansSerif, FamilyName::Monospace] {
+            let f = ctx().select(&[fam], 400, false);
+            assert!(!ctx().family_name(f).is_empty());
+        }
+    }
+
+    #[test]
+    fn unknown_family_falls_back() {
+        let f = ctx().select(&[FamilyName::Named("No Such Font 123".into())], 400, false);
+        let serif = ctx().select(&[FamilyName::Serif], 400, false);
+        assert_eq!(f, serif);
+    }
+
+    #[test]
+    fn metrics_are_whole_pixels() {
+        let face = ctx().select(&[FamilyName::Serif], 400, false);
+        let m = ctx().metrics(Font { face, size: 16.0 });
+        assert_eq!(m.ascent.fract(), 0.0);
+        assert_eq!(m.descent.fract(), 0.0);
+        assert!(m.line_spacing >= 16.0 && m.line_spacing < 24.0, "{m:?}");
+    }
+
+    #[test]
+    fn shaping_produces_advances() {
+        let face = ctx().select(&[FamilyName::SansSerif], 400, false);
+        let font = Font { face, size: 16.0 };
+        let a = ctx().shape("Hello", font);
+        assert_eq!(a.glyphs.len(), 5);
+        assert!(a.width > 20.0 && a.width < 60.0, "{}", a.width);
+        let b = ctx().shape("Hello world", font);
+        assert!(b.width > a.width);
+    }
+
+    #[test]
+    fn monospace_is_monospaced() {
+        let face = ctx().select(&[FamilyName::Monospace], 400, false);
+        let font = Font { face, size: 13.0 };
+        let i = ctx().shape("iiii", font).width;
+        let w = ctx().shape("WWWW", font).width;
+        assert!((i - w).abs() < 0.01);
+    }
+}

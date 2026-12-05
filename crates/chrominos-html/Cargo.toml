@@ -1,0 +1,13 @@
+[package]
+name = "chrominos-html"
+description = "WHATWG-style HTML tokenizer and tree builder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-dom.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "chrominos-gfx"
+description = "Graphics primitives: colours, geometry, display lists, software rasteriser, PNG I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-text.workspace = true
+tiny-skia.workspace = true
+image.workspace = true

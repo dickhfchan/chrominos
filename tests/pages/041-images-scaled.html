@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>Images: width/height attributes, CSS sizing, aspect ratio, min/max</title>
+<style>
+  body { margin: 8px; }
+  img { vertical-align: top; margin: 0 4px 4px 0; }
+  .half { width: 50%; }
+  .maxw { max-width: 40px; }
+  .minh { min-height: 90px; }
+  .bb { box-sizing: border-box; width: 100px; padding: 5px; border: 5px solid #333; }
+</style>
+<div><img src="assets/solid-40x40.png" width="120" height="30"><img src="assets/solid-40x40.png" width="60"><img src="assets/solid-40x40.png" style="height:20px"></div>
+<div style="width:300px"><img class="half" src="assets/solid-40x40.png"></div>
+<div><img class="maxw" src="assets/quad-80x60.png"><img class="minh" src="assets/quad-80x60.png"><img class="bb" src="assets/quad-80x60.png"></div>
+<div><img src="assets/quad-80x60.png" width="160" height="120"></div>

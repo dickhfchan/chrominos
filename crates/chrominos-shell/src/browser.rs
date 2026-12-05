@@ -1,0 +1,368 @@
+//! Browser model: tabs, session history and navigation, independent of any
+//! windowing toolkit (≈ Chromium's `Browser` + `NavigationController`).
+//!
+//! Navigations are *requested* here and *executed* elsewhere (on a loader
+//! thread); results come back through [`Browser::complete`], tagged with a
+//! navigation id so stale results from superseded navigations are dropped.
+
+use chrominos_engine::{Page, Viewport};
+use chrominos_net::Url;
+use chrominos_ui::{BrowserUi, TabModel};
+
+/// The built-in new-tab page.
+pub const NEW_TAB_URL: &str = "chrominos://newtab/";
+
+const NEW_TAB_HTML: &str = r#"<!DOCTYPE html>
+<html><head><title>New Tab</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #fff; color: #1f1f1f; margin: 0; }
+  main { max-width: 560px; margin: 120px auto 0; text-align: center; }
+  h1 { font-size: 44px; font-weight: normal; margin: 0 0 24px; color: #444; }
+  p { color: #5f6368; line-height: 1.5; }
+  code { background: #f1f3f4; padding: 2px 6px; }
+</style></head>
+<body><main>
+  <h1>Chrominos</h1>
+  <p>A Chromium-compatible browser engine written in Rust.</p>
+  <p>Type a URL or a local file path in the address bar, or press <code>⌘L</code>.</p>
+</main></body></html>"#;
+
+/// A request for the loader to fetch and render a URL.
+#[derive(Clone, Debug)]
+pub struct LoadRequest {
+    /// Target tab.
+    pub tab_id: u64,
+    /// Navigation id; results for older ids are ignored.
+    pub nav_id: u64,
+    /// URL to load.
+    pub url: Url,
+    /// Viewport to lay out for.
+    pub viewport: Viewport,
+}
+
+/// Executes a load request (blocking). Run on a background thread.
+pub fn execute(req: &LoadRequest) -> Result<Page, String> {
+    if req.url.scheme() == "chrominos" {
+        return Ok(Page::from_html(NEW_TAB_HTML, Some(req.url.clone()), req.viewport));
+    }
+    Page::load(&req.url, req.viewport).map_err(|e| e.to_string())
+}
+
+/// An error page for a failed navigation.
+#[must_use]
+pub fn error_page(url: &Url, error: &str, viewport: Viewport) -> Page {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
+    let html = format!(
+        r#"<!DOCTYPE html><title>{u}</title>
+<style>body{{font-family:system-ui,sans-serif;color:#202124;margin:0}}
+main{{max-width:600px;margin:100px auto 0;padding:0 24px}} h1{{font-size:24px;font-weight:normal}}
+p{{color:#5f6368}} code{{color:#202124}}</style>
+<main><h1>This page can’t be displayed</h1><p><code>{u}</code></p><p>{e}</p></main>"#,
+        u = esc(url.as_str()),
+        e = esc(error)
+    );
+    Page::from_html(&html, Some(url.clone()), viewport)
+}
+
+/// One tab.
+pub struct Tab {
+    /// Stable id.
+    pub id: u64,
+    /// The rendered page, once loaded.
+    pub page: Option<Page>,
+    /// Session history.
+    history: Vec<Url>,
+    /// Index of the current entry.
+    index: usize,
+    /// Vertical scroll offset.
+    pub scroll_y: f32,
+    /// Whether a navigation is in flight.
+    pub loading: bool,
+    pending_nav: u64,
+}
+
+impl Tab {
+    /// The current URL.
+    #[must_use]
+    pub fn url(&self) -> Option<&Url> {
+        self.history.get(self.index)
+    }
+
+    /// The title shown in the tab strip.
+    #[must_use]
+    pub fn title(&self) -> String {
+        let t = self.page.as_ref().map(Page::title).unwrap_or_default();
+        if !t.is_empty() {
+            return t;
+        }
+        self.url().map_or_else(|| "New Tab".into(), |u| u.as_str().to_owned())
+    }
+
+    /// Whether back is possible.
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        self.index > 0
+    }
+
+    /// Whether forward is possible.
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        self.index + 1 < self.history.len()
+    }
+}
+
+/// All browser state.
+pub struct Browser {
+    /// Open tabs (never empty).
+    pub tabs: Vec<Tab>,
+    /// Active tab index.
+    pub active: usize,
+    /// Content viewport size.
+    pub viewport: Viewport,
+    next_id: u64,
+}
+
+impl Browser {
+    /// Creates a browser with no tabs; call [`Browser::new_tab`].
+    #[must_use]
+    pub fn new(viewport: Viewport) -> Self {
+        Self { tabs: Vec::new(), active: 0, viewport, next_id: 1 }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// The active tab.
+    ///
+    /// # Panics
+    /// Panics if there are no tabs.
+    #[must_use]
+    pub fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    /// Opens a tab navigating to `url` and activates it.
+    pub fn new_tab(&mut self, url: Url) -> LoadRequest {
+        let id = self.alloc_id();
+        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0 });
+        self.active = self.tabs.len() - 1;
+        self.navigate(url)
+    }
+
+    /// Closes tab `i`. Returns `false` if it was the last tab.
+    pub fn close_tab(&mut self, i: usize) -> bool {
+        if i >= self.tabs.len() {
+            return true;
+        }
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            return false;
+        }
+        if self.active >= self.tabs.len() || self.active > i {
+            self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
+        }
+        true
+    }
+
+    fn request(&mut self, url: Url) -> LoadRequest {
+        let nav_id = self.alloc_id();
+        let viewport = self.viewport;
+        let tab = &mut self.tabs[self.active];
+        tab.loading = true;
+        tab.pending_nav = nav_id;
+        LoadRequest { tab_id: tab.id, nav_id, url, viewport }
+    }
+
+    /// Navigates the active tab to a new URL (truncating forward history).
+    pub fn navigate(&mut self, url: Url) -> LoadRequest {
+        let tab = &mut self.tabs[self.active];
+        if !tab.history.is_empty() {
+            tab.history.truncate(tab.index + 1);
+        }
+        tab.history.push(url.clone());
+        tab.index = tab.history.len() - 1;
+        self.request(url)
+    }
+
+    /// Goes back in the active tab.
+    pub fn back(&mut self) -> Option<LoadRequest> {
+        let tab = &mut self.tabs[self.active];
+        if !tab.can_go_back() {
+            return None;
+        }
+        tab.index -= 1;
+        let url = tab.history[tab.index].clone();
+        Some(self.request(url))
+    }
+
+    /// Goes forward in the active tab.
+    pub fn forward(&mut self) -> Option<LoadRequest> {
+        let tab = &mut self.tabs[self.active];
+        if !tab.can_go_forward() {
+            return None;
+        }
+        tab.index += 1;
+        let url = tab.history[tab.index].clone();
+        Some(self.request(url))
+    }
+
+    /// Reloads the active tab.
+    pub fn reload(&mut self) -> Option<LoadRequest> {
+        let url = self.active_tab().url()?.clone();
+        Some(self.request(url))
+    }
+
+    /// Delivers a finished load. Returns `true` if it was applied.
+    pub fn complete(&mut self, tab_id: u64, nav_id: u64, result: Result<Page, String>, url: &Url) -> bool {
+        let viewport = self.viewport;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return false };
+        if tab.pending_nav != nav_id {
+            return false; // superseded
+        }
+        tab.loading = false;
+        tab.scroll_y = 0.0;
+        let mut page = result.unwrap_or_else(|e| error_page(url, &e, viewport));
+        page.set_viewport(viewport);
+        tab.page = Some(page);
+        true
+    }
+
+    /// Resizes the content viewport (re-laying out every loaded tab lazily:
+    /// the active one now, others when activated).
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+        if let Some(p) = self.tabs.get_mut(self.active).and_then(|t| t.page.as_mut()) {
+            p.set_viewport(viewport);
+        }
+    }
+
+    /// Activates tab `i`.
+    pub fn select(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.active = i;
+            let vp = self.viewport;
+            if let Some(p) = self.tabs[i].page.as_mut() {
+                p.set_viewport(vp);
+            }
+        }
+    }
+
+    /// Wheel scrolling at viewport position `(x, y)`: the innermost scroll
+    /// container under the pointer that can move takes it, otherwise the
+    /// viewport scrolls (Chrome's scroll chaining).
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        let tab = &mut self.tabs[self.active];
+        let doc_y = y + tab.scroll_y;
+        if let Some(page) = tab.page.as_mut()
+            && page.scroll_at(x, doc_y, dx, dy)
+        {
+            return;
+        }
+        self.scroll_by(dy);
+    }
+
+    /// Scrolls the active tab, clamped to the document.
+    pub fn scroll_by(&mut self, dy: f32) {
+        #[allow(clippy::cast_precision_loss)]
+        let vh = self.viewport.height as f32;
+        let tab = &mut self.tabs[self.active];
+        let max = tab.page.as_ref().filter(|p| p.viewport_scrolls()).map_or(0.0, |p| (p.document_height() - vh).max(0.0));
+        tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
+    }
+
+    /// Synchronises the UI model with browser state (keeps omnibox edits
+    /// while it is focused).
+    pub fn sync_ui(&self, ui: &mut BrowserUi) {
+        ui.tabs = self
+            .tabs
+            .iter()
+            .map(|t| TabModel { title: t.title(), url: t.url().map(Url::to_string).unwrap_or_default(), loading: t.loading })
+            .collect();
+        ui.active = self.active;
+        let tab = self.active_tab();
+        ui.can_go_back = tab.can_go_back();
+        ui.can_go_forward = tab.can_go_forward();
+        if !ui.omnibox.focused {
+            ui.omnibox.text = match tab.url() {
+                Some(u) if u.as_str() == NEW_TAB_URL => String::new(),
+                Some(u) => u.to_string(),
+                None => String::new(),
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    fn load_now(b: &mut Browser, req: &LoadRequest) {
+        let page = Page::from_html("<title>T</title>x", Some(req.url.clone()), req.viewport);
+        assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
+    }
+
+    #[test]
+    fn history_back_forward() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let r = b.new_tab(url("data:text/html,a"));
+        load_now(&mut b, &r);
+        let r = b.navigate(url("data:text/html,b"));
+        load_now(&mut b, &r);
+        assert!(b.active_tab().can_go_back());
+        let r = b.back().unwrap();
+        assert_eq!(r.url.as_str(), "data:text/html,a");
+        load_now(&mut b, &r);
+        assert!(b.active_tab().can_go_forward());
+        // Navigating truncates forward history.
+        let r = b.navigate(url("data:text/html,c"));
+        load_now(&mut b, &r);
+        assert!(!b.active_tab().can_go_forward());
+    }
+
+    #[test]
+    fn stale_results_are_dropped() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let first = b.new_tab(url("data:text/html,a"));
+        let second = b.navigate(url("data:text/html,b"));
+        let page = Page::from_html("old", None, first.viewport);
+        assert!(!b.complete(first.tab_id, first.nav_id, Ok(page), &first.url));
+        load_now(&mut b, &second);
+        assert!(!b.active_tab().loading);
+    }
+
+    #[test]
+    fn errors_render_error_page() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let r = b.new_tab(url("https://invalid.example/"));
+        assert!(b.complete(r.tab_id, r.nav_id, Err("boom".into()), &r.url));
+        let title = b.active_tab().page.as_ref().unwrap().title();
+        assert_eq!(title, "https://invalid.example/");
+    }
+
+    #[test]
+    fn closing_tabs_keeps_valid_active_index() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        b.new_tab(url("data:text/html,a"));
+        b.new_tab(url("data:text/html,b"));
+        b.new_tab(url("data:text/html,c"));
+        assert_eq!(b.active, 2);
+        assert!(b.close_tab(2));
+        assert_eq!(b.active, 1);
+        assert!(b.close_tab(0));
+        assert_eq!(b.active, 0);
+        assert!(!b.close_tab(0));
+    }
+
+    #[test]
+    fn new_tab_page_renders() {
+        let req = LoadRequest { tab_id: 1, nav_id: 1, url: url(NEW_TAB_URL), viewport: Viewport::new(800, 600) };
+        assert_eq!(execute(&req).unwrap().title(), "New Tab");
+    }
+}

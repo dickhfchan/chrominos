@@ -16,10 +16,13 @@ use crate::computed::{
     VerticalAlign,
 };
 use crate::dom_adapter::DomElement;
+use chrominos_css::custom::{CustomValue, contains_var, custom_property_id, resolve_unparsed, substitute};
 use chrominos_css::properties::{Display, FontSize, FontWeight, LineHeight as SpecifiedLineHeight, Overflow, PropertyValue};
+use chrominos_css::selectors::PseudoElement;
 use chrominos_css::values::{self, Color, Length, Rgba};
 use chrominos_css::{Declaration, DeclaredValue, MediaEnvironment, MediaQueryList, PropertyId, Specificity, Stylesheet};
 use chrominos_dom::{Document, NodeId};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -37,6 +40,21 @@ pub enum Origin {
 #[derive(Clone, Debug, Default)]
 pub struct StyleMap {
     styles: Vec<Option<Arc<ComputedStyle>>>,
+    /// `::placeholder` styles of `<input>`/`<textarea>` elements that have
+    /// a non-empty `placeholder` attribute.
+    placeholders: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// `::before` / `::after` boxes, keyed by element and `is_after`.
+    generated: HashMap<(NodeId, bool), Generated>,
+}
+
+/// A `::before` or `::after` pseudo-element that generates a box (its
+/// `content` is not `normal`/`none` and its `display` is not `none`).
+#[derive(Clone, Debug)]
+pub struct Generated {
+    /// The pseudo-element's style (inherits from its element).
+    pub style: Arc<ComputedStyle>,
+    /// Its `content`, evaluated: strings, attribute values and quotes.
+    pub text: String,
 }
 
 impl StyleMap {
@@ -45,6 +63,18 @@ impl StyleMap {
     #[must_use]
     pub fn get(&self, node: NodeId) -> Option<&Arc<ComputedStyle>> {
         self.styles.get(node.index()).and_then(Option::as_ref)
+    }
+
+    /// The `::placeholder` style of a text control, if it has a placeholder.
+    #[must_use]
+    pub fn placeholder(&self, node: NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.placeholders.get(&node)
+    }
+
+    /// The element's `::before` (or, with `after`, `::after`) box, if any.
+    #[must_use]
+    pub fn generated(&self, node: NodeId, after: bool) -> Option<&Generated> {
+        self.generated.get(&(node, after))
     }
 }
 
@@ -60,27 +90,81 @@ pub struct StyleContext<'a> {
     pub author_sheets: &'a [Stylesheet],
     /// Viewport, for media queries and viewport units.
     pub viewport: MediaEnvironment,
+    /// Whether scripting is enabled: then `<noscript>` is hidden (HTML
+    /// §15.3.1, `noscript { display: none !important }`).
+    pub scripting: bool,
 }
 
 /// A matched declaration with its sort key.
 struct Matched<'a> {
     decl: &'a Declaration,
     origin: Origin,
+    /// From the `style` attribute (element-attached, CSS Cascade 5 §6.1).
+    inline: bool,
+    /// Cascade layer rank ([`layer_ranks`]): [`UNLAYERED`] outside layers,
+    /// [`HINTS_LAYER`] for presentational hints.
+    layer: u32,
     specificity: Specificity,
     order: usize,
 }
 
+/// The layer rank of rules outside any cascade layer: above every layer.
+const UNLAYERED: u32 = u32::MAX;
+/// Presentational hints sit below every author layer (as in Blink: a
+/// layered `img { height: auto }` overrides `<img height>`).
+const HINTS_LAYER: u32 = 0;
+
 impl Matched<'_> {
-    /// Cascade sort key: (precedence band, specificity, order).
-    fn key(&self) -> (u8, Specificity, usize) {
+    /// Cascade sort key (CSS Cascade 5 §6.1): precedence band (origin and
+    /// importance), element-attached styles, layer (reversed for
+    /// `!important`), specificity, order.
+    fn key(&self) -> (u8, bool, u32, Specificity, usize) {
         let band = match (self.origin, self.decl.important) {
             (Origin::UserAgent, false) => 0,
             (Origin::Author, false) => 1,
             (Origin::Author, true) => 2,
             (Origin::UserAgent, true) => 3,
         };
-        (band, self.specificity, self.order)
+        let layer = if self.decl.important { u32::MAX - self.layer } else { self.layer };
+        (band, self.inline, layer, self.specificity, self.order)
     }
+}
+
+/// Ranks the cascade layers `names` (full dotted names in order of first
+/// declaration) from 1 upwards (CSS Cascade 5 §6.4.3): later layers rank
+/// higher, and a layer's own rules outrank its sub-layers, so the ranks
+/// come from a post-order walk of the layer tree.
+fn layer_ranks(names: impl IntoIterator<Item = Arc<str>>) -> HashMap<Arc<str>, u32> {
+    #[derive(Default)]
+    struct Node {
+        children: Vec<(String, Node)>,
+    }
+    fn walk(node: &Node, path: &str, next: &mut u32, out: &mut HashMap<Arc<str>, u32>) {
+        for (seg, child) in &node.children {
+            let full = if path.is_empty() { seg.clone() } else { format!("{path}.{seg}") };
+            walk(child, &full, next, out);
+            out.insert(full.into(), *next);
+            *next += 1;
+        }
+    }
+    let mut root = Node::default();
+    for name in names {
+        let mut node = &mut root;
+        for seg in name.split('.') {
+            let i = match node.children.iter().position(|(s, _)| s == seg) {
+                Some(i) => i,
+                None => {
+                    node.children.push((seg.to_owned(), Node::default()));
+                    node.children.len() - 1
+                }
+            };
+            node = &mut node.children[i].1;
+        }
+    }
+    let mut out = HashMap::new();
+    let mut next = HINTS_LAYER + 1;
+    walk(&root, "", &mut next, &mut out);
+    out
 }
 
 /// Computes styles for every element in `doc`.
@@ -88,18 +172,27 @@ impl Matched<'_> {
 pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
     let env = ctx.viewport;
     let media = |q: &MediaQueryList| q.matches(&env);
-    // Flatten applicable rules once: (origin, rule).
+    // Flatten applicable rules once: (origin, rule, layer rank).
     let mut rules = Vec::new();
     for r in user_agent_stylesheet().style_rules(&media) {
-        rules.push((Origin::UserAgent, r));
+        rules.push((Origin::UserAgent, r, UNLAYERED));
     }
+    if ctx.scripting {
+        static SCRIPTING: OnceLock<Stylesheet> = OnceLock::new();
+        let sheet = SCRIPTING.get_or_init(|| Stylesheet::parse("noscript { display: none !important }"));
+        for r in sheet.style_rules(&media) {
+            rules.push((Origin::UserAgent, r, UNLAYERED));
+        }
+    }
+    let ranks = layer_ranks(ctx.author_sheets.iter().flat_map(|s| s.layer_names(&media)));
     for sheet in ctx.author_sheets {
         for r in sheet.style_rules(&media) {
-            rules.push((Origin::Author, r));
+            let layer = r.layer.as_ref().and_then(|l| ranks.get(l).copied()).unwrap_or(UNLAYERED);
+            rules.push((Origin::Author, r, layer));
         }
     }
 
-    let mut map = StyleMap { styles: vec![None; doc.len()] };
+    let mut map = StyleMap { styles: vec![None; doc.len()], placeholders: HashMap::new(), generated: HashMap::new() };
     let Some(root) = doc.document_element() else { return map };
     let mut root_font_size = DEFAULT_FONT_SIZE;
     // Iterative DFS carrying the parent style.
@@ -110,45 +203,39 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
 
         let mut matched: Vec<Matched<'_>> = Vec::new();
         let mut order = 0usize;
-        for (origin, rule) in &rules {
-            let best = rule
-                .selectors
-                .iter()
-                .filter(|s| s.pseudo_element.is_none() && s.matches(dom_el))
-                .map(chrominos_css::Selector::specificity)
-                .max();
-            if let Some(specificity) = best {
-                for decl in &rule.declarations {
-                    matched.push(Matched { decl, origin: *origin, specificity, order });
-                    order += 1;
-                }
-            } else {
-                order += rule.declarations.len();
-            }
-        }
+        collect_matches(&rules, dom_el, None, &mut matched, &mut order);
         // Presentational hints (`<img width=…>`): author origin, below every
         // author rule (HTML §15.3.1, Blink's
         // `CollectStyleForPresentationAttribute`).
         let hints = presentational_hints(el);
         for decl in &hints {
-            matched.push(Matched { decl, origin: Origin::Author, specificity: Specificity(0, 0, 0), order: 0 });
+            matched.push(Matched { decl, origin: Origin::Author, inline: false, layer: HINTS_LAYER, specificity: Specificity(0, 0, 0), order: 0 });
         }
         // The style attribute: author origin, beats any selector.
         let inline: Vec<Declaration> = el.attr("style").map(chrominos_css::parse_declaration_list).unwrap_or_default();
         for decl in &inline {
-            matched.push(Matched { decl, origin: Origin::Author, specificity: Specificity(u32::MAX, 0, 0), order });
+            matched.push(Matched { decl, origin: Origin::Author, inline: true, layer: UNLAYERED, specificity: Specificity(0, 0, 0), order });
             order += 1;
         }
         matched.sort_by_key(Matched::key);
 
         let mut winners: HashMap<PropertyId, &DeclaredValue> = HashMap::new();
+        let mut author: HashMap<PropertyId, bool> = HashMap::new();
         for m in &matched {
             winners.insert(m.decl.property, &m.decl.value);
+            author.insert(m.decl.property, m.origin == Origin::Author);
         }
 
         let is_root = parent_style.is_none();
         let parent = parent_style.as_deref();
         let mut style = compute(&winners, parent, root_font_size, &env);
+        // Author backgrounds and borders turn off a control's native look
+        // (Blink's `LayoutTheme::IsControlStyled`).
+        let by_author = |f: fn(PropertyId) -> bool| author.iter().any(|(id, a)| *a && f(*id));
+        style.author_background = by_author(|id| matches!(id, PropertyId::BackgroundColor | PropertyId::BackgroundImage));
+        style.author_border = by_author(|id| {
+            matches!(id, PropertyId::BorderWidth(_) | PropertyId::BorderStyle(_) | PropertyId::BorderColor(_) | PropertyId::BorderRadius(_))
+        });
         if is_root {
             root_font_size = style.font_size;
             // The root element is always blockified (CSS Display 3 §2.7).
@@ -159,12 +246,84 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         }
         let style = Arc::new(style);
         map.styles[node.index()] = Some(Arc::clone(&style));
+        if matches!(el.local_name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some_and(|p| !p.is_empty()) {
+            let mut matched = Vec::new();
+            let mut order = 0;
+            collect_matches(&rules, dom_el, Some(PseudoElement::Placeholder), &mut matched, &mut order);
+            matched.sort_by_key(Matched::key);
+            let winners: HashMap<PropertyId, &DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
+            let ph = compute(&winners, Some(&style), root_font_size, &env);
+            map.placeholders.insert(node, Arc::new(ph));
+        }
+        // CSS Pseudo 4 §2.1: `::before`/`::after` on elements that can have
+        // children (replaced elements and void controls do not get them).
+        if !matches!(el.local_name.as_str(), "img" | "input" | "textarea" | "select" | "br" | "hr" | "video" | "audio" | "iframe" | "canvas" | "object" | "embed") {
+            for (after, pseudo) in [(false, PseudoElement::Before), (true, PseudoElement::After)] {
+                let mut matched = Vec::new();
+                let mut order = 0;
+                collect_matches(&rules, dom_el, Some(pseudo), &mut matched, &mut order);
+                if matched.is_empty() {
+                    continue;
+                }
+                matched.sort_by_key(Matched::key);
+                let winners: HashMap<PropertyId, &DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
+                let ps = compute(&winners, Some(&style), root_font_size, &env);
+                let Some(text) = generated_text(&ps.content, el) else { continue };
+                if ps.display == Display::None {
+                    continue;
+                }
+                map.generated.insert((node, after), Generated { style: Arc::new(ps), text });
+            }
+        }
         let children: Vec<NodeId> = doc.children(node).collect();
         for child in children.into_iter().rev() {
             stack.push((child, Some(Arc::clone(&style))));
         }
     }
     map
+}
+
+/// Evaluates `content` for a `::before`/`::after` (CSS Generated Content 3
+/// §1.1), or `None` when it generates no box (`normal`, `none`). Quotes
+/// use the outermost level of Chrome's English `quotes: auto` (“ ”);
+/// counters are not evaluated yet and render as nothing.
+fn generated_text(content: &chrominos_css::properties::Content, el: &chrominos_dom::ElementData) -> Option<String> {
+    use chrominos_css::properties::{Content, ContentItem};
+    let Content::Items(items) = content else { return None };
+    let mut text = String::new();
+    for item in items {
+        match item {
+            ContentItem::String(s) => text.push_str(s),
+            ContentItem::Attr(name) => text.push_str(el.attr(name).unwrap_or_default()),
+            ContentItem::OpenQuote => text.push('\u{201C}'),
+            ContentItem::CloseQuote => text.push('\u{201D}'),
+            ContentItem::NoOpenQuote | ContentItem::NoCloseQuote | ContentItem::Counter(_) | ContentItem::Image => {}
+        }
+    }
+    Some(text)
+}
+
+/// Appends the declarations of every rule whose selectors match `el` (for
+/// the given pseudo-element), with the most specific matching selector.
+fn collect_matches<'a>(
+    rules: &[(Origin, &'a chrominos_css::StyleRule, u32)],
+    el: DomElement<'_>,
+    pseudo: Option<PseudoElement>,
+    matched: &mut Vec<Matched<'a>>,
+    order: &mut usize,
+) {
+    for (origin, rule, layer) in rules {
+        let best =
+            rule.selectors.iter().filter(|s| s.pseudo_element == pseudo && s.matches(el)).map(chrominos_css::Selector::specificity).max();
+        if let Some(specificity) = best {
+            for decl in &rule.declarations {
+                matched.push(Matched { decl, origin: *origin, inline: false, layer: *layer, specificity, order: *order });
+                *order += 1;
+            }
+        } else {
+            *order += rule.declarations.len();
+        }
+    }
 }
 
 fn blockify(d: Display) -> Display {
@@ -194,8 +353,9 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     /// Resolves a length using `font_size` for `em` units.
-    fn length(&self, l: Length, font_size: f32) -> f32 {
-        match l {
+    fn length(&self, l: &Length, font_size: f32) -> f32 {
+        match *l {
+            Length::Calc(ref node) => node.eval(&|l| self.length(l, font_size)).px,
             Length::Px(v) => v,
             Length::Em(v) => v * font_size,
             Length::Rem(v) => v * self.root_font_size,
@@ -207,20 +367,69 @@ impl Ctx<'_> {
         }
     }
 
-    fn lp(&self, v: values::LengthPercentage, font_size: f32) -> LengthPercentage {
+    /// A background image with colours (`currentcolor` → `current`) and
+    /// lengths resolved; `None` when it is not a gradient.
+    fn gradient(&self, img: &chrominos_css::background::BgImage, fs: f32, current: Rgba) -> Option<crate::computed::ComputedGradient> {
+        use crate::computed::{ComputedGradient, GradientShape, RadialExtent};
+        use chrominos_css::background::{BgImage, GradientKind, RadialSize};
+        let BgImage::Gradient(g) = img else { return None };
+        let shape = match &g.kind {
+            GradientKind::Linear(d) => GradientShape::Linear(*d),
+            GradientKind::Radial { circle, size, at } => GradientShape::Radial {
+                circle: *circle,
+                size: match size {
+                    RadialSize::ClosestSide => RadialExtent::ClosestSide,
+                    RadialSize::FarthestSide => RadialExtent::FarthestSide,
+                    RadialSize::ClosestCorner => RadialExtent::ClosestCorner,
+                    RadialSize::FarthestCorner => RadialExtent::FarthestCorner,
+                    RadialSize::Explicit(a, b) => RadialExtent::Explicit(self.lp(a, fs), self.lp(b, fs)),
+                },
+                at: (self.lp(&at.0, fs), self.lp(&at.1, fs)),
+            },
+        };
+        let stops = g.stops.iter().map(|s| (resolve_color(s.color, current), s.position.as_ref().map(|p| self.lp(p, fs)))).collect();
+        Some(ComputedGradient { shape, stops, repeating: g.repeating })
+    }
+
+    fn lp(&self, v: &values::LengthPercentage, font_size: f32) -> LengthPercentage {
         match v {
             values::LengthPercentage::Length(l) => LengthPercentage::Px(self.length(l, font_size)),
-            values::LengthPercentage::Percent(p) => LengthPercentage::Percent(p),
+            values::LengthPercentage::Percent(p) => LengthPercentage::Percent(*p),
+            values::LengthPercentage::Calc(node) if node.is_linear() => {
+                let v = node.eval(&|l| self.length(l, font_size));
+                LengthPercentage::from_parts(v.px, v.percent)
+            }
+            values::LengthPercentage::Calc(node) => {
+                LengthPercentage::Expr(crate::computed::CalcExpr::intern(node.absolutize(&|l| self.length(l, font_size))))
+            }
         }
     }
 
-    fn lpa(&self, v: values::LengthPercentageAuto, font_size: f32) -> LengthPercentageAuto {
+    /// Like [`Self::lp`], clamping a negative `calc()` result to 0 for
+    /// properties that reject negative values (CSS Values 4 §10.12).
+    fn non_negative_lp(&self, v: &values::LengthPercentage, font_size: f32) -> LengthPercentage {
+        match self.lp(v, font_size) {
+            LengthPercentage::Px(px) => LengthPercentage::Px(px.max(0.0)),
+            other => other,
+        }
+    }
+
+    fn lpa(&self, v: &values::LengthPercentageAuto, font_size: f32) -> LengthPercentageAuto {
         match v {
             values::LengthPercentageAuto::Auto => LengthPercentageAuto::Auto,
             values::LengthPercentageAuto::LengthPercentage(lp) => match self.lp(lp, font_size) {
                 LengthPercentage::Px(px) => LengthPercentageAuto::Px(px),
                 LengthPercentage::Percent(p) => LengthPercentageAuto::Percent(p),
+                LengthPercentage::Calc { px, percent } => LengthPercentageAuto::Calc { px, percent },
+                LengthPercentage::Expr(e) => LengthPercentageAuto::Expr(e),
             },
+        }
+    }
+
+    fn non_negative_lpa(&self, v: &values::LengthPercentageAuto, font_size: f32) -> LengthPercentageAuto {
+        match self.lpa(v, font_size) {
+            LengthPercentageAuto::Px(px) => LengthPercentageAuto::Px(px.max(0.0)),
+            other => other,
         }
     }
 }
@@ -247,7 +456,19 @@ fn compute(
     let mut style = parent.map_or_else(ComputedStyle::initial, ComputedStyle::inherit);
     let ctx = Ctx { parent: parent_or_initial, root_font_size, env };
 
-    let mut ordered: Vec<(PropertyId, &DeclaredValue)> = winners.iter().map(|(k, v)| (*k, *v)).collect();
+    // Custom properties first: any other value may reference them.
+    resolve_custom_properties(&mut style, winners, parent_or_initial);
+    let customs = Arc::clone(&style.custom_properties);
+    let mut lookup = |name: &str| customs.get(&custom_property_id(name)).cloned();
+
+    let mut ordered: Vec<(PropertyId, Cow<'_, DeclaredValue>)> = winners
+        .iter()
+        .filter(|(id, _)| !matches!(id, PropertyId::Custom(_)))
+        .map(|(&id, &v)| match v {
+            DeclaredValue::Unparsed { property, tokens } => (id, Cow::Owned(resolve_unparsed(id, property, tokens, &mut lookup))),
+            other => (id, Cow::Borrowed(other)),
+        })
+        .collect();
     ordered.sort_by_key(|(id, _)| compute_order(*id));
 
     let mut font_size_set = false;
@@ -259,8 +480,10 @@ fn compute(
         if let PropertyId::BorderColor(side) = id {
             border_color_set[side as usize] = true;
         }
-        match value {
+        match &*value {
             DeclaredValue::Value(v) => apply(&mut style, id, v, &ctx),
+            // Custom values are filtered out above; unparsed ones resolved.
+            DeclaredValue::Custom(_) | DeclaredValue::Unparsed { .. } => {}
             DeclaredValue::Inherit => copy_property(&mut style, id, parent_or_initial),
             DeclaredValue::Initial => copy_property(&mut style, id, &initial),
             DeclaredValue::Unset => {
@@ -332,6 +555,86 @@ fn compute(
     style
 }
 
+/// Computes the element's custom properties: declared ones are
+/// substituted (CSS Variables 1 §3), the rest inherited. A reference cycle
+/// or a `var()` with nothing to substitute makes the property
+/// guaranteed-invalid, i.e. absent.
+fn resolve_custom_properties(style: &mut ComputedStyle, winners: &HashMap<PropertyId, &DeclaredValue>, parent: &ComputedStyle) {
+    let declared: HashMap<u32, &DeclaredValue> = winners
+        .iter()
+        .filter_map(|(id, v)| match id {
+            PropertyId::Custom(n) => Some((*n, *v)),
+            _ => None,
+        })
+        .collect();
+    if declared.is_empty() {
+        return; // share the parent's map
+    }
+    let mut r = CustomResolver {
+        declared,
+        parent,
+        map: (*style.custom_properties).clone(),
+        state: HashMap::new(),
+        stack: Vec::new(),
+        cyclic: std::collections::HashSet::new(),
+    };
+    let ids: Vec<u32> = r.declared.keys().copied().collect();
+    for id in ids {
+        r.resolve(id);
+    }
+    style.custom_properties = Arc::new(r.map);
+}
+
+/// Resolution state of one element's custom properties.
+struct CustomResolver<'a> {
+    declared: HashMap<u32, &'a DeclaredValue>,
+    parent: &'a ComputedStyle,
+    map: HashMap<u32, CustomValue>,
+    /// `false` while resolving (a cycle if reached again), `true` when done.
+    state: HashMap<u32, bool>,
+    /// Properties being resolved, outermost first.
+    stack: Vec<u32>,
+    /// Members of a reference cycle: invalid even where the reference has
+    /// a fallback (CSS Variables 1 §2.3).
+    cyclic: std::collections::HashSet<u32>,
+}
+
+impl CustomResolver<'_> {
+    fn resolve(&mut self, id: u32) -> Option<CustomValue> {
+        let Some(decl) = self.declared.get(&id).copied() else {
+            return self.map.get(&id).cloned(); // inherited
+        };
+        match self.state.get(&id) {
+            Some(true) => return self.map.get(&id).cloned(),
+            Some(false) => {
+                // A reference cycle: every property on it is invalid.
+                let start = self.stack.iter().position(|&s| s == id).unwrap_or(0);
+                self.cyclic.extend(self.stack[start..].iter().copied());
+                return None;
+            }
+            None => {}
+        }
+        self.state.insert(id, false);
+        self.stack.push(id);
+        let value = match decl {
+            DeclaredValue::Custom(tokens) if contains_var(tokens) => {
+                substitute(tokens, &mut |name| self.resolve(custom_property_id(name))).map(CustomValue::from)
+            }
+            DeclaredValue::Custom(tokens) => Some(Arc::clone(tokens)),
+            DeclaredValue::Inherit | DeclaredValue::Unset => self.parent.custom_properties.get(&id).cloned(),
+            _ => None, // `initial`: the guaranteed-invalid value
+        };
+        let value = value.filter(|_| !self.cyclic.contains(&id));
+        self.stack.pop();
+        self.state.insert(id, true);
+        match &value {
+            Some(v) => self.map.insert(id, Arc::clone(v)),
+            None => self.map.remove(&id),
+        };
+        value
+    }
+}
+
 /// Declarations implied by presentational attributes.
 fn presentational_hints(el: &chrominos_dom::ElementData) -> Vec<Declaration> {
     let mut css = String::new();
@@ -341,6 +644,11 @@ fn presentational_hints(el: &chrominos_dom::ElementData) -> Vec<Declaration> {
                 css.push_str(&format!("{prop}:{v};"));
             }
         }
+    }
+    // frameborder="0" / "no" removes the frame's border (Chromium's
+    // HTMLFrameElementBase).
+    if el.local_name == "iframe" && el.attr("frameborder").is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("no")) {
+        css.push_str("border-width:0;");
     }
     if css.is_empty() { Vec::new() } else { chrominos_css::parse_declaration_list(&css) }
 }
@@ -399,17 +707,22 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::Display, V::Display(d)) => style.display = *d,
         (P::Color, V::Color(c)) => style.color = resolve_color(*c, ctx.parent.color),
         (P::BackgroundColor, V::Color(c)) => style.background_color = resolve_color(*c, style.color),
+        (P::BackgroundImage, V::BackgroundImages(imgs)) => {
+            style.background_image = imgs.iter().map(|i| ctx.gradient(i, fs, style.color)).collect();
+        }
+        (P::BackgroundClip, V::BackgroundBoxes(b)) => style.background_clip = Arc::from(b.as_slice()),
+        (P::BackgroundOrigin, V::BackgroundBoxes(b)) => style.background_origin = Arc::from(b.as_slice()),
         (P::BorderColor(s), V::Color(c)) => style.border_color[s as usize] = resolve_color(*c, style.color),
-        (P::Margin(s), V::LengthPercentageAuto(l)) => style.margin[s as usize] = ctx.lpa(*l, fs),
-        (P::Padding(s), V::LengthPercentage(l)) => style.padding[s as usize] = ctx.lp(*l, fs),
-        (P::BorderWidth(s), V::Length(l)) => style.border_width[s as usize] = ctx.length(*l, fs),
+        (P::Margin(s), V::LengthPercentageAuto(l)) => style.margin[s as usize] = ctx.lpa(l, fs),
+        (P::Padding(s), V::LengthPercentage(l)) => style.padding[s as usize] = ctx.non_negative_lp(l, fs),
+        (P::BorderWidth(s), V::Length(l)) => style.border_width[s as usize] = ctx.length(l, fs).max(0.0),
         (P::BorderStyle(s), V::BorderStyle(b)) => style.border_style[s as usize] = *b,
-        (P::Width, V::LengthPercentageAuto(l)) => style.width = ctx.lpa(*l, fs),
-        (P::Height, V::LengthPercentageAuto(l)) => style.height = ctx.lpa(*l, fs),
-        (P::MinWidth, V::LengthPercentageAuto(l)) => style.min_width = ctx.lpa(*l, fs),
-        (P::MinHeight, V::LengthPercentageAuto(l)) => style.min_height = ctx.lpa(*l, fs),
-        (P::MaxWidth, V::LengthPercentageAuto(l)) => style.max_width = ctx.lpa(*l, fs),
-        (P::MaxHeight, V::LengthPercentageAuto(l)) => style.max_height = ctx.lpa(*l, fs),
+        (P::Width, V::LengthPercentageAuto(l)) => style.width = ctx.non_negative_lpa(l, fs),
+        (P::Height, V::LengthPercentageAuto(l)) => style.height = ctx.non_negative_lpa(l, fs),
+        (P::MinWidth, V::LengthPercentageAuto(l)) => style.min_width = ctx.non_negative_lpa(l, fs),
+        (P::MinHeight, V::LengthPercentageAuto(l)) => style.min_height = ctx.non_negative_lpa(l, fs),
+        (P::MaxWidth, V::LengthPercentageAuto(l)) => style.max_width = ctx.non_negative_lpa(l, fs),
+        (P::MaxHeight, V::LengthPercentageAuto(l)) => style.max_height = ctx.non_negative_lpa(l, fs),
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
         (P::FontFamily, V::FontFamily(f)) => style.font_family = Arc::from(f.clone()),
         (P::FontSize, V::FontSize(size)) => {
@@ -418,8 +731,8 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
                 FontSize::Keyword(k) => (keyword_font_size(*k, style), Some(*k)),
                 FontSize::Smaller => (parent_size / 1.2, None),
                 FontSize::Larger => (parent_size * 1.2, None),
-                FontSize::Length(values::LengthPercentage::Percent(p)) => (parent_size * p / 100.0, None),
-                FontSize::Length(values::LengthPercentage::Length(l)) => (ctx.length(*l, parent_size), None),
+                // Percentages and `em` refer to the parent's font size.
+                FontSize::Length(lp) => (ctx.lp(lp, parent_size).resolve(parent_size).max(0.0), None),
             };
             style.font_size = px;
             style.font_size_keyword = keyword;
@@ -436,20 +749,23 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
             style.line_height = match lh {
                 SpecifiedLineHeight::Normal => LineHeight::Normal,
                 SpecifiedLineHeight::Number(n) => LineHeight::Number(*n),
-                SpecifiedLineHeight::Length(lp) => LineHeight::Px(ctx.lp(*lp, fs).resolve(fs)),
+                SpecifiedLineHeight::Length(lp) => LineHeight::Px(ctx.lp(lp, fs).resolve(fs).max(0.0)),
             };
         }
         (P::TextAlign, V::TextAlign(t)) => style.text_align = *t,
         (P::TextDecorationLine, V::TextDecorationLine(t)) => style.text_decoration_line = *t,
         (P::TextTransform, V::TextTransform(t)) => style.text_transform = *t,
         (P::WhiteSpace, V::WhiteSpace(w)) => style.white_space = *w,
+        (P::OverflowWrap, V::OverflowWrap(w)) => style.overflow_wrap = *w,
         (P::ListStyleType, V::ListStyleType(l)) => style.list_style_type = *l,
         (P::Visibility, V::Visibility(vis)) => style.visibility = *vis,
+        (P::PointerEvents, V::PointerEvents(pe)) => style.pointer_events = *pe,
         (P::Float, V::Float(f)) => style.float = *f,
         (P::Clear, V::Clear(c)) => style.clear = *c,
+        (P::Content, V::Content(c)) => style.content = c.clone(),
         (P::VerticalAlign, V::VerticalAlign(v)) => {
             use chrominos_css::properties::VerticalAlign as S;
-            style.vertical_align = match *v {
+            style.vertical_align = match v {
                 S::Baseline => VerticalAlign::Baseline,
                 S::Sub => VerticalAlign::Sub,
                 S::Super => VerticalAlign::Super,
@@ -462,38 +778,45 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
             };
         }
         (P::Position, V::Position(pos)) => style.position = *pos,
-        (P::Inset(s), V::LengthPercentageAuto(l)) => style.inset[s as usize] = ctx.lpa(*l, fs),
+        (P::Inset(s), V::LengthPercentageAuto(l)) => style.inset[s as usize] = ctx.lpa(l, fs),
         (P::ZIndex, V::ZIndex(z)) => style.z_index = *z,
         (P::FlexDirection, V::FlexDirection(d)) => style.flex_direction = *d,
         (P::FlexWrap, V::FlexWrap(w)) => style.flex_wrap = *w,
         (P::FlexGrow, V::Number(n)) => style.flex_grow = *n,
         (P::FlexShrink, V::Number(n)) => style.flex_shrink = *n,
-        (P::FlexBasis, V::LengthPercentageAuto(l)) => style.flex_basis = ctx.lpa(*l, fs),
+        (P::FlexBasis, V::LengthPercentageAuto(l)) => style.flex_basis = ctx.lpa(l, fs),
         (P::Order, V::Integer(o)) => style.order = *o,
         (P::JustifyContent, V::ContentAlignment(a)) => style.justify_content = *a,
         (P::AlignContent, V::ContentAlignment(a)) => style.align_content = *a,
         (P::AlignItems, V::ItemAlignment(a)) => style.align_items = *a,
         (P::AlignSelf, V::ItemAlignment(a)) => style.align_self = *a,
-        (P::RowGap, V::LengthPercentage(l)) => style.row_gap = ctx.lp(*l, fs),
-        (P::ColumnGap, V::LengthPercentage(l)) => style.column_gap = ctx.lp(*l, fs),
+        (P::RowGap, V::LengthPercentage(l)) => style.row_gap = ctx.lp(l, fs),
+        (P::ColumnGap, V::LengthPercentage(l)) => style.column_gap = ctx.lp(l, fs),
+        (P::BorderSpacingX, V::LengthPercentage(l)) => style.border_spacing.0 = ctx.lp(l, fs).resolve(0.0),
+        (P::BorderSpacingY, V::LengthPercentage(l)) => style.border_spacing.1 = ctx.lp(l, fs).resolve(0.0),
+        (P::BorderCollapse, V::BorderCollapse(c)) => style.border_collapse = *c,
         (P::OverflowX, V::Overflow(o)) => style.overflow_x = *o,
         (P::OverflowY, V::Overflow(o)) => style.overflow_y = *o,
         (P::Opacity, V::Number(n)) => style.opacity = *n,
+        (P::Appearance, V::Appearance(a)) => style.appearance = *a,
+        (P::Resize, V::Resize(r)) => style.resizable = *r,
         (P::Transform, V::Transform(list)) => {
             use chrominos_css::properties::TransformFunction as F;
             style.transform = list
                 .iter()
-                .map(|f| match *f {
-                    F::Matrix(m) => TransformOp::Matrix(m),
+                .map(|f| match f {
+                    F::Matrix(m) => TransformOp::Matrix(*m),
                     F::Translate(x, y) => TransformOp::Translate(ctx.lp(x, fs), ctx.lp(y, fs)),
-                    F::Scale(x, y) => TransformOp::Scale(x, y),
-                    F::Rotate(a) => TransformOp::Rotate(a),
-                    F::Skew(x, y) => TransformOp::Skew(x, y),
+                    F::Scale(x, y) => TransformOp::Scale(*x, *y),
+                    F::Rotate(a) => TransformOp::Rotate(*a),
+                    F::Skew(x, y) => TransformOp::Skew(*x, *y),
                 })
                 .collect();
         }
-        (P::TransformOrigin, V::Pair(x, y)) => style.transform_origin = (ctx.lp(*x, fs), ctx.lp(*y, fs)),
-        (P::BorderRadius(c), V::Pair(h, v)) => style.border_radius[usize::from(c)] = (ctx.lp(*h, fs), ctx.lp(*v, fs)),
+        (P::TransformOrigin, V::Pair(x, y)) => style.transform_origin = (ctx.lp(x, fs), ctx.lp(y, fs)),
+        (P::BorderRadius(c), V::Pair(h, v)) => {
+            style.border_radius[usize::from(c)] = (ctx.non_negative_lp(h, fs), ctx.non_negative_lp(v, fs))
+        }
         (id, v) => debug_assert!(false, "type mismatch: {id:?} = {v:?}"),
     }
 }
@@ -505,6 +828,9 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::Display => style.display = from.display,
         P::Color => style.color = from.color,
         P::BackgroundColor => style.background_color = from.background_color,
+        P::BackgroundImage => style.background_image = Arc::clone(&from.background_image),
+        P::BackgroundClip => style.background_clip = Arc::clone(&from.background_clip),
+        P::BackgroundOrigin => style.background_origin = Arc::clone(&from.background_origin),
         P::Margin(s) => style.margin[s as usize] = from.margin[s as usize],
         P::Padding(s) => style.padding[s as usize] = from.padding[s as usize],
         P::BorderWidth(s) => style.border_width[s as usize] = from.border_width[s as usize],
@@ -529,10 +855,13 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::TextDecorationLine => style.text_decoration_line = from.text_decoration_line,
         P::TextTransform => style.text_transform = from.text_transform,
         P::WhiteSpace => style.white_space = from.white_space,
+        P::OverflowWrap => style.overflow_wrap = from.overflow_wrap,
         P::ListStyleType => style.list_style_type = from.list_style_type,
         P::Visibility => style.visibility = from.visibility,
+        P::PointerEvents => style.pointer_events = from.pointer_events,
         P::Float => style.float = from.float,
         P::Clear => style.clear = from.clear,
+        P::Content => style.content = from.content.clone(),
         P::VerticalAlign => style.vertical_align = from.vertical_align,
         P::Position => style.position = from.position,
         P::Inset(s) => style.inset[s as usize] = from.inset[s as usize],
@@ -549,12 +878,18 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::AlignSelf => style.align_self = from.align_self,
         P::RowGap => style.row_gap = from.row_gap,
         P::ColumnGap => style.column_gap = from.column_gap,
+        P::BorderSpacingX => style.border_spacing.0 = from.border_spacing.0,
+        P::BorderSpacingY => style.border_spacing.1 = from.border_spacing.1,
+        P::BorderCollapse => style.border_collapse = from.border_collapse,
         P::OverflowX => style.overflow_x = from.overflow_x,
         P::OverflowY => style.overflow_y = from.overflow_y,
         P::Opacity => style.opacity = from.opacity,
+        P::Appearance => style.appearance = from.appearance,
+        P::Resize => style.resizable = from.resizable,
         P::Transform => style.transform = Arc::clone(&from.transform),
         P::TransformOrigin => style.transform_origin = from.transform_origin,
         P::BorderRadius(c) => style.border_radius[usize::from(c)] = from.border_radius[usize::from(c)],
+        P::Custom(_) => {} // resolved before the other properties
     }
 }
 
@@ -566,7 +901,7 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Stylesheet::parse(css)];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 } };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -613,6 +948,30 @@ mod tests {
     }
 
     #[test]
+    fn form_controls_author_styling_and_placeholder() {
+        let (doc, map) = styles(
+            "<html><body><input id=\"a\"></input><input id=\"b\" class=\"x\"></input><input id=\"c\" placeholder=\"hi\"></input><input id=\"d\" type=\"hidden\"></input></body></html>",
+            ".x { border: 0; appearance: none } input::placeholder { color: red }",
+        );
+        let a = by_id(&doc, &map, "a");
+        assert_eq!(a.appearance, chrominos_css::properties::Appearance::Auto);
+        assert!(!a.author_border && !a.author_background);
+        assert_eq!(a.border_width[0], 2.0, "UA `2px inset`");
+        assert_eq!(a.font_size, 13.333_333);
+        let b = by_id(&doc, &map, "b");
+        assert!(b.author_border && !b.author_background);
+        assert_eq!(b.appearance, chrominos_css::properties::Appearance::None);
+        let c = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("c")).unwrap();
+        assert_eq!(map.placeholder(c).unwrap().color, Rgba::rgb(255, 0, 0));
+        assert!(map.placeholder(map_node(&doc, "a")).is_none(), "no placeholder attribute");
+        assert!(map.get(map_node(&doc, "d")).is_none(), "hidden inputs are display: none");
+    }
+
+    fn map_node(doc: &Document, id: &str) -> NodeId {
+        doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some(id)).unwrap()
+    }
+
+    #[test]
     fn ua_defaults() {
         let (doc, map) = styles("<html><body id=\"b\"><h1 id=\"h\"></h1><p id=\"p\"></p></body></html>", "");
         let body = by_id(&doc, &map, "b");
@@ -633,6 +992,30 @@ mod tests {
             "#d { color: red } .c { color: blue } div { color: green !important }",
         );
         assert_eq!(by_id(&doc, &map, "d").color, Rgba::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn cascade_layers_order_rules() {
+        // Declared order theme < base < utilities; unlayered beats every
+        // layer; a layer's own rules beat its sub-layers; `!important`
+        // reverses layer order; hints sit below layers; inline beats all.
+        let (doc, map) = styles(
+            "<html><body><div id=\"a\" class=\"x\"></div><div id=\"b\" class=\"x\"></div><div id=\"c\"></div><img id=\"i\" height=\"50\"><p id=\"p\" class=\"x\" style=\"color: rgb(9, 9, 9)\"></p><div id=\"n\"></div></body></html>",
+            "@layer theme, base, utilities;\
+             @layer utilities { .x { color: rgb(0, 0, 3) } #c { color: rgb(0, 0, 3) !important } }\
+             @layer base { #a { color: rgb(0, 0, 2) } #c { color: rgb(0, 0, 2) !important } img { height: auto; width: 7px } }\
+             #b { color: rgb(0, 0, 9) }\
+             @layer base.inner { #n { color: rgb(1, 0, 0) } }\
+             @layer base { #n { color: rgb(2, 0, 0) } }\
+             @layer { #n { width: 3px } }\
+             @layer theme { .x, #c { color: rgb(0, 0, 1) } }",
+        );
+        assert_eq!(by_id(&doc, &map, "a").color, Rgba::rgb(0, 0, 3), "a later layer beats a more specific selector in an earlier one");
+        assert_eq!(by_id(&doc, &map, "b").color, Rgba::rgb(0, 0, 9), "unlayered beats layered");
+        assert_eq!(by_id(&doc, &map, "c").color, Rgba::rgb(0, 0, 2), "!important: earlier layer wins");
+        assert_eq!(by_id(&doc, &map, "n").color, Rgba::rgb(2, 0, 0), "a layer's own rules beat its sub-layers");
+        assert_eq!(by_id(&doc, &map, "p").color, Rgba::rgb(9, 9, 9), "the style attribute beats every layer");
+        assert!(by_id(&doc, &map, "i").height.is_auto(), "a layered rule beats the height attribute");
     }
 
     #[test]
@@ -735,5 +1118,88 @@ mod tests {
         assert!(s.applied_text_decorations.underline);
         assert_eq!(s.text_decoration_color, Rgba::rgb(255, 0, 0));
         assert_eq!(s.color, Rgba::rgb(0, 0, 255));
+    }
+
+    #[test]
+    fn custom_properties_cascade_and_inherit() {
+        let (doc, map) = styles(
+            "<html><body><div id=\"a\"><p id=\"b\"></p><p id=\"c\" class=\"o\"></p></div><p id=\"d\"></p></body></html>",
+            ":root { --gap: 4px; --fg: red } \
+             #a { --gap: 10px; --pad: var(--gap) calc(var(--gap) * 2); padding: var(--pad); color: var(--fg) } \
+             p { margin: var(--gap); color: var(--missing, blue) } \
+             .o { --gap: initial; width: var(--gap, 33px); color: var(--missing) }",
+        );
+        let a = by_id(&doc, &map, "a");
+        assert_eq!(
+            a.padding,
+            [LengthPercentage::Px(10.0), LengthPercentage::Px(20.0), LengthPercentage::Px(10.0), LengthPercentage::Px(20.0)]
+        );
+        assert_eq!(a.color, Rgba::rgb(255, 0, 0));
+        assert_eq!(by_id(&doc, &map, "b").margin[0], LengthPercentageAuto::Px(10.0), "inherited from #a");
+        assert_eq!(by_id(&doc, &map, "d").margin[0], LengthPercentageAuto::Px(4.0), "from :root");
+        assert_eq!(by_id(&doc, &map, "b").color, Rgba::rgb(0, 0, 255), "fallback");
+        let c = by_id(&doc, &map, "c");
+        assert_eq!(c.width, LengthPercentageAuto::Px(33.0), "`initial` makes the variable guaranteed-invalid");
+        assert_eq!(c.margin[0], LengthPercentageAuto::Px(0.0), "invalid at computed-value time: unset");
+        assert_eq!(c.color, Rgba::rgb(255, 0, 0), "color unset: inherited");
+    }
+
+    #[test]
+    fn custom_property_cycles_are_invalid() {
+        let (doc, map) = styles(
+            "<html><body><div id=\"a\"></div></body></html>",
+            "#a { --x: var(--y); --y: var(--x); --z: var(--z, 1px); width: var(--x, 5px); height: var(--z, 6px) }",
+        );
+        let a = by_id(&doc, &map, "a");
+        assert_eq!(a.width, LengthPercentageAuto::Px(5.0));
+        assert_eq!(a.height, LengthPercentageAuto::Px(6.0));
+    }
+
+    #[test]
+    fn calc_resolves_relative_units() {
+        let (doc, map) = styles(
+            "<html><body><div id=\"a\"></div></body></html>",
+            "#a { font-size: calc(10px + 50%); width: calc(100% - 2em); height: max(10vh, 20px); padding-left: calc(10px - 20px); \
+                  margin-left: min(10px, 2em); line-height: calc(1em + 4px) }",
+        );
+        let a = by_id(&doc, &map, "a");
+        assert_eq!(a.font_size, 18.0);
+        assert_eq!(a.width, LengthPercentageAuto::Calc { px: -36.0, percent: 100.0 });
+        assert_eq!(a.width.resolve(200.0), Some(164.0));
+        assert_eq!(a.height, LengthPercentageAuto::Px(60.0));
+        assert_eq!(a.padding[3], LengthPercentage::Px(0.0), "negative calc clamps for padding");
+        assert_eq!(a.margin[3], LengthPercentageAuto::Px(10.0));
+        assert_eq!(a.line_height, LineHeight::Px(22.0));
+    }
+
+    #[test]
+    fn noscript_hidden_only_with_scripting() {
+        let doc = chrominos_html_for_tests::parse("<html><body><noscript id=\"n\"></noscript></body></html>");
+        let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
+        let sheets = [Stylesheet::parse("noscript { display: block !important }")];
+        for (scripting, shown) in [(false, true), (true, false)] {
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting };
+            assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
+        }
+    }
+
+    #[test]
+    fn before_and_after_generate_boxes() {
+        let doc = chrominos_html_for_tests::parse(
+            "<html><body><a id=\"a\" href=\"/x\" title=\"T\">l</a><p id=\"p\"></p><img id=\"i\"></body></html>",
+        );
+        let id = |name: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some(name)).unwrap();
+        let sheets = [Stylesheet::parse(
+            "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
+             p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
+        )];
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false };
+        let map = compute_styles(&doc, &ctx);
+        let before = map.generated(id("a"), false).unwrap();
+        assert_eq!(before.text, "<T\u{201C}");
+        assert_eq!(before.style.display, Display::Inline, "pseudo-elements are inline by default");
+        assert_eq!(map.generated(id("a"), true).unwrap().text, "\u{201D}", "legacy single-colon syntax; counters render nothing yet");
+        assert!(map.generated(id("p"), false).is_none() && map.generated(id("p"), true).is_none());
+        assert!(map.generated(id("i"), false).is_none(), "replaced elements have no ::before");
     }
 }

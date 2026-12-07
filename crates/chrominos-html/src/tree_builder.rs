@@ -8,8 +8,10 @@
 //! * metadata elements (`<title>`, `<style>`, `<link>`, …) routed to `<head>`;
 //! * void elements (`<br>`, `<img>`, …) never take children;
 //! * implied end tags: a block start tag closes an open `<p>`, `<li>` closes
-//!   the previous `<li>`, `<dt>`/`<dd>`, `<option>`, table cells and rows, and
-//!   nested headings;
+//!   the previous `<li>`, `<dt>`/`<dd>`, `<option>`, table cells, rows and
+//!   row groups, and nested headings;
+//! * implied table structure: `<tbody>` around rows placed directly in a
+//!   `<table>`, `<tr>` around cells placed directly in a row group;
 //! * `</p>` with no open `<p>` creates an empty paragraph; `</br>` acts as `<br>`;
 //! * end tags with no matching open element are ignored.
 //!
@@ -99,6 +101,7 @@ pub struct TreeBuilder {
     body: Option<NodeId>,
     phase: Phase,
     saw_doctype: bool,
+    scripting: bool,
 }
 
 impl Default for TreeBuilder {
@@ -111,13 +114,30 @@ impl TreeBuilder {
     /// Creates a builder with an empty document.
     #[must_use]
     pub fn new() -> Self {
-        Self { doc: Document::new(), open: Vec::new(), html: None, head: None, body: None, phase: Phase::BeforeHtml, saw_doctype: false }
+        Self {
+            doc: Document::new(),
+            open: Vec::new(),
+            html: None,
+            head: None,
+            body: None,
+            phase: Phase::BeforeHtml,
+            saw_doctype: false,
+            scripting: false,
+        }
+    }
+
+    /// Sets the scripting flag (HTML §13.2.3.5): on when the document will
+    /// run script, which makes `<noscript>` content raw text. Off by default.
+    #[must_use]
+    pub fn with_scripting(mut self, scripting: bool) -> Self {
+        self.scripting = scripting;
+        self
     }
 
     /// Parses a whole document.
     #[must_use]
     pub fn parse(mut self, src: &str) -> Document {
-        let mut tokenizer = Tokenizer::new(src);
+        let mut tokenizer = Tokenizer::new(src).with_scripting(self.scripting);
         while let Some(tok) = tokenizer.next_token() {
             self.process(tok);
         }
@@ -211,6 +231,22 @@ impl TreeBuilder {
         None
     }
 
+    /// The innermost open element among `names` inside the current table
+    /// ("table scope": only `<table>`, `<html>` and `<template>` bound it,
+    /// so open cells do not hide their row).
+    fn table_scope(&self, names: &[&str]) -> Option<usize> {
+        for (i, &id) in self.open.iter().enumerate().rev() {
+            let n = self.local_name(id);
+            if names.contains(&n) {
+                return Some(i);
+            }
+            if matches!(n, "table" | "html" | "template") {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Pops elements up to and including the one at stack index `i`.
     fn pop_to(&mut self, i: usize) {
         // Never pop <html> (index 0) or <body>.
@@ -270,7 +306,12 @@ impl TreeBuilder {
     }
 
     fn current_is_head_raw_text(&self) -> bool {
-        matches!(self.local_name(self.current()), "title" | "style" | "script" | "noscript")
+        match self.local_name(self.current()) {
+            "title" | "style" | "script" => true,
+            // A raw-text element only with the scripting flag on.
+            "noscript" => self.scripting,
+            _ => false,
+        }
     }
 
     fn start_tag(&mut self, name: &str, attrs: Vec<Attribute>) {
@@ -313,7 +354,9 @@ impl TreeBuilder {
                 self.open.push(head);
             }
             self.phase = Phase::InHead;
-            let el = self.insert_element(head, name, attrs, true);
+            // "In head noscript": metadata nests inside the <noscript>.
+            let parent = if self.local_name(self.current()) == "noscript" { self.current() } else { head };
+            let el = self.insert_element(parent, name, attrs, true);
             if VOID_ELEMENTS.contains(&name) {
                 return;
             }
@@ -343,16 +386,22 @@ impl TreeBuilder {
                     self.open.pop();
                 }
             }
+            // Table structure ("in table", "in table body", "in row"):
+            // a cell closes the open cell, a row the open row, a row group
+            // everything back to its table.
             "td" | "th" => {
-                for cell in ["td", "th"] {
-                    if let Some(i) = self.in_scope(cell, &["tr"]) {
-                        self.pop_to(i);
-                    }
+                if let Some(i) = self.table_scope(&["tr"]) {
+                    self.open.truncate(i + 1);
                 }
             }
             "tr" => {
-                if let Some(i) = self.in_scope("tr", &["tbody", "thead", "tfoot"]) {
-                    self.pop_to(i);
+                if let Some(i) = self.table_scope(&["tbody", "thead", "tfoot"]) {
+                    self.open.truncate(i + 1);
+                }
+            }
+            "tbody" | "thead" | "tfoot" => {
+                if let Some(i) = self.table_scope(&["table"]) {
+                    self.open.truncate(i + 1);
                 }
             }
             "a" => {
@@ -362,6 +411,17 @@ impl TreeBuilder {
                 }
             }
             _ => {}
+        }
+
+        // Implied table structure ("in table" / "in table body" modes): a
+        // row directly in a table gets a `<tbody>`, a cell a `<tr>`.
+        if matches!(name, "tr" | "td" | "th") && self.local_name(self.current()) == "table" {
+            let table = self.current();
+            self.insert_element(table, "tbody", Vec::new(), true);
+        }
+        if matches!(name, "td" | "th") && matches!(self.local_name(self.current()), "tbody" | "thead" | "tfoot") {
+            let group = self.current();
+            self.insert_element(group, "tr", Vec::new(), true);
         }
 
         let parent = self.current();
@@ -418,6 +478,9 @@ impl TreeBuilder {
         }
         let target = if HEADINGS.contains(&name) {
             (0..self.open.len()).rev().find(|&i| HEADINGS.contains(&self.local_name(self.open[i])))
+        } else if matches!(name, "table" | "tbody" | "thead" | "tfoot" | "tr") {
+            // Open cells and rows inside the table close with it.
+            self.table_scope(&[name])
         } else {
             self.in_scope(name, &[])
         };
@@ -488,6 +551,24 @@ mod tests {
     }
 
     #[test]
+    fn tables_get_implied_row_groups_and_rows() {
+        let doc = crate::parse("<table><tr><td>a<td>b</table><table><thead><tr><th>h<tbody><td>c</table>");
+        let tables: Vec<_> = doc.descendants(doc.root()).filter(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "table")).collect();
+        let shape = |t| {
+            let mut out = String::new();
+            for n in doc.descendants(t) {
+                if let Some(e) = doc.node(n).as_element() {
+                    out.push_str(&e.local_name);
+                    out.push(' ');
+                }
+            }
+            out
+        };
+        assert_eq!(shape(tables[0]), "table tbody tr td td ");
+        assert_eq!(shape(tables[1]), "table thead tr th tbody tr td ");
+    }
+
+    #[test]
     fn implies_html_head_body() {
         assert_eq!(tree("hi"), "| <html>\n|   <head>\n|   <body>\n|     \"hi\"\n");
     }
@@ -534,6 +615,31 @@ mod tests {
     fn stray_end_tags_ignored() {
         let t = tree("<div>a</span>b</div>");
         assert!(t.contains("<div>\n|       \"ab\"\n"), "{t}");
+    }
+
+    // Scripting is disabled, so <noscript> holds markup (HTML §13.2.6.4.5,
+    // "in head noscript", and §13.2.6.4.7).
+    #[test]
+    fn noscript_content_is_markup() {
+        let t = tree("<!doctype html><body><noscript><div>Enable <a href=x>JS</a></div></noscript>");
+        assert!(t.contains("<noscript>\n|       <div>\n|         \"Enable \"\n|         <a>\n|           href=\"x\""), "{t}");
+        // In <head>: metadata stays inside; other content ends head.
+        let t = tree("<!doctype html><head><noscript><style>p{}</style></noscript><title>T</title></head><p>x");
+        assert!(t.contains("|     <noscript>\n|       <style>\n|         \"p{}\"\n|     <title>"), "{t}");
+        let t = tree("<!doctype html><noscript><p>hi</p></noscript>");
+        assert!(t.contains("|   <body>\n|     <p>\n|       \"hi\""), "{t}");
+    }
+
+    // With scripting enabled, <noscript> is raw text and does not end
+    // <head>: Baidu's `<noscript><meta http-equiv=refresh></noscript>`
+    // must not become a live redirect.
+    #[test]
+    fn noscript_is_raw_text_when_scripting() {
+        let doc = TreeBuilder::new().with_scripting(true).parse("<!doctype html><head><noscript><meta http-equiv=refresh content=0></noscript><title>T</title></head><body><noscript><p>off</p></noscript><p>on");
+        let t = doc.debug_tree(doc.root());
+        assert!(t.contains("|     <noscript>\n|       \"<meta http-equiv=refresh content=0>\"\n|     <title>"), "{t}");
+        assert!(t.contains("|     <noscript>\n|       \"<p>off</p>\"\n|     <p>"), "{t}");
+        assert!(doc.descendants(doc.root()).all(|n| doc.node(n).as_element().is_none_or(|e| e.local_name != "meta")));
     }
 
     #[test]

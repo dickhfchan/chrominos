@@ -1,0 +1,104 @@
+//! The engine-agnostic boundary (ADR-0010).
+//!
+//! Everything engine-specific sits behind [`ScriptEngine`]. The DOM is not
+//! bound class by class: the engine exposes **one** native function,
+//! `__host(op, ...args)`, whose arguments and result are plain
+//! [`HostValue`]s, and the DOM classes are written in JavaScript on top of
+//! it (`prelude.js`). Porting to another engine (V8) therefore means
+//! implementing this trait: value conversion, one function, `eval` and the
+//! job queue; the bindings move unchanged.
+
+use std::fmt;
+
+/// A value crossing the host boundary. Nodes travel as numeric ids.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostValue {
+    /// `undefined`.
+    Undefined,
+    /// `null`.
+    Null,
+    /// A boolean.
+    Bool(bool),
+    /// A number.
+    Number(f64),
+    /// A string.
+    String(String),
+    /// An array of values.
+    Array(Vec<HostValue>),
+}
+
+impl HostValue {
+    /// The value as a string (`null`/`undefined` → empty), like a lenient
+    /// `ToString` for the arguments the prelude passes.
+    #[must_use]
+    pub fn as_str(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            HostValue::String(s) => std::borrow::Cow::Borrowed(s),
+            HostValue::Number(n) => std::borrow::Cow::Owned(format_number(*n)),
+            HostValue::Bool(b) => std::borrow::Cow::Owned(b.to_string()),
+            HostValue::Undefined | HostValue::Null => std::borrow::Cow::Borrowed(""),
+            HostValue::Array(_) => std::borrow::Cow::Borrowed(""),
+        }
+    }
+
+    /// The value as a number, if it is one.
+    #[must_use]
+    pub fn as_number(&self) -> Option<f64> {
+        match self {
+            HostValue::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Whether the value is truthy (for flags).
+    #[must_use]
+    pub fn truthy(&self) -> bool {
+        match self {
+            HostValue::Undefined | HostValue::Null => false,
+            HostValue::Bool(b) => *b,
+            HostValue::Number(n) => *n != 0.0 && !n.is_nan(),
+            HostValue::String(s) => !s.is_empty(),
+            HostValue::Array(_) => true,
+        }
+    }
+}
+
+fn format_number(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 { format!("{n:.0}") } else { n.to_string() }
+}
+
+/// An uncaught script error, already formatted (`TypeError: x is not a
+/// function` plus the stack's first frame).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptError(pub String);
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The host callback: `__host(op, ...args)`.
+pub type HostFn = Box<dyn FnMut(&str, &[HostValue]) -> HostValue>;
+
+/// A JavaScript engine as Chrominos uses it.
+pub trait ScriptEngine {
+    /// Installs `__host` on the global object.
+    fn install_host(&mut self, host: HostFn);
+
+    /// Runs a classic script. `name` labels errors (the script URL).
+    /// Execution stops with an error once `deadline` passes.
+    ///
+    /// # Errors
+    /// The uncaught exception, if any.
+    fn eval(&mut self, source: &str, name: &str, deadline: std::time::Instant) -> Result<HostValue, ScriptError>;
+
+    /// Runs queued promise jobs (microtasks) until none remain or the
+    /// deadline passes. Errors are returned, not raised.
+    fn run_jobs(&mut self, deadline: std::time::Instant) -> Vec<ScriptError>;
+
+    /// The deadline of the code running now. The host pushes it back by
+    /// the time a host call spent waiting for the network, which does not
+    /// count against a script's limit (SRS FR-JS-7).
+    fn deadline_cell(&self) -> std::rc::Rc<std::cell::Cell<std::time::Instant>>;
+}

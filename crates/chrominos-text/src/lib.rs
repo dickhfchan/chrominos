@@ -16,6 +16,9 @@
 //! ADR-0004); [`FontContext::global`] gives the shared instance.
 
 mod platform;
+pub mod webfont;
+
+pub use webfont::WebFonts;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -121,7 +124,10 @@ struct Inner {
     faces: Vec<Arc<LoadedFace>>,
     by_db_id: HashMap<fontdb::ID, FaceId>,
     data_by_path: HashMap<PathBuf, &'static [u8]>,
-    query_cache: HashMap<(Vec<FamilyName>, u16, bool), FaceId>,
+    /// Keyed by the [`WebFonts`] id too (0 = none).
+    query_cache: HashMap<(Vec<FamilyName>, u16, bool, u64), FaceId>,
+    /// Downloaded faces by content hash, so re-loads share one face.
+    web_faces: HashMap<u64, FaceId>,
     shape_cache: HashMap<(FaceId, u32, String), Arc<ShapedRun>>,
     fallback_cache: HashMap<(FaceId, char), FaceId>,
 }
@@ -212,13 +218,30 @@ impl FontContext {
     /// # Panics
     /// Panics if the system has no usable fonts at all.
     pub fn select(&self, families: &[FamilyName], weight: u16, italic: bool) -> FaceId {
-        let key = (families.to_vec(), weight, italic);
+        self.select_with(families, weight, italic, None)
+    }
+
+    /// Like [`Self::select`], but named families defined by the document's
+    /// `@font-face` rules take precedence over installed fonts (CSS Fonts 4
+    /// §4.1).
+    ///
+    /// # Panics
+    /// Panics if the system has no usable fonts at all.
+    pub fn select_with(&self, families: &[FamilyName], weight: u16, italic: bool, web: Option<&WebFonts>) -> FaceId {
+        let web = web.filter(|w| !w.is_empty());
+        let key = (families.to_vec(), weight, italic, web.map_or(0, WebFonts::id));
         if let Some(&id) = self.inner.read().expect("font cache poisoned").query_cache.get(&key) {
             return id;
         }
         let style = if italic { fontdb::Style::Italic } else { fontdb::Style::Normal };
         let mut id = None;
         for fam in families.iter().chain(std::iter::once(&FamilyName::Serif)) {
+            if let (Some(web), FamilyName::Named(name)) = (web, fam)
+                && let Some(found) = web.select(name, weight, italic)
+            {
+                id = Some(found);
+                break;
+            }
             let resolved = platform::resolve_alias(fam);
             let q_fam = match &resolved {
                 FamilyName::Named(n) => fontdb::Family::Name(n),
@@ -237,6 +260,40 @@ impl FontContext {
         let id = id.or_else(|| self.db.faces().find_map(|f| self.load(f.id))).expect("no usable fonts installed");
         self.inner.write().expect("font cache poisoned").query_cache.insert(key, id);
         id
+    }
+
+    /// Loads a downloaded font file (TrueType, OpenType or WOFF) for
+    /// `@font-face`. Identical files share one face. `None` if the data is
+    /// not a usable font.
+    pub fn load_web_font(&self, data: &[u8]) -> Option<FaceId> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut h);
+        let hash = h.finish();
+        if let Some(&id) = self.inner.read().ok()?.web_faces.get(&hash) {
+            return Some(id);
+        }
+        let sfnt = webfont::decode_font(data)?;
+        // Validate before interning the bytes.
+        let family = {
+            let face = ttf_parser::Face::parse(&sfnt, 0).ok()?;
+            face.names()
+                .into_iter()
+                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
+                .and_then(|n| n.to_string())
+                .unwrap_or_default()
+        };
+        let mut inner = self.inner.write().ok()?;
+        if let Some(&id) = inner.web_faces.get(&hash) {
+            return Some(id);
+        }
+        // Interned for the process lifetime, like system fonts (ADR-0004).
+        let leaked: &'static [u8] = Box::leak(sfnt.into_boxed_slice());
+        let hb = rustybuzz::Face::from_slice(leaked, 0)?;
+        let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
+        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack: false }));
+        inner.web_faces.insert(hash, id);
+        Some(id)
     }
 
     /// The family name of a loaded face.

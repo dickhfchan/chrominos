@@ -1,0 +1,421 @@
+//! Nested browsing contexts for `<iframe>` (HTML §4.8.5, SRS FR-FRAME-1):
+//! each frame is a [`Page`] of its own — its own document, styles,
+//! scripts and script thread — loaded in the background once the parent
+//! has laid the `<iframe>` out, and sized to the frame's content box.
+//!
+//! * **Painting**: the frame's page is drawn into the content box,
+//!   clipped to it, after the parent's own content (frames are not yet
+//!   ordered among overlapping parent content, scrolled with scroll
+//!   containers or transformed).
+//! * **Input**: a click inside a frame goes to the frame's page, which
+//!   then has the keyboard focus until a click lands elsewhere; keys go to
+//!   the focused frame's page.
+//! * **Event loop**: [`Page::poll_scripts`] polls the frames too, and
+//!   [`Page::script_wake`] includes their wake-ups.
+//! * **Navigation** inside a frame (a link, a form, `location`) loads the
+//!   new URL into the frame, not the tab.
+//! * **Messaging**: `postMessage` between the page and its frames, see
+//!   [`Page::route_messages`].
+
+use crate::{Page, PageAction, Viewport, find_fragment, resolve};
+use chrominos_dom::NodeId;
+use chrominos_gfx::{Canvas, RectF};
+use chrominos_net::Url;
+use std::collections::HashMap;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How often a frame still loading is checked on.
+const LOAD_POLL: Duration = Duration::from_millis(50);
+/// Frames nested deeper than this are not loaded.
+const MAX_DEPTH: usize = 3;
+
+/// One `<iframe>`'s browsing context.
+pub(crate) struct Frame {
+    /// The URL loaded (or being loaded).
+    url: Url,
+    state: FrameState,
+}
+
+enum FrameState {
+    Loading(JoinHandle<Option<Page>>),
+    Ready(Box<Page>),
+    Failed,
+}
+
+impl Page {
+    /// Starts loading frames for the document's connected `<iframe src>`
+    /// elements that have a box, and drops frames whose element is gone
+    /// or whose `src` changed. Called after each layout.
+    /// Debugging aid: with `CHROMINOS_FRAME_DUMP` set, a page that embeds
+    /// frames writes its DOM to `<dir>/frame-parent.txt` after each script
+    /// change, so what it builds after a click in a frame can be inspected.
+    pub(crate) fn dump_if_framing(&self) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let Some(dir) = std::env::var_os("CHROMINOS_FRAME_DUMP") else { return };
+        let path = std::path::Path::new(&dir).join("frame-parent.txt");
+        let _ = std::fs::write(&path, format!("{}\n{}", self.frame_summary(), self.document.debug_tree(self.document.root())));
+    }
+
+    pub(crate) fn sync_frames(&mut self) {
+        if self.frame_depth >= MAX_DEPTH {
+            return;
+        }
+        let root = self.layout.root.as_ref();
+        let doc = &self.document;
+        let mut wanted: HashMap<NodeId, (Url, Viewport)> = HashMap::new();
+        for n in doc.descendants(doc.root()) {
+            let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "iframe") else { continue };
+            let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+                trace(|| format!("iframe name={:?} has no src: not loaded", el.attr("name").unwrap_or("")));
+                continue;
+            };
+            let Some(url) = resolve(self.url.as_ref(), src).filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file")) else {
+                trace(|| format!("iframe src {:?} not loadable", src.chars().take(120).collect::<String>()));
+                continue;
+            };
+            // An `<iframe>` that is not rendered (`display: none`, or in a
+            // hidden subtree) still loads, as in Chrome: at its `width` and
+            // `height` attributes, else 300×150.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let size = match root.and_then(|r| find_fragment(r, n)).and_then(|f| f.replaced_content) {
+                Some(content) => Viewport::new(content.width.round().max(1.0) as u32, content.height.round().max(1.0) as u32),
+                None => {
+                    let dim = |a: &str, d: u32| el.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).map_or(d, |v| v.round().max(1.0) as u32);
+                    Viewport::new(dim("width", 300), dim("height", 150))
+                }
+            };
+            wanted.insert(n, (url, size));
+        }
+        self.frames.retain(|n, f| wanted.get(n).is_some_and(|(u, _)| *u == f.url));
+        for (n, (url, size)) in wanted {
+            match self.frames.get_mut(&n) {
+                Some(Frame { state: FrameState::Ready(page), .. }) if page.viewport() != size => page.set_viewport(size),
+                Some(_) => {}
+                None => {
+                    trace(|| format!("loading frame {}", url.as_str().chars().take(160).collect::<String>()));
+                    let depth = self.frame_depth + 1;
+                    let nav = frame_nav(self.url.as_ref(), true);
+                    let name = self.frame_name(n);
+                    let parent = self.url.clone();
+                    self.frames.insert(n, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
+                }
+            }
+        }
+    }
+
+    /// Loads `url` into the frame of `<iframe>` `node` (navigation inside
+    /// the frame).
+    fn navigate_frame(&mut self, node: NodeId, url: Url) {
+        let (size, initiator) = match self.frames.get(&node).map(|f| &f.state) {
+            Some(FrameState::Ready(p)) => (p.viewport(), p.url().cloned()),
+            _ => (Viewport::new(300, 150), None),
+        };
+        let depth = self.frame_depth + 1;
+        let nav = frame_nav(initiator.as_ref(), false);
+        let name = self.frame_name(node);
+        let parent = self.url.clone();
+        self.frames.insert(node, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
+    }
+
+    /// Advances the frames' loads and event loops. Returns whether
+    /// anything visible changed.
+    pub(crate) fn poll_frames(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        let mut navigations = Vec::new();
+        let mut loaded = Vec::new();
+        for (&node, frame) in &mut self.frames {
+            if let FrameState::Loading(h) = &frame.state
+                && h.is_finished()
+            {
+                let FrameState::Loading(h) = std::mem::replace(&mut frame.state, FrameState::Failed) else { unreachable!() };
+                if let Ok(Some(page)) = h.join() {
+                    if let Some((delay, next)) = page.meta_refresh()
+                        && delay < 1.0
+                    {
+                        navigations.push((node, next));
+                    }
+                    trace(|| format!("frame ready: {} (scripts live: {})", page.url().map_or("?", Url::as_str), page.script_wake().is_some()));
+                frame.state = FrameState::Ready(Box::new(page));
+                }
+                loaded.push(node);
+                changed = true;
+            }
+            if let FrameState::Ready(page) = &mut frame.state
+                && page.script_wake().is_some_and(|t| t <= now)
+            {
+                match page.poll_scripts() {
+                    PageAction::Repaint => changed = true,
+                    PageAction::Navigate(u) => navigations.push((node, u)),
+                    PageAction::Post { .. } | PageAction::Ignored => {}
+                }
+            }
+        }
+        // Messages the frames posted while loading were queued before
+        // their load completed, so they arrive before the `load` events.
+        if self.route_messages() {
+            changed = true;
+        }
+        for node in loaded {
+            let _ = self.script_input(chrominos_js::UserInput::FrameLoaded { target: node });
+        }
+        for (node, url) in navigations {
+            self.navigate_frame(node, url);
+            changed = true;
+        }
+        if self.route_messages() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// The earliest time a frame needs polling.
+    pub(crate) fn frames_wake(&self) -> Option<Instant> {
+        self.frames
+            .values()
+            .filter_map(|f| match &f.state {
+                // A finished load is due already (callers compare with an
+                // `Instant` taken before asking); one in progress is
+                // checked again in LOAD_POLL.
+                FrameState::Loading(h) if h.is_finished() => Some(Instant::now().checked_sub(LOAD_POLL).unwrap_or_else(Instant::now)),
+                FrameState::Loading(_) => Some(Instant::now() + LOAD_POLL),
+                FrameState::Ready(p) => p.script_wake(),
+                FrameState::Failed => None,
+            })
+            .min()
+    }
+
+    /// The content box of `<iframe>` `node`, in document coordinates.
+    fn frame_rect(&self, node: NodeId) -> Option<RectF> {
+        let r = find_fragment(self.layout.root.as_ref()?, node)?.replaced_content?;
+        Some(RectF::new(r.x, r.y, r.width, r.height))
+    }
+
+    /// The loaded frame whose content box contains document point
+    /// `(x, y)`, with the point in the frame's coordinates.
+    fn frame_at(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
+        self.frames.iter().find_map(|(&n, f)| {
+            if !matches!(f.state, FrameState::Ready(_)) {
+                return None;
+            }
+            let r = self.frame_rect(n)?;
+            (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).then_some((n, x - r.x, y - r.y))
+        })
+    }
+
+    fn frame_page(&mut self, node: NodeId) -> Option<&mut Page> {
+        match &mut self.frames.get_mut(&node)?.state {
+            FrameState::Ready(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Sends a click to the frame under `(x, y)`, if any: `Some` with the
+    /// parent's action when a frame took it. The frame keeps the keyboard
+    /// focus afterwards.
+    pub(crate) fn click_frame(&mut self, x: f32, y: f32) -> Option<PageAction> {
+        let Some((node, fx, fy)) = self.frame_at(x, y) else {
+            self.focused_frame = None;
+            return None;
+        };
+        self.focused_frame = Some(node);
+        self.focus = None;
+        let page = self.frame_page(node)?;
+        let action = page.click(fx, fy);
+        trace(|| format!("click at ({fx:.0}, {fy:.0}) in frame {}: {action:?}", page.url().map_or("?", Url::as_str)));
+        // `CHROMINOS_FRAME_DUMP=<dir>`: the clicked frame's live DOM, for
+        // reproducing its rendering offline (debugging aid).
+        if let Some(dir) = std::env::var_os("CHROMINOS_FRAME_DUMP") {
+            let path = std::path::Path::new(&dir).join(format!("frame-{}.txt", node.index()));
+            let _ = std::fs::write(&path, page.document().debug_tree(page.document().root()));
+            trace(|| format!("dumped frame DOM to {}", path.display()));
+            let parent = std::path::Path::new(&dir).join("frame-parent.txt");
+            let _ = std::fs::write(&parent, format!("{}\n{}", self.frame_summary(), self.document.debug_tree(self.document.root())));
+        }
+        Some(self.frame_action(node, action))
+    }
+
+    /// Sends a key to the focused frame, if any.
+    pub(crate) fn edit_frame(&mut self, key: crate::EditKey) -> Option<PageAction> {
+        let node = self.focused_frame?;
+        let action = self.frame_page(node)?.edit(key);
+        Some(self.frame_action(node, action))
+    }
+
+    /// What the parent does with a frame's action: navigations stay in
+    /// the frame.
+    fn frame_action(&mut self, node: NodeId, action: PageAction) -> PageAction {
+        match action {
+            PageAction::Navigate(u) => {
+                self.navigate_frame(node, u);
+                PageAction::Repaint
+            }
+            PageAction::Post { url, .. } => {
+                // POST into a frame is loaded as GET of the action for now.
+                self.navigate_frame(node, url);
+                PageAction::Repaint
+            }
+            PageAction::Repaint | PageAction::Ignored => PageAction::Repaint,
+        }
+    }
+
+    /// Whether the focused frame has a focused text control.
+    pub(crate) fn frame_has_text_focus(&self) -> bool {
+        self.focused_frame.and_then(|n| self.frames.get(&n)).is_some_and(|f| match &f.state {
+            FrameState::Ready(p) => p.focused_control().is_some(),
+            _ => false,
+        })
+    }
+
+    /// Whether document point `(x, y)` is over a text control in a frame.
+    pub(crate) fn frame_text_control_at(&self, x: f32, y: f32) -> Option<bool> {
+        let (node, fx, fy) = self.frame_at(x, y)?;
+        match &self.frames.get(&node)?.state {
+            FrameState::Ready(p) => Some(p.is_text_control_at(fx, fy)),
+            _ => None,
+        }
+    }
+
+    /// Paints the loaded frames into their content boxes.
+    pub(crate) fn paint_frames(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
+        for (&node, frame) in &self.frames {
+            let FrameState::Ready(page) = &frame.state else { continue };
+            let Some(r) = self.frame_rect(node) else { continue };
+            let (x, y) = (origin_x + r.x, origin_y + r.y - scroll_y);
+            canvas.push_clip(RectF::new(x, y, r.w, r.h));
+            canvas.fill_rect(RectF::new(x, y, r.w, r.h), chrominos_gfx::Color::WHITE);
+            page.paint_into(canvas, x, y, 0.0);
+            canvas.pop_clip();
+        }
+    }
+
+    /// Delivers `postMessage` calls between this page and its frames
+    /// (HTML §9.4.3): messages the page's scripts posted to a frame's
+    /// window, and messages each frame posted to its parent. Returns
+    /// whether any was delivered.
+    pub(crate) fn route_messages(&mut self) -> bool {
+        let mut any = false;
+        // Parent → frames. Messages to this page's own parent stay in the
+        // outbox for the parent to collect.
+        let (to_frames, to_parent): (Vec<_>, Vec<_>) = std::mem::take(&mut self.outbox).into_iter().partition(|m| matches!(m, chrominos_js::OutMessage::ToFrame { .. }));
+        self.outbox = to_parent;
+        for m in to_frames {
+            let chrominos_js::OutMessage::ToFrame { frame, data, target_origin } = m else { continue };
+            let origin = self.origin();
+            if let Some(page) = self.frame_page(frame)
+                && origin_allows(&target_origin, page.url())
+            {
+                page.receive_message(&data, &origin, chrominos_js::MessageSource::Parent);
+                any = true;
+            }
+        }
+        // Frames → parent, and frame → sibling frame (`parent.frames[name]`).
+        let nodes: Vec<NodeId> = self.frames.keys().copied().collect();
+        for node in nodes {
+            let Some(page) = self.frame_page(node) else { continue };
+            let sender = page.origin();
+            let msgs = std::mem::take(&mut page.outbox);
+            for m in msgs {
+                match m {
+                    chrominos_js::OutMessage::ToParent { data, target_origin } if origin_allows(&target_origin, self.url.as_ref()) => {
+                        self.receive_message(&data, &sender, chrominos_js::MessageSource::Frame(node));
+                        any = true;
+                    }
+                    chrominos_js::OutMessage::ToSibling { name, data, target_origin } => {
+                        let from = self.frame_name(node);
+                        if let Some(to) = self.frames.keys().copied().find(|&n| self.frame_name(n) == name)
+                            && let Some(page) = self.frame_page(to)
+                            && origin_allows(&target_origin, page.url())
+                        {
+                            page.receive_message(&data, &sender, chrominos_js::MessageSource::Sibling(from));
+                            any = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        any
+    }
+
+    /// The `name` attribute of `<iframe>` `node` (its window's name).
+    fn frame_name(&self, node: NodeId) -> String {
+        self.document.node(node).as_element().and_then(|e| e.attr("name")).unwrap_or_default().to_owned()
+    }
+
+    /// Fires `message` at this page's window.
+    fn receive_message(&mut self, data: &str, origin: &str, source: chrominos_js::MessageSource) {
+        trace(|| format!("{origin} -> {} ({source:?}): {data}", self.url.as_ref().map_or("?", Url::as_str)));
+        let _ = self.script_input(chrominos_js::UserInput::Message { data: data.to_owned(), origin: origin.to_owned(), source });
+    }
+
+    /// One line per frame — URL and state (loading, ready, failed) — for
+    /// debugging tools.
+    #[must_use]
+    pub fn frame_summary(&self) -> String {
+        self.frames
+            .values()
+            .map(|f| {
+                let state = match &f.state {
+                    FrameState::Loading(_) => "loading".to_owned(),
+                    FrameState::Ready(p) => format!("ready ({} frames inside: {})", p.frames.len(), p.frame_summary()),
+                    FrameState::Failed => "failed".to_owned(),
+                };
+                format!("[{} {state}]", f.url.as_str().chars().take(80).collect::<String>())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// This page's origin, serialised.
+    pub(crate) fn origin(&self) -> String {
+        self.url.as_ref().map_or_else(|| "null".to_owned(), |u| u.origin().ascii_serialization())
+    }
+}
+
+/// `postMessage`'s `targetOrigin` check: `*`, or the receiver's origin.
+/// HTML §9.4.3 `postMessage` steps: `targetOrigin` is `*`, or a URL whose
+/// origin must be the receiver's (`https://a.test/path` matches any page
+/// on `https://a.test`).
+pub(crate) fn origin_allows(target: &str, receiver: Option<&Url>) -> bool {
+    let ok = target == "*"
+        || match (Url::parse(target), receiver) {
+            (Ok(t), Some(r)) => t.origin() == r.origin() && t.origin().is_tuple(),
+            _ => false,
+        };
+    trace(|| format!("{} message for {} (targetOrigin {target})", if ok { "deliver" } else { "DROP" }, receiver.map_or("?", Url::as_str)));
+    ok
+}
+
+/// `CHROMINOS_MSG_LOG=1`: logs cross-window messages (debugging aid).
+pub(crate) fn trace(line: impl FnOnce() -> String) {
+    if std::env::var_os("CHROMINOS_MSG_LOG").is_some_and(|v| v != "0") {
+        eprintln!("[msg {}] {}", chrominos_js::clock(), line().chars().take(300).collect::<String>());
+    }
+}
+
+/// The navigation context of a frame load from the document at
+/// `initiator`: the parent's `src` (not a user action), or a navigation
+/// inside the frame.
+fn frame_nav(initiator: Option<&Url>, scripted: bool) -> crate::NavigationContext {
+    crate::NavigationContext { initiator: initiator.cloned(), scripted, frame: true }
+}
+
+/// `parent` is the embedding page's URL: its origin decides which of the
+/// parent's members the frame's scripts may reach.
+fn spawn_load(url: Url, size: Viewport, depth: usize, nav: crate::NavigationContext, name: String, parent: Option<Url>) -> JoinHandle<Option<Page>> {
+    std::thread::Builder::new()
+        .name("frame-load".into())
+        .spawn(move || {
+            crate::script::FRAMED.with(|f| *f.borrow_mut() = Some(name));
+            crate::script::FRAME_PARENT.with(|f| *f.borrow_mut() = parent.map(|u| u.origin().ascii_serialization()));
+            let mut page = Page::load_navigation(&url, None, &nav, size, |_| {}).ok()?;
+            page.frame_depth = depth;
+            page.sync_frames();
+            Some(page)
+        })
+        .expect("spawn frame loader")
+}

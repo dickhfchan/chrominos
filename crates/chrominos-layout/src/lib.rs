@@ -34,26 +34,31 @@
 
 mod block;
 pub mod box_tree;
+mod control;
 mod flex;
 mod float;
 pub mod fragment;
 mod inline;
 mod positioned;
 mod replaced;
+mod table;
 
 pub use block::MarginStrut;
 pub use box_tree::{ImageSizes, LayoutBox, LayoutBoxKind, Marker, MarkerShape, build_box_tree};
+pub use control::{ControlKind, FormControl};
 pub use fragment::{BoxFragment, BoxKind, Fragment, MarkerFragment, Rect, TextFragment};
 
 use chrominos_css::properties::{FontFamily, FontStyle};
 use chrominos_dom::Document;
 use chrominos_style::{ComputedStyle, StyleMap};
-use chrominos_text::{FamilyName, Font, FontContext};
+use chrominos_text::{FamilyName, Font, FontContext, WebFonts};
 
 /// Shared inputs for a layout pass.
 pub struct LayoutContext<'a> {
     /// Fonts for shaping and metrics.
     pub fonts: &'a FontContext,
+    /// The document's `@font-face` families, which shadow installed fonts.
+    pub web_fonts: Option<&'a WebFonts>,
     /// Viewport (initial containing block) width in CSS px.
     pub viewport_width: f32,
     /// Viewport height in CSS px.
@@ -79,7 +84,7 @@ impl LayoutContext<'_> {
                 FontFamily::SystemUi => FamilyName::SystemUi,
             })
             .collect();
-        let face = self.fonts.select(&families, style.font_weight, style.font_style != FontStyle::Normal);
+        let face = self.fonts.select_with(&families, style.font_weight, style.font_style != FontStyle::Normal, self.web_fonts);
         Font { face, size: style.font_size }
     }
 }

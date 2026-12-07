@@ -1,0 +1,257 @@
+//! [`ScriptEngine`] on QuickJS, through the `rquickjs` safe bindings
+//! (ADR-0010). All `unsafe` stays inside `rquickjs`; this module is safe
+//! Rust like the rest of the workspace.
+
+use crate::engine::{HostFn, HostValue, ScriptEngine, ScriptError};
+use rquickjs::context::EvalOptions;
+use rquickjs::function::Rest;
+use rquickjs::{Array, Context, Ctx, Function, Runtime, Value};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Instant;
+
+/// Heap cap for one page's JavaScript.
+const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+/// Native stack cap (deep recursion throws a `RangeError`). QuickJS checks
+/// it against its own frames only, so the thread running scripts needs
+/// headroom beyond it: see [`THREAD_STACK`].
+const STACK_LIMIT: usize = 4 * 1024 * 1024;
+/// Stack size of the thread scripts run on: the cap plus room for host
+/// calls, the prelude and Rust frames, whatever thread the caller is on.
+pub(crate) const THREAD_STACK: usize = 4 * STACK_LIMIT;
+
+/// A QuickJS runtime and context for one document.
+pub struct QuickJs {
+    // Field order: the context must drop before the runtime.
+    context: Context,
+    _runtime: Runtime,
+    deadline: Rc<Cell<Instant>>,
+    /// Promises rejected with no handler yet (HTML §8.1.7.3 "about-to-be-
+    /// notified rejected promises"): id and description. Still unhandled
+    /// when the microtask queue is empty, they are reported.
+    rejections: Rc<RefCell<Vec<(u32, String)>>>,
+}
+
+/// The property tagging a rejected promise with its id in `rejections`
+/// (no reference to the promise is kept outside the runtime).
+const REJECTION_TAG: &str = "__chrominosRejection";
+
+impl QuickJs {
+    /// Creates a runtime with memory, stack and time limits.
+    ///
+    /// # Errors
+    /// If QuickJS cannot allocate the runtime.
+    pub fn new() -> Result<Self, ScriptError> {
+        let err = |e: rquickjs::Error| ScriptError(format!("QuickJS: {e}"));
+        let runtime = Runtime::new().map_err(err)?;
+        runtime.set_memory_limit(MEMORY_LIMIT);
+        runtime.set_max_stack_size(STACK_LIMIT);
+        let deadline = Rc::new(Cell::new(Instant::now()));
+        let d = Rc::clone(&deadline);
+        // Polled by the interpreter; `true` throws an uncatchable
+        // "interrupted" error, so a runaway script cannot hang the page.
+        runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > d.get())));
+        let rejections: Rc<RefCell<Vec<(u32, String)>>> = Rc::default();
+        let r = Rc::clone(&rejections);
+        let next = Cell::new(0u32);
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(move |_ctx, promise, reason, handled| {
+            let Some(obj) = promise.as_object() else { return };
+            if handled {
+                if let Ok(id) = obj.get::<_, u32>(REJECTION_TAG) {
+                    r.borrow_mut().retain(|(i, _)| *i != id);
+                }
+            } else {
+                let id = next.get().wrapping_add(1);
+                next.set(id);
+                if obj.set(REJECTION_TAG, id).is_ok() {
+                    r.borrow_mut().push((id, describe(&reason).0));
+                }
+            }
+        })));
+        let context = Context::full(&runtime).map_err(err)?;
+        Ok(Self { context, _runtime: runtime, deadline, rejections })
+    }
+}
+
+impl ScriptEngine for QuickJs {
+    fn install_host(&mut self, host: HostFn) {
+        let host = Rc::new(RefCell::new(host));
+        self.context.with(|ctx| {
+            if let Err(e) = install(&ctx, host) {
+                eprintln!("[js] cannot install the host function: {e}");
+            }
+        });
+    }
+
+    fn eval(&mut self, source: &str, name: &str, deadline: Instant) -> Result<HostValue, ScriptError> {
+        self.deadline.set(deadline);
+        self.context.with(|ctx| {
+            let mut opts = EvalOptions::default();
+            opts.strict = false; // classic scripts are sloppy-mode
+            opts.filename = Some(name.to_owned());
+            match ctx.eval_with_options::<Value<'_>, _>(source, opts) {
+                Ok(v) => Ok(to_host(&v)),
+                Err(rquickjs::Error::Exception) => Err(describe(&ctx.catch())),
+                Err(e) => Err(ScriptError(e.to_string())),
+            }
+        })
+    }
+
+    fn deadline_cell(&self) -> Rc<Cell<Instant>> {
+        Rc::clone(&self.deadline)
+    }
+
+    fn run_jobs(&mut self, deadline: Instant) -> Vec<ScriptError> {
+        self.deadline.set(deadline);
+        let mut errors = Vec::new();
+        self.context.with(|ctx| {
+            while let Err(job) = ctx.drain_jobs() {
+                let msg = job.into_value(&ctx).map_or_else(|e| ScriptError(e.to_string()), |v| describe(&v));
+                errors.push(msg);
+                if Instant::now() > self.deadline.get() {
+                    break;
+                }
+            }
+        });
+        // Rejections nobody handled by the end of the microtask checkpoint
+        // (Chrome's console: "Uncaught (in promise)").
+        for (_, msg) in self.rejections.borrow_mut().drain(..) {
+            errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
+        }
+        errors
+    }
+}
+
+/// Defines `__host(op, ...args)` on the global object.
+fn install<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<HostFn>>) -> rquickjs::Result<()> {
+    let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, op: String, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        let args: Vec<HostValue> = args.0.iter().map(to_host).collect();
+        // Host ops never call back into JavaScript, so this borrow cannot
+        // be re-entered.
+        let result = (host.borrow_mut())(&op, &args);
+        from_host(&ctx, &result)
+    })?;
+    ctx.globals().set("__host", f)
+}
+
+fn to_host(v: &Value<'_>) -> HostValue {
+    if v.is_undefined() {
+        HostValue::Undefined
+    } else if v.is_null() {
+        HostValue::Null
+    } else if let Some(b) = v.as_bool() {
+        HostValue::Bool(b)
+    } else if let Some(n) = v.as_number() {
+        HostValue::Number(n)
+    } else if let Some(s) = v.as_string() {
+        HostValue::String(s.to_string().unwrap_or_default())
+    } else if let Some(a) = v.as_array() {
+        HostValue::Array(a.iter::<Value<'_>>().filter_map(Result::ok).map(|v| to_host(&v)).collect())
+    } else {
+        HostValue::Undefined
+    }
+}
+
+fn from_host<'js>(ctx: &Ctx<'js>, v: &HostValue) -> rquickjs::Result<Value<'js>> {
+    Ok(match v {
+        HostValue::Undefined => Value::new_undefined(ctx.clone()),
+        HostValue::Null => Value::new_null(ctx.clone()),
+        HostValue::Bool(b) => Value::new_bool(ctx.clone(), *b),
+        HostValue::Number(n) => Value::new_number(ctx.clone(), *n),
+        HostValue::String(s) => rquickjs::String::from_str(ctx.clone(), s)?.into_value(),
+        HostValue::Array(items) => {
+            let a = Array::new(ctx.clone())?;
+            for (i, item) in items.iter().enumerate() {
+                a.set(i, from_host(ctx, item)?)?;
+            }
+            a.into_value()
+        }
+    })
+}
+
+/// `Name: message` plus the innermost stack frame, or the whole stack when
+/// `CHROMINOS_JS_STACK=1` (for debugging sites).
+fn describe(v: &Value<'_>) -> ScriptError {
+    if let Some(e) = v.as_exception() {
+        let name: String = e.get("name").unwrap_or_else(|_| "Error".to_owned());
+        let msg = e.message().unwrap_or_default();
+        let full = std::env::var_os("CHROMINOS_JS_STACK").is_some_and(|v| v != "0");
+        let frame = e.stack().and_then(|s| {
+            let mut frames = s.lines().map(str::trim).filter(|l| !l.is_empty());
+            if full { Some(frames.collect::<Vec<_>>().join(" | ")).filter(|f| !f.is_empty()) } else { frames.next().map(str::to_owned) }
+        });
+        return ScriptError(match frame {
+            Some(f) => format!("{name}: {msg} ({f})"),
+            None => format!("{name}: {msg}"),
+        });
+    }
+    let text = v.get::<rquickjs::convert::Coerced<String>>().map(|c| c.0).unwrap_or_else(|_| "unknown value".to_owned());
+    ScriptError(format!("Uncaught {text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn host_round_trip_and_sloppy_mode() {
+        let mut js = QuickJs::new().unwrap();
+        js.install_host(Box::new(|op, args| match op {
+            "echo" => HostValue::Array(args.to_vec()),
+            _ => HostValue::Undefined,
+        }));
+        let r = js.eval("undeclared = 1; JSON.stringify(__host('echo', 1, 'a', null, true, [2]))", "t.js", soon()).unwrap();
+        assert_eq!(r, HostValue::String("[1,\"a\",null,true,[2]]".into()));
+    }
+
+    #[test]
+    fn errors_are_reported_not_raised() {
+        let mut js = QuickJs::new().unwrap();
+        let e = js.eval("nope()", "page.js", soon()).unwrap_err();
+        assert!(e.0.starts_with("ReferenceError: nope is not defined"), "{e}");
+        assert!(e.0.contains("page.js"), "{e}");
+        let e = js.eval("throw 42", "t.js", soon()).unwrap_err();
+        assert_eq!(e.0, "Uncaught 42");
+    }
+
+    #[test]
+    fn runaway_scripts_are_interrupted() {
+        let mut js = QuickJs::new().unwrap();
+        let t = Instant::now();
+        let e = js.eval("for(;;){}", "loop.js", Instant::now() + Duration::from_millis(100)).unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(e.0.contains("interrupted"), "{e}");
+        // The context stays usable afterwards.
+        assert_eq!(js.eval("1 + 1", "t.js", soon()).unwrap(), HostValue::Number(2.0));
+    }
+
+    #[test]
+    fn promise_jobs_run() {
+        let mut js = QuickJs::new().unwrap();
+        js.eval("var out = 0; Promise.resolve(5).then(v => { out = v; }); Promise.reject(new Error('boom'))", "t.js", soon()).unwrap();
+        let errors = js.run_jobs(soon());
+        assert_eq!(js.eval("out", "t.js", soon()).unwrap(), HostValue::Number(5.0));
+        // The unhandled rejection is reported once the jobs have run.
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].0.starts_with("(in promise) Error: boom"), "{errors:?}");
+    }
+
+    #[test]
+    fn rejections_handled_later_in_the_checkpoint_are_not_reported() {
+        let mut js = QuickJs::new().unwrap();
+        js.eval(
+            "const p = Promise.reject(1); Promise.resolve().then(() => p.catch(() => {})); \
+             (async () => { try { await Promise.reject(2); } catch (e) {} })(); Promise.reject('plain')",
+            "t.js",
+            soon(),
+        )
+        .unwrap();
+        let errors = js.run_jobs(soon());
+        assert_eq!(errors.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["(in promise) plain"]);
+    }
+}

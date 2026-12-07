@@ -538,10 +538,7 @@ fn distribute(a: ContentAlignment, free: f32, n: usize, normal_is_stretch: bool)
 /// Min-/max-content widths of a flex container's content box.
 pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
     let s = &b.style;
-    let gap = match s.column_gap {
-        chrominos_style::LengthPercentage::Px(v) => v,
-        chrominos_style::LengthPercentage::Percent(_) => 0.0,
-    };
+    let gap = s.column_gap.resolve(0.0); // a percentage counts as 0
     let contributions: Vec<(f32, f32)> =
         b.children.iter().filter(|c| !c.style.is_absolutely_positioned()).map(|c| block::contribution(ctx, c)).collect();
     if contributions.is_empty() {

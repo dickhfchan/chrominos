@@ -25,12 +25,27 @@ use chrominos_layout::{BoxFragment, ImageSizes};
 use chrominos_layout::{LayoutContext, LayoutResult};
 use chrominos_net::{NetError, Url};
 use chrominos_style::{StyleContext, StyleMap};
-use chrominos_text::FontContext;
+use chrominos_text::{FontContext, WebFonts};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub use chrominos_net::fixup_url;
+pub use chrominos_net::{NavigationContext, fixup_url};
+pub use forms::{EditKey, PageAction};
+pub use script::set_interactive_loads;
+/// Registers the embedder's wake-up for script mail (a worker's or another
+/// frame's message for a page): [`Page::script_wake`] only sees mail that
+/// is already there, so an event loop sleeping until the next timer must
+/// wake when some arrives.
+pub use chrominos_js::set_mail_waker as set_script_waker;
+/// `ss.mmm` wall-clock time for trace lines (as `[msg]` lines show it).
+pub use chrominos_js::clock as log_clock;
+
+mod preload;
+mod script;
+mod fonts;
+mod forms;
+mod frames;
 
 /// Viewport size in CSS px (= device px; DSF 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +83,8 @@ pub struct Page {
     url: Option<Url>,
     document: Document,
     stylesheets: Vec<Stylesheet>,
+    /// The document's `@font-face` families.
+    web_fonts: WebFonts,
     viewport: Viewport,
     styles: StyleMap,
     images: Images,
@@ -76,6 +93,28 @@ pub struct Page {
     layout: LayoutResult,
     display_list: DisplayList,
     timings: Timings,
+    /// The focused text control (FR-FORM-4).
+    focus: Option<forms::Focus>,
+    /// Parsed stylesheets by source (linked by URL, inline by a hash of
+    /// their text), for restyling after scripts change the document.
+    sheet_memo: HashMap<SheetKey, Vec<Stylesheet>>,
+    /// A navigation the page's scripts asked for during the load.
+    load_navigation: Option<Url>,
+    /// Browsing contexts of the document's `<iframe>`s.
+    frames: HashMap<NodeId, frames::Frame>,
+    /// How deeply this page is nested in frames (0: the tab's page).
+    frame_depth: usize,
+    /// The frame that has the keyboard focus.
+    focused_frame: Option<NodeId>,
+    /// `postMessage` calls to other windows not yet delivered.
+    outbox: Vec<chrominos_js::OutMessage>,
+    /// Controls the user changed, in order (carried to the finished page
+    /// when this is a preview).
+    user_edited: Vec<NodeId>,
+    /// The page's live script context (user input reaches its listeners).
+    script: Option<chrominos_js::ScriptSession>,
+    /// When the scripts next need [`Page::poll_scripts`].
+    script_wake: Option<Instant>,
 }
 
 impl std::fmt::Debug for Page {
@@ -120,27 +159,123 @@ impl Page {
     /// # Errors
     /// Fails if the main resource cannot be fetched or is not text.
     pub fn load(url: &Url, viewport: Viewport) -> Result<Self, EngineError> {
-        let res = chrominos_net::fetch(url)?;
+        Self::load_with_body(url, None, viewport)
+    }
+
+    /// Fetches and renders `url`, POSTing `body` (a form submission, see
+    /// [`PageAction::Post`]) when given.
+    ///
+    /// # Errors
+    /// As [`Page::load`].
+    pub fn load_with_body(url: &Url, body: Option<&str>, viewport: Viewport) -> Result<Self, EngineError> {
+        Self::load_progressive(url, body, viewport, |_| {})
+    }
+
+    /// [`Page::load_with_body`], calling `first_paint` with a preview as
+    /// soon as the HTML and its stylesheets have arrived, before scripts,
+    /// images and web fonts finish: see [`Page::from_html_progressive`].
+    ///
+    /// # Errors
+    /// As [`Page::load`].
+    pub fn load_progressive(url: &Url, body: Option<&str>, viewport: Viewport, first_paint: impl FnOnce(Page) + Send) -> Result<Self, EngineError> {
+        Self::load_navigation(url, body, &NavigationContext::default(), viewport, first_paint)
+    }
+
+    /// [`Page::load_progressive`] for a navigation started as `nav` says,
+    /// which sets the request's `Referer` and Fetch Metadata headers.
+    ///
+    /// # Errors
+    /// As [`Page::load`].
+    pub fn load_navigation(url: &Url, body: Option<&str>, nav: &NavigationContext, viewport: Viewport, first_paint: impl FnOnce(Page) + Send) -> Result<Self, EngineError> {
+        let res = chrominos_net::fetch_document(url, body, nav)?;
         let html = match res.mime_type.as_str() {
             "text/html" | "application/xhtml+xml" | "" => res.text(),
             m if m.starts_with("text/") => format!("<pre>{}</pre>", escape_html(&res.text())),
             m => return Err(EngineError::UnsupportedContent(m.to_owned())),
         };
-        Ok(Self::from_html(&html, Some(res.url), viewport))
+        Ok(Self::from_html_progressive(&html, Some(res.url), viewport, first_paint))
     }
 
     /// Renders an HTML string. `base_url` resolves relative stylesheet links.
     #[must_use]
     pub fn from_html(html: &str, base_url: Option<Url>, viewport: Viewport) -> Self {
+        Self::from_html_progressive(html, base_url, viewport, |_| {})
+    }
+
+    /// Renders an HTML string progressively, like Chrome's first paint
+    /// (NFR-PERF-3). Subresource downloads start as soon as the HTML is
+    /// parsed (the preload scanner). When the document has scripts, a
+    /// preview of the pre-script DOM with its stylesheets (render-blocking,
+    /// as in Chrome), but without images or web fonts, is passed to
+    /// `first_paint` while the scripts run; the returned page is the
+    /// finished one.
+    #[must_use]
+    pub fn from_html_progressive(html: &str, base_url: Option<Url>, viewport: Viewport, first_paint: impl FnOnce(Page) + Send) -> Self {
         let t0 = Instant::now();
-        let document = chrominos_html::parse(html);
-        let parse = t0.elapsed();
-        let stylesheets = collect_stylesheets(&document, base_url.as_ref());
-        let images = load_images(&document, base_url.as_ref());
-        let mut page = Self {
-            url: base_url,
+        let scripting = script::enabled();
+        let mut document = chrominos_html::parse_with_scripting(html, scripting);
+        #[allow(clippy::cast_precision_loss)]
+        let env = MediaEnvironment { width: viewport.width as f32, height: viewport.height as f32 };
+        if base_url.as_ref().is_some_and(|u| matches!(u.scheme(), "http" | "https")) {
+            preload::scan(&document, base_url.as_ref(), env);
+        }
+        // Linked stylesheets parsed once per load, shared by the preview
+        // and the finished page.
+        let memo = SheetMemo::default();
+        let has_scripts = scripting && document.descendants(document.root()).any(|n| document.node(n).as_element().is_some_and(|e| e.local_name == "script"));
+        let script::Ran { session, navigation: load_navigation, messages } = std::thread::scope(|scope| {
+            if has_scripts {
+                let snapshot = document.clone();
+                let (base, memo) = (base_url.clone(), &memo);
+                scope.spawn(move || {
+                    let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo);
+                    let res = Subresources { stylesheets, web_fonts: WebFonts::new(), images: Images::default(), parse: Duration::ZERO };
+                    let mut preview = Self::assemble(snapshot, base, viewport, res, None);
+                    preview.update_rendering();
+                    first_paint(preview);
+                });
+            }
+            if scripting { script::run(&mut document, base_url.as_ref(), viewport) } else { script::Ran::default() }
+        });
+        let parse = t0.elapsed(); // includes script execution
+        let label = base_url.as_ref().map_or_else(String::new, |u| u.as_str().chars().take(90).collect::<String>());
+        let short = || label.clone();
+        frames::trace(|| format!("load phase: scripts done after {} ms: {}", parse.as_millis(), short()));
+        // Stylesheets and images do not depend on each other: fetch both
+        // at once. Web fonts need the stylesheets, so they load while
+        // images do.
+        let (stylesheets, web_fonts, images) = std::thread::scope(|scope| {
+            let images = scope.spawn(|| load_images(&document, base_url.as_ref()));
+            let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
+            let web_fonts = fonts::load_web_fonts(&sheets, &env);
+            (sheets, web_fonts, images.join().unwrap_or_default())
+        });
+        frames::trace(|| format!("load phase: subresources done after {} ms: {}", t0.elapsed().as_millis(), short()));
+        let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session);
+        page.load_navigation = match load_navigation {
+            Some(chrominos_js::Navigation::Url(u)) => Some(u),
+            // A form submitted by script during load: GET forms only.
+            Some(chrominos_js::Navigation::SubmitForm(form)) => match page.submit(form, None) {
+                Some(PageAction::Navigate(u)) => Some(u),
+                _ => None,
+            },
+            None => None,
+        };
+        page.outbox = messages;
+        page.sheet_memo = memo.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).into_iter().map(|(u, s)| (SheetKey::Linked(u), s)).collect();
+        page.update_rendering();
+        page.sync_frames();
+        frames::trace(|| format!("load phase: page ready after {} ms: {}", t0.elapsed().as_millis(), short()));
+        page
+    }
+
+    fn assemble(document: Document, url: Option<Url>, viewport: Viewport, res: Subresources, script: Option<chrominos_js::ScriptSession>) -> Self {
+        let Subresources { stylesheets, web_fonts, images, parse } = res;
+        Self {
+            url,
             document,
             stylesheets,
+            web_fonts,
             viewport,
             styles: StyleMap::default(),
             images,
@@ -148,9 +283,18 @@ impl Page {
             layout: LayoutResult::empty(0.0, 0.0),
             display_list: DisplayList::default(),
             timings: Timings { parse, ..Timings::default() },
-        };
-        page.update_rendering();
-        page
+            focus: None,
+            user_edited: Vec::new(),
+            load_navigation: None,
+            frames: HashMap::new(),
+            frame_depth: 0,
+            focused_frame: None,
+            outbox: Vec::new(),
+            sheet_memo: HashMap::new(),
+            // Timers set during load may be pending: look soon.
+            script_wake: script.as_ref().map(|_| Instant::now()),
+            script,
+        }
     }
 
     /// Re-runs style, layout and paint (e.g. after a viewport change).
@@ -158,12 +302,22 @@ impl Page {
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (self.viewport.width as f32, self.viewport.height as f32);
         let t = Instant::now();
-        let ctx = StyleContext { author_sheets: &self.stylesheets, viewport: MediaEnvironment { width: w, height: h } };
+        let ctx = StyleContext {
+            author_sheets: &self.stylesheets,
+            viewport: MediaEnvironment { width: w, height: h },
+            scripting: script::enabled(),
+        };
         self.styles = chrominos_style::compute_styles(&self.document, &ctx);
         self.timings.style = t.elapsed();
 
         let t = Instant::now();
-        let lctx = LayoutContext { fonts: FontContext::global(), viewport_width: w, viewport_height: h, images: &self.images.sizes };
+        let lctx = LayoutContext {
+            fonts: FontContext::global(),
+            web_fonts: Some(&self.web_fonts),
+            viewport_width: w,
+            viewport_height: h,
+            images: &self.images.sizes,
+        };
         self.layout = chrominos_layout::layout_document(&self.document, &self.styles, &lctx);
         self.timings.layout = t.elapsed();
 
@@ -184,7 +338,14 @@ impl Page {
     /// Rebuilds the display list (after a scroll offset change).
     fn repaint(&mut self) {
         let t = Instant::now();
+        self.images.sync_canvases(&self.document);
         self.display_list = chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.scroll_offsets);
+        if self.paint_caret() {
+            // The focused field's text scrolled to show the caret.
+            self.display_list =
+                chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.scroll_offsets);
+            self.paint_caret();
+        }
         self.timings.paint = t.elapsed();
     }
 
@@ -302,6 +463,7 @@ impl Page {
     /// `(origin_x, origin_y)` on the canvas.
     pub fn paint_into(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
         canvas.draw_scrolled(&self.display_list, FontContext::global(), origin_x, origin_y, scroll_y);
+        self.paint_frames(canvas, origin_x, origin_y, scroll_y);
     }
 
     /// Renders the viewport to a new canvas.
@@ -313,6 +475,34 @@ impl Page {
         c.clear(chrominos_gfx::Color::WHITE);
         self.paint_into(&mut c, 0.0, 0.0, scroll_y);
         Ok(c)
+    }
+
+    /// The page's declarative refresh, from the first valid
+    /// `<meta http-equiv=refresh>` (HTML §4.2.5.3): the delay in seconds
+    /// and the URL to load (the page itself if none is given).
+    /// A navigation the page's scripts asked for during the load comes
+    /// first, with no delay.
+    #[must_use]
+    pub fn meta_refresh(&self) -> Option<(f32, Url)> {
+        // A navigation scripts asked for during the load acts like an
+        // immediate refresh: it replaces the history entry (HTML §7.4.2.2,
+        // the document was not completely loaded).
+        if let Some(u) = &self.load_navigation {
+            return Some((0.0, u.clone()));
+        }
+        let doc = &self.document;
+        doc.descendants(doc.root()).find_map(|n| {
+            let el = doc.node(n).as_element().filter(|e| e.local_name == "meta")?;
+            if !el.attr("http-equiv")?.trim().eq_ignore_ascii_case("refresh") {
+                return None;
+            }
+            let (delay, url) = parse_refresh(el.attr("content")?)?;
+            let url = match url {
+                Some(u) => resolve(self.url.as_ref(), &u)?,
+                None => self.url.clone()?,
+            };
+            Some((delay, url))
+        })
     }
 
     /// The `href` of the link at document position `(x, y)`, resolved
@@ -332,6 +522,42 @@ impl Page {
         }
         None
     }
+}
+
+/// Parses a `<meta http-equiv=refresh>` `content` value (HTML §4.2.5.3,
+/// "shared declarative refresh steps"): `(delay in seconds, URL or None
+/// for the page itself)`.
+fn parse_refresh(content: &str) -> Option<(f32, Option<String>)> {
+    let s = content.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let rest = &s[digits..];
+    // Fractional parts are allowed but ignored.
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let delay: f32 = if digits == 0 {
+        if rest.len() == s.len() || !s.starts_with('.') {
+            return None;
+        }
+        0.0
+    } else {
+        s[..digits].parse().ok()?
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let Some(rest) = rest.strip_prefix([';', ',']) else {
+        return rest.is_empty().then_some((delay, None));
+    };
+    let mut url = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if url.len() >= 3 && url[..3].eq_ignore_ascii_case("url") {
+        let after = url[3..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if let Some(after) = after.strip_prefix('=') {
+            url = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        }
+    }
+    let url = match url.chars().next() {
+        Some(q @ ('"' | '\'')) => url[1..].split(q).next().unwrap_or(""),
+        _ => url,
+    };
+    let url = url.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    Some((delay, (!url.is_empty()).then(|| url.to_owned())))
 }
 
 fn find_fragment(f: &BoxFragment, node: NodeId) -> Option<&BoxFragment> {
@@ -425,17 +651,51 @@ fn hit_test(f: &BoxFragment, x: f32, y: f32, offsets: &HashMap<NodeId, (f32, f32
             cy += sy;
         }
         if !inside {
-            return if f.border_box.contains(x, y) { f.node } else { None };
+            return if f.border_box.contains(x, y) && hit_testable(f) { f.node } else { None };
         }
     }
-    for c in f.children.iter().rev() {
-        if let chrominos_layout::Fragment::Box(b) = c
-            && let Some(n) = hit_test(b, cx, cy, offsets)
-        {
+    // Topmost first: the reverse of the order boxes are painted in.
+    let mut children: Vec<&BoxFragment> = f
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            chrominos_layout::Fragment::Box(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    children.sort_by_key(|b| paint_layer(b)); // stable: tree order within a layer
+    for b in children.into_iter().rev() {
+        if let Some(n) = hit_test(b, cx, cy, offsets) {
             return Some(n);
         }
     }
-    if f.border_box.contains(x, y) { f.node } else { None }
+    if f.border_box.contains(x, y) && hit_testable(f) { f.node } else { None }
+}
+
+/// Whether a box itself can be the target of a pointer event: not
+/// `pointer-events: none` (CSS UI 4 §6.2), and visible (CSS 2 §11.2:
+/// hidden boxes are not hit, though their visible descendants are).
+fn hit_testable(f: &BoxFragment) -> bool {
+    use chrominos_css::properties::{PointerEvents, Visibility};
+    f.style.pointer_events == PointerEvents::Auto && f.style.visibility == Visibility::Visible
+}
+
+/// Where a child box paints among its siblings (CSS 2 Appendix E, within
+/// one parent): negative `z-index`, in-flow, floats, positioned with
+/// `z-index: auto`/`0` in tree order, then positive `z-index` ascending.
+fn paint_layer(b: &BoxFragment) -> (i8, i32) {
+    let st = &b.style;
+    if st.is_positioned() {
+        match st.z_index {
+            Some(z) if z < 0 => (0, z),
+            Some(z) if z > 0 => (4, z),
+            _ => (3, 0),
+        }
+    } else if st.is_floating() {
+        (2, 0)
+    } else {
+        (1, 0)
+    }
 }
 
 fn resolve(base: Option<&Url>, href: &str) -> Option<Url> {
@@ -449,28 +709,118 @@ fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Gathers author stylesheets in document order: `<style>` elements and
-/// `<link rel=stylesheet>` (fetched synchronously), expanding `@import`s.
-fn collect_stylesheets(doc: &Document, base: Option<&Url>) -> Vec<Stylesheet> {
-    let mut sheets = Vec::new();
-    for n in doc.descendants(doc.root()) {
-        let Some(el) = doc.node(n).as_element() else { continue };
-        match el.local_name.as_str() {
-            "style" => push_with_imports(&mut sheets, Stylesheet::parse(&doc.text_content(n)), base, 0),
-            "link" => {
-                let is_sheet = el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")));
-                if !is_sheet {
-                    continue;
+/// Linked stylesheets (with their imports) already parsed during this
+/// load, by URL.
+type SheetMemo = std::sync::Mutex<HashMap<Url, Vec<Stylesheet>>>;
+
+/// Where a stylesheet came from, for [`Page::sheet_memo`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SheetKey {
+    Linked(Url),
+    Inline(u64),
+}
+
+impl Page {
+    /// Gathers the author stylesheets again after scripts changed the
+    /// document, without blocking: `<style>` text is parsed once per
+    /// distinct text; a linked sheet is used if it was parsed before or
+    /// has arrived in the HTTP cache, and is otherwise skipped until its
+    /// `load` event marks the document changed again (FR-JS-3).
+    fn refresh_stylesheets(&mut self) {
+        use std::hash::{Hash, Hasher};
+        let doc = &self.document;
+        let base = self.url.clone();
+        let mut sheets = Vec::new();
+        for n in doc.descendants(doc.root()) {
+            let Some(el) = doc.node(n).as_element() else { continue };
+            let key = match el.local_name.as_str() {
+                "style" => {
+                    let text = doc.text_content(n);
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    text.hash(&mut h);
+                    let key = SheetKey::Inline(h.finish());
+                    if !self.sheet_memo.contains_key(&key) {
+                        let mut parsed = Vec::new();
+                        push_with_imports(&mut parsed, Stylesheet::parse(&text), base.as_ref(), 0);
+                        self.sheet_memo.insert(key.clone(), parsed);
+                    }
+                    key
                 }
-                let Some(url) = el.attr("href").and_then(|h| resolve(base, h)) else { continue };
-                if let Ok(res) = chrominos_net::fetch(&url) {
-                    push_with_imports(&mut sheets, Stylesheet::parse(&res.text()), Some(&res.url), 0);
+                "link" if el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))) => {
+                    let Some(url) = el.attr("href").and_then(|h| resolve(base.as_ref(), h)) else { continue };
+                    let key = SheetKey::Linked(url.clone());
+                    if !self.sheet_memo.contains_key(&key) {
+                        let Some(res) = chrominos_net::cached(&url) else { continue };
+                        let mut parsed = Vec::new();
+                        push_with_imports(&mut parsed, Stylesheet::parse(&res.text()), Some(&res.url), 0);
+                        self.sheet_memo.insert(key.clone(), parsed);
+                    }
+                    key
                 }
-            }
-            _ => {}
+                _ => continue,
+            };
+            sheets.extend(self.sheet_memo[&key].iter().cloned());
         }
+        self.stylesheets = sheets;
     }
-    sheets
+}
+
+/// Gathers author stylesheets in document order: `<style>` elements and
+/// `<link rel=stylesheet>`, expanding `@import`s. Linked sheets are fetched
+/// concurrently (as Blink's preload scanner starts them all at once) and
+/// then applied in document order.
+fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> Vec<Stylesheet> {
+    enum Source {
+        Inline(String),
+        Linked(Url),
+    }
+    let sources: Vec<Source> = doc
+        .descendants(doc.root())
+        .filter_map(|n| {
+            let el = doc.node(n).as_element()?;
+            match el.local_name.as_str() {
+                "style" => Some(Source::Inline(doc.text_content(n))),
+                "link" if el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))) => {
+                    el.attr("href").and_then(|h| resolve(base, h)).map(Source::Linked)
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let loaded: Vec<Vec<Stylesheet>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .map(|src| {
+                scope.spawn(move || {
+                    let mut sheets = Vec::new();
+                    match src {
+                        Source::Inline(text) => push_with_imports(&mut sheets, Stylesheet::parse(text), base, 0),
+                        Source::Linked(url) => {
+                            if let Some(done) = memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(url) {
+                                return done.clone();
+                            }
+                            if let Ok(res) = chrominos_net::fetch(url) {
+                                push_with_imports(&mut sheets, Stylesheet::parse(&res.text()), Some(&res.url), 0);
+                                memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(url.clone(), sheets.clone());
+                            }
+                        }
+                    }
+                    sheets
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    loaded.into_iter().flatten().collect()
+}
+
+/// What a page loaded besides its document.
+struct Subresources {
+    stylesheets: Vec<Stylesheet>,
+    web_fonts: WebFonts,
+    images: Images,
+    /// Parsing and script time.
+    parse: Duration,
 }
 
 /// Decoded images of a document, by `<img>` element.
@@ -478,6 +828,31 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>) -> Vec<Stylesheet> {
 struct Images {
     bitmaps: HashMap<NodeId, Arc<Bitmap>>,
     sizes: ImageSizes,
+    /// The canvas pixels each `<canvas>` bitmap in `bitmaps` was made from.
+    canvas_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
+}
+
+impl Images {
+    /// Brings the bitmaps of `<canvas>` elements up to date with what
+    /// script drew (FR-CANVAS-1): a canvas is painted like an image.
+    fn sync_canvases(&mut self, doc: &Document) {
+        self.canvas_pixels.retain(|node, _| {
+            let keep = doc.canvases.contains_key(node);
+            if !keep {
+                self.bitmaps.remove(node);
+            }
+            keep
+        });
+        for (node, px) in &doc.canvases {
+            if self.canvas_pixels.get(node).is_some_and(|old| Arc::ptr_eq(old, &px.rgba)) {
+                continue;
+            }
+            if let Ok(b) = Bitmap::from_premultiplied(px.width, px.height, px.rgba.as_ref().clone()) {
+                self.bitmaps.insert(*node, Arc::new(b));
+                self.canvas_pixels.insert(*node, Arc::clone(&px.rgba));
+            }
+        }
+    }
 }
 
 /// Fetches and decodes every `<img src>` concurrently (Blink's
@@ -522,7 +897,8 @@ fn load_images(doc: &Document, base: Option<&Url>) -> Images {
     images
 }
 
-fn push_with_imports(out: &mut Vec<Stylesheet>, sheet: Stylesheet, base: Option<&Url>, depth: u8) {
+fn push_with_imports(out: &mut Vec<Stylesheet>, mut sheet: Stylesheet, base: Option<&Url>, depth: u8) {
+    fonts::absolutize_font_urls(&mut sheet, base);
     if depth < 4 {
         for rule in &sheet.rules {
             if let CssRule::Import { url, .. } = rule
@@ -644,6 +1020,71 @@ mod tests {
             Fragment::Box(b) => by_id(b, doc, id),
             Fragment::Text(_) | Fragment::Marker(_) => None,
         })
+    }
+
+    #[test]
+    fn generated_content_and_clearfix() {
+        let p = page(
+            "<!doctype html><style>body{margin:0} .cf::after{content:'';display:block;clear:both}\
+             .cf>i{float:left;width:50px;height:36px} b::before{content:'[' attr(data-n) ']'}</style>\
+             <div id=cf class=cf><i></i><i></i></div><div id=next style='display:flex'>x</div><p id=p><b id=b data-n=7>t</b></p>",
+        );
+        // CSS 2 §8.3.1: the cleared ::after grows its parent (which stays
+        // at the top) instead of pushing it down.
+        assert_eq!(rect(&p, "cf"), (0.0, 0.0, 800.0, 36.0));
+        assert_eq!(rect(&p, "next").1, 36.0);
+        assert_eq!(rect(&p, "next").2, 800.0, "a BFC after contained floats is full width");
+        let root = p.layout().root.as_ref().unwrap();
+        let b = by_id(root, p.document(), "p").unwrap();
+        let mut text = String::new();
+        fn collect(f: &chrominos_layout::BoxFragment, out: &mut String) {
+            for c in &f.children {
+                match c {
+                    Fragment::Text(t) => out.push_str(&t.text),
+                    Fragment::Box(b) => collect(b, out),
+                    Fragment::Marker(_) => {}
+                }
+            }
+        }
+        collect(b, &mut text);
+        assert_eq!(text, "[7]t");
+    }
+
+    #[test]
+    fn progressive_load_previews_the_pre_script_document() {
+        let html = "<!doctype html><style>body{margin:0} #a{height:20px}</style><div id=a>static</div>\
+                    <script>document.getElementById('a').style.height = '50px';</script>";
+        let preview = std::sync::Mutex::new(None);
+        let done = Page::from_html_progressive(html, None, Viewport::new(800, 600), |p| *preview.lock().unwrap() = Some(p));
+        if !script::enabled() {
+            return; // no scripts to wait for, so no preview
+        }
+        let preview = preview.into_inner().unwrap().expect("a page with scripts gets a preview");
+        assert_eq!(rect(&preview, "a").3, 20.0, "the preview has the stylesheet but not the script's change");
+        assert_eq!(rect(&done, "a").3, 50.0);
+        // No scripts, nothing to preview.
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let _ = Page::from_html_progressive("<p>hi", None, Viewport::new(800, 600), |_| called.store(true, std::sync::atomic::Ordering::SeqCst));
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn clicks_pass_through_pointer_events_none_and_respect_z_index() {
+        // Baidu's search box: decorative overlays come later in tree order
+        // but must not take the click (CSS UI 4 §6.2, CSS 2 Appendix E).
+        let mut p = page(
+            "<!doctype html><style>body{margin:0} .box{position:relative;width:300px;height:40px}\
+             .over{position:absolute;inset:0} input{width:200px;height:30px}</style>\
+             <div class=box><input id=a><div class=over style='pointer-events:none'></div></div>\
+             <div class=box><div style='position:relative;z-index:3'><input id=b></div><div class=over style='z-index:1'></div></div>\
+             <div class=box><input id=c><div class=over style='visibility:hidden'></div></div>\
+             <div class=box><input id=d><div class=over></div></div>",
+        );
+        let focused_id = |p: &Page| p.focused_control().and_then(|n| p.document().node(n).as_element()?.attr("id").map(str::to_owned));
+        for (y, id) in [(10.0, Some("a")), (50.0, Some("b")), (90.0, Some("c")), (130.0, None)] {
+            p.click(20.0, y);
+            assert_eq!(focused_id(&p).as_deref(), id, "click at y={y}");
+        }
     }
 
     fn rect(p: &Page, id: &str) -> (f32, f32, f32, f32) {
@@ -882,6 +1323,364 @@ mod tests {
         let a = img.pixel(10, 10);
         assert!(a[0] == 255 && (126..=130).contains(&a[1]), "50% red over white: {a:?}");
         assert_eq!(img.pixel(10, 30), a, "overlap composited once, as a group");
+    }
+
+    // FR-FORM-1, FR-FORM-2 (expected values measured in Chrome)
+    #[test]
+    fn form_controls_size_like_chrome() {
+        let p = page(
+            "<!doctype html><body style='margin:0;font:16px Arial'><input id=t><br><input id=s size=10><br><input id=b type=submit><br>\
+             <textarea id=ta></textarea><br><select id=sel><option>One<option selected>Second option</select><input type=hidden id=h>\
+             <div style='width:500px'><input id=blk style='display:block'></div><div id=line>x<input id=c type=checkbox>y</div>\
+             <input id=tall value=x style='height:40px'><input id=pw type=password value=abc>",
+        );
+        let near = |id: &str, want: (f32, f32, f32, f32)| {
+            let r = rect(&p, id);
+            let ok = [(r.0, want.0), (r.1, want.1), (r.2, want.2), (r.3, want.3)].iter().all(|(a, b)| (a - b).abs() < 0.05);
+            assert!(ok, "{id}: {r:?} != {want:?}");
+        };
+        near("t", (0.0, 0.0, 153.0, 21.0));
+        near("s", (0.0, 21.0, 83.0, 21.0));
+        near("b", (0.0, 42.0, 57.5, 21.0));
+        near("ta", (0.0, 63.0, 183.0, 36.0));
+        near("sel", (0.0, 103.0, 104.0, 19.0));
+        near("blk", (0.0, 122.0, 153.0, 21.0));
+        near("line", (0.0, 143.0, 800.0, 20.0));
+        near("c", (12.0, 146.0, 13.0, 13.0));
+        near("tall", (0.0, 163.0, 153.0, 46.0));
+        near("pw", (153.0, 175.5, 153.0, 21.0));
+        assert!(by_id(p.layout().root.as_ref().unwrap(), p.document(), "h").is_none(), "hidden inputs have no box");
+    }
+
+    // FR-FORM-3
+    #[test]
+    fn form_controls_paint_their_native_look() {
+        let p = page(
+            "<!doctype html><body style='margin:0'><input id=t value=''><input id=c type=checkbox checked style='margin:0'>\
+             <input style='border:0;background:rgb(255,0,0)' value=''>",
+        );
+        let img = chrominos_gfx::Image::from_canvas(&p.render_viewport(0.0).unwrap());
+        assert_eq!(img.pixel(1, 0), [0x76, 0x76, 0x76, 255], "1px native frame");
+        assert_eq!(img.pixel(0, 0), [255, 255, 255, 255], "corner pixel left out");
+        assert_eq!(img.pixel(1, 1), [255, 255, 255, 255], "inside the frame");
+        let (cx, cy, _, _) = rect(&p, "c");
+        assert_eq!(img.pixel(cx as u32 + 6, cy as u32 + 1), [0x00, 0x75, 0xff, 255], "checked checkbox accent fill");
+        // An author-styled field paints its CSS background instead.
+        let styled_x = cx as u32 + 13 + 5;
+        assert_eq!(img.pixel(styled_x, 3), [255, 0, 0, 255]);
+    }
+
+    fn centre(p: &Page, id: &str) -> (f32, f32) {
+        let (x, y, w, h) = rect(p, id);
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    fn attr(p: &Page, id: &str, name: &str) -> Option<String> {
+        let n =
+            p.document().descendants(p.document().root()).find(|&n| p.document().node(n).as_element().and_then(|e| e.id()) == Some(id))?;
+        p.document().node(n).as_element()?.attr(name).map(str::to_owned)
+    }
+
+    // FR-LAYOUT-15
+    #[test]
+    fn overflow_wrap_breaks_long_words_like_chrome() {
+        // Measured in Chrome: tests/pages/033-overflow-wrap.html.
+        let src = "<!doctype html><style>body{margin:8px;font:16px Arial}div{width:200px}</style>\
+                   <div id=n>Short https://www.example.com/search?q=averyveryverylongqueryvalue&amp;x=1 tail</div>\
+                   <div id=bw style='overflow-wrap:break-word'>Short https://www.example.com/search?q=averyveryverylongqueryvalue&amp;x=1 tail</div>\
+                   <div id=f style='float:left;width:auto;overflow-wrap:anywhere'>anywhere_min_content</div>";
+        let p = page(src);
+        assert_eq!(rect(&p, "n").3, 72.0);
+        assert_eq!(rect(&p, "bw").3, 90.0);
+        // Shrink-to-fit uses the max-content width while it fits.
+        assert!((rect(&p, "f").2 - 165.44).abs() < 0.1, "{:?}", rect(&p, "f"));
+    }
+
+    // FR-UI-13
+    #[test]
+    fn meta_refresh_is_parsed_like_chrome() {
+        assert_eq!(parse_refresh("0;url=/x?a=1"), Some((0.0, Some("/x?a=1".into()))));
+        assert_eq!(parse_refresh(" 5 ; URL = 'a b.html' trailing"), Some((5.0, Some("a b.html".into()))));
+        assert_eq!(parse_refresh("3.5, http://e.com/"), Some((3.0, Some("http://e.com/".into()))));
+        assert_eq!(parse_refresh("10"), Some((10.0, None)));
+        assert_eq!(parse_refresh("x; url=y"), None);
+        assert_eq!(parse_refresh("1 junk"), None);
+        let base = Some(Url::parse("https://example.com/search?q=a").unwrap());
+        let p = Page::from_html("<meta content=\"0;url=/retry?sei=1\" http-equiv=\"refresh\">", base.clone(), Viewport::new(100, 100));
+        assert_eq!(p.meta_refresh(), Some((0.0, Url::parse("https://example.com/retry?sei=1").unwrap())));
+        // With scripting on, <noscript> is raw text: its refresh is inert
+        // (Baidu's no-JS redirect, FR-JS-1).
+        let p = Page::from_html(
+            "<noscript><meta content=\"0;url=/retry?sei=1\" http-equiv=\"refresh\"></noscript>",
+            base,
+            Viewport::new(100, 100),
+        );
+        assert_eq!(p.meta_refresh(), None);
+    }
+
+    // FR-FORM-4
+    #[test]
+    fn typing_into_the_preview_carries_over_to_the_finished_page() {
+        // The preview is the document before its scripts; the finished page
+        // has an element inserted before the controls by script.
+        let base = Some(Url::parse("https://example.com/").unwrap());
+        let form = "<form action='/s'><input name=q><input id=c type=checkbox name=c><input name=other></form>";
+        let mut preview = Page::from_html(&format!("<!doctype html>{form}"), base.clone(), Viewport::new(800, 600));
+        let mut page = Page::from_html(&format!("<!doctype html><input name=q value=injected>{form}"), base, Viewport::new(800, 600));
+        let q = |p: &Page| p.document().descendants(p.document().root()).filter(|&n| p.document().node(n).as_element().is_some_and(|e| e.attr("name") == Some("q"))).last().unwrap();
+        let rect = |p: &Page, n| crate::find_fragment(p.layout().root.as_ref().unwrap(), n).map(|f| f.border_box).unwrap();
+        let r = rect(&preview, q(&preview));
+        preview.click(r.x + 5.0, r.y + r.height / 2.0);
+        preview.edit(EditKey::Text("hello".into()));
+        preview.edit(EditKey::Left);
+        let (cx, cy) = centre(&preview, "c");
+        preview.click(cx, cy);
+        let r = rect(&preview, q(&preview));
+        preview.click(r.x + 5.0, r.y + r.height / 2.0);
+        preview.edit(EditKey::End);
+
+        page.adopt_user_state(&preview);
+        let field = q(&page);
+        assert_eq!(page.focused_control(), Some(field), "focus follows the same control");
+        assert_eq!(page.document().node(field).as_element().unwrap().attr("value"), Some("hello"));
+        assert!(attr(&page, "c", "checked").is_some());
+        page.edit(EditKey::Text("!".into()));
+        let PageAction::Navigate(url) = page.edit(EditKey::Enter) else { panic!("expected a navigation") };
+        assert_eq!(url.query(), Some("q=hello%21&c=on&other="));
+    }
+
+    #[test]
+    fn styles_inserted_by_script_after_load_apply() {
+        let mut p = Page::from_html(
+            "<!doctype html><button id=b>go</button><div id=t style='height:10px'></div><style>#t{width:50px}</style><script>             document.getElementById('b').onclick = () => {               const s = document.createElement('style'); s.textContent = '#t { width: 123px }'; document.body.appendChild(s);             };</script>",
+            None,
+            Viewport::new(800, 600),
+        );
+        assert_eq!(rect(&p, "t").2, 50.0);
+        let (x, y) = centre(&p, "b");
+        p.click(x, y);
+        assert_eq!(rect(&p, "t").2, 123.0, "the new sheet applies after the click");
+    }
+
+    /// Polls `p` until `done(p)` or 10 s pass (frames load on threads).
+    fn poll_until(p: &mut Page, done: impl Fn(&Page) -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(p) && std::time::Instant::now() < end {
+            p.poll_scripts();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn iframes_paint_click_and_message() {
+        // The framed page: green, a button that messages the parent, and a
+        // listener that answers the parent's messages.
+        let inner = "<body style='margin:0;background:rgb(0,128,0)'><button id=b style='width:100px;height:40px'>x</button><script>\
+            document.getElementById('b').onclick = () => parent.postMessage({clicked: true}, '*');\
+            addEventListener('message', e => { if (e.data === 'ping' && e.source === parent) parent.postMessage('pong:' + e.origin, '*'); });\
+            parent.postMessage('ready', '*');\
+            </script>";
+        let src = format!("data:text/html,{}", inner.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
+        let html = format!(
+            "<!doctype html><body style='margin:0'><iframe id=f frameborder=0 width=200 height=100 src=\"{src}\"></iframe><script>\
+             const f = document.getElementById('f');\
+             addEventListener('message', e => {{\
+               document.title += (typeof e.data === 'object' ? 'clicked' : e.data) + ';';\
+               if (e.data === 'ready' && e.source === f.contentWindow) f.contentWindow.postMessage('ping', '*');\
+             }});\
+             f.onload = () => {{ document.title += 'load;'; }};\
+             </script>"
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(400, 300));
+        assert_eq!(rect(&p, "f"), (0.0, 0.0, 200.0, 100.0), "the iframe's own box, no border");
+        poll_until(&mut p, |p| pixel_at(p, 0.0, 150, 80) == [0, 128, 0, 255]);
+        assert_eq!(pixel_at(&p, 0.0, 150, 80), [0, 128, 0, 255], "the framed page paints into the frame");
+        assert_eq!(pixel_at(&p, 0.0, 250, 80), [255, 255, 255, 255], "and only there");
+        poll_until(&mut p, |p| p.title().contains("pong"));
+        assert_eq!(p.title(), "ready;load;pong:https://parent.test;", "frame → parent, the iframe's load event, parent → frame → parent");
+        p.click(50.0, 20.0);
+        poll_until(&mut p, |p| p.title().contains("clicked"));
+        assert!(p.title().ends_with("clicked;"), "a click in the frame runs the frame's handler: {}", p.title());
+    }
+
+    #[test]
+    fn sibling_frames_find_each_other_by_name() {
+        let enc = |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
+        let a = enc("<script>addEventListener('message', e => { if (e.source === parent.frames.b) parent.postMessage(name + ' got ' + e.data, '*'); });</script>");
+        let b = enc("<script>setTimeout(() => parent.frames.a.postMessage('hi from ' + name, '*'), 200);</script>");
+        let html = format!("<!doctype html><iframe name=a src=\"{a}\"></iframe><iframe name=b src=\"{b}\"></iframe><script>addEventListener('message', e => {{ document.title = e.data; }});</script>");
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
+        poll_until(&mut p, |p| !p.title().is_empty());
+        assert_eq!(p.title(), "a got hi from b");
+    }
+
+    #[test]
+    fn a_frame_hears_from_a_worker_it_started_while_loading() {
+        // reCAPTCHA's anchor: the worker starts during the frame's load,
+        // with no timers pending, and posts a port to the frame at once.
+        let enc = |h: &str| {
+            format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22"))
+        };
+        let worker = "data:text/javascript,const c=new MessageChannel();postMessage('setup',[c.port2]);c.port1.onmessage=e=>c.port1.postMessage(e.data+'!')";
+        let frame = enc(&format!(
+            "<script>const w = new Worker(\"{worker}\"); w.onmessage = e => {{ const p = e.ports[0]; p.onmessage = m => parent.postMessage(e.data + ' ' + m.data, '*'); p.postMessage('hi'); }};</script>"
+        ));
+        let html = format!("<!doctype html><iframe src=\"{frame}\"></iframe><script>addEventListener('message', e => {{ document.title = e.data; }});</script>");
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
+        poll_until(&mut p, |p| !p.title().is_empty());
+        assert_eq!(p.title(), "setup hi!");
+    }
+
+    #[test]
+    fn loaded_frames_and_mail_wake_the_page_as_the_shell_polls_it() {
+        // The shell polls a page only when `script_wake()` is at or before
+        // an `Instant` it took first; pending mail (here a parent's reply on
+        // a port a frame handed over) must count as due, or the frame never
+        // hears it (Google's reCAPTCHA waited seconds for such replies).
+        let enc = |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
+        let frame = enc("<script>const c = new MessageChannel(); c.port1.onmessage = e => parent.postMessage('frame got ' + e.data, '*'); parent.postMessage('port', '*', [c.port2]);</script>");
+        let html = format!(
+            "<!doctype html><iframe src=\"{frame}\"></iframe><script>addEventListener('message', e => {{\
+               if (e.ports[0]) e.ports[0].postMessage('reply'); else document.title = e.data; }});</script>"
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while p.title().is_empty() && std::time::Instant::now() < end {
+            let now = std::time::Instant::now();
+            if p.script_wake().is_some_and(|t| t <= now) {
+                p.poll_scripts();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(p.title(), "frame got reply");
+    }
+
+    #[test]
+    fn hidden_frames_still_load() {
+        // reCAPTCHA's challenge frame waits in a hidden container.
+        let frame = "data:text/html,<script>parent.postMessage(innerWidth + 'x' + innerHeight, '*')</script>";
+        let html = format!(
+            "<!doctype html><div style='display:none'><iframe width=400 height=580 src=\"{frame}\"></iframe></div>\
+             <script>addEventListener('message', e => {{ document.title = e.data; }});</script>"
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
+        poll_until(&mut p, |p| !p.title().is_empty());
+        assert_eq!(p.title(), "400x580");
+    }
+
+    #[test]
+    fn target_origin_is_compared_by_origin() {
+        let r = Url::parse("https://a.test/page").unwrap();
+        assert!(frames::origin_allows("*", Some(&r)));
+        assert!(frames::origin_allows("https://a.test", Some(&r)));
+        assert!(frames::origin_allows("https://a.test/recaptcha/api2/anchor?x=1", Some(&r)));
+        assert!(!frames::origin_allows("https://b.test", Some(&r)));
+        assert!(!frames::origin_allows("not a url", Some(&r)));
+    }
+
+    #[test]
+    fn ports_travel_from_page_to_frame_to_worker() {
+        // The page sends a port into the frame (reCAPTCHA's anchor
+        // handshake); the frame hands it on to a worker, which answers on it.
+        let enc = |h: &str| {
+            format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22"))
+        };
+        let worker = "data:text/javascript,onmessage=e=>e.ports[0].postMessage(e.data+'/worker')";
+        let frame = enc(&format!("<script>addEventListener('message', e => {{ const w = new Worker(\"{worker}\"); w.postMessage(e.data + ' ' + name, e.ports); }});</script>"));
+        let html = format!(
+            "<!doctype html><iframe name=f src=\"{frame}\"></iframe><script>\
+             const ch = new MessageChannel(); ch.port1.onmessage = e => {{ document.title = e.data; }};\
+             const f = document.querySelector('iframe'); f.onload = () => f.contentWindow.postMessage('x', '*', [ch.port2]);</script>"
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
+        poll_until(&mut p, |p| !p.title().is_empty());
+        assert_eq!(p.title(), "x f/worker");
+    }
+
+    #[test]
+    fn typing_and_submitting_a_get_form() {
+        let mut p = Page::from_html(
+            "<!doctype html><form action='/search'><input id=q name=q><input type=hidden name=hl value=en>\
+             <input type=submit id=go name=btnK value='Google Search'><input type=submit name=other value=x></form>",
+            Some(Url::parse("https://example.com/page").unwrap()),
+            Viewport::new(800, 600),
+        );
+        let (x, y) = centre(&p, "q");
+        assert_eq!(p.click(x, y), PageAction::Repaint);
+        assert!(p.focused_control().is_some());
+        p.edit(EditKey::Text("rust lag".into()));
+        p.edit(EditKey::Left);
+        p.edit(EditKey::Text("n".into()));
+        assert_eq!(attr(&p, "q", "value").as_deref(), Some("rust lang"));
+        p.edit(EditKey::Home);
+        p.edit(EditKey::Delete);
+        p.edit(EditKey::Text("R".into()));
+        p.edit(EditKey::End);
+        p.edit(EditKey::Backspace);
+        p.edit(EditKey::Text("g!".into()));
+        assert_eq!(attr(&p, "q", "value").as_deref(), Some("Rust lang!"));
+        // Enter submits with the first submit button as the submitter.
+        let PageAction::Navigate(url) = p.edit(EditKey::Enter) else { panic!("expected a navigation") };
+        assert_eq!(url.as_str(), "https://example.com/search?q=Rust+lang%21&hl=en&btnK=Google+Search");
+        // A POST form encodes the same data set into the body.
+        let mut post = Page::from_html(
+            "<form method=POST action='/html/'><input id=q name=q value='a b&c'><input type=submit></form>",
+            Some(Url::parse("https://example.com/html/").unwrap()),
+            Viewport::new(400, 200),
+        );
+        post.click(centre(&post, "q").0, centre(&post, "q").1);
+        assert_eq!(
+            post.edit(EditKey::Enter),
+            PageAction::Post { url: Url::parse("https://example.com/html/").unwrap(), body: "q=a+b%26c".into() }
+        );
+        // Clicking a submit button makes it the submitter.
+        let PageAction::Navigate(url) = p.click(centre(&p, "go").0, centre(&p, "go").1) else { panic!("expected a navigation") };
+        assert_eq!(url.query(), Some("q=Rust+lang%21&hl=en&btnK=Google+Search"));
+    }
+
+    // FR-FORM-4
+    #[test]
+    fn checkboxes_radios_caret_and_blur() {
+        let mut p = page(
+            "<!doctype html><body style='margin:0'><input id=t style='width:200px'><br><input type=checkbox id=c><br>\
+             <input type=radio name=r id=r1 checked><input type=radio name=r id=r2><br><textarea id=ta></textarea>\
+             <input id=d disabled><p id=elsewhere>text</p>",
+        );
+        let (cx, cy) = centre(&p, "c");
+        p.click(cx, cy);
+        assert_eq!(attr(&p, "c", "checked").as_deref(), Some(""));
+        p.click(cx, cy);
+        assert_eq!(attr(&p, "c", "checked"), None);
+        let (rx, ry) = centre(&p, "r2");
+        p.click(rx, ry);
+        assert_eq!((attr(&p, "r1", "checked"), attr(&p, "r2", "checked").as_deref()), (None, Some("")));
+
+        // Focus paints a caret at the start of the empty field.
+        let (tx, ty, _, th) = rect(&p, "t");
+        p.click(tx + 100.0, ty + th / 2.0);
+        let img = chrominos_gfx::Image::from_canvas(&p.render_viewport(0.0).unwrap());
+        let caret_x = (tx + 2.0 + 2.0) as u32; // border + padding
+        assert_eq!(img.pixel(caret_x, (ty + th / 2.0) as u32), [0, 0, 0, 255], "caret");
+        assert_eq!(img.pixel(caret_x + 2, (ty + th / 2.0) as u32), [255, 255, 255, 255]);
+
+        // A textarea takes line breaks.
+        let (ax, ay) = centre(&p, "ta");
+        p.click(ax, ay);
+        for k in [EditKey::Text("a".into()), EditKey::Enter, EditKey::Text("b".into())] {
+            p.edit(k);
+        }
+        let ta = p.focused_control().unwrap();
+        assert_eq!(p.document().text_content(ta), "a\nb");
+
+        // Disabled fields do not take focus; clicking elsewhere blurs.
+        let (dx, dy) = centre(&p, "d");
+        p.click(dx, dy);
+        assert_eq!(p.focused_control(), None);
+        p.click(ax, ay);
+        let (ex, ey) = centre(&p, "elsewhere");
+        assert_eq!(p.click(ex, ey), PageAction::Repaint);
+        assert_eq!(p.focused_control(), None);
+        assert_eq!(p.click(ex, ey), PageAction::Ignored);
     }
 
     // FR-PAINT-11

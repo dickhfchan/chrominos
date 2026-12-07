@@ -27,7 +27,7 @@ use crate::float::{ExclusionSpace, FloatSide};
 use crate::fragment::{BoxFragment, BoxKind, Fragment, Rect, TextFragment};
 use crate::positioned::{self, OofCandidate};
 use chrominos_css::properties::TextAlign;
-use chrominos_style::{ComputedStyle, VerticalAlign};
+use chrominos_style::{ComputedStyle, OverflowWrap, VerticalAlign};
 use chrominos_text::{Font, FontMetrics, ShapedRun};
 use std::sync::Arc;
 
@@ -117,6 +117,9 @@ struct PieceBuilder<'c, 'b> {
     prev_space: bool,
     /// Available width (layout mode) or `None` (intrinsic mode).
     avail: Option<f32>,
+    /// The containing block's height, when definite: atomic inlines
+    /// resolve percentage heights against it.
+    cb_height: Option<f32>,
 }
 
 fn is_collapsible_ws(c: char) -> bool {
@@ -173,7 +176,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                 LayoutBoxKind::AtomicInline => {
                     let (atomic, width) = match self.avail {
                         Some(avail) => {
-                            let a = block::layout_atomic(self.ctx, child, avail);
+                            let a = block::layout_atomic(self.ctx, child, avail, self.cb_height);
                             let w = a.width;
                             (Atomic::Laid(a), w)
                         }
@@ -203,7 +206,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                 LayoutBoxKind::Block if child.style.is_floating() => {
                     let item = match self.avail {
                         Some(avail) => {
-                            let a = block::layout_atomic(self.ctx, child, avail);
+                            let a = block::layout_atomic(self.ctx, child, avail, self.cb_height);
                             FloatItem { b: child, width: a.width, max: a.width, laid: Some(a) }
                         }
                         None => {
@@ -245,16 +248,14 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
             if c == '\n' && ws.preserves_newlines() {
                 // pre-line: spaces before a newline are removed.
                 if has_word {
-                    let p = self.text_piece(std::mem::take(&mut word), style, false, false);
-                    self.push(p);
+                    self.push_segments(std::mem::take(&mut word), style, false, false);
                     has_word = false;
                 }
                 self.push(Piece { kind: PieceKind::ForcedBreak, style: Arc::clone(style), width: 0.0, trailing: 0.0, break_after: true });
                 self.prev_space = true;
             } else if is_collapsible_ws(c) {
                 if !self.prev_space {
-                    let p = self.text_piece(std::mem::take(&mut word), style, true, wraps);
-                    self.push(p);
+                    self.push_segments(std::mem::take(&mut word), style, true, wraps);
                     has_word = false;
                 }
                 self.prev_space = true;
@@ -265,7 +266,73 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
             }
         }
         if has_word {
-            let p = self.text_piece(word, style, false, false);
+            self.push_segments(word, style, false, false);
+        }
+    }
+
+    /// Pushes a run of non-space text, split at its soft wrap opportunities
+    /// (see [`soft_wrap_opportunities`]).
+    fn push_segments(&mut self, word: String, style: &Arc<ComputedStyle>, trailing_space: bool, break_after: bool) {
+        if !style.white_space.wraps() || word.is_ascii() && word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            self.push_word(word, style, trailing_space, break_after);
+            return;
+        }
+        let ends = soft_wrap_opportunities(&word);
+        if ends.is_empty() {
+            self.push_word(word, style, trailing_space, break_after);
+            return;
+        }
+        let mut start = 0;
+        for end in ends {
+            self.push_word(word[start..end].to_owned(), style, false, true);
+            start = end;
+        }
+        self.push_word(word[start..].to_owned(), style, trailing_space, break_after);
+    }
+
+    /// Pushes a word, breaking it between characters where `overflow-wrap`
+    /// allows (CSS Text 3 §5.5): in layout, a word wider than the line is
+    /// cut into the longest pieces that fit a line (Blink breaks such a word
+    /// only once it starts a line, so the pieces fill whole lines); for
+    /// `anywhere` in intrinsic sizing, every character is a break point, so
+    /// the min-content width is the widest character.
+    fn push_word(&mut self, word: String, style: &Arc<ComputedStyle>, trailing_space: bool, break_after: bool) {
+        let p = self.text_piece(word, style, trailing_space, break_after);
+        let limit = match (style.overflow_wrap, self.avail) {
+            (OverflowWrap::Normal, _) | (OverflowWrap::BreakWord, None) => None,
+            (_, Some(avail)) => Some(avail.max(0.0)),
+            (OverflowWrap::Anywhere, None) => Some(0.0),
+        };
+        let PieceKind::Text { text, run, .. } = &p.kind else { unreachable!("text_piece makes text") };
+        let Some(limit) = limit.filter(|&l| p.width > l && text.chars().nth(1).is_some()) else {
+            self.push(p);
+            return;
+        };
+        // Cut at cluster boundaries: the x where each character's glyphs end.
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let end_x = |ci: usize| -> f32 {
+            let end_byte = chars.get(ci + 1).map_or(text.len(), |c| c.0);
+            run.glyphs.iter().find(|g| g.cluster as usize >= end_byte).map_or(run.width, |g| g.x)
+        };
+        let mut pieces = Vec::new();
+        let (mut start_ci, mut start_x) = (0, 0.0);
+        for ci in 0..chars.len() {
+            let is_last = ci + 1 == chars.len();
+            let next_end = if is_last { f32::INFINITY } else { end_x(ci + 1) };
+            // Close the piece before the next character would overflow.
+            if is_last || next_end - start_x > limit {
+                let (a, b) = (chars[start_ci].0, chars.get(ci + 1).map_or(text.len(), |c| c.0));
+                pieces.push(text[a..b].to_owned());
+                start_ci = ci + 1;
+                if !is_last {
+                    start_x = end_x(ci);
+                }
+            }
+        }
+        let n = pieces.len();
+        for (i, piece) in pieces.into_iter().enumerate() {
+            let last = i + 1 == n;
+            let p = self.text_piece(piece, style, last && trailing_space, if last { break_after } else { true });
             self.push(p);
         }
     }
@@ -304,6 +371,29 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         }
         self.prev_space = false;
     }
+}
+
+/// Byte offsets inside a run of non-space text where a line may break.
+///
+/// Between two ASCII characters Blink consults its own table
+/// (`kAsciiLineBreakTable` in `text_break_iterator.cc`) rather than ICU;
+/// measured in Chrome (`tests/pages/033-overflow-wrap.html`), letters and
+/// digits break only after `-` and `?`, never after `/`, `!` or brackets.
+/// Elsewhere (CJK, other scripts, mixed pairs) the Unicode line breaking
+/// algorithm (UAX #14) decides.
+fn soft_wrap_opportunities(word: &str) -> Vec<usize> {
+    let uax: Vec<usize> = unicode_linebreak::linebreaks(word).map(|(i, _)| i).filter(|&i| i < word.len()).collect();
+    let mut out = Vec::new();
+    let mut chars = word.char_indices().peekable();
+    while let Some((_, p)) = chars.next() {
+        let Some(&(i, n)) = chars.peek() else { break };
+        let allowed =
+            if p.is_ascii() && n.is_ascii() { matches!(p, '-' | '?') && n.is_ascii_alphanumeric() } else { uax.binary_search(&i).is_ok() };
+        if allowed {
+            out.push(i);
+        }
+    }
+    out
 }
 
 /// Expands tabs to the next multiple of 8 columns (CSS `tab-size: 8`).
@@ -420,12 +510,13 @@ pub(crate) fn layout<'b>(
     children: &'b [LayoutBox],
     container: &ComputedStyle,
     avail: f32,
+    cb_height: Option<f32>,
     origin: (f32, f32),
     space: &mut ExclusionSpace,
 ) -> InlineLayout<'b> {
     const EPSILON: f32 = 0.01;
     let mut builder =
-        PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: Some(avail) };
+        PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: Some(avail), cb_height };
     builder.walk(children);
     let PieceBuilder { pieces, mut atomics, floats, .. } = builder;
     let placed = vec![false; floats.len()];
@@ -596,6 +687,7 @@ pub(crate) fn layout<'b>(
                 border_box: Rect::new(x0, top, (x1 - x0).max(0.0), bottom - top),
                 children: Vec::new(),
                 replaced_content: None,
+                control: None,
             }
         };
         for (i, p) in line.iter().enumerate() {
@@ -680,7 +772,7 @@ fn line_has_content(line: &[Piece<'_>]) -> bool {
 
 /// Min-content and max-content widths of inline content.
 pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox]) -> (f32, f32) {
-    let mut b = PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: None };
+    let mut b = PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: None, cb_height: None };
     b.walk(children);
     let width_of = |p: &Piece<'_>, min: bool| -> f32 {
         match (&p.kind, min) {
@@ -726,4 +818,27 @@ pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox]) -> (f32
         }
     }
     (min.max(0.0), max.max(min))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::soft_wrap_opportunities;
+
+    // FR-LAYOUT-15: ASCII pairs follow Blink's table, measured in Chrome.
+    #[test]
+    fn soft_wraps_follow_blink_for_ascii() {
+        let breaks = |s: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut start = 0;
+            for i in soft_wrap_opportunities(s).into_iter().chain([s.len()]) {
+                out.push(s[start..i].to_owned());
+                start = i;
+            }
+            out
+        };
+        assert_eq!(breaks("https://www.example.com/search?q=a-b&x=1-2"), ["https://www.example.com/search?", "q=a-", "b&x=1-", "2"]);
+        assert_eq!(breaks("a!b/c|d}e(f)g"), ["a!b/c|d}e(f)g"]);
+        // Outside ASCII, UAX #14 applies: ideographs break between each other.
+        assert_eq!(breaks("中文字"), ["中", "文", "字"]);
+    }
 }

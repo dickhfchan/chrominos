@@ -1,0 +1,859 @@
+//! Form interaction (FR-FORM-4): focusing and editing text controls,
+//! checking checkboxes and radio buttons, and submitting forms
+//! (HTML §4.10.21) — without script.
+//!
+//! Edits are stored in the DOM, where rendering already looks: a text
+//! field's `value` attribute, a textarea's text, the `checked` attribute.
+//! (HTML separates an input's *value* from its `value` attribute; with no
+//! script able to observe the difference, one store suffices.) Every edit
+//! re-runs style, layout and paint, so `:placeholder-shown`, `:checked`
+//! and the rendering stay consistent.
+//!
+//! When the page has scripts, input first goes to its listeners as trusted
+//! DOM events (UI Events; SRS FR-JS-9): `click`/`keydown` listeners can
+//! cancel the default action above, and `input` follows each edit. What
+//! script asks for in return — a navigation, a form submission, moving
+//! the focus — is carried out here.
+//!
+//! The focused text control gets a caret (a 1 px bar in the text colour,
+//! as tall as the font's ascent plus descent, not blinking) and its text
+//! scrolls horizontally to keep the caret visible.
+
+use crate::{Page, find_fragment, hit_test, resolve};
+use chrominos_dom::{NodeData, NodeId};
+use chrominos_gfx::{Color, DisplayItem, RectF};
+use chrominos_layout::{BoxFragment, Fragment, TextFragment};
+use chrominos_js::{Key, Navigation, UserInput};
+use chrominos_net::Url;
+
+/// A key that edits the focused text control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditKey {
+    /// Text to insert at the caret.
+    Text(String),
+    /// Delete the character before the caret.
+    Backspace,
+    /// Delete the character after the caret.
+    Delete,
+    /// Move the caret one character left.
+    Left,
+    /// Move the caret one character right.
+    Right,
+    /// Move the caret to the start.
+    Home,
+    /// Move the caret to the end.
+    End,
+    /// Submit the form (a text field) or insert a line break (a textarea).
+    Enter,
+}
+
+/// What the embedder should do after an input event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageAction {
+    /// The page did not handle the event.
+    Ignored,
+    /// The page changed: draw it again.
+    Repaint,
+    /// A form was submitted with GET: navigate to this URL.
+    Navigate(Url),
+    /// A form was submitted with POST: load `url` with this
+    /// `application/x-www-form-urlencoded` body.
+    Post {
+        /// The form's action URL.
+        url: Url,
+        /// The encoded form data set.
+        body: String,
+    },
+}
+
+/// The focused text control and its caret (a character index).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Focus {
+    pub node: NodeId,
+    pub caret: usize,
+}
+
+/// What a form control element does when clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlType {
+    Text,
+    TextArea,
+    Checkbox,
+    Radio,
+    Submit,
+    Other,
+}
+
+impl Page {
+    /// Handles a primary click at document position `(x, y)`: focuses a
+    /// text control (placing the caret under the pointer), toggles a
+    /// checkbox, checks a radio button, submits a form or follows a link
+    /// (as [`PageAction::Navigate`]). Clicking elsewhere removes the focus.
+    /// Page scripts see the click first and can cancel all of this.
+    pub fn click(&mut self, x: f32, y: f32) -> PageAction {
+        if let Some(action) = self.click_frame(x, y) {
+            return action;
+        }
+        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets));
+        if let Some(t) = target {
+            let r = self.script_input(UserInput::Click { target: t, x, y });
+            if let Some(action) = r.action {
+                return action;
+            }
+            if !r.allowed {
+                return PageAction::Repaint;
+            }
+        }
+        let control = target.and_then(|n| self.control_ancestor(n));
+        let had_focus = self.focus.take().is_some();
+        let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
+            if let Some(url) = self.link_at(x, y) {
+                return PageAction::Navigate(url);
+            }
+            if had_focus {
+                self.repaint();
+                return PageAction::Repaint;
+            }
+            return PageAction::Ignored;
+        };
+        match ty {
+            ControlType::Text | ControlType::TextArea => {
+                let caret = self.caret_at(node, x, y);
+                self.focus = Some(Focus { node, caret });
+                self.repaint();
+                PageAction::Repaint
+            }
+            ControlType::Checkbox => {
+                let checked = self.element(node).attr("checked").is_some();
+                self.set_attr(node, "checked", (!checked).then_some(""));
+                self.note_user_edit(node);
+                self.update_rendering();
+                PageAction::Repaint
+            }
+            ControlType::Radio => {
+                for other in self.radio_group(node) {
+                    self.set_attr(other, "checked", None);
+                }
+                self.set_attr(node, "checked", Some(""));
+                self.note_user_edit(node);
+                self.update_rendering();
+                PageAction::Repaint
+            }
+            ControlType::Submit => self.submit(node, Some(node)).unwrap_or(PageAction::Repaint),
+            ControlType::Other => {
+                self.repaint();
+                PageAction::Repaint
+            }
+        }
+    }
+
+    /// The focused text control, if any.
+    #[must_use]
+    pub fn focused_control(&self) -> Option<NodeId> {
+        if self.frame_has_text_focus() {
+            return self.focused_frame; // typing goes to the frame
+        }
+        self.focus.map(|f| f.node)
+    }
+
+    /// Removes the focus. Returns whether a control had it.
+    pub fn blur(&mut self) -> bool {
+        let had = self.focus.take().is_some();
+        if had {
+            self.repaint();
+        }
+        had
+    }
+
+    /// Whether document position `(x, y)` is over an enabled text control
+    /// (for the I-beam pointer).
+    #[must_use]
+    pub fn is_text_control_at(&self, x: f32, y: f32) -> bool {
+        if let Some(in_frame) = self.frame_text_control_at(x, y) {
+            return in_frame;
+        }
+        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets));
+        target
+            .and_then(|n| self.control_ancestor(n))
+            .is_some_and(|(n, ty)| matches!(ty, ControlType::Text | ControlType::TextArea) && !self.is_disabled(n))
+    }
+
+    /// Applies an editing key to the focused text control.
+    pub fn edit(&mut self, key: EditKey) -> PageAction {
+        if let Some(action) = self.edit_frame(key.clone()) {
+            return action;
+        }
+        if self.focus.is_none() {
+            return PageAction::Ignored;
+        }
+        let dom_key = dom_key(&key);
+        let r = self.script_input(UserInput::KeyDown(dom_key.clone()));
+        if let Some(action) = r.action {
+            return action;
+        }
+        let action = if r.allowed { self.edit_default(key) } else { PageAction::Repaint };
+        if let PageAction::Navigate(_) | PageAction::Post { .. } = action {
+            return action;
+        }
+        self.script_input(UserInput::KeyUp(dom_key)).action.unwrap_or(action)
+    }
+
+    /// The default action of an editing key (after `keydown` was not
+    /// cancelled): edit the value, then fire `input`.
+    fn edit_default(&mut self, key: EditKey) -> PageAction {
+        let Some(Focus { node, caret }) = self.focus else { return PageAction::Repaint };
+        let textarea = self.element(node).local_name == "textarea";
+        let mut value: Vec<char> = self.control_value(node).chars().collect();
+        let mut caret = caret.min(value.len());
+        let before = value.clone();
+        match &key {
+            EditKey::Text(t) => {
+                let t: Vec<char> = t.chars().filter(|c| textarea || (*c != '\n' && *c != '\r')).collect();
+                let max = self.element(node).attr("maxlength").and_then(|m| m.trim().parse::<usize>().ok()).unwrap_or(usize::MAX);
+                let room = max.saturating_sub(value.len());
+                let t = &t[..t.len().min(room)];
+                value.splice(caret..caret, t.iter().copied());
+                caret += t.len();
+            }
+            EditKey::Backspace if caret > 0 => {
+                value.remove(caret - 1);
+                caret -= 1;
+            }
+            EditKey::Delete if caret < value.len() => {
+                value.remove(caret);
+            }
+            EditKey::Left => caret = caret.saturating_sub(1),
+            EditKey::Right => caret = (caret + 1).min(value.len()),
+            EditKey::Home => caret = 0,
+            EditKey::End => caret = value.len(),
+            EditKey::Enter if textarea => {
+                value.insert(caret, '\n');
+                caret += 1;
+            }
+            EditKey::Enter => {
+                // Implicit submission (HTML §4.10.21.2): the form's first
+                // submit button is the submitter.
+                let submitter = self.form_of(node).and_then(|f| self.first_submit_button(f));
+                return self.submit(node, submitter).unwrap_or(PageAction::Ignored);
+            }
+            EditKey::Backspace | EditKey::Delete => {}
+        }
+        self.focus = Some(Focus { node, caret });
+        if value == before {
+            self.repaint();
+            return PageAction::Repaint;
+        }
+        self.set_control_value(node, &value.into_iter().collect::<String>());
+        self.note_user_edit(node);
+        self.update_rendering();
+        let (data, input_type) = match key {
+            EditKey::Text(t) => (Some(t), "insertText"),
+            EditKey::Enter => (None, "insertLineBreak"),
+            EditKey::Backspace => (None, "deleteContentBackward"),
+            _ => (None, "deleteContentForward"),
+        };
+        self.script_input(UserInput::Input { target: node, data, input_type }).action.unwrap_or(PageAction::Repaint)
+    }
+
+    fn note_user_edit(&mut self, node: NodeId) {
+        if !self.user_edited.contains(&node) {
+            self.user_edited.push(node);
+        }
+    }
+
+    /// Carries what the user did in `preview` (this page's progressive
+    /// first paint, a separate document) over to this finished page:
+    /// edited values and checkedness, and the focused field with its
+    /// caret. In Chrome the preview and the finished page are one
+    /// document, so typing before the load ends is kept; here each control
+    /// is found again by `id`, else by name, else by position among its
+    /// kind. The page's scripts then see `focus` and an `input` per edited
+    /// field, as if the user had acted on the finished page.
+    pub fn adopt_user_state(&mut self, preview: &Page) {
+        let mut changed = false;
+        for &n in &preview.user_edited {
+            let Some(m) = locate(&preview.document, n, &self.document) else { continue };
+            let src = preview.element(n);
+            if src.local_name == "input" && matches!(src.attr("type").map(str::to_ascii_lowercase).as_deref(), Some("checkbox" | "radio")) {
+                let on = src.attr("checked").is_some();
+                if on && src.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio")) {
+                    for other in self.radio_group(m) {
+                        self.set_attr(other, "checked", None);
+                    }
+                }
+                self.set_attr(m, "checked", on.then_some(""));
+            } else {
+                let value = preview.control_value(n);
+                self.set_control_value(m, &value);
+            }
+            self.note_user_edit(m);
+            changed = true;
+        }
+        if let Some(f) = preview.focus
+            && let Some(m) = locate(&preview.document, f.node, &self.document)
+        {
+            let len = self.control_value(m).chars().count();
+            self.focus = Some(Focus { node: m, caret: f.caret.min(len) });
+            changed = true;
+            self.script_input(UserInput::Focus { target: m });
+        }
+        if !changed {
+            return;
+        }
+        self.update_rendering();
+        for m in self.user_edited.clone() {
+            let text = self.element(m).local_name != "input"
+                || !matches!(self.element(m).attr("type").map(str::to_ascii_lowercase).as_deref(), Some("checkbox" | "radio"));
+            let input = if text {
+                UserInput::Input { target: m, data: None, input_type: "insertReplacementText" }
+            } else {
+                UserInput::Change { target: m }
+            };
+            self.script_input(input);
+        }
+    }
+
+    /// Delivers `input` to the page's scripts and applies what they asked
+    /// for. Without scripts, the default action is allowed.
+    pub(crate) fn script_input(&mut self, input: UserInput) -> ScriptResult {
+        let Some(session) = &self.script else { return ScriptResult { allowed: true, action: None } };
+        let outcome = session.dispatch(&mut self.document, input);
+        self.apply_script_outcome(outcome)
+    }
+
+    /// When the page's scripts next need [`Page::poll_scripts`]: a timer is
+    /// due or a response is on its way. `None` when nothing is scheduled.
+    #[must_use]
+    pub fn script_wake(&self) -> Option<std::time::Instant> {
+        // Messages to hand over, or mail from another context (a worker, a
+        // frame posting on a transferred port) waiting for this one.
+        let mail = self.script.as_ref().is_some_and(chrominos_js::ScriptSession::has_mail);
+        // Due already: a caller compares with an `Instant` it took before
+        // calling, which a fresh `Instant::now()` would always be after.
+        let due = || std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1)).unwrap_or_else(std::time::Instant::now);
+        let messages = (!self.outbox.is_empty() || mail).then(due);
+        [self.script_wake, self.frames_wake(), messages].into_iter().flatten().min()
+    }
+
+    /// Runs the page's timers that have come due and the handlers of
+    /// responses that have arrived (the event loop between user inputs).
+    /// Returns [`PageAction::Repaint`] if the page changed, or the
+    /// navigation script asked for.
+    pub fn poll_scripts(&mut self) -> PageAction {
+        let frames_changed = self.poll_frames();
+        let due = self.script_wake.is_some_and(|t| t <= std::time::Instant::now())
+            || self.script.as_ref().is_some_and(chrominos_js::ScriptSession::has_mail);
+        let Some(session) = self.script.as_ref().filter(|_| due) else {
+            if self.script.is_none() {
+                self.script_wake = None;
+            }
+            return if frames_changed { PageAction::Repaint } else { PageAction::Ignored };
+        };
+        let outcome = session.poll(&mut self.document);
+        let changed = outcome.dom_changed || outcome.focus.is_some() || frames_changed;
+        match self.apply_script_outcome(outcome).action {
+            Some(action) => action,
+            None if changed => PageAction::Repaint,
+            None => PageAction::Ignored,
+        }
+    }
+
+    fn apply_script_outcome(&mut self, outcome: chrominos_js::InputOutcome) -> ScriptResult {
+        self.script_wake = outcome.wake_in.map(|d| std::time::Instant::now() + d);
+        self.outbox.extend(outcome.messages.iter().cloned());
+        if let Some(u) = outcome.url.clone() {
+            self.url = Some(u); // history.pushState(): same document, new URL
+        }
+        if outcome.dom_changed {
+            // Script may have removed the focused control.
+            if self.focus.is_some_and(|f| !self.is_connected(f.node)) {
+                self.focus = None;
+            }
+            self.refresh_stylesheets();
+            self.update_rendering();
+            self.sync_frames();
+            self.dump_if_framing();
+        }
+        match outcome.focus {
+            Some(Some(n)) if self.control_ancestor(n).is_some_and(|(c, ty)| c == n && matches!(ty, ControlType::Text | ControlType::TextArea)) => {
+                let caret = self.control_value(n).chars().count();
+                self.focus = Some(Focus { node: n, caret });
+                self.repaint();
+            }
+            Some(None) => {
+                self.focus = None;
+                self.repaint();
+            }
+            _ => {}
+        }
+        let action = match outcome.navigation {
+            Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
+            Some(Navigation::SubmitForm(form)) => Some(self.submit(form, None).unwrap_or(PageAction::Repaint)),
+            None => outcome.dom_changed.then_some(PageAction::Repaint),
+        };
+        ScriptResult { allowed: outcome.default_allowed, action: action.filter(|a| !matches!(a, PageAction::Repaint)) }
+    }
+
+    fn is_connected(&self, node: NodeId) -> bool {
+        let mut n = Some(node);
+        while let Some(id) = n {
+            if id == self.document.root() {
+                return true;
+            }
+            n = self.document.node(id).parent();
+        }
+        false
+    }
+
+    /// Paints the caret of the focused control after the display list is
+    /// built, scrolling a single-line field's text so that the caret stays
+    /// inside it. Returns `true` if that scroll offset changed (the caller
+    /// then paints again).
+    pub(crate) fn paint_caret(&mut self) -> bool {
+        let Some(Focus { node, caret }) = self.focus else { return false };
+        let Some(root) = &self.layout.root else { return false };
+        let Some(control) = find_fragment(root, node) else { return false };
+        let Some(inner) = inner_editor(control) else { return false };
+        let value = self.control_value(node);
+        let Some((x, top, bottom, color)) = caret_geometry(inner, &value, caret) else { return false };
+        let old = self.scroll_offsets.get(&node).copied();
+        let textarea = self.element(node).local_name == "textarea";
+        let (left, right) = (inner.border_box.x, inner.border_box.right());
+        let mut sx = self.scroll_offsets.get(&node).map_or(0.0, |o| o.0);
+        if !textarea {
+            // Keep the caret inside the field, as Blink scrolls its inner
+            // editor.
+            if x - sx > right - 1.0 {
+                sx = x - right + 1.0;
+            } else if x - sx < left {
+                sx = (x - left).max(0.0);
+            }
+            if sx > 0.0 {
+                self.scroll_offsets.insert(node, (sx, 0.0));
+            } else {
+                self.scroll_offsets.remove(&node);
+            }
+            if self.scroll_offsets.get(&node).copied() != old {
+                return true;
+            }
+        }
+        let sy = self.scroll_offsets.get(&node).map_or(0.0, |o| o.1);
+        let caret_x = (x - sx).floor();
+        let (top, bottom) = (top - sy, bottom - sy);
+        let clip = control.border_box;
+        if caret_x < clip.x || caret_x >= clip.right() || bottom <= clip.y || top >= clip.bottom() {
+            return false;
+        }
+        let (top, bottom) = (top.max(clip.y), bottom.min(clip.bottom()));
+        self.display_list.push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
+        false
+    }
+
+    fn element(&self, node: NodeId) -> &chrominos_dom::ElementData {
+        self.document.node(node).as_element().expect("form controls are elements")
+    }
+
+    fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) {
+        if let NodeData::Element(e) = self.document.data_mut(node) {
+            match value {
+                Some(v) => e.set_attr(name, v),
+                None => e.remove_attr(name),
+            }
+        }
+    }
+
+    /// The nearest form control at or above `node`.
+    fn control_ancestor(&self, node: NodeId) -> Option<(NodeId, ControlType)> {
+        let mut n = Some(node);
+        while let Some(id) = n {
+            if let Some(el) = self.document.node(id).as_element() {
+                let ty = match el.local_name.as_str() {
+                    "input" => match el.attr("type").unwrap_or("text").trim().to_ascii_lowercase().as_str() {
+                        "checkbox" => ControlType::Checkbox,
+                        "radio" => ControlType::Radio,
+                        "submit" | "image" => ControlType::Submit,
+                        "button" | "reset" | "hidden" | "file" | "range" | "color" => ControlType::Other,
+                        _ => ControlType::Text,
+                    },
+                    "textarea" => ControlType::TextArea,
+                    "button" => match el.attr("type").map(|t| t.trim().to_ascii_lowercase()) {
+                        Some(t) if t == "button" || t == "reset" => ControlType::Other,
+                        _ => ControlType::Submit,
+                    },
+                    "select" => ControlType::Other,
+                    _ => {
+                        n = self.document.node(id).parent();
+                        continue;
+                    }
+                };
+                return Some((id, ty));
+            }
+            n = self.document.node(id).parent();
+        }
+        None
+    }
+
+    /// `:disabled` for a control, including a disabled ancestor fieldset.
+    fn is_disabled(&self, node: NodeId) -> bool {
+        let mut n = Some(node);
+        while let Some(id) = n {
+            if let Some(el) = self.document.node(id).as_element()
+                && el.attr("disabled").is_some()
+                && (id == node || el.local_name == "fieldset")
+            {
+                return true;
+            }
+            n = self.document.node(id).parent();
+        }
+        false
+    }
+
+    /// The current value of a text field or textarea.
+    fn control_value(&self, node: NodeId) -> String {
+        let el = self.element(node);
+        if el.local_name == "textarea" { self.document.text_content(node) } else { el.attr("value").unwrap_or_default().to_owned() }
+    }
+
+    fn set_control_value(&mut self, node: NodeId, value: &str) {
+        if self.element(node).local_name == "textarea" {
+            let children: Vec<NodeId> = self.document.children(node).collect();
+            for c in children {
+                self.document.detach(c);
+            }
+            if !value.is_empty() {
+                self.document.append_text(node, value);
+            }
+        } else {
+            self.set_attr(node, "value", Some(value));
+        }
+    }
+
+    /// The caret index nearest to document position `(x, y)`.
+    fn caret_at(&self, node: NodeId, x: f32, y: f32) -> usize {
+        let value = self.control_value(node);
+        let len = value.chars().count();
+        let Some(root) = &self.layout.root else { return len };
+        let Some(inner) = find_fragment(root, node).and_then(inner_editor) else { return len };
+        if value.is_empty() {
+            return 0;
+        }
+        let (sx, sy) = self.scroll_offsets.get(&node).copied().unwrap_or((0.0, 0.0));
+        let (x, y) = (x + sx, y + sy);
+        // The line under the pointer (or the nearest one), then the
+        // nearest character boundary on it.
+        let mut best: Option<(f32, usize)> = None;
+        for (frag, start) in text_runs(inner, &value) {
+            let (top, bottom) = (frag.origin.1 - frag.metrics.ascent, frag.origin.1 + frag.metrics.descent);
+            let dy = if y < top {
+                top - y
+            } else if y > bottom {
+                y - bottom
+            } else {
+                0.0
+            };
+            for (i, bx) in boundaries(frag) {
+                let d = dy * 1000.0 + (bx - x).abs();
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, start + i));
+                }
+            }
+        }
+        best.map_or(len, |(_, i)| i.min(len))
+    }
+
+    /// Radio buttons in the same group as `node`: same `name`, same form
+    /// owner (HTML §4.10.5.1.15), excluding `node`.
+    fn radio_group(&self, node: NodeId) -> Vec<NodeId> {
+        let Some(name) = self.element(node).attr("name").filter(|n| !n.is_empty()) else { return Vec::new() };
+        let form = self.form_of(node);
+        let scope = form.unwrap_or_else(|| self.document.root());
+        self.document
+            .descendants(scope)
+            .filter(|&n| n != node && self.form_of(n) == form)
+            .filter(|&n| {
+                self.document.node(n).as_element().is_some_and(|e| {
+                    e.local_name == "input"
+                        && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                        && e.attr("name") == Some(name)
+                })
+            })
+            .collect()
+    }
+
+    /// The form owner: the nearest ancestor `<form>`.
+    /// The form `node` is in, or `node` itself if it is a form.
+    fn form_of(&self, node: NodeId) -> Option<NodeId> {
+        let mut n = Some(node);
+        while let Some(id) = n {
+            if self.document.node(id).as_element().is_some_and(|e| e.local_name == "form") {
+                return Some(id);
+            }
+            n = self.document.node(id).parent();
+        }
+        None
+    }
+
+    fn first_submit_button(&self, form: NodeId) -> Option<NodeId> {
+        self.document
+            .descendants(form)
+            .find(|&n| self.control_ancestor(n).is_some_and(|(c, ty)| c == n && ty == ControlType::Submit) && self.form_of(n) == Some(form))
+    }
+
+    /// Submits the form owning `control` (HTML §4.10.21.3): builds the
+    /// entry list, encoded as `application/x-www-form-urlencoded` into the
+    /// action URL's query (GET, also the default for unknown methods) or
+    /// into a POST body. `method=dialog` does nothing without script.
+    pub(crate) fn submit(&mut self, control: NodeId, submitter: Option<NodeId>) -> Option<PageAction> {
+        let form = self.form_of(control)?;
+        let fel = self.element(form);
+        let method = submitter
+            .and_then(|s| self.element(s).attr("formmethod"))
+            .or_else(|| fel.attr("method"))
+            .unwrap_or("get")
+            .trim()
+            .to_ascii_lowercase();
+        if method == "dialog" {
+            return None;
+        }
+        let action = submitter.and_then(|s| self.element(s).attr("formaction")).or_else(|| fel.attr("action")).unwrap_or_default();
+        let mut url = if action.trim().is_empty() { self.url.clone()? } else { resolve(self.url.as_ref(), action.trim())? };
+        if !matches!(url.scheme(), "http" | "https" | "file") {
+            return None;
+        }
+        let entries = self.entry_list(form, submitter);
+        if method == "post" && url.scheme() != "file" {
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .finish();
+            return Some(PageAction::Post { url, body });
+        }
+        url.query_pairs_mut().clear().extend_pairs(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if entries.is_empty() {
+            url.set_query(Some(""));
+        }
+        Some(PageAction::Navigate(url))
+    }
+
+    /// The form data set: `(name, value)` of every successful control in
+    /// tree order.
+    fn entry_list(&self, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for n in self.document.descendants(form) {
+            let Some(el) = self.document.node(n).as_element() else { continue };
+            if !matches!(el.local_name.as_str(), "input" | "button" | "select" | "textarea")
+                || self.form_of(n) != Some(form)
+                || self.is_disabled(n)
+            {
+                continue;
+            }
+            let Some(name) = el.attr("name").filter(|n| !n.is_empty()) else { continue };
+            let ty = el.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+            match el.local_name.as_str() {
+                "input" => match ty.as_str() {
+                    "checkbox" | "radio" => {
+                        if el.attr("checked").is_some() {
+                            out.push((name.to_owned(), el.attr("value").unwrap_or("on").to_owned()));
+                        }
+                    }
+                    "submit" | "image" | "button" | "reset" => {
+                        if submitter == Some(n) && ty == "submit" {
+                            out.push((name.to_owned(), el.attr("value").unwrap_or_default().to_owned()));
+                        }
+                    }
+                    "file" => {}
+                    _ => out.push((name.to_owned(), el.attr("value").unwrap_or_default().to_owned())),
+                },
+                "button" => {
+                    if submitter == Some(n) {
+                        out.push((name.to_owned(), el.attr("value").unwrap_or_default().to_owned()));
+                    }
+                }
+                "textarea" => out.push((name.to_owned(), self.document.text_content(n).replace("\r\n", "\n").replace('\n', "\r\n"))),
+                _ => {
+                    // A drop-down select: its selected option, else the first.
+                    let options: Vec<NodeId> = self
+                        .document
+                        .descendants(n)
+                        .filter(|&o| self.document.node(o).as_element().is_some_and(|e| e.local_name == "option"))
+                        .collect();
+                    let chosen = options
+                        .iter()
+                        .rev()
+                        .find(|&&o| self.document.node(o).as_element().is_some_and(|e| e.attr("selected").is_some()))
+                        .or(options.first());
+                    if let Some(&o) = chosen {
+                        let oe = self.element(o);
+                        let v = oe.attr("value").map_or_else(
+                            || self.document.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+                            str::to_owned,
+                        );
+                        out.push((name.to_owned(), v));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A control fragment's anonymous inner-editor block.
+fn inner_editor(control: &BoxFragment) -> Option<&BoxFragment> {
+    control.children.iter().find_map(|c| match c {
+        Fragment::Box(b) if b.node.is_none() => Some(b),
+        _ => None,
+    })
+}
+
+/// The text fragments of an inner editor, each with the character index
+/// in `value` where it starts (found by matching the fragment text in
+/// order, since line breaks and wrapped spaces are not in fragments).
+fn text_runs<'a>(inner: &'a BoxFragment, value: &str) -> Vec<(&'a TextFragment, usize)> {
+    fn collect<'a>(b: &'a BoxFragment, out: &mut Vec<&'a TextFragment>) {
+        for c in &b.children {
+            match c {
+                Fragment::Text(t) => out.push(t),
+                Fragment::Box(cb) => collect(cb, out),
+                Fragment::Marker(_) => {}
+            }
+        }
+    }
+    let mut frags = Vec::new();
+    collect(inner, &mut frags);
+    let mut out = Vec::new();
+    let mut byte = 0;
+    for t in frags {
+        let start = value[byte..].find(t.text.as_str()).map_or(byte, |i| byte + i);
+        out.push((t, value[..start].chars().count()));
+        byte = (start + t.text.len()).min(value.len());
+    }
+    out
+}
+
+/// Caret x positions after each character boundary of a text fragment:
+/// `(character index within the fragment, x)`, including both ends.
+fn boundaries(t: &TextFragment) -> Vec<(usize, f32)> {
+    let mut out = vec![(0, t.origin.0)];
+    let chars: Vec<(usize, char)> = t.text.char_indices().collect();
+    for (ci, &(byte, ch)) in chars.iter().enumerate() {
+        let end_byte = byte + ch.len_utf8();
+        // The glyphs of this character's cluster end where the next
+        // cluster's glyphs begin.
+        let x = t.run.glyphs.iter().find(|g| g.cluster as usize >= end_byte).map_or(t.origin.0 + t.run.width, |g| t.origin.0 + g.x);
+        out.push((ci + 1, x));
+    }
+    out
+}
+
+/// Where the caret goes for character index `caret` of `value`:
+/// `(x, top, bottom, colour)` in document coordinates.
+fn caret_geometry(inner: &BoxFragment, value: &str, caret: usize) -> Option<(f32, f32, f32, Color)> {
+    let col = |t: &TextFragment| {
+        let c = t.style.color;
+        Color { r: c.r, g: c.g, b: c.b, a: c.a }
+    };
+    let runs = text_runs(inner, value);
+    if value.is_empty() || runs.is_empty() {
+        // Empty field (possibly showing its placeholder): the caret is at
+        // the start of the first line.
+        let style = &inner.style;
+        let c = style.color;
+        let color = Color { r: c.r, g: c.g, b: c.b, a: c.a };
+        return Some(match runs.first() {
+            Some((t, _)) => (t.origin.0, t.origin.1 - t.metrics.ascent, t.origin.1 + t.metrics.descent, color),
+            None => (inner.border_box.x, inner.border_box.y, inner.border_box.bottom(), color),
+        });
+    }
+    // The last run starting at or before the caret.
+    let (t, start) = runs.iter().rev().find(|(_, s)| *s <= caret).copied().unwrap_or(runs[0]);
+    let within = caret - start;
+    let n = t.text.chars().count();
+    let x = if within > n {
+        // After a line break that ends this run: start of the next line.
+        let next_line = value.chars().take(caret).collect::<String>().ends_with('\n');
+        if next_line {
+            let lh = t.metrics.ascent + t.metrics.descent;
+            return Some((inner.border_box.x, t.origin.1 - t.metrics.ascent + lh, t.origin.1 + t.metrics.descent + lh, col(t)));
+        }
+        t.origin.0 + t.run.width
+    } else {
+        boundaries(t).get(within).map_or(t.origin.0 + t.run.width, |&(_, x)| x)
+    };
+    Some((x, t.origin.1 - t.metrics.ascent, t.origin.1 + t.metrics.descent, col(t)))
+}
+
+/// The part of a [`chrominos_js::InputOutcome`] the input handlers act on.
+pub(crate) struct ScriptResult {
+    /// The default action may run.
+    allowed: bool,
+    /// Something to do instead: a navigation or form submission.
+    action: Option<PageAction>,
+}
+
+/// The `KeyboardEvent` key and code for an editing key (UI Events
+/// KeyboardEvent key/code values, US layout).
+fn dom_key(key: &EditKey) -> Key {
+    let named = |k: &str| Key { key: k.to_owned(), code: k.to_owned(), ..Key::default() };
+    match key {
+        EditKey::Text(t) => {
+            let mut chars = t.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                // Several characters at once: pasted or composed text.
+                return Key { key: "Process".to_owned(), ..Key::default() };
+            };
+            let code = match c {
+                'a'..='z' | 'A'..='Z' => format!("Key{}", c.to_ascii_uppercase()),
+                '0'..='9' => format!("Digit{c}"),
+                ' ' => "Space".to_owned(),
+                _ => String::new(),
+            };
+            Key { key: c.to_string(), code, shift: c.is_uppercase(), ..Key::default() }
+        }
+        EditKey::Backspace => named("Backspace"),
+        EditKey::Delete => named("Delete"),
+        EditKey::Left => named("ArrowLeft"),
+        EditKey::Right => named("ArrowRight"),
+        EditKey::Home => named("Home"),
+        EditKey::End => named("End"),
+        EditKey::Enter => named("Enter"),
+    }
+}
+
+/// The element of `dst` that corresponds to `node` of `src` (the same
+/// document before and after its scripts ran): the element with the same
+/// `id`; else, among elements with the same tag and `name`, those whose
+/// ancestors look the same (tags, ids, classes, form `action`s), matched
+/// by position, so that elements scripts inserted elsewhere do not shift
+/// the match.
+fn locate(src: &chrominos_dom::Document, node: NodeId, dst: &chrominos_dom::Document) -> Option<NodeId> {
+    let el = src.node(node).as_element()?;
+    let tag = el.local_name.as_str();
+    let elements = |d: &chrominos_dom::Document| -> Vec<NodeId> {
+        d.descendants(d.root()).filter(|&n| d.node(n).as_element().is_some_and(|e| e.local_name == tag)).collect()
+    };
+    if let Some(id) = el.attr("id").filter(|id| !id.is_empty()) {
+        return elements(dst).into_iter().find(|&n| dst.node(n).as_element().and_then(|e| e.attr("id")) == Some(id));
+    }
+    let name = el.attr("name");
+    let ancestry = |d: &chrominos_dom::Document, n: NodeId| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut p = d.node(n).parent();
+        while let Some(a) = p {
+            if let Some(e) = d.node(a).as_element() {
+                let attr = |k| e.attr(k).unwrap_or("");
+                out.push(format!("{}#{}.{}@{}", e.local_name, attr("id"), attr("class"), attr("action")));
+            }
+            p = d.node(a).parent();
+        }
+        out
+    };
+    let key = ancestry(src, node);
+    let similar = |d: &chrominos_dom::Document| -> Vec<NodeId> {
+        elements(d)
+            .into_iter()
+            .filter(|&n| d.node(n).as_element().and_then(|e| e.attr("name")) == name && ancestry(d, n) == key)
+            .collect()
+    };
+    let k = similar(src).iter().position(|&n| n == node)?;
+    similar(dst).get(k).copied()
+}
+

@@ -17,12 +17,14 @@
 
 use crate::LayoutContext;
 use crate::box_tree::{LayoutBox, LayoutBoxKind, Marker};
+use crate::control;
 use crate::flex;
 use crate::float::{ExclusionSpace, FloatSide};
 use crate::fragment::{BoxFragment, BoxKind, Fragment, MarkerFragment, Rect, TextFragment};
 use crate::inline;
 use crate::positioned::{self, OofCandidate};
 use crate::replaced;
+use crate::table;
 use chrominos_css::properties::{BoxSizing, Clear, Display};
 use chrominos_style::{ComputedStyle, LengthPercentageAuto};
 use std::sync::Arc;
@@ -89,6 +91,9 @@ pub(crate) struct BlockInput {
     /// Lowest float bottom this box must clear: its border box may not
     /// start above it (CSS 2 §9.5.2).
     pub clearance_y: Option<f32>,
+    /// Lay the box out at its content's height, ignoring `height` (a table
+    /// cell: its specified height sizes the row instead, CSS 2 §17.5.3).
+    pub natural_height: bool,
 }
 
 /// Output of [`layout_block`].
@@ -236,7 +241,7 @@ fn place_floats<'b>(
     oof: &mut Vec<OofCandidate<'b>>,
 ) {
     for f in pending.drain(..) {
-        let a = layout_atomic(ctx, f, cb.width);
+        let a = layout_atomic(ctx, f, cb.width, cb.height);
         let side = FloatSide::of(f.style.float).unwrap_or(FloatSide::Left);
         let min_y = space.clearance_y(f.style.clear).map_or(y, |c| c.max(y));
         let r = space.place_float(side, a.width, a.height, cb.x, cb.width, min_y);
@@ -262,6 +267,10 @@ pub(crate) fn layout_block<'b>(
     let s = &b.style;
     let cb = input.cb;
     let cursor_y = input.cursor_y;
+    let is_table = matches!(s.display, Display::Table | Display::InlineTable);
+    // A block-level table's width comes from its columns (CSS 2
+    // §17.5.2.2); its margins are then solved as for a specified width.
+    let table_width = (is_table && input.width_override.is_none()).then(|| table::used_width(ctx, b, cb.width));
     let replaced = b.replaced.map(|n| replaced::used_size(s, n, Some(cb.width), cb.height));
     let h = match (input.width_override, replaced) {
         // Block-level replaced: the used width, then §10.3.4 margins.
@@ -270,6 +279,13 @@ pub(crate) fn layout_block<'b>(
             let bp = h.border_left + h.border_right + h.padding_left + h.padding_right;
             solve_margins(s, cb.width, w, bp, h.border_left, h.border_right, h.padding_left, h.padding_right)
         }
+        (None, None) if let Some(w) = table_width => {
+            let h = resolve_horizontal(s, cb.width, Some(w));
+            let bp = h.border_left + h.border_right + h.padding_left + h.padding_right;
+            solve_margins(s, cb.width, w, bp, h.border_left, h.border_right, h.padding_left, h.padding_right)
+        }
+        // Block-level form controls do not stretch: they shrink to fit.
+        (None, None) if b.control.is_some() => resolve_horizontal(s, cb.width, control::auto_width(ctx, b, cb.width)),
         _ => resolve_horizontal(s, cb.width, input.width_override),
     };
     let (bt, bb) = (s.border_width[0], s.border_width[2]);
@@ -277,7 +293,11 @@ pub(crate) fn layout_block<'b>(
     let mt = s.margin[0].resolve(cb.width).unwrap_or(0.0);
     let mb = s.margin[2].resolve(cb.width).unwrap_or(0.0);
     let bp_v = bt + bb + pt + pb;
-    let specified_h = input.height_override.or(replaced.map(|r| r.1)).or_else(|| to_content_size(s, s.height.resolve_opt(cb.height), bp_v));
+    let specified_h = input
+        .height_override
+        .or(replaced.map(|r| r.1))
+        .or_else(|| if input.natural_height { None } else { to_content_size(s, s.height.resolve_opt(cb.height), bp_v) })
+        .or_else(|| control::intrinsic_height(ctx, b));
     let min_h = to_content_size(s, s.min_height.resolve_opt(cb.height), bp_v).unwrap_or(0.0);
     let max_h = to_content_size(s, s.max_height.resolve_opt(cb.height), bp_v);
 
@@ -310,7 +330,21 @@ pub(crate) fn layout_block<'b>(
     let mut first_baseline = None;
     let mut last_baseline = None;
 
-    if s.is_flex_container() {
+    let mut table_height = None;
+    if is_table {
+        let y = cursor + child_strut.resolve();
+        child_strut = MarginStrut::default();
+        border_y.get_or_insert(y);
+        let ti = table::TableInput { x: content_x, y, width: h.content_width, height: specified_h, min_height: min_h };
+        let to = table::layout(ctx, b, &ti);
+        children.extend(to.fragments);
+        oof.extend(to.oof);
+        first_baseline = to.first_baseline;
+        last_baseline = to.first_baseline;
+        // A table is never shorter than its rows.
+        table_height = Some(to.content_height);
+        cursor = y + to.content_height;
+    } else if s.is_flex_container() {
         let y = cursor + child_strut.resolve();
         child_strut = MarginStrut::default();
         border_y.get_or_insert(y);
@@ -323,7 +357,7 @@ pub(crate) fn layout_block<'b>(
         cursor = y + fo.content_height;
     } else if b.has_inline_children() {
         let y = cursor + child_strut.resolve();
-        let il = inline::layout(ctx, &b.children, s, h.content_width, (content_x, y), space);
+        let il = inline::layout(ctx, &b.children, s, h.content_width, specified_h, (content_x, y), space);
         let has_content = il.has_content();
         for mut f in il.fragments {
             f.translate(content_x, y);
@@ -357,6 +391,16 @@ pub(crate) fn layout_block<'b>(
             place_floats(ctx, &mut pending_floats, hyp_y, child_cb, space, &mut children, &mut oof);
 
             let clearance_y = space.clearance_y(child.style.clear);
+            if border_y.is_none() && clearance_y.is_some_and(|c| hyp_y < c) {
+                // CSS 2 §8.3.1: a child with clearance does not collapse its
+                // top margin with its parent's, so the parent's top edge is
+                // fixed by the margins before the child, not by the child's
+                // cleared position.
+                let y = cursor + child_strut.resolve();
+                border_y = Some(y);
+                cursor = y;
+                child_strut = MarginStrut::default();
+            }
             let child_bfc = establishes_bfc(child);
             let mut ccb = child_cb;
             if child_bfc && !space.is_empty() {
@@ -424,6 +468,7 @@ pub(crate) fn layout_block<'b>(
                 border_box: Rect::new(border_x, y, h.border_box_width(), 0.0),
                 children,
                 replaced_content: None,
+                control: b.control.clone(),
             },
             end_strut: end,
             collapsed_through: true,
@@ -445,11 +490,8 @@ pub(crate) fn layout_block<'b>(
         children.insert(0, marker_fragment(ctx, s, marker, content_x, baseline));
     }
 
-    let mut content_h = match specified_h {
-        Some(v) => v,
-        None if collapse_bottom => cursor - content_y,
-        None => cursor + child_strut.resolve() - content_y,
-    };
+    let natural_h = if collapse_bottom { cursor - content_y } else { cursor + child_strut.resolve() - content_y };
+    let mut content_h = table_height.or(specified_h).unwrap_or(natural_h);
     // BFC roots with auto height grow to contain their floats (CSS 2 §10.6.7).
     if auto_height && let Some(fb) = float_bottom {
         content_h = content_h.max(fb - content_y);
@@ -458,6 +500,15 @@ pub(crate) fn layout_block<'b>(
         content_h = content_h.min(max);
     }
     content_h = content_h.max(min_h).max(0.0);
+    // Text fields, buttons and selects centre their content vertically.
+    if b.control.as_ref().is_some_and(|c| c.centers_content()) && content_h > natural_h {
+        let dy = (content_h - natural_h) / 2.0;
+        for c in &mut children {
+            c.translate(0.0, dy);
+        }
+        first_baseline = first_baseline.map(|v| v + dy);
+        last_baseline = last_baseline.map(|v| v + dy);
+    }
 
     let end_strut = if collapse_bottom {
         let mut e = child_strut;
@@ -475,6 +526,7 @@ pub(crate) fn layout_block<'b>(
             border_box: Rect::new(border_x, border_y, h.border_box_width(), bp_v + content_h),
             children,
             replaced_content: b.replaced.map(|_| Rect::new(content_x, content_y, h.content_width, content_h)),
+            control: b.control.clone(),
         },
         end_strut,
         collapsed_through: false,
@@ -572,10 +624,12 @@ fn marker_fragment(ctx: &LayoutContext<'_>, style: &Arc<ComputedStyle>, marker: 
 /// Lays out an atomic inline (`inline-block`) or a float with
 /// shrink-to-fit width (CSS 2 §10.3.9, §10.3.5), positioned with its margin
 /// box at (0, 0). A relative offset is already applied to the fragment.
-pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail: f32) -> AtomicLayout<'b> {
+pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail: f32, cb_height: Option<f32>) -> AtomicLayout<'b> {
     let s = &b.style;
     let content_width = if let Some(n) = b.replaced {
         Some(replaced::used_size(s, n, Some(avail), None).0)
+    } else if s.width.is_auto() && b.control.is_some() {
+        control::auto_width(ctx, b, avail)
     } else if s.width.is_auto() {
         let bp = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(avail) + s.padding[3].resolve(avail);
         let margins = s.margin[1].resolve(avail).unwrap_or(0.0) + s.margin[3].resolve(avail).unwrap_or(0.0);
@@ -586,7 +640,7 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
         None
     };
     let input = BlockInput {
-        cb: ContainingBlock { x: 0.0, width: avail, height: None },
+        cb: ContainingBlock { x: 0.0, width: avail, height: cb_height },
         bfc_root: true,
         width_override: content_width,
         ..BlockInput::default()
@@ -603,7 +657,15 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
     let (dx, dy) = positioned::relative_offset(s, avail, None);
     fragment.translate(dx, dy);
     positioned::translate_all(&mut oof, dx, dy);
-    AtomicLayout { baseline: out.last_baseline.unwrap_or(height), width: (ml + bb.width + mr).max(0.0), height, fragment, oof }
+    // A checkbox or radio button sits on the baseline with its border box;
+    // a scroll container (e.g. a `<textarea>`) with its bottom margin edge
+    // (CSS 2 §10.8.1).
+    let baseline = match b.control.as_ref().map(|c| &c.kind) {
+        Some(control::ControlKind::Checkbox | control::ControlKind::Radio) => mt + bb.height,
+        _ if s.is_scroll_container() => height,
+        _ => out.last_baseline.unwrap_or(height),
+    };
+    AtomicLayout { baseline, width: (ml + bb.width + mr).max(0.0), height, fragment, oof }
 }
 
 /// Min-/max-content widths of `b`'s content box.
@@ -611,8 +673,14 @@ pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32
     if b.style.is_flex_container() {
         return flex::intrinsic(ctx, b);
     }
+    if matches!(b.style.display, Display::Table | Display::InlineTable) {
+        return table::intrinsic(ctx, b);
+    }
     if let Some(n) = b.replaced {
         let w = replaced::used_size(&b.style, n, None, None).0;
+        return (w, w);
+    }
+    if let Some(w) = control::intrinsic_width(ctx, b) {
         return (w, w);
     }
     if b.has_inline_children() {
@@ -652,10 +720,8 @@ pub(crate) fn contribution(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32)
         LengthPercentageAuto::Px(v) => v,
         _ => 0.0,
     };
-    let pad = |i: usize| match s.padding[i] {
-        chrominos_style::LengthPercentage::Px(v) => v,
-        chrominos_style::LengthPercentage::Percent(_) => 0.0,
-    };
+    // Percentages of the (unknown) containing block count as 0.
+    let pad = |i: usize| s.padding[i].resolve(0.0);
     let bp = s.border_width[1] + s.border_width[3] + pad(1) + pad(3);
     let mbp = fixed(s.margin[1]) + fixed(s.margin[3]) + bp;
     if let LengthPercentageAuto::Px(w) = s.width {

@@ -37,6 +37,12 @@ pub enum PropertyId {
     Display,
     Color,
     BackgroundColor,
+    /// `background-image` (CSS Backgrounds 3 §3.3).
+    BackgroundImage,
+    /// `background-clip` (§3.7).
+    BackgroundClip,
+    /// `background-origin` (§3.10).
+    BackgroundOrigin,
     Margin(Side),
     Padding(Side),
     BorderWidth(Side),
@@ -57,9 +63,15 @@ pub enum PropertyId {
     TextAlign,
     TextDecorationLine,
     TextTransform,
+    /// `content` (CSS Generated Content 3 §1; on `::before`/`::after`).
+    Content,
     WhiteSpace,
+    /// `overflow-wrap` (and its legacy alias `word-wrap`).
+    OverflowWrap,
     ListStyleType,
     Visibility,
+    /// `pointer-events` (CSS UI 4 §6.2; SVG values behave as `auto`).
+    PointerEvents,
     Float,
     Clear,
     VerticalAlign,
@@ -79,14 +91,25 @@ pub enum PropertyId {
     AlignSelf,
     RowGap,
     ColumnGap,
+    /// `border-spacing`, horizontal component.
+    BorderSpacingX,
+    /// `border-spacing`, vertical component.
+    BorderSpacingY,
+    BorderCollapse,
     OverflowX,
     OverflowY,
     Opacity,
     Transform,
     TransformOrigin,
+    Appearance,
+    /// `resize`: only whether it is `none` matters (the grip is painted).
+    Resize,
     /// `border-*-radius`, corners in the order top-left, top-right,
     /// bottom-right, bottom-left (0–3).
     BorderRadius(u8),
+    /// A custom property `--name`, by interned id (see
+    /// [`custom_property_id`](crate::custom::custom_property_id)).
+    Custom(u32),
 }
 
 impl PropertyId {
@@ -104,10 +127,50 @@ impl PropertyId {
                 | PropertyId::TextAlign
                 | PropertyId::TextTransform
                 | PropertyId::WhiteSpace
+                | PropertyId::OverflowWrap
                 | PropertyId::ListStyleType
                 | PropertyId::Visibility
+                | PropertyId::PointerEvents
+                | PropertyId::BorderSpacingX
+                | PropertyId::BorderSpacingY
+                | PropertyId::BorderCollapse
+                | PropertyId::Custom(_)
         )
     }
+}
+
+/// `content`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum Content {
+    /// `normal` (the initial value: `none` on `::before`/`::after`).
+    #[default]
+    Normal,
+    /// `none`: no box.
+    None,
+    /// Generated content, in order.
+    Items(Vec<ContentItem>),
+}
+
+/// One component of a `content` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentItem {
+    /// A string.
+    String(String),
+    /// `attr(name)`: the element's attribute value (or empty).
+    Attr(String),
+    /// `open-quote`.
+    OpenQuote,
+    /// `close-quote`.
+    CloseQuote,
+    /// `no-open-quote`.
+    NoOpenQuote,
+    /// `no-close-quote`.
+    NoCloseQuote,
+    /// `counter(name)` / `counters(name, …)`: not evaluated yet (renders
+    /// nothing).
+    Counter(String),
+    /// An image (`url()`, gradients): not rendered yet.
+    Image,
 }
 
 /// `display`.
@@ -175,7 +238,7 @@ pub enum FontFamily {
 }
 
 /// `font-size` specified value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FontSize {
     /// `<length-percentage>`; `em`/`%` are relative to the parent font size.
     Length(LengthPercentage),
@@ -208,7 +271,7 @@ pub enum FontStyle {
 }
 
 /// `line-height` specified value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LineHeight {
     /// `normal`: derived from font metrics.
     Normal,
@@ -290,6 +353,19 @@ impl WhiteSpace {
     }
 }
 
+/// `overflow-wrap` (CSS Text 3 §5.5): whether an unbreakable word may be
+/// broken at an arbitrary point when it would overflow its line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowWrap {
+    /// Words break only at soft wrap opportunities.
+    #[default]
+    Normal,
+    /// Overflowing words break anywhere; min-content sizes are unaffected.
+    BreakWord,
+    /// As `BreakWord`, and the breaks count towards min-content sizes.
+    Anywhere,
+}
+
 /// `list-style-type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
@@ -305,6 +381,15 @@ pub enum ListStyleType {
     UpperRoman,
 }
 
+/// `border-collapse` (CSS 2 §17.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[allow(missing_docs)]
+pub enum BorderCollapse {
+    #[default]
+    Separate,
+    Collapse,
+}
+
 /// `visibility`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
@@ -312,6 +397,15 @@ pub enum Visibility {
     Visible,
     Hidden,
     Collapse,
+}
+
+/// `pointer-events`: whether an element can be the target of a pointer
+/// event. SVG's values (`visiblePainted`, `fill`, …) act as `auto` on HTML.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum PointerEvents {
+    Auto,
+    None,
 }
 
 /// `box-sizing`.
@@ -332,7 +426,7 @@ pub enum Float {
 }
 
 /// `vertical-align` (CSS 2 §10.8.1).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum VerticalAlign {
     /// Baseline to the parent's baseline.
     Baseline,
@@ -377,6 +471,16 @@ impl Overflow {
     pub fn is_scrollable(self) -> bool {
         matches!(self, Self::Hidden | Self::Scroll | Self::Auto)
     }
+}
+
+/// `appearance` (CSS UI 4 §7.2): whether a form control keeps its native
+/// look. Every keyword but `none` behaves like `auto` for the control it
+/// is used on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum Appearance {
+    Auto,
+    None,
 }
 
 fn overflow_keyword(kw: &str) -> Option<Overflow> {
@@ -507,9 +611,17 @@ pub enum PropertyValue {
     TextAlign(TextAlign),
     TextDecorationLine(TextDecorationLine),
     TextTransform(TextTransform),
+    Content(Content),
     WhiteSpace(WhiteSpace),
+    OverflowWrap(OverflowWrap),
     ListStyleType(ListStyleType),
     Visibility(Visibility),
+    BorderCollapse(BorderCollapse),
+    PointerEvents(PointerEvents),
+    /// `background-image` layers.
+    BackgroundImages(Vec<crate::background::BgImage>),
+    /// `background-clip` / `background-origin` per layer.
+    BackgroundBoxes(Vec<crate::background::BgBox>),
     BoxSizing(BoxSizing),
     Float(Float),
     Clear(Clear),
@@ -534,6 +646,10 @@ pub enum PropertyValue {
     Overflow(Overflow),
     /// `transform` (empty = `none`).
     Transform(Vec<TransformFunction>),
+    /// `appearance`.
+    Appearance(Appearance),
+    /// `resize`: whether the box is resizable (anything but `none`).
+    Resize(bool),
     /// A pair of `<length-percentage>`s: `transform-origin` (x y) or a
     /// corner radius (horizontal vertical).
     Pair(LengthPercentage, LengthPercentage),
@@ -565,6 +681,17 @@ pub enum DeclaredValue {
     Initial,
     /// `unset` (also used for `revert` until cascade layers exist).
     Unset,
+    /// A custom property's value, as tokens (CSS Variables 1 §2).
+    Custom(crate::custom::CustomValue),
+    /// A value containing `var()`, kept unparsed until computed-value time
+    /// (CSS Variables 1 §3). `property` is the declared name, possibly a
+    /// shorthand; each of its longhands carries the same tokens.
+    Unparsed {
+        /// The property as declared (lower-cased).
+        property: std::sync::Arc<str>,
+        /// The value's tokens.
+        tokens: crate::custom::CustomValue,
+    },
 }
 
 /// One longhand declaration, after shorthand expansion.
@@ -584,8 +711,32 @@ pub struct Declaration {
 /// error handling the declaration is then ignored.
 #[must_use]
 pub fn parse_declaration(name: &str, value: &[Token], important: bool) -> Vec<Declaration> {
-    let name = name.to_ascii_lowercase();
     let decl = |property, value| Declaration { property, value, important };
+    // Custom properties: names are case-sensitive, values are kept as
+    // tokens (CSS Variables 1 §2).
+    if name.starts_with("--") && name.len() > 2 {
+        let property = PropertyId::Custom(crate::custom::custom_property_id(name));
+        let wide = match value {
+            [Token::Ident(kw)] => match kw.to_ascii_lowercase().as_str() {
+                "inherit" | "unset" | "revert" | "revert-layer" => Some(DeclaredValue::Inherit),
+                "initial" => Some(DeclaredValue::Initial),
+                _ => None,
+            },
+            _ => None,
+        };
+        return vec![decl(property, wide.unwrap_or_else(|| DeclaredValue::Custom(std::sync::Arc::from(value))))];
+    }
+    let name = physical_name(&name.to_ascii_lowercase());
+    if crate::custom::contains_var(value) {
+        let property: std::sync::Arc<str> = std::sync::Arc::from(name.as_str());
+        let tokens: crate::custom::CustomValue = std::sync::Arc::from(value);
+        return longhands_of(&name)
+            .into_iter()
+            .map(|id| {
+                decl(id, DeclaredValue::Unparsed { property: std::sync::Arc::clone(&property), tokens: std::sync::Arc::clone(&tokens) })
+            })
+            .collect();
+    }
 
     // CSS-wide keywords apply to every longhand of a shorthand.
     let mut p = Parser::new(value);
@@ -609,9 +760,72 @@ pub fn parse_declaration(name: &str, value: &[Token], important: bool) -> Vec<De
     parsed.unwrap_or_default().into_iter().map(|(id, v)| decl(id, DeclaredValue::Value(v))).collect()
 }
 
+/// Logical properties (CSS Logical Properties 1) under the default
+/// writing mode, horizontal-tb and ltr: inline start/end are left/right,
+/// block start/end are top/bottom, inline/block size are width/height.
+/// Two-sided shorthands (`padding-inline`) are handled by
+/// [`logical_pair`]. Right-to-left and vertical writing are not supported.
+fn physical_name(name: &str) -> String {
+    match name {
+        "inline-size" => return "width".into(),
+        "block-size" => return "height".into(),
+        "min-inline-size" => return "min-width".into(),
+        "max-inline-size" => return "max-width".into(),
+        "min-block-size" => return "min-height".into(),
+        "max-block-size" => return "max-height".into(),
+        _ => {}
+    }
+    for (logical, physical) in [("inline-start", "left"), ("inline-end", "right"), ("block-start", "top"), ("block-end", "bottom")] {
+        // inset-inline-start → left; margin-inline-start → margin-left;
+        // border-inline-start-width → border-left-width.
+        if let Some(rest) = name.strip_prefix("inset-")
+            && rest == logical
+        {
+            return physical.into();
+        }
+        for prefix in ["margin-", "padding-", "border-"] {
+            if let Some(rest) = name.strip_prefix(prefix)
+                && let Some(tail) = rest.strip_prefix(logical)
+                && (tail.is_empty() || matches!(tail, "-width" | "-style" | "-color"))
+            {
+                return format!("{prefix}{physical}{tail}");
+            }
+        }
+    }
+    name.to_owned()
+}
+
+/// A two-sided logical shorthand (`margin-inline: a b?`): the physical
+/// name of the longhands and the two sides it sets.
+fn logical_pair(name: &str) -> Option<(&'static str, [Side; 2])> {
+    const INLINE: [Side; 2] = [Side::Left, Side::Right];
+    const BLOCK: [Side; 2] = [Side::Top, Side::Bottom];
+    Some(match name {
+        "margin-inline" => ("margin", INLINE),
+        "margin-block" => ("margin", BLOCK),
+        "padding-inline" => ("padding", INLINE),
+        "padding-block" => ("padding", BLOCK),
+        "inset-inline" => ("inset", INLINE),
+        "inset-block" => ("inset", BLOCK),
+        "border-inline-width" => ("border-width", INLINE),
+        "border-block-width" => ("border-width", BLOCK),
+        "border-inline-style" => ("border-style", INLINE),
+        "border-block-style" => ("border-style", BLOCK),
+        "border-inline-color" => ("border-color", INLINE),
+        "border-block-color" => ("border-color", BLOCK),
+        "border-inline" => ("border", INLINE),
+        "border-block" => ("border", BLOCK),
+        _ => return None,
+    })
+}
+
 /// The longhands a (possibly shorthand) property name expands to.
 fn longhands_of(name: &str) -> Vec<PropertyId> {
     let sides = |f: fn(Side) -> PropertyId| Side::ALL.iter().map(|&s| f(s)).collect::<Vec<_>>();
+    if let Some((base, pair)) = logical_pair(name) {
+        // The physical four-sided shorthand's longhands, on the two sides.
+        return longhands_of(base).into_iter().filter(|id| pair.iter().any(|&s| side_matches(id, s))).collect();
+    }
     match name {
         "margin" => sides(PropertyId::Margin),
         "padding" => sides(PropertyId::Padding),
@@ -625,13 +839,14 @@ fn longhands_of(name: &str) -> Vec<PropertyId> {
             v
         }
         "font" => vec![PropertyId::FontStyle, PropertyId::FontWeight, PropertyId::FontSize, PropertyId::LineHeight, PropertyId::FontFamily],
-        "background" => vec![PropertyId::BackgroundColor],
+        "background" => vec![PropertyId::BackgroundColor, PropertyId::BackgroundImage, PropertyId::BackgroundClip, PropertyId::BackgroundOrigin],
         "list-style" => vec![PropertyId::ListStyleType],
         "text-decoration" => vec![PropertyId::TextDecorationLine],
         "inset" => sides(PropertyId::Inset),
         "flex" => vec![PropertyId::FlexGrow, PropertyId::FlexShrink, PropertyId::FlexBasis],
         "flex-flow" => vec![PropertyId::FlexDirection, PropertyId::FlexWrap],
         "gap" | "grid-gap" => vec![PropertyId::RowGap, PropertyId::ColumnGap],
+        "border-spacing" => vec![PropertyId::BorderSpacingX, PropertyId::BorderSpacingY],
         "overflow" => vec![PropertyId::OverflowX, PropertyId::OverflowY],
         "border-radius" | "-webkit-border-radius" => (0..4).map(PropertyId::BorderRadius).collect(),
         other => {
@@ -665,9 +880,12 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
     if let Some(rest) = name.strip_prefix("padding-") {
         return side_from(rest).map(P::Padding);
     }
-    if let Some(rest) = name.strip_prefix("border-") {
-        let (side, what) = rest.split_once('-')?;
-        let side = side_from(side)?;
+    // `border-<side>-<part>`; other `border-*` names (`border-collapse`,
+    // `border-spacing`) are looked up below.
+    if let Some(rest) = name.strip_prefix("border-")
+        && let Some((side, what)) = rest.split_once('-')
+        && let Some(side) = side_from(side)
+    {
         return match what {
             "width" => Some(P::BorderWidth(side)),
             "style" => Some(P::BorderStyle(side)),
@@ -679,6 +897,9 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "display" => P::Display,
         "color" => P::Color,
         "background-color" => P::BackgroundColor,
+        "background-image" => P::BackgroundImage,
+        "background-clip" | "-webkit-background-clip" => P::BackgroundClip,
+        "background-origin" => P::BackgroundOrigin,
         "width" => P::Width,
         "height" => P::Height,
         "min-width" => P::MinWidth,
@@ -694,9 +915,12 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "text-align" => P::TextAlign,
         "text-decoration-line" => P::TextDecorationLine,
         "text-transform" => P::TextTransform,
+        "content" => P::Content,
         "white-space" => P::WhiteSpace,
+        "overflow-wrap" | "word-wrap" => P::OverflowWrap,
         "list-style-type" => P::ListStyleType,
         "visibility" => P::Visibility,
+        "pointer-events" => P::PointerEvents,
         "float" => P::Float,
         "clear" => P::Clear,
         "vertical-align" => P::VerticalAlign,
@@ -718,11 +942,14 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "align-self" => P::AlignSelf,
         "row-gap" | "grid-row-gap" => P::RowGap,
         "column-gap" | "grid-column-gap" => P::ColumnGap,
+        "border-collapse" => P::BorderCollapse,
         "overflow-x" => P::OverflowX,
         "overflow-y" => P::OverflowY,
         "opacity" => P::Opacity,
         "transform" | "-webkit-transform" => P::Transform,
         "transform-origin" | "-webkit-transform-origin" => P::TransformOrigin,
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => P::Appearance,
+        "resize" => P::Resize,
         "border-top-left-radius" => P::BorderRadius(0),
         "border-top-right-radius" => P::BorderRadius(1),
         "border-bottom-right-radius" => P::BorderRadius(2),
@@ -733,13 +960,12 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
 
 type Parsed = Option<Vec<(PropertyId, PropertyValue)>>;
 
-fn one(id: PropertyId, v: PropertyValue) -> Parsed {
-    Some(vec![(id, v)])
-}
-
 fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
     use PropertyId as P;
     use PropertyValue as V;
+    if let Some((base, pair)) = logical_pair(name) {
+        return logical_two_sides(base, pair, p);
+    }
     match name {
         "margin" => four_sides(p, P::Margin, |p| parse_length_percentage_auto(p).map(V::LengthPercentageAuto)),
         "padding" => four_sides(p, P::Padding, |p| non_negative_lp(p).map(V::LengthPercentage)),
@@ -789,6 +1015,16 @@ fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
                 ]
             })
         }
+        // `border-spacing: <h> <v>?` (lengths only, no percentages).
+        "border-spacing" => {
+            let len = |p: &mut Parser<'_>| match non_negative_lp(p)? {
+                l @ LengthPercentage::Length(_) => Some(PropertyValue::LengthPercentage(l)),
+                _ => None,
+            };
+            let h = len(p)?;
+            let v = if p.is_exhausted() { h.clone() } else { len(p)? };
+            Some(vec![(P::BorderSpacingX, h), (P::BorderSpacingY, v)])
+        }
         "gap" | "grid-gap" => {
             let row = gap_value(p)?;
             let col = if p.is_exhausted() { row.clone() } else { gap_value(p)? };
@@ -837,6 +1073,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
     use PropertyId as P;
     use PropertyValue as V;
     Some(match id {
+        P::Custom(_) => return None, // handled by `parse_declaration`
         P::Display => V::Display(display(p)?),
         P::Color => V::Color(parse_color(p)?),
         P::BackgroundColor | P::BorderColor(_) => V::Color(parse_color(p)?),
@@ -880,9 +1117,15 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::OverflowX | P::OverflowY => V::Overflow(overflow_keyword(&p.ident()?)?),
         P::Transform => V::Transform(if p.keyword("none") { Vec::new() } else { transform_list(p)? }),
         P::TransformOrigin => transform_origin(p)?,
+        P::Appearance => V::Appearance(if p.ident()? == "none" { Appearance::None } else { Appearance::Auto }),
+        P::Resize => match p.ident()?.as_str() {
+            "none" => V::Resize(false),
+            "both" | "horizontal" | "vertical" | "block" | "inline" | "auto" => V::Resize(true),
+            _ => return None,
+        },
         P::BorderRadius(_) => {
             let h = non_negative_lp(p)?;
-            let v = p.try_parse(non_negative_lp).unwrap_or(h);
+            let v = p.try_parse(non_negative_lp).unwrap_or_else(|| h.clone());
             V::Pair(h, v)
         }
         // `<number> | <percentage>`, clamped to [0, 1] at computed-value time.
@@ -899,7 +1142,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
                 V::LengthPercentageAuto(LengthPercentageAuto::Auto)
             } else {
                 let v = parse_length_percentage_auto(p)?;
-                if let LengthPercentageAuto::LengthPercentage(lp) = v
+                if let LengthPercentageAuto::LengthPercentage(lp) = &v
                     && lp_is_negative(lp)
                 {
                     return None;
@@ -921,6 +1164,15 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             V::ItemAlignment(a)
         }
         P::RowGap | P::ColumnGap => gap_value(p)?,
+        P::BorderSpacingX | P::BorderSpacingY => match non_negative_lp(p)? {
+            l @ LengthPercentage::Length(_) => V::LengthPercentage(l),
+            _ => return None,
+        },
+        P::BorderCollapse => V::BorderCollapse(match p.ident()?.as_str() {
+            "separate" => BorderCollapse::Separate,
+            "collapse" => BorderCollapse::Collapse,
+            _ => return None,
+        }),
         P::ZIndex => {
             if p.keyword("auto") {
                 V::ZIndex(None)
@@ -937,7 +1189,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         }
         P::Width | P::Height | P::MinWidth | P::MinHeight => {
             let v = parse_length_percentage_auto(p)?;
-            if let LengthPercentageAuto::LengthPercentage(lp) = v
+            if let LengthPercentageAuto::LengthPercentage(lp) = &v
                 && lp_is_negative(lp)
             {
                 return None;
@@ -974,6 +1226,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             _ => return None,
         }),
         P::TextDecorationLine => V::TextDecorationLine(text_decoration_line(p)?),
+        P::Content => V::Content(content(p)?),
         P::TextTransform => V::TextTransform(match p.ident()?.as_str() {
             "none" => TextTransform::None,
             "uppercase" => TextTransform::Uppercase,
@@ -990,6 +1243,12 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             "break-spaces" => WhiteSpace::BreakSpaces,
             _ => return None,
         }),
+        P::OverflowWrap => V::OverflowWrap(match p.ident()?.as_str() {
+            "normal" => OverflowWrap::Normal,
+            "break-word" => OverflowWrap::BreakWord,
+            "anywhere" => OverflowWrap::Anywhere,
+            _ => return None,
+        }),
         P::ListStyleType => V::ListStyleType(list_style_type(p)?),
         P::Visibility => V::Visibility(match p.ident()?.as_str() {
             "visible" => Visibility::Visible,
@@ -997,18 +1256,26 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             "collapse" => Visibility::Collapse,
             _ => return None,
         }),
+        P::BackgroundImage => V::BackgroundImages(crate::background::images(p)?),
+        P::BackgroundClip | P::BackgroundOrigin => V::BackgroundBoxes(crate::background::boxes(p)?),
+        P::PointerEvents => V::PointerEvents(match p.ident()?.as_str() {
+            "none" => PointerEvents::None,
+            "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible" | "painted" | "fill" | "stroke" | "all" | "bounding-box" => PointerEvents::Auto,
+            _ => return None,
+        }),
     })
 }
 
-fn lp_is_negative(lp: LengthPercentage) -> bool {
+fn lp_is_negative(lp: &LengthPercentage) -> bool {
     match lp {
         LengthPercentage::Length(l) => l.is_negative(),
-        LengthPercentage::Percent(v) => v < 0.0,
+        LengthPercentage::Percent(v) => *v < 0.0,
+        LengthPercentage::Calc(_) => false,
     }
 }
 
 fn non_negative_lp(p: &mut Parser<'_>) -> Option<LengthPercentage> {
-    p.try_parse(|p| parse_length_percentage(p).filter(|lp| !lp_is_negative(*lp)))
+    p.try_parse(|p| parse_length_percentage(p).filter(|lp| !lp_is_negative(lp)))
 }
 
 fn flex_direction(kw: &str) -> Option<FlexDirection> {
@@ -1082,7 +1349,7 @@ fn gap_value(p: &mut Parser<'_>) -> Option<PropertyValue> {
 }
 
 /// `<angle>` in radians (a unitless 0 is accepted, as browsers do).
-fn angle(p: &mut Parser<'_>) -> Option<f32> {
+pub(crate) fn angle(p: &mut Parser<'_>) -> Option<f32> {
     p.try_parse(|p| match p.next()? {
         Token::Dimension { value, unit } => Some(match unit.as_str() {
             "deg" => value.to_radians(),
@@ -1136,10 +1403,10 @@ fn transform_list(p: &mut Parser<'_>) -> Option<Vec<TransformFunction>> {
                 if v.len() > 3 {
                     return None;
                 }
-                F::Translate(v[0], v.get(1).copied().unwrap_or(zero))
+                F::Translate(v[0].clone(), v.get(1).cloned().unwrap_or_else(|| zero.clone()))
             }
-            "translatex" => F::Translate(*comma_args(args, parse_length_percentage)?.first()?, zero),
-            "translatey" => F::Translate(zero, *comma_args(args, parse_length_percentage)?.first()?),
+            "translatex" => F::Translate(comma_args(args, parse_length_percentage)?.first()?.clone(), zero.clone()),
+            "translatey" => F::Translate(zero.clone(), comma_args(args, parse_length_percentage)?.first()?.clone()),
             "scale" | "scale3d" => {
                 let v = comma_args(args, number)?;
                 F::Scale(v[0], v.get(1).copied().unwrap_or(v[0]))
@@ -1199,13 +1466,14 @@ fn transform_origin(p: &mut Parser<'_>) -> Option<PropertyValue> {
 /// `border-radius: <lp>{1,4} [ / <lp>{1,4} ]?`.
 fn border_radius_shorthand(p: &mut Parser<'_>) -> Parsed {
     let expand = |v: &[LengthPercentage]| -> Option<[LengthPercentage; 4]> {
-        Some(match v.len() {
-            1 => [v[0]; 4],
-            2 => [v[0], v[1], v[0], v[1]],
-            3 => [v[0], v[1], v[2], v[1]],
-            4 => [v[0], v[1], v[2], v[3]],
+        let idx: [usize; 4] = match v.len() {
+            1 => [0, 0, 0, 0],
+            2 => [0, 1, 0, 1],
+            3 => [0, 1, 2, 1],
+            4 => [0, 1, 2, 3],
             _ => return None,
-        })
+        };
+        Some(idx.map(|i| v[i].clone()))
     };
     let mut h = Vec::new();
     while h.len() < 4
@@ -1223,9 +1491,9 @@ fn border_radius_shorthand(p: &mut Parser<'_>) -> Parsed {
         }
         expand(&v)?
     } else {
-        h
+        h.clone()
     };
-    Some((0..4u8).map(|i| (PropertyId::BorderRadius(i), PropertyValue::Pair(h[i as usize], v[i as usize]))).collect())
+    Some((0..4u8).map(|i| (PropertyId::BorderRadius(i), PropertyValue::Pair(h[i as usize].clone(), v[i as usize].clone()))).collect())
 }
 
 /// `flex: none | [<grow> <shrink>?] || <basis>` (CSS Flexbox §7.2).
@@ -1261,6 +1529,37 @@ fn flex_shorthand(p: &mut Parser<'_>) -> Parsed {
 }
 
 /// Expands the 1–4 value `top right bottom left` pattern.
+/// `margin-inline: <start> <end>?` and the like: one value for both
+/// sides or one per side, with the value grammar of the physical
+/// property `base`.
+fn logical_two_sides(base: &str, pair: [Side; 2], p: &mut Parser<'_>) -> Parsed {
+    use PropertyId as P;
+    use PropertyValue as V;
+    if base == "border" {
+        // `border-inline: <width> || <style> || <color>`, the same on both sides.
+        let mut v = border_side(&mut p.clone(), pair[0])?;
+        v.extend(border_side(p, pair[1])?);
+        return Some(v);
+    }
+    type Item = fn(&mut Parser<'_>) -> Option<PropertyValue>;
+    let (id, item): (fn(Side) -> PropertyId, Item) = match base {
+        "margin" => (P::Margin, |p| parse_length_percentage_auto(p).map(V::LengthPercentageAuto)),
+        "inset" => (P::Inset, |p| parse_length_percentage_auto(p).map(V::LengthPercentageAuto)),
+        "padding" => (P::Padding, |p| non_negative_lp(p).map(V::LengthPercentage)),
+        "border-width" => (P::BorderWidth, |p| border_width(p).map(V::Length)),
+        "border-style" => (P::BorderStyle, |p| border_style(p).map(V::BorderStyle)),
+        "border-color" => (P::BorderColor, |p| parse_color(p).map(V::Color)),
+        _ => return None,
+    };
+    let a = p.try_parse(item)?;
+    let b = if p.is_exhausted() { a.clone() } else { p.try_parse(item)? };
+    Some(vec![(id(pair[0]), a), (id(pair[1]), b)])
+}
+
+fn side_matches(id: &PropertyId, side: Side) -> bool {
+    matches!(id, PropertyId::Margin(s) | PropertyId::Padding(s) | PropertyId::Inset(s) | PropertyId::BorderWidth(s) | PropertyId::BorderStyle(s) | PropertyId::BorderColor(s) if *s == side)
+}
+
 fn four_sides(p: &mut Parser<'_>, id: fn(Side) -> PropertyId, mut item: impl FnMut(&mut Parser<'_>) -> Option<PropertyValue>) -> Parsed {
     let mut vals = Vec::new();
     while vals.len() < 4 && !p.is_exhausted() {
@@ -1312,22 +1611,14 @@ fn border_side(p: &mut Parser<'_>, side: Side) -> Parsed {
 /// skipped so that e.g. `background: url(x.png) #fff no-repeat` still sets
 /// the colour.
 fn background(p: &mut Parser<'_>) -> Parsed {
-    let mut color = None;
-    while let Some(t) = p.peek() {
-        if color.is_none()
-            && let Some(c) = parse_color(p)
-        {
-            color = Some(c);
-            continue;
-        }
-        if let Token::Function(_) = t {
-            p.next();
-            p.function_args();
-        } else {
-            p.next();
-        }
-    }
-    one(PropertyId::BackgroundColor, PropertyValue::Color(color.unwrap_or(Color::Rgba(crate::values::Rgba::TRANSPARENT))))
+    use crate::background::BgBox;
+    let (layers, color) = crate::background::shorthand(p)?;
+    Some(vec![
+        (PropertyId::BackgroundColor, PropertyValue::Color(color.unwrap_or(Color::Rgba(crate::values::Rgba::TRANSPARENT)))),
+        (PropertyId::BackgroundImage, PropertyValue::BackgroundImages(layers.iter().map(|l| l.image.clone()).collect())),
+        (PropertyId::BackgroundClip, PropertyValue::BackgroundBoxes(layers.iter().map(|l| l.clip).collect::<Vec<BgBox>>())),
+        (PropertyId::BackgroundOrigin, PropertyValue::BackgroundBoxes(layers.iter().map(|l| l.origin).collect())),
+    ])
 }
 
 /// `font: [style || weight]? size[/line-height]? family`.
@@ -1417,6 +1708,54 @@ fn border_style(p: &mut Parser<'_>) -> Option<BorderStyle> {
         "outset" => BorderStyle::Outset,
         _ => return None,
     })
+}
+
+/// `content` (CSS Generated Content 3 §1.1): `normal`, `none`, or a list
+/// of strings, `attr()`, quotes, counters and images, optionally followed
+/// by `/ alt-text` (ignored: it is for accessibility only).
+fn content(p: &mut Parser<'_>) -> Option<Content> {
+    if p.keyword("normal") {
+        return Some(Content::Normal);
+    }
+    if p.keyword("none") {
+        return Some(Content::None);
+    }
+    let mut items = Vec::new();
+    while let Some(t) = p.peek() {
+        if matches!(t, Token::Delim('/')) {
+            // Alternative text: consume the rest.
+            while p.next().is_some() {}
+            break;
+        }
+        p.next();
+        items.push(match t {
+            Token::String(s) => ContentItem::String(s.clone()),
+            Token::Ident(k) => match k.to_ascii_lowercase().as_str() {
+                "open-quote" => ContentItem::OpenQuote,
+                "close-quote" => ContentItem::CloseQuote,
+                "no-open-quote" => ContentItem::NoOpenQuote,
+                "no-close-quote" => ContentItem::NoCloseQuote,
+                _ => return None,
+            },
+            Token::Function(f) => {
+                let f = f.to_ascii_lowercase();
+                let args = p.function_args();
+                let first = args.iter().find_map(|a| match a {
+                    Token::Ident(i) => Some(i.clone()),
+                    Token::String(s) => Some(s.clone()),
+                    _ => None,
+                });
+                match f.as_str() {
+                    "attr" => ContentItem::Attr(first?.to_ascii_lowercase()),
+                    "counter" | "counters" => ContentItem::Counter(first?),
+                    "url" | "image-set" | "-webkit-image-set" | "linear-gradient" | "radial-gradient" => ContentItem::Image,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        });
+    }
+    (!items.is_empty()).then_some(Content::Items(items))
 }
 
 fn font_family_list(p: &mut Parser<'_>) -> Option<Vec<FontFamily>> {
@@ -1558,6 +1897,24 @@ mod tests {
     }
 
     #[test]
+    fn logical_properties_map_to_physical_sides() {
+        let px = |v| val(PropertyValue::LengthPercentage(LengthPercentage::Length(Length::Px(v))));
+        assert_eq!(parse("padding-inline", "4px"), vec![(PropertyId::Padding(Side::Left), px(4.0)), (PropertyId::Padding(Side::Right), px(4.0))]);
+        assert_eq!(parse("padding-block", "1px 2px"), vec![(PropertyId::Padding(Side::Top), px(1.0)), (PropertyId::Padding(Side::Bottom), px(2.0))]);
+        assert_eq!(parse("padding-inline-start", "3px"), vec![(PropertyId::Padding(Side::Left), px(3.0))]);
+        assert_eq!(parse("margin-block-end", "auto").len(), 1);
+        assert_eq!(parse("inset-inline-end", "0").first().map(|d| d.0), Some(PropertyId::Inset(Side::Right)));
+        assert_eq!(parse("border-block-width", "2px").len(), 2);
+        assert_eq!(parse("border-inline", "1px solid red").len(), 6);
+        assert_eq!(parse("inline-size", "10px").first().map(|d| d.0), parse("width", "10px").first().map(|d| d.0));
+        assert!(parse("padding-inline", "1px 2px 3px").is_empty());
+        // With var(), the longhands wait for substitution.
+        let v = parse("padding-inline", "calc(var(--spacing) * 4)");
+        let ids: Vec<PropertyId> = v.iter().map(|d| d.0).collect();
+        assert!(ids.len() == 2 && ids.contains(&PropertyId::Padding(Side::Left)) && ids.contains(&PropertyId::Padding(Side::Right)), "{ids:?}");
+    }
+
+    #[test]
     fn margin_shorthand_expands() {
         let px =
             |v| val(PropertyValue::LengthPercentageAuto(LengthPercentageAuto::LengthPercentage(LengthPercentage::Length(Length::Px(v)))));
@@ -1598,10 +1955,9 @@ mod tests {
 
     #[test]
     fn background_extracts_color() {
-        assert_eq!(
-            parse("background", "url(a.png) #fff no-repeat"),
-            vec![(PropertyId::BackgroundColor, val(PropertyValue::Color(Color::Rgba(Rgba::WHITE))))]
-        );
+        let decls = parse("background", "url(a.png) #fff no-repeat");
+        assert_eq!(decls[0], (PropertyId::BackgroundColor, val(PropertyValue::Color(Color::Rgba(Rgba::WHITE)))));
+        assert_eq!(decls[1].0, PropertyId::BackgroundImage, "the shorthand also resets the image layers");
     }
 
     #[test]
@@ -1624,13 +1980,13 @@ mod tests {
         assert_eq!(parse("float", "left"), vec![(PropertyId::Float, val(PropertyValue::Float(Float::Left)))]);
         assert_eq!(parse("clear", "both"), vec![(PropertyId::Clear, val(PropertyValue::Clear(Clear::Both)))]);
         let flex = |v: &str| parse("flex", v).into_iter().map(|(_, v)| v).collect::<Vec<_>>();
-        let pct0 = LengthPercentageAuto::LengthPercentage(LengthPercentage::Percent(0.0));
+        let pct0 = || LengthPercentageAuto::LengthPercentage(LengthPercentage::Percent(0.0));
         let px = |v: f32| LengthPercentageAuto::LengthPercentage(LengthPercentage::Length(Length::Px(v)));
         let triple = |g: f32, s: f32, b: LengthPercentageAuto| {
             vec![val(PropertyValue::Number(g)), val(PropertyValue::Number(s)), val(PropertyValue::LengthPercentageAuto(b))]
         };
-        assert_eq!(flex("1"), triple(1.0, 1.0, pct0));
-        assert_eq!(flex("2 3"), triple(2.0, 3.0, pct0));
+        assert_eq!(flex("1"), triple(1.0, 1.0, pct0()));
+        assert_eq!(flex("2 3"), triple(2.0, 3.0, pct0()));
         assert_eq!(flex("1 1 100px"), triple(1.0, 1.0, px(100.0)));
         assert_eq!(flex("100px"), triple(1.0, 1.0, px(100.0)));
         assert_eq!(flex("none"), triple(0.0, 0.0, LengthPercentageAuto::Auto));

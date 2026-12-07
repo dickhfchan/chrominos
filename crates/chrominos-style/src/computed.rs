@@ -5,13 +5,17 @@
 //! during layout — exactly the computed/used value split of CSS 2 §6.1.
 
 use chrominos_css::Rgba;
-pub use chrominos_css::properties::Position;
+use chrominos_css::calc::CalcNode;
+pub use chrominos_css::background::{BgBox, LinearDirection};
+pub use chrominos_css::properties::{BorderCollapse, PointerEvents, Position};
+pub use chrominos_css::properties::{Appearance, ContentAlignment, FlexDirection, FlexWrap, ItemAlignment, Overflow, OverflowWrap};
 use chrominos_css::properties::{
     BorderStyle, BoxSizing, Clear, Display, Float, FontFamily, FontStyle, ListStyleType, TextAlign, TextDecorationLine, TextTransform,
     Visibility, WhiteSpace,
 };
-pub use chrominos_css::properties::{ContentAlignment, FlexDirection, FlexWrap, ItemAlignment, Overflow};
-use std::sync::Arc;
+use chrominos_css::values::Length;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// A computed `<length-percentage>`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +24,63 @@ pub enum LengthPercentage {
     Px(f32),
     /// Percentage (0–100) of a basis supplied by layout.
     Percent(f32),
+    /// `px + percent% of the basis`: a `calc()` mixing lengths and
+    /// percentages (`calc(100% - 20px)`).
+    Calc {
+        /// Absolute part.
+        px: f32,
+        /// Percentage part, 0–100.
+        percent: f32,
+    },
+    /// A math function that cannot be linearised (`min(100%, 600px)`),
+    /// evaluated exactly once the basis is known.
+    Expr(CalcExpr),
+}
+
+/// An interned computed math expression: a [`CalcNode`] whose lengths are
+/// all px. Interning keeps [`LengthPercentage`] `Copy`; distinct
+/// expressions are few (they come from stylesheet text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CalcExpr(u32);
+
+#[derive(Default)]
+struct ExprTable {
+    nodes: Vec<Arc<CalcNode>>,
+    ids: HashMap<String, u32>,
+}
+
+fn expr_table() -> &'static RwLock<ExprTable> {
+    static T: OnceLock<RwLock<ExprTable>> = OnceLock::new();
+    T.get_or_init(RwLock::default)
+}
+
+impl CalcExpr {
+    /// Interns `node` (whose lengths must already be px).
+    ///
+    /// # Panics
+    /// If more than `u32::MAX` distinct expressions are interned.
+    #[must_use]
+    pub fn intern(node: CalcNode) -> Self {
+        let key = format!("{node:?}");
+        if let Some(&id) = expr_table().read().unwrap_or_else(std::sync::PoisonError::into_inner).ids.get(&key) {
+            return Self(id);
+        }
+        let mut t = expr_table().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&id) = t.ids.get(&key) {
+            return Self(id);
+        }
+        let id = u32::try_from(t.nodes.len()).expect("calc expressions fit in u32");
+        t.nodes.push(Arc::new(node));
+        t.ids.insert(key, id);
+        Self(id)
+    }
+
+    /// Evaluates the expression with percentages of `basis`.
+    #[must_use]
+    pub fn resolve(self, basis: f32) -> f32 {
+        let node = Arc::clone(&expr_table().read().unwrap_or_else(std::sync::PoisonError::into_inner).nodes[self.0 as usize]);
+        node.resolve(basis, &|l| if let Length::Px(v) = l { *v } else { 0.0 })
+    }
 }
 
 /// Computed `vertical-align`.
@@ -48,6 +109,21 @@ impl LengthPercentage {
         match self {
             Self::Px(v) => v,
             Self::Percent(p) => basis * p / 100.0,
+            Self::Calc { px, percent } => px + basis * percent / 100.0,
+            Self::Expr(e) => e.resolve(basis),
+        }
+    }
+
+    /// The computed form of `px + percent%`: plain px or percent when one
+    /// part is zero.
+    #[must_use]
+    pub fn from_parts(px: f32, percent: f32) -> Self {
+        if percent == 0.0 {
+            Self::Px(px)
+        } else if px == 0.0 {
+            Self::Percent(percent)
+        } else {
+            Self::Calc { px, percent }
         }
     }
 }
@@ -59,6 +135,15 @@ pub enum LengthPercentageAuto {
     Px(f32),
     /// Percentage of a basis supplied by layout.
     Percent(f32),
+    /// `px + percent% of the basis` (see [`LengthPercentage::Calc`]).
+    Calc {
+        /// Absolute part.
+        px: f32,
+        /// Percentage part, 0–100.
+        percent: f32,
+    },
+    /// A non-linear math function (see [`LengthPercentage::Expr`]).
+    Expr(CalcExpr),
     /// `auto` / `none`.
     Auto,
 }
@@ -70,6 +155,8 @@ impl LengthPercentageAuto {
         match self {
             Self::Px(v) => Some(v),
             Self::Percent(p) => Some(basis * p / 100.0),
+            Self::Calc { px, percent } => Some(px + basis * percent / 100.0),
+            Self::Expr(e) => Some(e.resolve(basis)),
             Self::Auto => None,
         }
     }
@@ -81,6 +168,8 @@ impl LengthPercentageAuto {
         match (self, basis) {
             (Self::Px(v), _) => Some(v),
             (Self::Percent(p), Some(b)) => Some(b * p / 100.0),
+            (Self::Calc { px, percent }, Some(b)) => Some(px + b * percent / 100.0),
+            (Self::Expr(e), Some(b)) => Some(e.resolve(b)),
             _ => None,
         }
     }
@@ -103,6 +192,45 @@ pub enum LineHeight {
     Px(f32),
 }
 
+/// A gradient with colours and lengths resolved (CSS Images 3 §3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedGradient {
+    /// Geometry.
+    pub shape: GradientShape,
+    /// Colour stops: colour and optional position along the gradient line.
+    pub stops: Vec<(Rgba, Option<LengthPercentage>)>,
+    /// `repeating-*`.
+    pub repeating: bool,
+}
+
+/// The geometry of a [`ComputedGradient`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum GradientShape {
+    /// `linear-gradient()`.
+    Linear(LinearDirection),
+    /// `radial-gradient()`.
+    Radial {
+        /// `circle` (else an ellipse).
+        circle: bool,
+        /// The ending shape's size.
+        size: RadialExtent,
+        /// Centre, relative to the background positioning area.
+        at: (LengthPercentage, LengthPercentage),
+    },
+}
+
+/// How far a radial gradient's ending shape reaches.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub enum RadialExtent {
+    ClosestSide,
+    FarthestSide,
+    ClosestCorner,
+    FarthestCorner,
+    /// Explicit radii (equal for a circle).
+    Explicit(LengthPercentage, LengthPercentage),
+}
+
 /// The full set of computed values for one element.
 ///
 /// Field order groups inherited properties first. Side-indexed arrays use
@@ -110,6 +238,10 @@ pub enum LineHeight {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
     // --- inherited -------------------------------------------------------
+    /// Custom properties (`--name`), by interned id, with `var()`
+    /// references already substituted. Always inherited (CSS Variables 1
+    /// §2); shared with the parent until an element declares one.
+    pub custom_properties: CustomProperties,
     /// `color`
     pub color: Rgba,
     /// `font-family`
@@ -131,10 +263,14 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     /// `white-space`
     pub white_space: WhiteSpace,
+    /// `overflow-wrap`
+    pub overflow_wrap: OverflowWrap,
     /// `list-style-type`
     pub list_style_type: ListStyleType,
     /// `visibility`
     pub visibility: Visibility,
+    /// `pointer-events` (inherited)
+    pub pointer_events: PointerEvents,
     /// Text decorations in effect on this element's text: the union of its
     /// own `text-decoration-line` and those propagated from ancestors
     /// (CSS Text Decoration 3 §2).
@@ -147,6 +283,13 @@ pub struct ComputedStyle {
     pub display: Display,
     /// `background-color`
     pub background_color: Rgba,
+    /// `background-image` layers, topmost first (`None`: no image, or one
+    /// that is not rendered yet).
+    pub background_image: Arc<[Option<ComputedGradient>]>,
+    /// `background-clip`, per layer (repeated to match the images).
+    pub background_clip: Arc<[BgBox]>,
+    /// `background-origin`, per layer.
+    pub background_origin: Arc<[BgBox]>,
     /// `margin-*`
     pub margin: [LengthPercentageAuto; 4],
     /// `padding-*`
@@ -177,6 +320,8 @@ pub struct ComputedStyle {
     pub float: Float,
     /// `clear`
     pub clear: Clear,
+    /// `content` (used by `::before`/`::after`).
+    pub content: chrominos_css::properties::Content,
     /// `vertical-align`
     pub vertical_align: VerticalAlign,
     /// `position`
@@ -209,6 +354,10 @@ pub struct ComputedStyle {
     pub row_gap: LengthPercentage,
     /// `column-gap`
     pub column_gap: LengthPercentage,
+    /// `border-spacing` (horizontal, vertical), in px.
+    pub border_spacing: (f32, f32),
+    /// `border-collapse`
+    pub border_collapse: BorderCollapse,
     /// `overflow-x` (after the visible/clip ↔ scrollable fix-up of
     /// CSS Overflow 3 §3.1)
     pub overflow_x: Overflow,
@@ -216,6 +365,16 @@ pub struct ComputedStyle {
     pub overflow_y: Overflow,
     /// `opacity`, in [0, 1].
     pub opacity: f32,
+    /// `appearance`.
+    pub appearance: Appearance,
+    /// Whether `resize` is not `none` (a scroll container then shows a
+    /// resize grip).
+    pub resizable: bool,
+    /// Whether an author rule set the background (a styled form control
+    /// loses its native look).
+    pub author_background: bool,
+    /// Whether an author rule set any border or border-radius longhand.
+    pub author_border: bool,
     /// `transform` (empty = `none`).
     pub transform: Arc<[TransformOp]>,
     /// `transform-origin` (x, y), relative to the border box.
@@ -240,6 +399,9 @@ pub enum TransformOp {
     Skew(f32, f32),
 }
 
+/// An element's custom properties.
+pub type CustomProperties = Arc<HashMap<u32, chrominos_css::custom::CustomValue>>;
+
 /// Chromium's default `medium` font size.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
 /// Chromium's default fixed-pitch (monospace) font size.
@@ -250,6 +412,7 @@ impl ComputedStyle {
     #[must_use]
     pub fn initial() -> Self {
         Self {
+            custom_properties: CustomProperties::default(),
             color: Rgba::BLACK,
             font_family: Arc::from(vec![FontFamily::Serif]),
             font_size: DEFAULT_FONT_SIZE,
@@ -260,12 +423,17 @@ impl ComputedStyle {
             text_align: TextAlign::Start,
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
+            overflow_wrap: OverflowWrap::Normal,
             list_style_type: ListStyleType::Disc,
             visibility: Visibility::Visible,
+            pointer_events: PointerEvents::Auto,
             applied_text_decorations: TextDecorationLine::NONE,
             text_decoration_color: Rgba::BLACK,
             display: Display::Inline,
             background_color: Rgba::TRANSPARENT,
+            background_image: Arc::from([]),
+            background_clip: Arc::from([BgBox::BorderBox]),
+            background_origin: Arc::from([BgBox::PaddingBox]),
             margin: [LengthPercentageAuto::Px(0.0); 4],
             padding: [LengthPercentage::ZERO; 4],
             border_width: [0.0; 4],
@@ -281,6 +449,7 @@ impl ComputedStyle {
             text_decoration_line: TextDecorationLine::NONE,
             float: Float::None,
             clear: Clear::None,
+            content: chrominos_css::properties::Content::Normal,
             vertical_align: VerticalAlign::Baseline,
             position: Position::Static,
             inset: [LengthPercentageAuto::Auto; 4],
@@ -297,9 +466,15 @@ impl ComputedStyle {
             align_self: ItemAlignment::Auto,
             row_gap: LengthPercentage::ZERO,
             column_gap: LengthPercentage::ZERO,
+            border_spacing: (0.0, 0.0),
+            border_collapse: BorderCollapse::Separate,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             opacity: 1.0,
+            appearance: Appearance::None,
+            resizable: false,
+            author_background: false,
+            author_border: false,
             transform: Arc::from(Vec::new()),
             transform_origin: (LengthPercentage::Percent(50.0), LengthPercentage::Percent(50.0)),
             border_radius: [(LengthPercentage::ZERO, LengthPercentage::ZERO); 4],
@@ -311,6 +486,7 @@ impl ComputedStyle {
     #[must_use]
     pub fn inherit(&self) -> Self {
         Self {
+            custom_properties: Arc::clone(&self.custom_properties),
             color: self.color,
             font_family: Arc::clone(&self.font_family),
             font_size: self.font_size,
@@ -321,8 +497,12 @@ impl ComputedStyle {
             text_align: self.text_align,
             text_transform: self.text_transform,
             white_space: self.white_space,
+            overflow_wrap: self.overflow_wrap,
             list_style_type: self.list_style_type,
             visibility: self.visibility,
+            pointer_events: self.pointer_events,
+            border_spacing: self.border_spacing,
+            border_collapse: self.border_collapse,
             applied_text_decorations: self.applied_text_decorations,
             text_decoration_color: self.text_decoration_color,
             ..Self::initial()

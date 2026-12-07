@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 fontdb.workspace = true
+miniz_oxide.workspace = true
 rustybuzz.workspace = true
 ttf-parser.workspace = true
 

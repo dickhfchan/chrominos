@@ -1,0 +1,27 @@
+[package]
+name = "chrominos-js"
+description = "JavaScript: script execution and DOM bindings (QuickJS via rquickjs, behind an engine-agnostic boundary)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-dom.workspace = true
+chrominos-html.workspace = true
+chrominos-css.workspace = true
+chrominos-style.workspace = true
+chrominos-net.workspace = true
+rquickjs.workspace = true
+url.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
+chrominos-text.workspace = true
+tiny-skia.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+unicode-linebreak.workspace = true
 chrominos-dom.workspace = true
 chrominos-css.workspace = true
 chrominos-style.workspace = true

@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>API inventory</title>
+<!--
+  Lists the JavaScript API surface a browser exposes, in a window and in a
+  dedicated worker: global names, the members of each interface's prototype,
+  static members, and the members of singleton objects (navigator, document,
+  crypto, …). Only names are listed; no getter runs. scripts/api-diff.py
+  loads this page in headless Chrome and in Chrominos and compares the lists.
+-->
+<pre id="out">pending</pre>
+<script>
+function inventory(scope) {
+  const out = new Set();
+  const g = globalThis;
+  const stop = new Set([Object.prototype, Function.prototype]);
+  const names = (o) => {
+    const s = new Set();
+    for (let p = o; p && !stop.has(p); p = Object.getPrototypeOf(p)) {
+      for (const k of Object.getOwnPropertyNames(p)) s.add(k);
+      for (const k of Object.getOwnPropertySymbols(p)) s.add(k.toString());
+    }
+    return s;
+  };
+  const globals = new Set();
+  for (let p = g; p && !stop.has(p); p = Object.getPrototypeOf(p)) {
+    for (const k of Object.getOwnPropertyNames(p)) globals.add(k);
+  }
+  for (const name of globals) {
+    out.add(`${scope} ${name}`);
+    let v;
+    try { v = g[name]; } catch (e) { continue; }
+    if (typeof v === 'function' && /^[A-Z]/.test(name) && v.prototype) {
+      for (const k of Object.getOwnPropertyNames(v)) {
+        if (!['length', 'name', 'prototype', 'arguments', 'caller'].includes(k)) out.add(`${scope} ${name}::${k}`);
+      }
+      for (const k of Object.getOwnPropertyNames(v.prototype)) out.add(`${scope} ${name}.${k}`);
+    } else if (v && typeof v === 'object' && v !== g && !/^(window|self|globalThis|frames|parent|top)$/.test(name)) {
+      for (const k of names(v)) out.add(`${scope} ${name}~${k}`);
+    }
+  }
+  return [...out].sort().join('\n');
+}
+const lines = [inventory('window')];
+const show = () => { document.getElementById('out').textContent = lines.join('\n'); };
+show();
+try {
+  const w = new Worker(URL.createObjectURL(new Blob([`${inventory};postMessage(inventory('worker'))`], { type: 'text/javascript' })));
+  w.onmessage = (e) => { lines.push(e.data); show(); };
+} catch (e) {
+  lines.push('worker-failed ' + e);
+  show();
+}
+// Keeps the load (and virtual time) alive until the worker has answered.
+setTimeout(() => {}, 2000);
+</script>

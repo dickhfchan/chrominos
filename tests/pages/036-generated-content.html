@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="chrominos-max-mismatch" content="2">
+<title>Generated content: ::before and ::after</title>
+<style>
+  /* FR-CSS-14: ::before / ::after boxes with `content`. */
+  body { margin: 8px; font-size: 16px; }
+  .note::before { content: "Note: "; font-weight: bold; color: #d93025; }
+  .link::after { content: " (" attr(data-host) ")"; color: #5f6368; }
+  .say::before { content: open-quote; }
+  .say::after { content: close-quote; }
+  .none::before { content: none; }
+  .normal::before { content: normal; }
+  .hidden::before { content: "hidden"; display: none; }
+  /* The clearfix: floats are contained by the ::after block with clear. */
+  .clearfix::after { content: ""; display: block; clear: both; }
+  .clearfix > div { float: left; width: 120px; height: 40px; margin-right: 10px; background: #1a73e8; }
+  .after-floats { display: flex; height: 30px; background: #34a853; }
+  .block::before { content: "block before"; display: block; background: #fbbc04; padding: 4px; }
+  .block::after { content: ""; display: block; height: 10px; background: #a142f4; }
+  .chip::before { content: "1"; display: inline-block; width: 20px; height: 20px; line-height: 20px; text-align: center; border-radius: 10px; background: #e8710a; color: white; margin-right: 6px; }
+  .bar { position: relative; height: 24px; padding-left: 12px; }
+  .bar::before { content: ""; position: absolute; left: 0; top: 4px; width: 6px; height: 16px; background: #188038; }
+  .upper::after { content: " shout"; text-transform: uppercase; }
+</style>
+</head>
+<body>
+  <p class="note">Generated text is inline by default.</p>
+  <p><a class="link" data-host="example.org" href="#">A link</a> with its host after it.</p>
+  <p><span class="say">Quoted words</span> in curly quotes.</p>
+  <p class="none normal hidden">No generated boxes here.</p>
+  <div class="clearfix"><div></div><div></div><div></div></div>
+  <div class="after-floats">Below the floats, full width.</div>
+  <div class="block">Content between two block pseudo-elements.</div>
+  <p class="chip">An inline-block badge.</p>
+  <div class="bar">An absolutely positioned decoration.</div>
+  <p class="upper">Transformed:</p>
+</body>
+</html>

@@ -1,0 +1,1940 @@
+//! # chrominos-js
+//!
+//! JavaScript for Chrominos (SRS FR-JS-*, ADR-0010): runs a document's
+//! classic scripts against a DOM binding, then fires `DOMContentLoaded` and
+//! `load` and runs timers on virtual time, before style and layout see the
+//! document — the state Chrome's headless screenshot captures with
+//! `--virtual-time-budget`.
+//!
+//! | module | responsibility | Blink counterpart |
+//! |---|---|---|
+//! | [`engine`] | engine-agnostic boundary (`ScriptEngine`, `HostValue`) | `bindings/core/v8` |
+//! | [`quickjs`] | the QuickJS backend | V8 itself |
+//! | `host` | DOM operations behind `__host(op, …)` | `core/dom` |
+//! | `net` | `fetch` / `XMLHttpRequest` transport, CORS check, URL parsing | `core/fetch`, `core/xmlhttprequest` |
+//! | `prelude.js` | DOM classes, events, timers in JavaScript | IDL-generated bindings |
+//!
+//! **Milestone-1 simplifications** (SRS §6): all classic scripts run after
+//! parsing, in document order (deferred-script semantics, not
+//! parser-blocking); `async` scripts run in document order too; module
+//! scripts are skipped and `nomodule` fallbacks run; there is no layout
+//! information for scripts (`getBoundingClientRect` returns zeros).
+//!
+//! ```
+//! use chrominos_js::{ScriptOptions, run_scripts};
+//! let mut doc = chrominos_html::parse_with_scripting(
+//!     "<body><p id=p>old</p><script>document.getElementById('p').textContent = 'new'</script>", true);
+//! let report = run_scripts(&mut doc, None, &ScriptOptions::default());
+//! assert!(report.errors.is_empty());
+//! assert!(chrominos_html::parse("").body().is_some());
+//! let body = doc.body().unwrap();
+//! assert!(doc.text_content(body).starts_with("new"));
+//! ```
+
+pub mod engine;
+mod host;
+mod canvas;
+mod mail;
+mod net;
+pub mod quickjs;
+pub(crate) mod worker;
+
+pub use mail::{clock, set_mail_waker};
+pub use worker::WorkerInit;
+
+use chrominos_dom::{Document, NodeId};
+use engine::{HostValue, ScriptEngine};
+use host::Host;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use url::Url;
+
+/// Limits and environment for running a document's scripts.
+#[derive(Clone, Debug)]
+pub struct ScriptOptions {
+    /// Wall-clock limit for one script, event dispatch or timer callback.
+    pub script_budget: Duration,
+    /// Limit on the page's total script execution time (evaluation,
+    /// events and timers; waiting for the network does not count).
+    pub page_budget: Duration,
+    /// Virtual milliseconds of timers to run after `load` (Chrome's
+    /// `--virtual-time-budget`, 3000 in the comparison harness).
+    pub virtual_time_ms: f64,
+    /// Maximum timer callbacks to run (zero-delay timer loops).
+    pub max_timer_runs: usize,
+    /// Viewport size for `innerWidth` / `innerHeight`.
+    pub viewport: (f64, f64),
+    /// Print console output and errors to stderr as they happen.
+    pub echo_console: bool,
+    /// The document is in an `<iframe>`: `window.parent` and `window.top`
+    /// are the embedding page, reached through `postMessage`.
+    pub framed: bool,
+    /// `window.name`: in a frame, the `<iframe>`'s `name` attribute.
+    pub window_name: String,
+    /// In a frame: the embedding page's origin (serialised). When it is
+    /// the frame's own origin, `parent` offers the standard built-ins;
+    /// otherwise other members throw SecurityError, as across origins.
+    pub parent_origin: Option<String>,
+    /// The context is a dedicated worker (HTML §10.2), not a window: its
+    /// global is a `DedicatedWorkerGlobalScope` and the document's URL is
+    /// the worker's script URL.
+    pub worker: Option<WorkerInit>,
+    /// The default time zone (an IANA name) instead of the system's, as
+    /// DevTools' `Emulation.setTimezoneOverride` sets it in Chrome.
+    pub time_zone: Option<String>,
+}
+
+impl Default for ScriptOptions {
+    fn default() -> Self {
+        Self {
+            script_budget: Duration::from_secs(2),
+            page_budget: Duration::from_secs(10),
+            virtual_time_ms: 3000.0,
+            max_timer_runs: 5000,
+            viewport: (800.0, 600.0),
+            echo_console: false,
+            framed: false,
+            parent_origin: None,
+            window_name: String::new(),
+            worker: None,
+            time_zone: None,
+        }
+    }
+}
+
+/// What happened while running a document's scripts.
+#[derive(Clone, Debug, Default)]
+pub struct ScriptReport {
+    /// Scripts executed (parser-inserted and dynamically inserted).
+    pub scripts_run: usize,
+    /// Uncaught errors, formatted `Name: message (frame)`.
+    pub errors: Vec<String>,
+    /// Console output and uncaught errors, in order.
+    pub console: Vec<String>,
+    /// Timer callbacks run.
+    pub timers_run: usize,
+    /// Whether the page budget ran out.
+    pub budget_exhausted: bool,
+    /// Messages posted to other windows during the load.
+    pub messages: Vec<OutMessage>,
+    /// The last navigation the scripts asked for during the load (e.g.
+    /// `location.replace()` after a challenge script set a cookie). The
+    /// embedder performs it, replacing the history entry (HTML: the
+    /// document is not completely loaded yet).
+    pub navigation: Option<Navigation>,
+    /// Wall-clock time waiting for script fetches (batches fetch in
+    /// parallel, so this is less than the sum of the fetches).
+    pub fetch_time: Duration,
+    /// Time compiling and running script bodies (incl. microtasks).
+    pub eval_time: Duration,
+    /// Time in event dispatch and timer callbacks.
+    pub event_time: Duration,
+    /// The slowest scripts to evaluate, slowest first (at most 5).
+    pub slowest: Vec<(String, Duration)>,
+}
+
+impl ScriptReport {
+    /// One-line timing summary for logs.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let slow: Vec<String> = self.slowest.iter().take(3).map(|(n, d)| format!("{} {:.0} ms", short_name(n), ms(*d))).collect();
+        format!(
+            "{} scripts, {} timers, {} errors; fetch {:.0} ms, eval {:.0} ms, events+timers {:.0} ms; slowest: {}",
+            self.scripts_run,
+            self.timers_run,
+            self.errors.len(),
+            ms(self.fetch_time),
+            ms(self.eval_time),
+            ms(self.event_time),
+            slow.join(", ")
+        )
+    }
+}
+
+fn short_name(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let tail = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path);
+    if tail.len() > 40 { &tail[..40.min(tail.len())] } else { tail }
+}
+
+/// The bindings, evaluated before any page script.
+const PRELUDE: &str = include_str!("prelude.js");
+/// `Intl` (FR-JS-12): a stub, evaluated before the prelude (it keeps
+/// `__host`, which the prelude removes), loads intl.js on first use through
+/// the host op `intlSource`.
+const INTL_STUB: &str = include_str!("intl-stub.js");
+pub(crate) const INTL: &str = include_str!("intl.js");
+/// Canvas 2D (FR-CANVAS-1): loaded by the prelude on first use through the
+/// host op `canvasSource`; the source evaluates to an installer function.
+pub(crate) const CANVAS: &str = include_str!("canvas.js");
+
+/// Whether a `<script type=…>` is a classic script we run (HTML §4.12.1.1).
+fn is_classic_script(doc: &Document, n: NodeId) -> bool {
+    let Some(el) = doc.node(n).as_element() else { return false };
+    match el.attr("type").map(|t| t.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(t) => matches!(
+            t.as_str(),
+            "" | "text/javascript"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "application/x-javascript"
+                | "text/ecmascript"
+                | "text/jscript"
+                | "text/livescript"
+                | "text/x-javascript"
+                | "text/x-ecmascript"
+                | "text/javascript1.0"
+                | "text/javascript1.1"
+                | "text/javascript1.2"
+                | "text/javascript1.3"
+                | "text/javascript1.4"
+                | "text/javascript1.5"
+        ),
+    }
+}
+
+/// A script's source: inline text or the fetched `src`.
+enum Source {
+    Inline(String),
+    External(Url, Result<String, String>),
+}
+
+fn script_source(doc: &Document, n: NodeId, base: Option<&Url>) -> Option<(Url, Option<String>)> {
+    let src = doc.node(n).as_element()?.attr("src")?.trim().to_owned();
+    let url = match base {
+        Some(b) => b.join(&src).ok()?,
+        None => Url::parse(&src).ok()?,
+    };
+    Some((url, None))
+}
+
+pub(crate) fn fetch(url: &Url) -> Result<String, String> {
+    match chrominos_net::fetch(url) {
+        Ok(r) => Ok(r.text()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Fetches slower than this are logged.
+const SLOW_FETCH: Duration = Duration::from_millis(1500);
+
+/// The sources of `scripts`, fetching external ones concurrently.
+fn fetch_all(doc: &Document, scripts: &[NodeId], base: Option<&Url>) -> Vec<Source> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = scripts
+            .iter()
+            .map(|&n| match script_source(doc, n, base) {
+                Some((url, _)) => scope.spawn(move || {
+                    let t = Instant::now();
+                    let r = fetch(&url);
+                    if t.elapsed() > SLOW_FETCH {
+                        eprintln!("[js] slow script fetch: {url} took {} ms", t.elapsed().as_millis());
+                    }
+                    Source::External(url.clone(), r)
+                }),
+                None => {
+                    let text = doc.text_content(n);
+                    scope.spawn(move || Source::Inline(text))
+                }
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(Source::Inline(String::new()))).collect()
+    })
+}
+
+/// Runs every classic script in `doc` (in document order), then
+/// `DOMContentLoaded`, `load` and timers up to the virtual-time budget.
+/// Script errors are caught and reported; they never abort the page.
+///
+/// Parse `doc` with the scripting flag on
+/// ([`chrominos_html::parse_with_scripting`]) when calling this.
+pub fn run_scripts(doc: &mut Document, base: Option<&Url>, opts: &ScriptOptions) -> ScriptReport {
+    // Scripts run on a thread with a known, large stack: callers (the
+    // shell's loader threads, test threads) may have only 2 MB, less than
+    // the engine's recursion cap, and overflowing it aborts the process.
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("chrominos-js".into())
+            .stack_size(quickjs::THREAD_STACK)
+            .spawn_scoped(s, || {
+                let ctx = mail::new_context();
+                let (d, report, _) = boot(std::mem::take(doc), base.cloned(), opts.clone(), ctx);
+                mail::end_context(ctx);
+                *doc = d;
+                report
+            })
+            .map_or_else(|_| ScriptReport::default(), |h| h.join().unwrap_or_default())
+    })
+}
+
+/// Runs `doc`'s scripts like [`run_scripts`], then keeps the page's script
+/// context alive for user input ([`ScriptSession::dispatch`]): the
+/// listeners the page registered stay reachable, as in a browser tab.
+/// There is no session when the document has no scripts.
+pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOptions) -> (ScriptReport, Option<ScriptSession>) {
+    let (init_tx, init_rx) = std::sync::mpsc::channel();
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
+    let (d, base, opts) = (std::mem::take(doc), base.cloned(), opts.clone());
+    let ctx = opts.worker.as_ref().map_or_else(mail::new_context, |w| w.context);
+    let spawned = std::thread::Builder::new().name("chrominos-js".into()).stack_size(quickjs::THREAD_STACK).spawn(move || {
+        let (doc, report, runner) = boot(d, base, opts, ctx);
+        let live = runner.is_some();
+        if init_tx.send((doc, report, live)).is_err() {
+            return;
+        }
+        if let Some(mut run) = runner {
+            while let Ok(cmd) = cmd_rx.recv() {
+                let _ = match cmd {
+                    Command::Dispatch(doc, input, reply) => reply.send(run.user_input(doc, &input)),
+                    Command::Poll(doc, reply) => reply.send(run.poll(doc)),
+                };
+            }
+        }
+    });
+    if spawned.is_err() {
+        mail::end_context(ctx);
+        return (ScriptReport::default(), None);
+    }
+    match init_rx.recv() {
+        Ok((d, report, live)) => {
+            *doc = d;
+            if !live {
+                mail::end_context(ctx);
+            }
+            (report, live.then_some(ScriptSession { tx: cmd_tx, ctx }))
+        }
+        Err(_) => {
+            mail::end_context(ctx);
+            (ScriptReport::default(), None) // the script thread died; the document is lost
+        }
+    }
+}
+
+/// Where script asked to go (performed by the embedder, after the event).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Navigation {
+    /// `location.href = …`, `location.assign()`, a script-clicked link…
+    Url(Url),
+    /// `form.submit()` / an accepted `form.requestSubmit()`.
+    SubmitForm(NodeId),
+}
+
+/// A key for [`UserInput::KeyDown`] / [`UserInput::KeyUp`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Key {
+    /// `KeyboardEvent.key`: the character, or a name such as `Enter`.
+    pub key: String,
+    /// `KeyboardEvent.code`, e.g. `KeyA` (may be empty).
+    pub code: String,
+    /// Shift held.
+    pub shift: bool,
+    /// Control held.
+    pub ctrl: bool,
+    /// Alt/Option held.
+    pub alt: bool,
+    /// Meta/Command held.
+    pub meta: bool,
+}
+
+/// User input to deliver to a page's scripts as trusted DOM events.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UserInput {
+    /// A primary click on `target` at viewport position `(x, y)`:
+    /// `pointerdown`, `mousedown`, focus change, `pointerup`, `mouseup`,
+    /// `click`.
+    Click {
+        /// The hit element.
+        target: NodeId,
+        /// Viewport x.
+        x: f32,
+        /// Viewport y.
+        y: f32,
+    },
+    /// `keydown` (and `keypress` for characters and Enter) at the focused
+    /// element, or the body.
+    KeyDown(Key),
+    /// `keyup`.
+    KeyUp(Key),
+    /// `input` on an edited control (after the edit).
+    Input {
+        /// The control.
+        target: NodeId,
+        /// Inserted text, if any.
+        data: Option<String>,
+        /// `InputEvent.inputType`, e.g. `insertText`.
+        input_type: &'static str,
+    },
+    /// `change` on a control whose value was committed.
+    Change {
+        /// The control.
+        target: NodeId,
+    },
+    /// The document in `<iframe>` `target` finished loading (or failed):
+    /// fires `load` at the element (HTML §4.8.5 "iframe load event steps").
+    FrameLoaded {
+        /// The `<iframe>` element.
+        target: NodeId,
+    },
+    /// A `postMessage` from another window: fires `message` at `window`.
+    Message {
+        /// The message data (JSON from [`OutMessage`]).
+        data: String,
+        /// The sender's origin (`event.origin`).
+        origin: String,
+        /// The sender (`event.source`).
+        source: MessageSource,
+    },
+    /// The embedder focused `target` without a click (focus carried over
+    /// from a page's preview): `blur`/`focus`/`focusin`/`focusout`.
+    Focus {
+        /// The newly focused element.
+        target: NodeId,
+    },
+}
+
+/// What the page's scripts did with one [`UserInput`].
+#[derive(Clone, Debug, Default)]
+pub struct InputOutcome {
+    /// False when a listener called `preventDefault()`: skip the default
+    /// action (focusing, inserting the character, submitting…).
+    pub default_allowed: bool,
+    /// Navigation script requested, if any.
+    pub navigation: Option<Navigation>,
+    /// Focus moved by script: `Some(None)` blurred everything.
+    pub focus: Option<Option<NodeId>>,
+    /// Whether script changed the document (it must be re-rendered).
+    pub dom_changed: bool,
+    /// The document's URL after `history.pushState()`/`replaceState()` or
+    /// a fragment change, if it changed (no new document is loaded).
+    pub url: Option<Url>,
+    /// When the page next needs [`ScriptSession::poll`]: a response is in
+    /// flight or a timer is due then. `None`: nothing scheduled.
+    pub wake_in: Option<Duration>,
+    /// `postMessage` calls to other windows, for the embedder to deliver.
+    pub messages: Vec<OutMessage>,
+}
+
+/// A `postMessage` to another window (HTML §9.4.3), as structured-clone
+/// data serialised to JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutMessage {
+    /// `window.parent.postMessage()` / `window.top.postMessage()` from a
+    /// framed document.
+    ToParent {
+        /// The message data.
+        data: String,
+        /// `targetOrigin`: `*` or an origin the receiver must have.
+        target_origin: String,
+    },
+    /// `parent.frames[name].postMessage()` from a framed document: to the
+    /// sibling frame called `name`.
+    ToSibling {
+        /// The sibling's `<iframe name>`.
+        name: String,
+        /// The message data.
+        data: String,
+        /// `targetOrigin`: `*` or an origin the receiver must have.
+        target_origin: String,
+    },
+    /// `iframe.contentWindow.postMessage()`.
+    ToFrame {
+        /// The `<iframe>` element.
+        frame: NodeId,
+        /// The message data.
+        data: String,
+        /// `targetOrigin`: `*` or an origin the receiver must have.
+        target_origin: String,
+    },
+}
+
+/// Which window a received message came from (`event.source`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageSource {
+    /// The embedding page.
+    Parent,
+    /// The document in this `<iframe>` element.
+    Frame(NodeId),
+    /// A sibling frame, by its `<iframe name>` (`parent.frames[name]`).
+    Sibling(String),
+}
+
+/// A page's live script context, on its own thread ([`start_session`]).
+/// Dropping it ends the thread.
+pub struct ScriptSession {
+    tx: std::sync::mpsc::Sender<Command>,
+    /// The context's id in [`mail`]'s registry.
+    ctx: u64,
+}
+
+impl Drop for ScriptSession {
+    fn drop(&mut self) {
+        mail::end_context(self.ctx);
+    }
+}
+
+enum Command {
+    Dispatch(Document, UserInput, std::sync::mpsc::Sender<(Document, InputOutcome)>),
+    Poll(Document, std::sync::mpsc::Sender<(Document, InputOutcome)>),
+}
+
+impl std::fmt::Debug for ScriptSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScriptSession")
+    }
+}
+
+impl ScriptSession {
+    /// Delivers `input` to the page's listeners, lending them `doc` (the
+    /// page's document, with any edits the embedder made since). Runs the
+    /// microtasks and inserted scripts that follow, and timers already
+    /// due; later work waits for [`ScriptSession::poll`]. Responses in
+    /// flight are not waited for.
+    pub fn dispatch(&self, doc: &mut Document, input: UserInput) -> InputOutcome {
+        self.round_trip(doc, |doc, reply| Command::Dispatch(doc, input, reply))
+    }
+
+    /// Runs what has come due since the last call: timers (on the wall
+    /// clock, after load) and the handlers of responses that have arrived.
+    /// Call it when [`InputOutcome::wake_in`] says so.
+    pub fn poll(&self, doc: &mut Document) -> InputOutcome {
+        self.round_trip(doc, Command::Poll)
+    }
+
+    /// Whether another context (a worker, a frame holding one end of a
+    /// transferred `MessagePort`) has sent this one a message since its
+    /// last task: it needs [`ScriptSession::poll`] now.
+    #[must_use]
+    pub fn has_mail(&self) -> bool {
+        mail::has_mail(self.ctx)
+    }
+
+    fn round_trip(&self, doc: &mut Document, cmd: impl FnOnce(Document, std::sync::mpsc::Sender<(Document, InputOutcome)>) -> Command) -> InputOutcome {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if self.tx.send(cmd(std::mem::take(doc), reply_tx)).is_err() {
+            return InputOutcome { default_allowed: true, ..InputOutcome::default() };
+        }
+        match reply_rx.recv() {
+            Ok((d, outcome)) => {
+                *doc = d;
+                outcome
+            }
+            // The script thread panicked holding the document.
+            Err(_) => InputOutcome { default_allowed: true, ..InputOutcome::default() },
+        }
+    }
+}
+
+/// A JavaScript string literal for `s`.
+fn js_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Parses and runs `doc`'s scripts; returns the document, the report and,
+/// when there were scripts, the runner holding the live context.
+fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Document, ScriptReport, Option<Runner>) {
+    let mut report = ScriptReport::default();
+
+    // Parser-inserted scripts, in document order; external ones are
+    // fetched concurrently up front (Blink's preload scanner). A worker
+    // runs its one script instead (its document is empty).
+    let parser_scripts: Vec<NodeId> =
+        if opts.worker.is_some() { Vec::new() } else { doc.descendants(doc.root()).filter(|&n| host::is_script(&doc, n)).collect() };
+    let runnable: Vec<NodeId> = match &opts.worker {
+        Some(_) => vec![doc.root()],
+        None => parser_scripts.iter().copied().filter(|&n| is_classic_script(&doc, n)).collect(),
+    };
+    if runnable.is_empty() {
+        return (doc, report, None);
+    }
+    let t = Instant::now();
+    let sources = match (&opts.worker, &base) {
+        (Some(WorkerInit { source: Some(text), .. }), _) => vec![Source::Inline(text.clone())],
+        (Some(_), Some(url)) => vec![Source::External(url.clone(), fetch(url))],
+        (Some(_), None) => vec![Source::Inline(String::new())],
+        (None, _) => fetch_all(&doc, &runnable, base.as_ref()),
+    };
+    report.fetch_time += t.elapsed();
+
+    let mut engine = match quickjs::QuickJs::new() {
+        Ok(e) => e,
+        Err(e) => {
+            report.errors.push(e.0);
+            return (doc, report, None);
+        }
+    };
+    let host = Rc::new(RefCell::new(Host::new(doc, base, opts.viewport, opts.echo_console)));
+    host.borrow_mut().framed = opts.framed;
+    host.borrow_mut().parent_origin = opts.parent_origin.clone();
+    host.borrow_mut().window_name.clone_from(&opts.window_name);
+    host.borrow_mut().time_zone.clone_from(&opts.time_zone);
+    host.borrow_mut().ctx = ctx;
+    host.borrow_mut().worker.clone_from(&opts.worker);
+    host.borrow_mut().started.extend(parser_scripts.iter().copied());
+    let h2 = Rc::clone(&host);
+    // Waiting for a response (`netTake` blocks during the load) is not
+    // script time: it moves the running code's deadline back and is left
+    // out of the page budget.
+    let net_wait = Rc::new(std::cell::Cell::new(Duration::ZERO));
+    let (deadline, waited) = (engine.deadline_cell(), Rc::clone(&net_wait));
+    engine.install_host(Box::new(move |op, args| {
+        let t = Instant::now();
+        let r = h2.borrow_mut().call(op, args);
+        if op == "netTake" || op == "importScript" {
+            let w = t.elapsed();
+            deadline.set(deadline.get() + w);
+            waited.set(waited.get() + w);
+        }
+        r
+    }));
+
+    let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new() };
+    if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
+        run.error(format!("intl: {e}"));
+    }
+    let booted = if let Err(e) = run.engine.eval(PRELUDE, "chrominos:prelude.js", Instant::now() + Duration::from_secs(5)) {
+        run.error(format!("prelude: {e}"));
+        false
+    } else {
+        for (&n, source) in runnable.iter().zip(sources) {
+            if run.out_of_time() {
+                break;
+            }
+            run.execute(n, source);
+            run.drain_pending();
+        }
+        for event in ["DOMContentLoaded", "load"] {
+            run.eval_hook(&format!("__fire('{event}')"));
+        }
+        run.run_timers();
+        // Debugging aid, like a DevTools console: `CHROMINOS_JS_PROBE`
+        // runs after the page settles and its value is logged.
+        if let Ok(code) = std::env::var("CHROMINOS_JS_PROBE") {
+            run.probe(&code);
+        }
+        true
+    };
+    if booted {
+        run.go_live();
+    }
+    {
+        let mut h = host.borrow_mut();
+        let h = &mut *h;
+        h.canvas.flush(&mut h.doc);
+    }
+    let doc = std::mem::take(&mut host.borrow_mut().doc);
+    let mut report = std::mem::take(&mut run.report);
+    report.console = std::mem::take(&mut host.borrow_mut().console);
+    {
+        let mut h = host.borrow_mut();
+        report.navigation = h.navigation.take();
+        report.messages = std::mem::take(&mut h.outbox);
+        h.url_change = None;
+        h.focus_request = None;
+        h.dirty = false;
+    }
+    (doc, report, booted.then_some(run))
+}
+
+/// A page's script context and its budget accounting.
+struct Runner {
+    engine: quickjs::QuickJs,
+    host: Rc<RefCell<Host>>,
+    report: ScriptReport,
+    opts: ScriptOptions,
+    /// After load, timers follow the wall clock: the instant the load
+    /// ended and the virtual time it ended at.
+    live_clock: Option<(Instant, f64)>,
+    /// Total time host calls spent waiting for the network.
+    net_wait: Rc<std::cell::Cell<Duration>>,
+    /// Time the load spent holding virtual time for the network.
+    load_net_waited: Duration,
+    /// Scripts inserted after load, still being fetched.
+    loading: Vec<(NodeId, std::thread::JoinHandle<Source>)>,
+}
+
+/// The longest a page load holds virtual time for responses in flight;
+/// later ones are delivered after load, while the page is shown.
+const LOAD_NETWORK_WAIT: Duration = Duration::from_secs(5);
+
+/// How long one request may hold the load's virtual time.
+const NETWORK_HOLD: Duration = Duration::from_secs(2);
+
+/// How often to look for a response in flight (ms).
+const NET_POLL: Duration = Duration::from_millis(16);
+
+/// Wall-clock limit for each listener, timer or script run in response to
+/// user input. Larger than the load-time per-script limit: the user is
+/// waiting for this one task (Baidu's search post-processes its result
+/// HTML with regular expressions, which QuickJS takes seconds over).
+const INPUT_SCRIPT_BUDGET: Duration = Duration::from_secs(5);
+
+impl Runner {
+    /// Switches to the wall clock for timers (after load).
+    fn go_live(&mut self) {
+        let now = match self.eval_hook("__vnow()") {
+            HostValue::Number(v) => v,
+            _ => self.opts.virtual_time_ms,
+        };
+        self.live_clock = Some((Instant::now(), now));
+        self.host.borrow_mut().live = true;
+    }
+
+    /// Virtual time corresponding to now.
+    fn live_now(&self) -> f64 {
+        self.live_clock.map_or(self.opts.virtual_time_ms, |(at, v)| v + at.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Runs the timers (and response deliveries) that are due, with `doc`
+    /// lent to the page (see [`ScriptSession::poll`]).
+    fn poll(&mut self, doc: Document) -> (Document, InputOutcome) {
+        self.task(doc, None)
+    }
+
+    /// Delivers one user input (see [`ScriptSession::dispatch`]).
+    fn user_input(&mut self, doc: Document, input: &UserInput) -> (Document, InputOutcome) {
+        self.task(doc, Some(input))
+    }
+
+    fn task(&mut self, doc: Document, input: Option<&UserInput>) -> (Document, InputOutcome) {
+        self.host.borrow_mut().doc = doc;
+        // Each input gets a fresh budget, like a task in its own right.
+        self.report = ScriptReport::default();
+        self.opts.script_budget = self.opts.script_budget.max(INPUT_SCRIPT_BUDGET);
+        let allowed = input.is_none_or(|i| self.dispatch_input(i));
+        self.pump_workers();
+        self.deliver_mail();
+        self.run_arrived_scripts();
+        self.run_timers_until(self.live_now());
+        let ctx = self.host.borrow().ctx;
+        let wake_in = if mail::has_mail(ctx) {
+            Some(Duration::ZERO)
+        } else if self.host.borrow().net_busy() || !self.loading.is_empty() {
+            Some(NET_POLL)
+        } else {
+            match self.eval_hook("__nextDue()") {
+                HostValue::Number(due) => Some(Duration::from_secs_f64(((due - self.live_now()) / 1000.0).max(0.0))),
+                _ => None,
+            }
+        };
+        let workers_wake = self.host.borrow().workers.iter().filter_map(worker::WorkerHandle::wake).min();
+        let wake_in = [wake_in, workers_wake].into_iter().flatten().min();
+        let mut h = self.host.borrow_mut();
+        h.console.clear();
+        let outcome = InputOutcome {
+            default_allowed: allowed,
+            navigation: h.navigation.take(),
+            focus: h.focus_request.take(),
+            dom_changed: std::mem::take(&mut h.dirty),
+            url: h.url_change.take(),
+            wake_in,
+            messages: std::mem::take(&mut h.outbox),
+        };
+        let h = &mut *h;
+        h.canvas.flush(&mut h.doc);
+        (std::mem::take(&mut h.doc), outcome)
+    }
+
+    /// Gives each of the context's workers a turn if one is due.
+    fn pump_workers(&mut self) {
+        let mut workers = std::mem::take(&mut self.host.borrow_mut().workers);
+        for w in &mut workers {
+            w.pump();
+        }
+        workers.retain(|w| !w.ended());
+        // Pumping runs no script here, so no worker was started meanwhile.
+        self.host.borrow_mut().workers = workers;
+    }
+
+    /// Delivers the messages other contexts sent this one: to the global
+    /// (a worker's owner posted), to `Worker` objects, to transferred
+    /// `MessagePort`s. Each is a task of its own; a handler's reply to a
+    /// port in this same context is delivered in a later round.
+    fn deliver_mail(&mut self) {
+        let ctx = self.host.borrow().ctx;
+        for _ in 0..8 {
+            let mail = mail::take(ctx);
+            if mail.is_empty() {
+                break;
+            }
+            mail::trace(|| format!("ctx {ctx} handles {} mail", mail.len()));
+            for m in mail {
+                let hook = match m {
+                    mail::Mail::FromOwner(data) => format!("__message({}, '', 'owner', 0)", js_string(&data)),
+                    mail::Mail::FromWorker(id, data) => format!("__workerMessage({id}, {})", js_string(&data)),
+                    mail::Mail::WorkerError(id, msg) => format!("__workerError({id}, {})", js_string(&msg)),
+                    mail::Mail::Port { channel, end, data } => format!("__portMessage({channel}, {end}, {})", js_string(&data)),
+                };
+                self.eval_hook(&hook);
+            }
+        }
+    }
+
+    /// Runs the scripts inserted after load whose fetch has finished, in
+    /// the order they arrived (they are async scripts).
+    fn run_arrived_scripts(&mut self) {
+        while let Some(i) = self.loading.iter().position(|(_, h)| h.is_finished()) {
+            let (n, handle) = self.loading.remove(i);
+            if let Ok(source) = handle.join() {
+                self.execute(n, source);
+                self.drain_pending();
+            }
+        }
+    }
+
+    /// Fires `input`'s DOM events; returns whether the default action may run.
+    fn dispatch_input(&mut self, input: &UserInput) -> bool {
+        let (kind, target, init) = match input {
+            UserInput::Click { target, x, y } => ("click", Some(*target), format!("{{clientX:{x},clientY:{y},screenX:{x},screenY:{y}}}")),
+            UserInput::KeyDown(k) | UserInput::KeyUp(k) => (
+                if matches!(input, UserInput::KeyDown(_)) { "keydown" } else { "keyup" },
+                None,
+                format!(
+                    "{{key:{},code:{},shiftKey:{},ctrlKey:{},altKey:{},metaKey:{}}}",
+                    js_string(&k.key),
+                    js_string(&k.code),
+                    k.shift,
+                    k.ctrl,
+                    k.alt,
+                    k.meta
+                ),
+            ),
+            UserInput::Input { target, data, input_type } => (
+                "input",
+                Some(*target),
+                format!("{{data:{},inputType:{}}}", data.as_deref().map_or_else(|| "null".to_owned(), js_string), js_string(input_type)),
+            ),
+            UserInput::Change { target } => ("change", Some(*target), "{}".to_owned()),
+            UserInput::Focus { target } => ("focus", Some(*target), "{}".to_owned()),
+            UserInput::FrameLoaded { target } => {
+                self.eval_hook(&format!("__scriptDone({}, true)", target.index()));
+                return true;
+            }
+            UserInput::Message { data, origin, source } => {
+                let src = match source {
+                    MessageSource::Parent => "'parent', 0".to_owned(),
+                    MessageSource::Frame(n) => format!("'frame', {}", n.index()),
+                    MessageSource::Sibling(name) => format!("'sibling', {}", js_string(name)),
+                };
+                self.eval_hook(&format!("__message({}, {}, {src})", js_string(data), js_string(origin)));
+                return true;
+            }
+        };
+        let id = target.map_or_else(|| "null".to_owned(), |n| n.index().to_string());
+        self.eval_hook(&format!("__user('{kind}', {id}, {init})")) != HostValue::Bool(false)
+    }
+
+    /// Script execution time used so far.
+    fn used(&self) -> Duration {
+        self.report.eval_time + self.report.event_time
+    }
+
+    fn out_of_time(&mut self) -> bool {
+        let out = self.used() >= self.opts.page_budget;
+        if out && !self.report.budget_exhausted {
+            self.report.budget_exhausted = true;
+            self.error("page script budget exhausted; remaining scripts skipped".to_owned());
+        }
+        out
+    }
+
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.opts.script_budget.min(self.opts.page_budget.saturating_sub(self.used()))
+    }
+
+    fn error(&mut self, msg: String) {
+        self.host.borrow_mut().log(format!("Uncaught {msg}"));
+        self.report.errors.push(msg);
+    }
+
+    fn jobs(&mut self) {
+        let deadline = self.deadline();
+        for e in self.engine.run_jobs(deadline) {
+            self.error(e.0);
+        }
+    }
+
+    /// Runs one script element's source.
+    fn execute(&mut self, n: NodeId, source: Source) {
+        let (name, text) = match source {
+            Source::Inline(t) => (self.host.borrow().base.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string), Ok(t)),
+            Source::External(url, r) => (url.to_string(), r),
+        };
+        let ok = match text {
+            Ok(text) => {
+                self.host.borrow_mut().current_script = Some(n);
+                let deadline = self.deadline();
+                let t = Instant::now();
+                let w0 = self.net_wait.get();
+                let r = self.engine.eval(&text, &name, deadline);
+                self.host.borrow_mut().current_script = None;
+                self.report.scripts_run += 1;
+                if let Err(e) = r {
+                    self.error(e.0);
+                }
+                self.jobs();
+                let took = t.elapsed().saturating_sub(self.net_wait.get() - w0);
+                self.report.eval_time += took;
+                let slowest = &mut self.report.slowest;
+                slowest.push((name.clone(), took));
+                slowest.sort_by_key(|s| std::cmp::Reverse(s.1));
+                slowest.truncate(5);
+                true
+            }
+            Err(e) => {
+                self.error(format!("failed to load {name}: {e}"));
+                false
+            }
+        };
+        let is_external = self.host.borrow().doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some());
+        if is_external {
+            self.eval_hook(&format!("__scriptDone({}, {ok})", n.index()));
+        }
+    }
+
+    /// Runs scripts inserted by script, until none are left. Each batch
+    /// of queued scripts is fetched concurrently, then run in insertion
+    /// order (they are async scripts, so any order is conforming).
+    fn drain_pending(&mut self) {
+        loop {
+            if self.out_of_time() {
+                return;
+            }
+            let batch: Vec<NodeId> = {
+                let mut h = self.host.borrow_mut();
+                let all = std::mem::take(&mut h.pending);
+                all.into_iter().filter(|&n| is_classic_script(&h.doc, n)).collect()
+            };
+            if batch.is_empty() {
+                return;
+            }
+            if self.live_clock.is_some() {
+                // After load, an inserted script's fetch never holds up
+                // the task: it runs once it has arrived (a later poll).
+                for n in batch {
+                    let found = {
+                        let h = self.host.borrow();
+                        script_source(&h.doc, n, h.base.as_ref())
+                    };
+                    match found {
+                        Some((url, _)) => {
+                            let u = url.clone();
+                            self.loading.push((n, std::thread::spawn(move || Source::External(url, fetch(&u)))));
+                        }
+                        None => {
+                            let text = self.host.borrow().doc.text_content(n);
+                            self.execute(n, Source::Inline(text));
+                        }
+                    }
+                }
+                continue;
+            }
+            let t = Instant::now();
+            let sources = {
+                let h = self.host.borrow();
+                fetch_all(&h.doc, &batch, h.base.as_ref())
+            };
+            self.report.fetch_time += t.elapsed();
+            for (n, source) in batch.into_iter().zip(sources) {
+                if self.out_of_time() {
+                    return;
+                }
+                self.execute(n, source);
+            }
+        }
+    }
+
+    /// Evaluates a prelude hook, then microtasks and inserted scripts.
+    /// Evaluates `code` outside the page budget and logs its value.
+    fn probe(&mut self, code: &str) {
+        let line = match self.engine.eval(code, "chrominos:probe", Instant::now() + self.opts.script_budget) {
+            Ok(v) => format!("probe: {}", v.as_str()),
+            Err(e) => format!("probe failed: {}", e.0),
+        };
+        self.host.borrow_mut().log(line);
+    }
+
+    fn eval_hook(&mut self, code: &str) -> HostValue {
+        if self.out_of_time() {
+            return HostValue::Undefined;
+        }
+        let deadline = self.deadline();
+        let t = Instant::now();
+        let w0 = self.net_wait.get();
+        let r = match self.engine.eval(code, "chrominos:hook", deadline) {
+            Ok(v) => v,
+            Err(e) => {
+                self.error(e.0);
+                HostValue::Undefined
+            }
+        };
+        self.jobs();
+        self.report.event_time += t.elapsed().saturating_sub(self.net_wait.get() - w0);
+        self.drain_pending();
+        r
+    }
+
+    fn run_timers(&mut self) {
+        self.run_timers_until(self.opts.virtual_time_ms);
+    }
+
+    /// Runs timers due by virtual time `limit` (ms).
+    /// During the load, virtual time does not pass while requests are in
+    /// flight (as under Chrome's `--virtual-time-budget`): before a timer
+    /// that would advance it, wait until some response has arrived. Other
+    /// work due now is never held up. Requests slower than
+    /// [`NETWORK_HOLD`] (telemetry, ads) are not waited for, and total
+    /// waiting is capped ([`LOAD_NETWORK_WAIT`]): those responses are
+    /// delivered after load, while the page is already shown.
+    ///
+    /// Workers count as work in flight too: they run on the wall clock, so
+    /// a page's timeout for a worker's answer (reCAPTCHA's RPCs) must not
+    /// expire on virtual time before the worker has had the chance to
+    /// reply. While a worker is booting or has messages to handle, virtual
+    /// time waits and the worker runs; its answers are delivered at once.
+    ///
+    /// Returns whether it stopped because messages arrived for this
+    /// context (to deliver, and then wait again).
+    fn await_network(&mut self, limit: f64) -> bool {
+        if self.live_clock.is_some() || self.load_net_waited >= LOAD_NETWORK_WAIT {
+            return false;
+        }
+        let num = |v: HostValue| if let HostValue::Number(n) = v { Some(n) } else { None };
+        let next = num(self.eval_hook("__nextDue()"));
+        let now = num(self.eval_hook("__vnow()")).unwrap_or(0.0);
+        if next.is_none_or(|d| d <= now || d > limit) {
+            return false; // work is due now, or none is left within the budget
+        }
+        let t = Instant::now();
+        let ctx = self.host.borrow().ctx;
+        let mut arrived = false;
+        while self.load_net_waited + t.elapsed() < LOAD_NETWORK_WAIT {
+            self.pump_workers();
+            if mail::has_mail(ctx) {
+                arrived = true; // an answer to deliver before time moves on
+                break;
+            }
+            let workers_busy = self.host.borrow().workers.iter().any(worker::WorkerHandle::busy);
+            if !workers_busy && !self.host.borrow().net_worth_waiting(NETWORK_HOLD) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.load_net_waited += t.elapsed();
+        arrived
+    }
+
+    fn run_timers_until(&mut self, limit: f64) {
+        while self.report.timers_run < self.opts.max_timer_runs && !self.out_of_time() {
+            // Messages from workers and other contexts are tasks too; one
+            // that arrived while waiting is handled (and may start another
+            // exchange) before virtual time moves on.
+            self.pump_workers();
+            self.deliver_mail();
+            if self.await_network(limit) {
+                continue;
+            }
+            let ran = self.eval_hook(&format!("__runNextTimer({limit})"));
+            if ran != HostValue::Bool(true) {
+                return;
+            }
+            self.report.timers_run += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(html: &str) -> (Document, ScriptReport) {
+        let mut doc = chrominos_html::parse_with_scripting(html, true);
+        let report = run_scripts(&mut doc, None, &ScriptOptions::default());
+        (doc, report)
+    }
+
+    fn body_html(doc: &Document) -> String {
+        let mut h = Host::new(doc.clone(), None, (800.0, 600.0), false);
+        let body = doc.body().unwrap();
+        h.call("innerHTML", &[HostValue::Number(body.index() as f64)]).as_str().into_owned()
+    }
+
+    #[test]
+    fn intl_loads_on_first_use_and_keeps_page_overrides() {
+        // Chrome's answers: Intl and the locale methods are non-enumerable;
+        // a method replaced before Intl loads stays replaced; the host
+        // function stays hidden.
+        let (doc, r) = run("<body><p id=o></p><script>\
+            Number.prototype.toLocaleString = function () { return 'mine'; };\
+            const out = [Object.keys(window).includes('Intl'), (5).toLocaleString(), typeof Intl, \
+              new Intl.NumberFormat('en-US', { style: 'percent' }).format(0.25), (5).toLocaleString(), \
+              new Date(0).toLocaleDateString('en-US', { timeZone: 'UTC' }), 'a'.localeCompare('B'), typeof __host, typeof __intlHost];\
+            document.getElementById('o').textContent = out.join('|');</script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(body_html(&doc).contains("<p id=\"o\">false|mine|object|25%|mine|1/1/1970|-1|undefined|undefined</p>"), "{}", body_html(&doc));
+    }
+
+    #[test]
+    fn scheduler_report_error_and_window_event_behave_as_in_chrome() {
+        // Recorded from Chrome 158: scheduler.postTask order against a timer
+        // and yield(); reportError() fires a cancelable ErrorEvent and
+        // window.onerror gets (message, source, line, col, error);
+        // window.event is set only during dispatch.
+        let (doc, r) = run("<body><p id=o></p><script>\
+            const order = [];\
+            scheduler.postTask(() => order.push('bg'), { priority: 'background' });\
+            scheduler.postTask(() => order.push('uv'), { priority: 'user-visible' });\
+            scheduler.postTask(() => order.push('ub'), { priority: 'user-blocking' });\
+            scheduler.postTask(() => order.push('d'), { delay: 20 });\
+            setTimeout(() => order.push('t0'));\
+            scheduler.yield().then(() => order.push('y'));\
+            scheduler.postTask(() => 42).then((v) => order.push('v' + v));\
+            const ac = new AbortController();\
+            scheduler.postTask(() => order.push('aborted!'), { signal: ac.signal }).catch((e) => order.push('abort:' + e.name));\
+            ac.abort();\
+            const rep = [];\
+            addEventListener('error', (e) => { rep.push(e.message + '/' + e.cancelable); e.preventDefault(); });\
+            reportError(new Error('boom'));\
+            onerror = (msg, src, line, col, err) => { rep.push('onerror ' + msg + ' ' + (err && err.message)); return true; };\
+            document.body.addEventListener('click', () => { rep.push('event ' + window.event.type); throw new TypeError('in listener'); });\
+            document.body.click();\
+            rep.push('after ' + window.event);\
+            setTimeout(() => { document.getElementById('o').textContent = order.join() + ' | ' + rep.join(); }, 100);\
+            </script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let html = body_html(&doc);
+        assert!(html.contains("abort:AbortError,ub,y,uv,t0,v42,bg,d | "), "{html}");
+        assert!(html.contains("Uncaught Error: boom/true,event click,Uncaught TypeError: in listener/true,onerror Uncaught TypeError: in listener in listener,after undefined"), "{html}");
+        assert!(!r.console.iter().any(|l| l.contains("in listener")), "cancelled errors are not logged: {:?}", r.console);
+    }
+
+    #[test]
+    fn scripts_mutate_the_dom_in_order() {
+        let (doc, r) = run("<body><div id=a class=x>old</div>\
+            <script>var log = []; const a = document.getElementById('a'); a.textContent = 'one'; log.push(1);</script>\
+            <script>a.classList.add('y'); a.classList.toggle('x'); a.style.color = 'red'; a.style.marginTop = '4px';\
+              const p = document.createElement('p'); p.appendChild(document.createTextNode('two')); document.body.insertBefore(p, a);\
+              a.setAttribute('data-n', document.querySelectorAll('div, p').length); log.push(2);</script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.scripts_run, 2);
+        let html = body_html(&doc);
+        assert!(
+            html.starts_with("<p>two</p><div id=\"a\" class=\"y\" style=\"color: red; margin-top: 4px;\" data-n=\"2\">one</div>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn errors_are_contained() {
+        let (doc, r) = run("<body><script>undefinedFn()</script><script>document.body.append('ok')</script>");
+        assert_eq!(r.errors.len(), 1);
+        assert!(r.errors[0].starts_with("ReferenceError: undefinedFn is not defined"), "{:?}", r.errors);
+        assert!(body_html(&doc).ends_with("ok"));
+    }
+
+    #[test]
+    fn events_and_timers_run_on_virtual_time() {
+        let (doc, r) = run("<body><script>\
+            const out = []; const say = (s) => document.body.append(s + ';');\
+            document.addEventListener('DOMContentLoaded', () => say('dcl:' + document.readyState));\
+            window.addEventListener('load', () => say('load'));\
+            setTimeout(() => say('t100'), 100); setTimeout(() => say('t0'), 0);\
+            let n = 0; const iv = setInterval(() => { if (++n === 3) { clearInterval(iv); say('iv3'); } }, 500);\
+            setTimeout(() => say('too-late'), 5000);\
+            Promise.resolve().then(() => say('micro'));\
+            </script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(body_html(&doc).ends_with("micro;dcl:interactive;load;t0;t100;iv3;"), "{}", body_html(&doc));
+    }
+
+    #[test]
+    fn inserted_scripts_and_inner_html() {
+        let (doc, r) = run("<body><div id=d></div><script>\
+            const s = document.createElement('script'); s.textContent = \"document.body.append('dyn')\"; document.body.appendChild(s);\
+            document.getElementById('d').innerHTML = '<b class=k>bold</b><script>document.body.append(\"never\")<\\/script>';\
+            document.body.append(document.querySelector('#d .k').textContent);\
+            </script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.scripts_run, 2);
+        let text = doc.text_content(doc.body().unwrap());
+        assert!(text.contains("bold") && text.ends_with("bolddyn"), "{text}");
+        assert!(!text.ends_with("never"));
+    }
+
+    #[test]
+    fn hostile_scripts_are_bounded() {
+        let mut doc = chrominos_html::parse_with_scripting(
+            "<body><script>while(true){}</script><script>document.body.append('after')</script>",
+            true,
+        );
+        let opts = ScriptOptions { script_budget: Duration::from_millis(100), ..ScriptOptions::default() };
+        let t = Instant::now();
+        let r = run_scripts(&mut doc, None, &opts);
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(r.errors[0].contains("interrupted"), "{:?}", r.errors);
+        assert!(doc.text_content(doc.body().unwrap()).ends_with("after"));
+        // Zero-delay timer loops stop at the run cap or the virtual clock.
+        let mut doc = chrominos_html::parse_with_scripting("<body><script>(function f(){ setTimeout(f, 0) })()</script>", true);
+        let r = run_scripts(&mut doc, None, &ScriptOptions::default());
+        assert!(r.timers_run > 0 && r.timers_run <= 5000);
+    }
+
+    #[test]
+    fn platform_objects_pages_feature_detect() {
+        let (doc, r) = run("<body><script>document.body.append([\
+            'onsubmit' in window, 'onclick' in document.body, document.body.onclick, document.location === location,\
+            typeof document.fonts.load, new Image(3).getAttribute('width'),\
+            JSON.stringify(structuredClone({a: [1, {b: 2}], d: new Map([[1, 2]]).size}))].join('|'));\
+            document.body.onclick = () => document.body.append('|clicked'); document.body.click();</script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let t = doc.text_content(doc.body().unwrap());
+        assert!(t.ends_with("true|true||true|function|3|{\"a\":[1,{\"b\":2}],\"d\":1}|clicked"), "{t}");
+    }
+
+    #[test]
+    fn non_classic_scripts_are_skipped() {
+        let (doc, r) = run("<body><script type=module>document.body.append('m')</script>\
+            <script type=application/json>{\"a\":1}</script><script nomodule>document.body.append('fallback')</script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.scripts_run, 1);
+        assert!(doc.text_content(doc.body().unwrap()).ends_with("fallback"));
+    }
+
+    #[test]
+    fn window_environment() {
+        let (doc, r) = run("<body><script>document.body.append([typeof window.document, self === window, globalThis === window,\
+            navigator.userAgent.includes('Chrome/'), location.href, innerWidth, typeof document.currentScript.tagName].join(','))</script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(doc.text_content(doc.body().unwrap()).ends_with(")object,true,true,true,about:blank,800,string"));
+    }
+
+    /// A one-thread HTTP server answering `n` requests: `/echo` returns
+    /// the method, an `x-test` header and the body; `/json` returns JSON;
+    /// `/moved` redirects to `/json`; `/missing` is a 404.
+    fn serve(n: usize) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(n) {
+                let mut stream = stream.unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut parts = line.split_whitespace();
+                let (method, path) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
+                let (mut len, mut xtest) = (0usize, String::new());
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    let (k, v) = h.split_once(':').unwrap_or((&h, ""));
+                    match k.to_ascii_lowercase().as_str() {
+                        "content-length" => len = v.trim().parse().unwrap_or(0),
+                        "x-test" => xtest = v.trim().to_owned(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let (status, extra, out) = match path.as_str() {
+                    "/echo" => ("200 OK", "", format!("{method}|{xtest}|{}", String::from_utf8_lossy(&body))),
+                    "/json" => ("200 OK", "Content-Type: application/json\r\n", "{\"n\":[1,2]}".to_owned()),
+                    "/moved" => ("302 Found", "Location: /json\r\n", String::new()),
+                    "/slow.js" => {
+                        std::thread::sleep(Duration::from_millis(400));
+                        ("200 OK", "Content-Type: text/javascript\r\n", "document.getElementById('out').textContent = 'ran';".to_owned())
+                    }
+                    "/slow" => {
+                        std::thread::sleep(Duration::from_millis(400));
+                        ("200 OK", "", "late".to_owned())
+                    }
+                    _ => ("404 Not Found", "", "nope".to_owned()),
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\n{extra}X-Server: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// The body's text minus its `<script>` elements' source.
+    fn output(doc: &Document) -> String {
+        let body = doc.body().unwrap();
+        doc.children(body).filter(|&c| !host::is_script(doc, c)).map(|c| doc.text_content(c)).collect()
+    }
+
+    fn run_at(html: &str, base: &str) -> (Document, ScriptReport) {
+        let mut doc = chrominos_html::parse_with_scripting(html, true);
+        let base = Url::parse(base).unwrap();
+        let report = run_scripts(&mut doc, Some(&base), &ScriptOptions::default());
+        (doc, report)
+    }
+
+    #[test]
+    fn fetch_and_xhr_over_http() {
+        let base = serve(6);
+        let (doc, r) = run_at(
+            "<body><script>\
+            const out = (s) => document.body.append(s + ';');\
+            fetch('/echo', { method: 'post', body: 'hi', headers: { 'X-Test': 'yes', 'User-Agent': 'dropped' } })\
+              .then((r) => r.text().then((t) => out(`${r.status} ${r.ok} ${t} ${r.headers.get('x-server')}`)));\
+            fetch('moved').then((r) => r.json().then((j) => out(`json ${j.n.length} ${r.redirected} ${new URL(r.url).pathname}`)));\
+            fetch('/missing').then((r) => out(`missing ${r.status} ${r.ok}`));\
+            const x = new XMLHttpRequest(); const states = [];\
+            x.onreadystatechange = () => states.push(x.readyState);\
+            x.open('GET', '/json'); x.responseType = 'json';\
+            x.onload = () => out(`xhr ${x.status} ${x.response.n[1]} ${states.join('')} ${x.getResponseHeader('content-type')}`);\
+            x.send();\
+            const s = new XMLHttpRequest(); s.open('POST', '/echo', false); s.setRequestHeader('x-test', 'sync'); s.send('body');\
+            out(`sync ${s.responseText}`);\
+            </script>",
+            &base,
+        );
+        assert!(r.errors.is_empty(), "{:?} {:?}", r.errors, r.console);
+        let t = output(&doc);
+        for part in ["sync POST|sync|body;", "200 true POST|yes|hi t;", "json 2 true /json;", "missing 404 false;", "xhr 200 2 1234 application/json;"] {
+            assert!(t.contains(part), "{part:?} missing from {t:?}");
+        }
+        assert!(t.starts_with("sync"), "synchronous XHR completes first: {t}");
+    }
+
+    #[test]
+    fn cross_origin_without_cors_is_a_network_error() {
+        let other = serve(2);
+        let (doc, r) = run_at(
+            &format!(
+                "<body><script>\
+                fetch('{other}json').then(() => document.body.append('leaked'), (e) => document.body.append(e.name + ':' + e.message + ';'));\
+                const x = new XMLHttpRequest(); x.open('GET', '{other}json');\
+                x.onerror = () => document.body.append('xhr-error ' + x.status + ' ' + x.readyState); x.send();</script>"
+            ),
+            "https://page.example/",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(r.console.iter().any(|l| l.contains("blocked by CORS policy")), "{:?}", r.console);
+        // The two requests race: either may fail first.
+        let out = output(&doc);
+        assert!(out == "TypeError:Failed to fetch;xhr-error 0 4" || out == "xhr-error 0 4TypeError:Failed to fetch;", "{out}");
+    }
+
+    #[test]
+    fn abort_controller_cancels_fetch_and_xhr() {
+        let (doc, r) = run(
+            "<body><script>\
+            const say = (s) => document.body.append(s + ';');\
+            const ac = new AbortController(); ac.signal.onabort = () => say('onabort');\
+            fetch('data:text/plain,x', { signal: ac.signal }).then(() => say('resolved'), (e) => say(e.name + ' ' + e.code));\
+            ac.abort();\
+            say(ac.signal.aborted + ' ' + (ac.signal.reason instanceof DOMException));\
+            fetch('data:,y', { signal: AbortSignal.abort('why') }).catch((e) => say('pre ' + e));\
+            const t = AbortSignal.timeout(50); t.addEventListener('abort', () => say('timeout ' + t.reason.name));\
+            const x = new XMLHttpRequest(); x.open('GET', 'data:,z'); x.onabort = () => say('xhr-abort ' + x.readyState);\
+            x.onload = () => say('xhr-loaded'); x.send(); x.abort();\
+            </script>",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "onabort;true true;xhr-abort 4;AbortError 20;pre why;timeout TimeoutError;");
+    }
+
+    #[test]
+    fn url_and_search_params() {
+        let (doc, r) = run_at(
+            "<body><script>\
+            const u = new URL('/a/b?x=1&y=two+words#f', location.href);\
+            u.searchParams.append('z', 'a&b'); u.hash = 'g'; u.pathname = 'c';\
+            const p = new URLSearchParams({ q: 'é ü', n: 1 }); p.sort();\
+            document.body.append([u.href, u.hostname, u.port, u.origin, u.searchParams.get('y'), p.toString(),\
+              location.hostname, URL.canParse('nope'), new URL('?q=1', 'https://x.org/p').href,\
+              new TextDecoder().decode(new TextEncoder().encode('€😀')), new TextEncoder().encode('€').length].join(' | '));\
+            </script>",
+            "https://www.google.com:8443/start",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(
+            output(&doc),
+            "https://www.google.com:8443/c?x=1&y=two+words&z=a%26b#g | www.google.com | 8443 | https://www.google.com:8443 | two words | \
+             n=1&q=%C3%A9+%C3%BC | www.google.com | false | https://x.org/p?q=1 | €😀 | 3"
+        );
+    }
+
+    #[test]
+    fn legacy_regexp_statics() {
+        let (doc, r) = run("<body><script>\
+            /(\\.[a-z0-9]+)$/i.test('mod/a.js'); const ext = RegExp.$1;\
+            'x=1;y=2'.replace(/y=(\\d)/, 'z'); const y = RegExp.$1 + RegExp.lastMatch + RegExp['$`'];\
+            /(a)(b)?/.exec('zab'); document.body.append([ext, y, RegExp.$2, RegExp.$9 === '', RegExp.rightContext === ''].join(','));\
+            </script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), ".js,2y=2x=1;,b,true,true");
+    }
+
+    #[test]
+    fn web_storage_and_navigator_plugins() {
+        let (doc, r) = run("<body><script>\
+            localStorage.setItem('a', 1); localStorage.b = 'two'; sessionStorage.setItem('s', 'x');\
+            const keys = Object.keys(localStorage).join('');\
+            delete localStorage.a;\
+            document.body.append([keys, localStorage.length, localStorage.getItem('b'), localStorage.a, localStorage.getItem('a'),\
+              'b' in localStorage, localStorage instanceof Storage, sessionStorage.key(0),\
+              navigator.mimeTypes.length, navigator.mimeTypes[0].type, navigator.plugins.length, navigator.plugins[1].name,\
+              navigator.plugins instanceof PluginArray].join(','));\
+            </script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "ab,1,two,,,true,true,s,2,application/pdf,5,Chrome PDF Viewer,true");
+    }
+
+    #[test]
+    fn navigation_timing() {
+        let (doc, r) = run("<body><script>\
+            const t = performance.timing, n = performance.getEntriesByType('navigation')[0];\
+            performance.mark('a'); setTimeout(() => { performance.mark('b'); const m = performance.measure('ab', 'a', 'b');\
+            document.body.append([t.navigationStart === performance.timeOrigin, t.responseStart > t.requestStart,\
+              t.loadEventEnd >= t.domComplete, n.entryType, n.responseStart - n.requestStart > 0, performance.navigation.type,\
+              m.duration, performance.getEntriesByType('mark').length, JSON.stringify(performance.toJSON().timing).includes('fetchStart')].join(',')); }, 40);\
+            </script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "true,true,true,navigation,true,0,40,2,true");
+    }
+
+    #[test]
+    fn anchor_url_parts() {
+        let (doc, r) = run_at("<body><a id=l href='../x/y?q=1#h'>l</a><script>\
+            const a = document.getElementById('l'), b = document.createElement('a');\
+            const parts = [a.protocol, a.host, a.pathname, a.search, a.hash, a.origin];\
+            a.pathname = 'z'; a.hash = 'k'; b.href = 'https://other.org:81/p';\
+            document.body.append(parts.concat([a.href, b.hostname, b.port, String(b), document.createElement('a').protocol]).join(' '));\
+            </script>", "https://site.com/a/b/c");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "l".to_owned() + "https: site.com /a/x/y ?q=1 #h https://site.com https://site.com/z?q=1#k other.org 81 https://other.org:81/p :");
+    }
+
+    #[test]
+    fn microtasks_survive_a_promise_polyfill() {
+        // core-js style: a global Promise whose `then` schedules through
+        // queueMicrotask must not recurse into itself.
+        let (doc, r) = run("<body><script>\
+            const origThen = Promise.prototype.then;\
+            Promise.prototype.then = function (a, b) { queueMicrotask(() => {}); return origThen.call(this, a, b); };\
+            window.Promise = function Polyfill(ex) { ex(() => {}, () => {}); };\
+            </script><script>\
+            queueMicrotask(() => document.body.append('ran'));\
+            queueMicrotask(() => { throw new Error('boom'); });\
+            </script>");
+        assert!(r.console.iter().any(|l| l.contains("Error: boom")), "{:?}", r.console);
+        assert!(output(&doc).contains("ran"), "{:?} {:?}", r.errors, r.console);
+    }
+
+    fn session(html: &str) -> (Document, ScriptSession) {
+        let mut doc = chrominos_html::parse_with_scripting(html, true);
+        let base = Url::parse("https://example.test/page").unwrap();
+        let (report, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        (doc, session.expect("a page with scripts keeps a session"))
+    }
+
+    fn by_id(doc: &Document, id: &str) -> NodeId {
+        doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id))).unwrap()
+    }
+
+    #[test]
+    fn listeners_stay_live_for_user_input() {
+        let (mut doc, s) = session(
+            "<button id=b>go</button><input id=q><p id=out></p><script>
+               const $ = (id) => document.getElementById(id);
+               const out = $('out'), b = $('b'), q = $('q');
+               const log = (t) => out.textContent += t + ';';
+               b.addEventListener('mousedown', (e) => log('down:' + e.isTrusted));
+               b.addEventListener('click', (e) => { log('click:' + e.clientX); e.preventDefault(); });
+               q.addEventListener('focus', () => log('focus'));
+               q.addEventListener('keydown', (e) => { log('key:' + e.key + ':' + e.keyCode); if (e.key === 'Enter') location.href = '/s?wd=' + encodeURIComponent(q.value); });
+               q.addEventListener('input', (e) => log('input:' + e.data));
+               setTimeout(() => {}, 10);
+             </script>",
+        );
+        let text = |doc: &Document| doc.text_content(by_id(doc, "out"));
+        let b = by_id(&doc, "b");
+        let o = s.dispatch(&mut doc, UserInput::Click { target: b, x: 12.0, y: 5.0 });
+        assert!(!o.default_allowed, "the listener prevented the default");
+        assert!(o.dom_changed);
+        assert_eq!(text(&doc), "down:true;click:12;");
+        // The embedder edits the field, then reports the input.
+        let q = by_id(&doc, "q");
+        s.dispatch(&mut doc, UserInput::Click { target: q, x: 1.0, y: 1.0 });
+        if let chrominos_dom::NodeData::Element(e) = doc.data_mut(q) {
+            e.set_attr("value", "rust lang");
+        }
+        s.dispatch(&mut doc, UserInput::Input { target: q, data: Some("g".into()), input_type: "insertText" });
+        let o = s.dispatch(&mut doc, UserInput::KeyDown(Key { key: "Enter".into(), code: "Enter".into(), ..Key::default() }));
+        assert!(o.default_allowed);
+        assert_eq!(o.navigation, Some(Navigation::Url(Url::parse("https://example.test/s?wd=rust%20lang").unwrap())));
+        assert_eq!(text(&doc), "down:true;click:12;focus;input:g;key:Enter:13;");
+    }
+
+    #[test]
+    fn script_focus_and_form_submission_reach_the_embedder() {
+        let (mut doc, s) = session(
+            "<form id=f action=/search><input id=q name=q></form><div id=go>search</div><script>
+               const $ = (id) => document.getElementById(id);
+               $('go').onclick = () => { $('q').focus(); $('f').submit(); };
+             </script>",
+        );
+        let go = by_id(&doc, "go");
+        let o = s.dispatch(&mut doc, UserInput::Click { target: go, x: 0.0, y: 0.0 });
+        assert_eq!(o.focus, Some(Some(by_id(&doc, "q"))));
+        assert_eq!(o.navigation, Some(Navigation::SubmitForm(by_id(&doc, "f"))));
+        assert!(!o.dom_changed);
+    }
+
+    #[test]
+    fn input_does_not_wait_for_the_network() {
+        let base = serve(1);
+        let mut doc = chrominos_html::parse_with_scripting(
+            "<button id=b>go</button><p id=out>-</p><script>
+               document.getElementById('b').onclick = () => {
+                 fetch('/slow').then((r) => r.text()).then((t) => { document.getElementById('out').textContent = t; });
+                 setTimeout(() => { document.getElementById('out').textContent += '+'; }, 150);
+               };
+             </script>",
+            true,
+        );
+        let (_, s) = start_session(&mut doc, Some(&Url::parse(&base).unwrap()), &ScriptOptions::default());
+        let s = s.unwrap();
+        let b = by_id(&doc, "b");
+        let t = Instant::now();
+        let o = s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
+        assert!(t.elapsed() < Duration::from_millis(300), "the click returned before the response: {:?}", t.elapsed());
+        assert_eq!(o.wake_in, Some(NET_POLL), "a request is in flight");
+        assert_eq!(doc.text_content(by_id(&doc, "out")), "-");
+        // The embedder polls as asked; the timer fires on the wall clock and
+        // the response is delivered when it arrives.
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let o = s.poll(&mut doc);
+            let text = doc.text_content(by_id(&doc, "out"));
+            if seen.last() != Some(&text) {
+                seen.push(text);
+            }
+            match o.wake_in {
+                Some(d) if Instant::now() < deadline => std::thread::sleep(d),
+                _ => break,
+            }
+        }
+        assert_eq!(seen, ["-", "-+", "late"]);
+    }
+
+    #[test]
+    fn stylesheet_links_fire_load_and_error() {
+        let base = serve(3);
+        let (doc, r) = run_at(
+            "<head><link rel=stylesheet href=/json></head><body><script>             const out = (s) => document.body.append(s + ';');             document.querySelector('link').addEventListener('load', () => out('parser'));             const add = (rel, href, name) => {               const l = document.createElement('link'); l.rel = rel; l.href = href;               l.onload = () => out(name + ' load'); l.onerror = () => out(name + ' error');               document.head.appendChild(l);             };             add('stylesheet', '/echo', 'sheet'); add('stylesheet', '/missing', 'missing'); add('icon', '/x', 'icon');             window.addEventListener('load', () => out('window'));             out('sync');             </script>",
+            &base,
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let out = output(&doc);
+        let events: Vec<&str> = out.split(';').filter(|s| !s.is_empty()).collect();
+        assert_eq!(events[0], "sync", "events are fired in later tasks: {out}");
+        assert!(events.iter().position(|e| *e == "parser") < events.iter().position(|e| *e == "window"), "{out}");
+        for e in ["sheet load", "missing error"] {
+            assert!(events.contains(&e), "{e} in {out}");
+        }
+        assert!(!out.contains("icon"), "only stylesheets load: {out}");
+    }
+
+    #[test]
+    fn network_waits_do_not_count_against_the_script_limit() {
+        let base = serve(1);
+        let opts = ScriptOptions { script_budget: Duration::from_millis(100), ..ScriptOptions::default() };
+        let mut doc = chrominos_html::parse_with_scripting(
+            "<body><script>             const x = new XMLHttpRequest(); x.open('GET', '/slow', false); x.send();             document.body.append(x.responseText);             </script>",
+            true,
+        );
+        let r = run_scripts(&mut doc, Some(&Url::parse(&base).unwrap()), &opts);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "late");
+        assert!(r.eval_time < Duration::from_millis(300), "the 400 ms wait is not script time: {:?}", r.eval_time);
+    }
+
+    #[test]
+    fn scripts_inserted_after_load_do_not_block() {
+        let base = serve(1);
+        let mut doc = chrominos_html::parse_with_scripting(
+            "<button id=b>go</button><p id=out>-</p><script>
+               document.getElementById('b').onclick = () => {
+                 const s = document.createElement('script'); s.src = '/slow.js';
+                 s.onload = () => { document.getElementById('out').textContent += '+'; };
+                 document.head.appendChild(s);
+               };
+             </script>",
+            true,
+        );
+        let (_, s) = start_session(&mut doc, Some(&Url::parse(&base).unwrap()), &ScriptOptions::default());
+        let s = s.unwrap();
+        let b = by_id(&doc, "b");
+        let t = Instant::now();
+        let o = s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
+        assert!(t.elapsed() < Duration::from_millis(300), "the click waited for the script: {:?}", t.elapsed());
+        assert_eq!(o.wake_in, Some(NET_POLL), "a script is loading");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while doc.text_content(by_id(&doc, "out")) == "-" && Instant::now() < deadline {
+            std::thread::sleep(NET_POLL);
+            let p = Instant::now();
+            s.poll(&mut doc);
+            assert!(p.elapsed() < Duration::from_millis(300), "a poll waited for the script");
+        }
+        assert_eq!(doc.text_content(by_id(&doc, "out")), "ran+", "it ran, then fired load");
+    }
+
+    #[test]
+    fn document_cookie_uses_the_cookie_jar() {
+        let (doc, r) = run_at(
+            "<body><script>\
+             document.cookie = 'jsa=1; path=/';\
+             document.cookie = 'jsb=2; path=/; max-age=60';\
+             document.cookie = 'jsa=3; path=/';\
+             document.cookie = 'gone=x; path=/; max-age=0';\
+             document.cookie = 'h=1; path=/; HttpOnly';\
+             document.body.append(document.cookie);\
+             </script>",
+            "https://jar.test/page",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "jsa=3; jsb=2", "replaced in place, expired dropped, HttpOnly refused");
+        let url = Url::parse("https://jar.test/next").unwrap();
+        assert_eq!(chrominos_net::cookies::header_for(&url).as_deref(), Some("jsa=3; jsb=2"), "sent with the next request");
+    }
+
+    #[test]
+    fn mutation_observers_get_records_in_a_microtask() {
+        let (doc, r) = run(
+            "<body><div id=root><p id=p class=a>x</p></div><script>\
+             const log = [];\
+             const root = document.getElementById('root'), p = document.getElementById('p');\
+             const mo = new MutationObserver((recs, obs) => {\
+               log.push(obs === mo);\
+               for (const m of recs) log.push(m.type + ':' + (m.target.id || m.target.nodeName) + ':' + (m.attributeName || '') + ':' + m.oldValue + ':+' + m.addedNodes.length + '-' + m.removedNodes.length);\
+             });\
+             mo.observe(root, { childList: true, subtree: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true, attributeFilter: ['class', 'title'] });\
+             p.className = 'b';\
+             p.setAttribute('data-x', '1');\
+             p.firstChild.data = 'y';\
+             root.appendChild(document.createElement('span'));\
+             p.remove();\
+             root.innerHTML = '<i></i><b></b>';\
+             log.push('sync:' + log.length);\
+             const other = new MutationObserver(() => log.push('never'));\
+             other.observe(document.body, { attributes: true });\
+             other.disconnect();\
+             document.body.setAttribute('title', 't');\
+             const taken = new MutationObserver(() => log.push('taken too'));\
+             taken.observe(document.body, { attributes: true });\
+             document.body.setAttribute('lang', 'en');\
+             log.push('took:' + taken.takeRecords().length);\
+             let bad = 'no error'; try { mo.observe(root, {}); } catch (e) { bad = e.name; }\
+             log.push(bad);\
+             setTimeout(() => { const o = document.createElement('output'); o.textContent = log.join(' '); document.body.append(o); }, 0);\
+             </script>",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(
+            output(&doc),
+            "sync:0 took:1 TypeError true attributes:p:class:a:+0-0 characterData:#text::x:+0-0 childList:root::null:+1-0 childList:root::null:+0-1 childList:root::null:+2-1",
+            "filtered attribute records with old values, text, insertion, removal, innerHTML; disconnect and takeRecords"
+        );
+    }
+
+    #[test]
+    fn crypto_random_values_and_uuids() {
+        let (doc, r) = run(
+            "<body><script>\
+             const a = crypto.getRandomValues(new Uint8Array(32)), b = crypto.getRandomValues(new Uint32Array(8));\
+             const u = crypto.randomUUID();\
+             let e1 = '', e2 = '';\
+             try { crypto.getRandomValues(new Float32Array(2)); } catch (e) { e1 = e.name; }\
+             try { crypto.getRandomValues(new Uint8Array(65537)); } catch (e) { e2 = e.name; }\
+             document.body.append([a.some(x => x) && b.some(x => x), a.join() !== crypto.getRandomValues(new Uint8Array(32)).join(),\
+               /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u), e1, e2].join(' '));\
+             </script>",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "true true true TypeMismatchError QuotaExceededError");
+    }
+
+    /// Polls `session` until `output` is non-empty (or 10 s pass).
+    fn poll_output(session: &ScriptSession, doc: &mut Document) -> String {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            session.poll(doc);
+            let out = output(doc);
+            if !out.is_empty() {
+                return out;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        String::new()
+    }
+
+    #[test]
+    fn same_origin_windows_share_built_ins_and_cross_origin_ones_throw() {
+        // As Chrome answers (recorded on a local page): a blank iframe's
+        // window gives working `JSON`/`String`; a cross-origin one throws
+        // SecurityError for them but allows `postMessage`, `closed`,
+        // `length`, `self`, `frames`, and answers `then` with undefined.
+        let page = r#"<pre id=o></pre><iframe id=a></iframe><iframe id=b src="https://other.test/"></iframe><script>
+          const t = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+          const a = document.getElementById('a').contentWindow, b = document.getElementById('b').contentWindow;
+          document.getElementById('o').textContent = [t(() => a.JSON.parse('{"x":1}').x), t(() => a.String(5) + 1), t(() => a.Math.max(1, 2)),
+            t(() => b.JSON), t(() => b.then), t(() => typeof b.postMessage), t(() => b.closed), t(() => b.length), t(() => b.frames === b),
+            t(() => b.self === b), t(() => b.document), t(() => b.foo), t(() => { b.location = 'about:blank'; return 'set'; })].join(' | ');
+          </script>"#;
+        let mut doc = chrominos_html::parse_with_scripting(page, true);
+        let base = Url::parse("https://example.test/").unwrap();
+        let r = run_scripts(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let pre = doc.first_child(doc.body().unwrap()).unwrap();
+        assert_eq!(doc.text_content(pre), "1 | 51 | 2 | SecurityError | undefined | function | false | 0 | true | true | SecurityError | SecurityError | set");
+
+        // From inside a frame: `parent` by the embedding page's origin.
+        for (parent, want) in [("https://example.test", "1"), ("https://other.test", "SecurityError")] {
+            let mut doc = chrominos_html::parse_with_scripting(
+                r#"<pre id=o></pre><script>
+                try { document.getElementById('o').textContent = parent.JSON.parse('1'); } catch (e) { document.getElementById('o').textContent = e.name; }
+                </script>"#,
+                true,
+            );
+            let opts = ScriptOptions { framed: true, parent_origin: Some(parent.into()), ..ScriptOptions::default() };
+            run_scripts(&mut doc, Some(&base), &opts);
+            let pre = doc.first_child(doc.body().unwrap()).unwrap();
+            assert_eq!(doc.text_content(pre), want, "parent {parent}");
+        }
+    }
+
+    #[test]
+    fn media_events_autoplay_policy_and_link_sheets_follow_chrome() {
+        // Expected output recorded from Chrome 158 (headless, no user
+        // gesture): unmuted play() is refused by the autoplay policy, a
+        // source fails as unsupported (loadstart, then error code 4), a
+        // muted play() without a source stays pending, and a data: sheet is
+        // readable on insertion with its load event in a later task.
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<!doctype html><pre id=o></pre><script>
+const log = [];
+const out = () => { document.getElementById('o').textContent = log.join(' | '); };
+const v = document.createElement('video');
+for (const t of ['loadstart', 'error', 'abort', 'emptied', 'play', 'pause', 'volumechange']) v.addEventListener(t, () => { log.push('v:' + t + ':' + v.networkState + ':' + (v.error && v.error.code)); out(); });
+v.src = 'missing.mp4';
+v.play().then(() => { log.push('play ok'); out(); }, (e) => { log.push('play ' + e.name); out(); });
+const v2 = document.createElement('video');
+v2.play().then(() => {}, (e) => { log.push('v2 ' + e.name); out(); });
+// Baidu-style loader: poll link.sheet.
+const l = document.createElement('link');
+l.rel = 'stylesheet'; l.href = 'data:text/css,b{}';
+l.onload = () => { log.push('link load ' + (l.sheet !== null)); out(); };
+document.head.appendChild(l);
+log.push('sync sheet ' + (l.sheet !== null));
+const st = document.createElement('style'); st.textContent = 'i{}'; document.head.appendChild(st);
+log.push('sheets ' + document.styleSheets.length);
+const m = document.createElement('video'); m.muted = true; m.src = 'missing.mp4';
+m.play().then(() => { log.push('m ok'); out(); }, (e) => { log.push('m ' + e.name + ' ' + m.paused); out(); });
+const m2 = document.createElement('video'); m2.muted = true;
+m2.play().then(() => {}, (e) => { log.push('m2 ' + e.name); out(); });
+setTimeout(() => { log.push('t ' + v.networkState + ' ' + v.paused + ' ' + (v.error && v.error.code)); out(); }, 500);
+out();
+</script>"#,
+            true,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let r = run_scripts(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let pre = doc.first_child(doc.body().unwrap()).unwrap();
+        assert_eq!(
+            doc.text_content(pre),
+            "sync sheet true | sheets 2 | play NotAllowedError | v2 NotAllowedError | link load true | v:loadstart:2:null | v:error:3:4 | m NotSupportedError false | t 3 true 4"
+        );
+    }
+
+    #[test]
+    fn workers_have_canvas_geometry_and_image_data_but_no_context() {
+        // As in Chrome: DOMMatrix, ImageData, Path2D and createImageBitmap
+        // exist in a worker; CanvasRenderingContext2D and canvas elements do not.
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<body><script>
+            const src = `postMessage([typeof CanvasRenderingContext2D, typeof HTMLCanvasElement,
+              new DOMMatrix([2, 0, 0, 2, 1, 1]).translate(1, 1).toString(), new ImageData(2, 2).data.length,
+              typeof Path2D, typeof createImageBitmap, typeof CSSStyleSheet, typeof MediaError, typeof Audio].join(' '));`;
+            const w = new Worker(URL.createObjectURL(new Blob([src])));
+            w.onmessage = (e) => {
+              const p = document.createElement('p');
+              p.textContent = e.data;
+              document.body.append(p);
+            };
+            </script>"#,
+            true,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let (report, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let session = session.expect("a live session");
+        assert_eq!(poll_output(&session, &mut doc), "undefined undefined matrix(2, 0, 0, 2, 3, 3) 16 function function undefined undefined undefined");
+    }
+
+    #[test]
+    fn worker_answers_beat_load_timeouts() {
+        // Virtual time must not run a page's timeout for a worker's answer
+        // out before the worker (on the wall clock) could reply: the
+        // answer comes first, as in Chrome. Also through a port the worker
+        // handed over (reCAPTCHA's RPC channel).
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<body><script>
+            const src = `
+              const ch = new MessageChannel();
+              ch.port1.onmessage = (e) => ch.port1.postMessage('pong ' + e.data);
+              postMessage('setup', [ch.port2]);`;
+            const w = new Worker(URL.createObjectURL(new Blob([src])));
+            const log = (t) => document.body.append(t + ';');
+            const timeout = setTimeout(() => log('timeout'), 1000);
+            w.onmessage = (e) => {
+              const port = e.ports[0];
+              port.onmessage = (r) => { clearTimeout(timeout); log(r.data); };
+              port.postMessage('ping');
+            };
+            </script>"#,
+            true,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let r = run_scripts(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(doc.text_content(doc.body().unwrap()).ends_with("pong ping;"));
+    }
+
+    #[test]
+    fn workers_exchange_messages_and_ports() {
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<body><script>
+            const src = `
+              importScripts('data:text/javascript,self.imported%3D1');
+              onmessage = (e) => {
+                if (e.data.port) { e.data.port.postMessage({ via: 'port', name: self.name }); return; }
+                postMessage({ echo: e.data, bytes: new Uint8Array([1, 2, 3]), win: typeof window, doc: typeof document,
+                  scope: self instanceof WorkerGlobalScope, imported: self.imported, loc: location.protocol });
+              };`;
+            const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), { name: 'w1' });
+            const out = [];
+            const ch = new MessageChannel();
+            ch.port1.onmessage = (e) => {
+              out.push(e.data.via + ':' + e.data.name);
+              let e1 = '';
+              try { new Worker('https://other.test/w.js'); } catch (err) { e1 = err.name; }
+              const p = document.createElement('p');
+              p.textContent = out.join(' | ') + ' | ' + e1;
+              document.body.append(p);
+            };
+            w.onmessage = (e) => {
+              const d = e.data;
+              out.push([d.echo.m.get('k'), d.echo.m.size, d.bytes instanceof Uint8Array, d.bytes.join('-'), d.win, d.doc, d.scope, d.imported, d.loc].join(','));
+              w.postMessage({ port: ch.port2 }, [ch.port2]);
+            };
+            w.postMessage({ m: new Map([['k', 'v']]) });
+            </script>"#,
+            true,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let (report, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let session = session.expect("a live session");
+        assert_eq!(poll_output(&session, &mut doc), "v,1,true,1-2-3,undefined,undefined,true,1,blob: | port:w1 | SecurityError");
+    }
+
+    #[test]
+    fn worker_load_failures_fire_error_and_terminate_stops_it() {
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<body><script>
+            const w = new Worker('http://127.0.0.1:9/missing.js');
+            w.onerror = () => {
+              const t = new Worker('data:text/javascript,setInterval(()=>postMessage(1),1)');
+              let n = 0;
+              t.onmessage = () => { n++; t.terminate(); setTimeout(() => { const p = document.createElement('p'); p.textContent = 'error, ' + n; document.body.append(p); }, 50); };
+            };
+            </script>"#,
+            true,
+        );
+        let base = Url::parse("http://127.0.0.1:9/").unwrap();
+        let (_, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
+        assert_eq!(poll_output(&session.unwrap(), &mut doc), "error, 1");
+    }
+
+    #[test]
+    fn structured_clone_keeps_types_and_shared_references() {
+        let (doc, r) = run(
+            "<body><script>\
+             const shared = { n: 1 }; const buf = new Uint16Array([5, 6]);\
+             const src = { a: [shared, shared], d: new Date(5), s: new Set([1]), u: undefined, nan: NaN, big: 10n, buf, re: /x/g };\
+             src.self = src;\
+             const c = structuredClone(src);\
+             let err = ''; try { structuredClone({ f() {} }); } catch (e) { err = e.name; }\
+             document.body.append([c.a[0] === c.a[1], c.a[0] !== shared, c.d.getTime(), c.s.has(1), 'u' in c && c.u === undefined,\
+               Number.isNaN(c.nan), typeof c.big, c.buf instanceof Uint16Array && c.buf.join(), c.re.flags, c.self === c, err,\
+               btoa('hi\\xff'), atob('aGn/') === 'hi\\xff'].join(' '));\
+             </script>",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "true true 5 true true true bigint 5,6 g true DataCloneError aGn/ true");
+    }
+
+    #[test]
+    fn message_channels_deliver_between_ports() {
+        let (doc, r) = run(
+            "<body><script>\
+             const log = [];\
+             const ch = new MessageChannel();\
+             ch.port2.addEventListener('message', (e) => log.push('listener:' + e.data.n));\
+             ch.port1.postMessage({ n: 1 });\
+             ch.port2.onmessage = (e) => { log.push('onmessage:' + e.data.n); if (e.data.n === 1) e.target.postMessage({ n: 2 }); };\
+             ch.port1.onmessage = (e) => log.push('back:' + e.data.n);\
+             const relay = new MessageChannel();\
+             window.addEventListener('message', (e) => { log.push('window:' + e.data + ':' + e.ports.length); e.ports[0].postMessage('via port'); });\
+             relay.port1.onmessage = (e) => log.push(e.data);\
+             window.postMessage('hello', '*', [relay.port2]);\
+             log.push('sync:' + log.length);\
+             setTimeout(() => setTimeout(() => { const o = document.createElement('output'); o.textContent = log.join(' '); document.body.append(o); }, 10), 10);\
+             </script>",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "sync:0 listener:1 onmessage:1 window:hello:1 back:2 via port");
+    }
+
+    #[test]
+    fn documents_without_scripts_have_no_session() {
+        let mut doc = chrominos_html::parse_with_scripting("<p>static", true);
+        assert!(start_session(&mut doc, None, &ScriptOptions::default()).1.is_none());
+        assert_eq!(doc.text_content(doc.root()), "static");
+    }
+
+    #[test]
+    fn deep_recursion_is_an_error_not_a_crash() {
+        // Recursion through host calls and native `then`, on a 2 MB test
+        // thread: must throw, not overflow the native stack.
+        let (doc, r) = run("<body><script>\
+            function f() { return Promise.resolve().then.call(Promise.resolve(), () => {}) && document.createElement('a') && f(); }\
+            try { f(); } catch (e) { document.body.append(e.name); }\
+            (function g() { [1].forEach(g); })();\
+            </script><script>document.body.append('|after');</script>");
+        assert!(r.errors.iter().any(|e| e.contains("RangeError")), "{:?}", r.errors);
+        assert_eq!(output(&doc), "RangeError|after");
+    }
+}

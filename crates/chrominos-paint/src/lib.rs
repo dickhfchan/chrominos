@@ -37,8 +37,12 @@
 //! chain (CSS Overflow 3 §3: an `absolute` box escapes clips of ancestors
 //! below its containing block; a `fixed` one escapes all).
 
+mod background;
+mod control;
+
 use chrominos_css::Rgba;
 use chrominos_css::properties::{BorderStyle, Visibility};
+use chrominos_style::BgBox;
 use chrominos_dom::NodeId;
 use chrominos_gfx::{Bitmap, Color, DisplayItem, DisplayList, PositionedGlyph, RRect, RectF, StickyConstraint};
 use chrominos_layout::{BoxFragment, BoxKind, Fragment, LayoutResult, MarkerFragment, MarkerShape, TextFragment};
@@ -474,16 +478,38 @@ impl Painter<'_> {
     }
 
     fn paint_background_and_borders(&mut self, f: &BoxFragment) {
+        match &f.control {
+            Some(c) => {
+                if c.native {
+                    control::paint_native(&mut self.dl, f, c);
+                } else {
+                    self.paint_css_background_and_borders(f);
+                }
+                control::paint_decorations(&mut self.dl, f, c);
+            }
+            None => self.paint_css_background_and_borders(f),
+        }
+    }
+
+    fn paint_css_background_and_borders(&mut self, f: &BoxFragment) {
         let s = &f.style;
         let bb = &f.border_box;
         let rect = RectF::new(bb.x, bb.y, bb.width, bb.height).snapped();
         let skip_bg = f.node.is_some() && f.node == self.skip_background;
         let rounded = border_rrect(f);
         if !skip_bg && !s.background_color.is_transparent() {
-            match rounded {
-                Some(rrect) => self.dl.push(DisplayItem::FillRRect { rrect, color: color(s.background_color) }),
-                None => self.dl.push(DisplayItem::FillRect { rect, color: color(s.background_color) }),
+            // The colour is clipped like the bottom layer (§3.7).
+            let clip = s.background_clip.get(s.background_image.len().max(1) - 1).or(s.background_clip.last()).copied().unwrap_or(BgBox::BorderBox);
+            match (rounded, clip) {
+                (None, BgBox::BorderBox) => self.dl.push(DisplayItem::FillRect { rect, color: color(s.background_color) }),
+                (rounded, clip) => {
+                    let rrect = background::box_shape(f, clip, rounded);
+                    self.dl.push(DisplayItem::FillRRect { rrect, color: color(s.background_color) });
+                }
             }
+        }
+        if !skip_bg {
+            background::paint_layers(&mut self.dl, f, rounded);
         }
         let (first, last) = match f.kind {
             BoxKind::InlineBox { first, last } => (first, last),
@@ -535,20 +561,34 @@ impl Painter<'_> {
     /// the part of the ring in its triangle towards the box centre.
     fn paint_rounded_border(&mut self, f: &BoxFragment, outer: RRect, widths: [f32; 4]) {
         let s = &f.style;
-        let inner = outer.inset(widths);
         let colors: Vec<Rgba> = (0..4).map(|i| border_side_color(s.border_style[i], i, s.border_color[i])).collect();
         let visible: Vec<bool> = (0..4).map(|i| widths[i] > 0.0 && s.border_style[i].is_visible()).collect();
         if !visible.iter().any(|v| *v) {
             return;
         }
-        if visible.iter().all(|v| *v) && colors.iter().all(|c| *c == colors[0]) {
-            self.dl.push(DisplayItem::FillRing { outer, inner, color: color(colors[0]), wedge: None });
+        // Hidden sides take no room: the inner edge meets the outer one.
+        let widths: [f32; 4] = std::array::from_fn(|i| if visible[i] { widths[i] } else { 0.0 });
+        let inner = outer.inset(widths);
+        let first = visible.iter().position(|v| *v).expect("a side is visible");
+        if (0..4).all(|i| !visible[i] || colors[i] == colors[first]) {
+            self.dl.push(DisplayItem::FillRing { outer, inner, color: color(colors[first]), wedge: None });
             return;
         }
+        // Sides of different colours meet on each corner's mitre line, from
+        // the outer corner through the inner one (as Blink's
+        // `BoxBorderPainter` splits them), extended to the box's middle.
         let r = outer.rect;
         let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
-        let c = (x0 + r.w / 2.0, y0 + r.h / 2.0);
-        let wedges = [[(x0, y0), (x1, y0), c, c], [(x1, y0), (x1, y1), c, c], [(x1, y1), (x0, y1), c, c], [(x0, y1), (x0, y0), c, c]];
+        let [t, rt, b, l] = widths;
+        let (hw, hh) = (r.w / 2.0, r.h / 2.0);
+        let reach = |num: f32, den: f32| if den > 0.0 { num / den } else { 0.0 };
+        let (kt, kr, kb, kl) = (reach(hh, t), reach(hw, rt), reach(hh, b), reach(hw, l));
+        let wedges = [
+            [(x0, y0), (x1, y0), (x1 - rt * kt, y0 + t * kt), (x0 + l * kt, y0 + t * kt)],
+            [(x1, y0), (x1, y1), (x1 - rt * kr, y1 - b * kr), (x1 - rt * kr, y0 + t * kr)],
+            [(x1, y1), (x0, y1), (x0 + l * kb, y1 - b * kb), (x1 - rt * kb, y1 - b * kb)],
+            [(x0, y1), (x0, y0), (x0 + l * kl, y0 + t * kl), (x0 + l * kl, y1 - b * kl)],
+        ];
         for i in 0..4 {
             if visible[i] {
                 self.dl.push(DisplayItem::FillRing { outer, inner, color: color(colors[i]), wedge: Some(wedges[i]) });

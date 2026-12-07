@@ -1,0 +1,134 @@
+//! `@font-face` loading (FR-CSS-12): Blink's `FontFaceSet` /
+//! `RemoteFontFaceSource`, simplified to "load everything before first
+//! layout", which is what Chrome's screenshots show once fonts settle.
+
+use chrominos_css::{CssRule, FontFaceSource, MediaEnvironment, MediaQueryList, Stylesheet};
+use chrominos_net::Url;
+use chrominos_text::webfont::supports_format_hint;
+use chrominos_text::{FaceId, FontContext, WebFonts};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Rewrites the `src` URLs of a stylesheet's `@font-face` rules to absolute
+/// URLs: they resolve against the stylesheet's URL (CSS Values 4 §4.5),
+/// which a parsed [`Stylesheet`] does not keep.
+pub(crate) fn absolutize_font_urls(sheet: &mut Stylesheet, base: Option<&Url>) {
+    fn walk(rules: &mut [CssRule], base: Option<&Url>) {
+        for rule in rules {
+            match rule {
+                CssRule::FontFace(f) => {
+                    for src in &mut f.sources {
+                        if let FontFaceSource::Url { url, .. } = src {
+                            let abs = match base {
+                                Some(b) => b.join(url).ok(),
+                                None => Url::parse(url).ok(),
+                            };
+                            *url = abs.map(String::from).unwrap_or_default();
+                        }
+                    }
+                }
+                CssRule::Media { rules, .. } => walk(rules, base),
+                _ => {}
+            }
+        }
+    }
+    walk(&mut sheet.rules, base);
+}
+
+/// Whether a source is worth downloading: a supported `format()` hint, or
+/// no hint and a URL that does not name a format we cannot decode.
+fn worth_fetching(url: &str, format: Option<&str>) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    match format {
+        Some(f) => supports_format_hint(f),
+        None => {
+            let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            !(path.ends_with(".eot") || path.ends_with(".svg") || path.ends_with(".woff2"))
+        }
+    }
+}
+
+/// Downloads and loads one font URL, caching the outcome for the process.
+fn load_url(url: &str) -> Option<FaceId> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<FaceId>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(hit) = cache.lock().ok()?.get(url) {
+        return *hit;
+    }
+    let face =
+        Url::parse(url).ok().and_then(|u| chrominos_net::fetch(&u).ok()).and_then(|res| FontContext::global().load_web_font(&res.body));
+    if let Ok(mut c) = cache.lock() {
+        c.insert(url.to_owned(), face);
+    }
+    face
+}
+
+/// Loads every `@font-face` rule that applies, fetching rules in parallel;
+/// within a rule the first source that loads wins (CSS Fonts 4 §4.3).
+/// The URL [`load_web_fonts`] would fetch for each `@font-face` rule of
+/// `sheet` whose media matches (its first supported `url()` source).
+pub(crate) fn font_urls(sheet: &Stylesheet, env: &MediaEnvironment) -> Vec<String> {
+    let media = |q: &MediaQueryList| q.matches(env);
+    sheet
+        .font_faces(&media)
+        .into_iter()
+        .filter_map(|rule| {
+            rule.sources.iter().find_map(|src| match src {
+                FontFaceSource::Url { url, format } if worth_fetching(url, format.as_deref()) => Some(url.clone()),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn load_web_fonts(sheets: &[Stylesheet], env: &MediaEnvironment) -> WebFonts {
+    let media = |q: &MediaQueryList| q.matches(env);
+    let rules: Vec<_> = sheets.iter().flat_map(|s| s.font_faces(&media)).collect();
+    let faces: Vec<Option<FaceId>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = rules
+            .iter()
+            .map(|rule| {
+                scope.spawn(move || {
+                    rule.sources.iter().find_map(|src| match src {
+                        FontFaceSource::Url { url, format } if worth_fetching(url, format.as_deref()) => load_url(url),
+                        _ => None, // `local()` is not supported yet
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let mut set = WebFonts::new();
+    for (rule, face) in rules.iter().zip(faces) {
+        if let Some(face) = face {
+            set.add(&rule.family, face, rule.weight, rule.italic);
+        }
+    }
+    set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_unsupported_sources() {
+        assert!(worth_fetching("https://x/a.woff?t=1#", Some("woff")));
+        assert!(worth_fetching("https://x/a.ttf", None));
+        assert!(!worth_fetching("https://x/a.eot?#iefix", Some("embedded-opentype")));
+        assert!(!worth_fetching("https://x/a.woff2", Some("woff2")));
+        assert!(!worth_fetching("https://x/a.eot", None));
+        assert!(!worth_fetching("", None));
+    }
+
+    #[test]
+    fn font_urls_resolve_against_the_stylesheet() {
+        let mut s = Stylesheet::parse("@font-face { font-family: x; src: url(../f/a.woff) format('woff') }");
+        let base = Url::parse("https://cdn.example/css/site.css").unwrap();
+        absolutize_font_urls(&mut s, Some(&base));
+        let CssRule::FontFace(f) = &s.rules[0] else { panic!() };
+        assert_eq!(f.sources[0], FontFaceSource::Url { url: "https://cdn.example/f/a.woff".into(), format: Some("woff".into()) });
+    }
+}

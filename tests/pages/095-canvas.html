@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.6">
+<title>Canvas 2D: shapes, paths, transforms, styles, compositing, text, images, pixels</title>
+<style>
+  body { margin: 8px; background: #fafafa; }
+  canvas { border: 1px solid #ccc; margin: 0 6px 6px 0; vertical-align: top; }
+  p { font: 13px sans-serif; margin: 2px 0 6px; }
+</style>
+<canvas id=shapes width=180 height=120></canvas>
+<canvas id=paths width=180 height=120></canvas>
+<canvas id=styles width=180 height=120></canvas>
+<canvas id=composite width=180 height=120></canvas>
+<canvas id=text width=230 height=120></canvas>
+<canvas id=images width=180 height=120></canvas>
+<canvas id=pixels width=120 height=120></canvas>
+<canvas id=sized></canvas>
+<p id=out></p>
+<script>
+  const $ = (id) => document.getElementById(id).getContext('2d');
+  const log = [];
+
+  // Rectangles, transforms, save/restore.
+  let c = $('shapes');
+  c.fillStyle = '#1a73e8';
+  c.fillRect(10, 10, 60, 40);
+  c.strokeStyle = 'rgb(200, 30, 30)';
+  c.lineWidth = 3;
+  c.strokeRect(80.5, 10.5, 60, 40);
+  c.save();
+  c.translate(40, 85);
+  c.rotate(Math.PI / 8);
+  c.fillStyle = 'rgba(0, 150, 0, 0.6)';
+  c.fillRect(-25, -15, 50, 30);
+  c.restore();
+  c.save();
+  c.setTransform(1, 0, 0.5, 1, 0, 0);
+  c.fillStyle = 'orange';
+  c.fillRect(60, 70, 40, 30);
+  c.restore();
+  c.clearRect(20, 20, 20, 10);
+  c.fillStyle = 'purple';
+  c.fillRect(150, 60, 20, 50);
+
+  // Paths: arcs, curves, rounded rects, even-odd, dashes, caps and joins.
+  c = $('paths');
+  c.beginPath();
+  c.moveTo(10, 60);
+  c.quadraticCurveTo(40, 0, 70, 60);
+  c.bezierCurveTo(90, 110, 110, 10, 130, 60);
+  c.lineWidth = 4;
+  c.lineCap = 'round';
+  c.strokeStyle = '#333';
+  c.stroke();
+  c.beginPath();
+  c.arc(40, 95, 18, 0, Math.PI * 1.5);
+  c.closePath();
+  c.fillStyle = 'teal';
+  c.fill();
+  c.beginPath();
+  c.rect(75, 75, 40, 35);
+  c.rect(85, 85, 20, 15);
+  c.fillStyle = 'crimson';
+  c.fill('evenodd');
+  c.beginPath();
+  c.roundRect(125, 75, 45, 35, 10);
+  c.setLineDash([6, 3]);
+  c.lineWidth = 2;
+  c.lineJoin = 'round';
+  c.strokeStyle = 'navy';
+  c.stroke();
+  c.setLineDash([]);
+  c.beginPath();
+  c.moveTo(140, 10);
+  c.lineTo(170, 25);
+  c.lineTo(140, 40);
+  c.lineWidth = 8;
+  c.lineJoin = 'miter';
+  c.lineCap = 'butt';
+  c.strokeStyle = 'goldenrod';
+  c.stroke();
+  const p = new Path2D('M150 50 l15 0 l-7.5 12 z');
+  c.fillStyle = 'black';
+  c.fill(p);
+  log.push(c.isPointInPath(p, 157, 54), c.isPointInPath(5, 5));
+
+  // Gradients, patterns via another canvas, shadows, global alpha.
+  c = $('styles');
+  const lg = c.createLinearGradient(0, 0, 80, 0);
+  lg.addColorStop(0, 'red');
+  lg.addColorStop(0.5, 'yellow');
+  lg.addColorStop(1, 'blue');
+  c.fillStyle = lg;
+  c.fillRect(10, 10, 80, 40);
+  const rg = c.createRadialGradient(135, 30, 2, 135, 30, 28);
+  rg.addColorStop(0, 'white');
+  rg.addColorStop(1, 'darkgreen');
+  c.fillStyle = rg;
+  c.beginPath();
+  c.arc(135, 30, 28, 0, Math.PI * 2);
+  c.fill();
+  const tile = document.createElement('canvas');
+  tile.width = 10;
+  tile.height = 10;
+  const t = tile.getContext('2d');
+  t.fillStyle = '#eee';
+  t.fillRect(0, 0, 10, 10);
+  t.fillStyle = '#888';
+  t.fillRect(0, 0, 5, 5);
+  t.fillRect(5, 5, 5, 5);
+  c.fillStyle = c.createPattern(tile, 'repeat');
+  c.fillRect(10, 65, 60, 45);
+  c.shadowColor = 'rgba(0, 0, 0, 0.5)';
+  c.shadowBlur = 6;
+  c.shadowOffsetX = 4;
+  c.shadowOffsetY = 4;
+  c.fillStyle = '#f4b400';
+  c.fillRect(90, 70, 35, 30);
+  c.shadowColor = 'transparent';
+  c.globalAlpha = 0.5;
+  c.fillStyle = 'blue';
+  c.fillRect(140, 65, 30, 45);
+  c.fillStyle = 'red';
+  c.fillRect(150, 75, 25, 25);
+  c.globalAlpha = 1;
+
+  // Composite operations and clipping.
+  c = $('composite');
+  const ops = ['source-over', 'destination-over', 'source-atop', 'xor', 'multiply', 'lighter'];
+  ops.forEach((op, i) => {
+    const x = 10 + (i % 3) * 55, y = 10 + Math.floor(i / 3) * 50;
+    c.globalCompositeOperation = 'source-over';
+    c.fillStyle = '#1a73e8';
+    c.fillRect(x, y, 30, 30);
+    c.globalCompositeOperation = op;
+    c.fillStyle = '#e8711a';
+    c.beginPath();
+    c.arc(x + 30, y + 30, 15, 0, Math.PI * 2);
+    c.fill();
+  });
+  c.globalCompositeOperation = 'source-over';
+  c.save();
+  c.beginPath();
+  c.arc(155, 100, 14, 0, Math.PI * 2);
+  c.clip();
+  c.fillStyle = 'green';
+  c.fillRect(130, 80, 50, 40);
+  c.restore();
+
+  // Text: fill, stroke, alignment, baselines, maxWidth.
+  c = $('text');
+  c.font = '20px sans-serif';
+  c.fillStyle = '#202124';
+  c.fillText('Canvas text', 10, 28);
+  c.font = 'bold 18px serif';
+  c.strokeStyle = 'darkred';
+  c.lineWidth = 1;
+  c.strokeText('Stroked', 10, 55);
+  c.font = '14px monospace';
+  c.textAlign = 'center';
+  c.fillText('centred', 115, 80);
+  c.textAlign = 'right';
+  c.textBaseline = 'top';
+  c.fillText('top right', 220, 90);
+  c.textAlign = 'left';
+  c.textBaseline = 'alphabetic';
+  c.font = '16px sans-serif';
+  c.fillText('squeezed into 60px', 130, 50, 60);
+  c.strokeStyle = '#bbb';
+  c.beginPath();
+  c.moveTo(115, 62);
+  c.lineTo(115, 118);
+  c.stroke();
+
+  // Images: drawImage forms, scaling, cropping; a pattern from an image.
+  c = $('images');
+  const img = new Image();
+  img.onload = () => {
+    const ctx = $('images');
+    ctx.drawImage(img, 5, 5);
+    ctx.drawImage(img, 90, 5, 40, 30);
+    ctx.drawImage(img, 20, 15, 40, 30, 135, 5, 40, 60);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(img, 0, 0, 10, 10, 90, 45, 40, 40);
+    ctx.fillStyle = ctx.createPattern(img, 'no-repeat');
+    ctx.translate(5, 70);
+    ctx.fillRect(0, 0, 80, 45);
+    log.push('img ' + img.naturalWidth + 'x' + img.naturalHeight + ' ' + img.complete);
+    document.getElementById('out').textContent = log.join(' ');
+  };
+  img.src = 'assets/quad-80x60.png';
+
+  // Pixels: putImageData, getImageData round trip, createImageData.
+  c = $('pixels');
+  const data = c.createImageData(50, 50);
+  for (let y = 0; y < 50; y++) {
+    for (let x = 0; x < 50; x++) {
+      const i = (y * 50 + x) * 4;
+      data.data[i] = x * 5;
+      data.data[i + 1] = y * 5;
+      data.data[i + 2] = 128;
+      data.data[i + 3] = 255;
+    }
+  }
+  c.putImageData(data, 10, 10);
+  c.fillStyle = 'rgba(255, 0, 0, 0.5)';
+  c.fillRect(40, 40, 50, 50);
+  const back = c.getImageData(60, 60, 30, 30);
+  c.putImageData(back, 80, 10);
+  c.putImageData(data, 60, 70, 0, 0, 20, 20);
+  log.push(c.getImageData(70, 70, 1, 1).data.join(','));
+
+  // A canvas without size attributes is 300×150.
+  c = $('sized');
+  c.fillStyle = '#ddd';
+  c.fillRect(0, 0, 300, 150);
+  c.fillStyle = '#555';
+  c.fillRect(140, 65, 20, 20);
+  log.push(document.getElementById('sized').width);
+</script>

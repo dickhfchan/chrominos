@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>Custom properties and calc()</title>
+<style>
+  /* FR-CSS-9 (math functions) and FR-CSS-11 (custom properties). */
+  :root { --gap: 8px; --accent: #1a73e8; --box: 60px; }
+  body { margin: var(--gap); font-size: 16px; }
+  .row { display: flex; gap: calc(var(--gap) * 2); margin-bottom: var(--gap); }
+  .row > div { height: var(--box); background: var(--accent); }
+  .a { width: calc(25% - var(--gap)); }
+  .b { width: calc(var(--box) * 2 + 1em); }
+  .c { width: max(40px, 10vw); }
+  .d { width: clamp(30px, 50% - 300px, 90px); }
+  .themed { --accent: #e8710a; }
+  .fallback { width: var(--undefined, 70px); height: 30px !important; background: var(--nope, #34a853); }
+  .invalid { width: 50px; height: 20px; background: var(--box); } /* 60px is no colour: unset */
+  .shorthand { --pad: 6px calc(var(--gap) * 3); padding: var(--pad); border: 2px solid var(--accent); width: calc(100% - 60px); }
+  .shorthand > div { height: 20px; background: #555; }
+  .nested { --x: var(--y); --y: var(--gap); margin-left: calc(var(--x) * 10); width: 100px; height: 20px; background: #a142f4; }
+  .cycle { --p: var(--q); --q: var(--p); width: var(--p, 120px); height: 20px; background: #d93025; }
+  .neg { padding-left: calc(10px - 50px); width: 40px; height: 20px; background: #188038; }
+</style>
+</head>
+<body>
+  <div class="row"><div class="a"></div><div class="b"></div><div class="c"></div><div class="d"></div></div>
+  <div class="row themed"><div class="a"></div><div class="b"></div></div>
+  <div class="fallback"></div>
+  <div class="invalid"></div>
+  <div class="shorthand"><div></div></div>
+  <div class="nested"></div>
+  <div class="cycle"></div>
+  <div class="neg"></div>
+</body>
+</html>

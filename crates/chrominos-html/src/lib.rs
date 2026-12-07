@@ -27,3 +27,11 @@ use chrominos_dom::Document;
 pub fn parse(src: &str) -> Document {
     TreeBuilder::new().parse(src)
 }
+
+/// Parses a complete HTML document with the scripting flag set as given:
+/// pass `true` when the document's scripts will run (HTML §13.2.3.5), so
+/// `<noscript>` content stays inert raw text.
+#[must_use]
+pub fn parse_with_scripting(src: &str, scripting: bool) -> Document {
+    TreeBuilder::new().with_scripting(scripting).parse(src)
+}

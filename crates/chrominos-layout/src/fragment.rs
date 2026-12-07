@@ -81,6 +81,8 @@ pub struct BoxFragment {
     pub children: Vec<Fragment>,
     /// For replaced elements: the content box, where the image is drawn.
     pub replaced_content: Option<Rect>,
+    /// For form controls: what to paint for the native look.
+    pub control: Option<Arc<crate::FormControl>>,
 }
 
 /// A run of glyphs on one line, sharing one style.

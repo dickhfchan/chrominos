@@ -23,8 +23,8 @@ use std::process::ExitCode;
 struct Cli {
     #[command(subcommand)]
     command: Option<Cmd>,
-    /// URL or file path to open in a window.
-    url: Option<String>,
+    /// URLs or file paths to open in a window, one tab each.
+    urls: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -83,10 +83,18 @@ fn parse_url(s: &str) -> Result<Url, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(dir) = cache_dir() {
+        chrominos_net::enable_disk_cache(&dir);
+    }
     let result = match cli.command {
         None => {
-            let url = cli.url.as_deref().map_or_else(|| Url::parse(browser::NEW_TAB_URL).map_err(|e| e.to_string()), parse_url);
-            url.and_then(|u| app::run(u).map_err(|e| e.to_string()))
+            let urls: Result<Vec<Url>, String> = if cli.urls.is_empty() {
+                Url::parse(browser::NEW_TAB_URL).map(|u| vec![u]).map_err(|e| e.to_string())
+            } else {
+                cli.urls.iter().map(|u| parse_url(u)).collect()
+            };
+            chrominos_engine::set_interactive_loads(true);
+            urls.and_then(|u| app::run(u).map_err(|e| e.to_string()))
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings }) => render(&url, &output, width, height, full_page, timings),
         Some(Cmd::ScreenshotUi { url, output, width, height, scale }) => screenshot_ui(&url, &output, width, height, scale),
@@ -103,7 +111,13 @@ fn main() -> ExitCode {
 
 fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_page: bool, timings: bool) -> Result<(), String> {
     let url = parse_url(url)?;
-    let mut page = Page::load(&url, Viewport::new(width, height)).map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    let first_paint = std::sync::Mutex::new(None);
+    let mut page = Page::load_progressive(&url, None, Viewport::new(width, height), |_| {
+        *first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(start.elapsed());
+    })
+    .map_err(|e| e.to_string())?;
+    let loaded = start.elapsed();
     if full_page {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let h = page.document_height().ceil() as u32;
@@ -118,6 +132,8 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     }
     if timings {
         let t = page.timings();
+        let first = first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map_or_else(|| "none (no scripts)".to_owned(), |d| format!("{:.2}s", d.as_secs_f32()));
+        eprintln!("first paint {first}  loaded {:.2}s", loaded.as_secs_f32());
         eprintln!("parse {:?}  style {:?}  layout {:?}  paint {:?}", t.parse, t.style, t.layout, t.paint);
     }
     eprintln!("wrote {}", output.display());
@@ -165,4 +181,22 @@ fn dump_fragment(doc: &chrominos_dom::Document, f: &BoxFragment, depth: usize) {
             Fragment::Marker(m) => println!("{}marker {:?} {:?}", "  ".repeat(depth + 1), m.shape, m.rect),
         }
     }
+}
+
+/// Where the HTTP cache keeps responses between runs (SRS FR-NET-11):
+/// `CHROMINOS_CACHE_DIR`, else the platform cache directory. Set
+/// `CHROMINOS_CACHE=0` to keep the cache in memory only.
+fn cache_dir() -> Option<std::path::PathBuf> {
+    if std::env::var_os("CHROMINOS_CACHE").is_some_and(|v| v == "0") {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("CHROMINOS_CACHE_DIR") {
+        return Some(dir.into());
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    Some(if cfg!(target_os = "macos") {
+        home.join("Library/Caches/Chrominos")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), Into::into).join("chrominos")
+    })
 }

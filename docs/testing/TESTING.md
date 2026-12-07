@@ -59,6 +59,9 @@ For each page the harness:
 | 030-floats-blocks | 0.00% | 0.1% |
 | 031-floats-text | 2.27% | 3% |
 | 032-positioning | 0.00% | 0.1% |
+| 033-overflow-wrap | 1.48% (text anti-aliasing) | 2% |
+| 035-css-variables-calc | 0.00% | 0.1% |
+| 036-generated-content | 1.39% (text anti-aliasing; geometry exact) | 2% |
 | 040-images | 1.02% (text anti-aliasing only) | 2% |
 | 041-images-scaled | 0.00% | 0.1% |
 | 050-flex-row | 0.00% | 0.1% |
@@ -66,8 +69,13 @@ For each page the harness:
 | 052-flex-content | 0.69% (text anti-aliasing; geometry within 0.02 px) | 2% |
 | 060-overflow | 0.19% (text anti-aliasing only) | 0.5% |
 | 061-opacity-sticky | 0.00% | 0.1% |
-| 070-border-radius | 0.15% (curve anti-aliasing) | 0.4% |
+| 070-border-radius | 0.13% (curve anti-aliasing) | 0.4% |
 | 071-transforms | 0.21% (rotated-edge anti-aliasing) | 0.4% |
+| 075-tables | 0.66% (cell text anti-aliasing) | 1% |
+| 080-form-controls | 0.41% (control text anti-aliasing) | 1% |
+| 081-form-controls-styled | 0.75% (text anti-aliasing) | 1% |
+| 090-js-dom | 0.00% (DOM built and mutated by script, events, virtual-time timers, hidden `<noscript>`) | 0.02% |
+| 095-canvas | 0.37% (Canvas 2D: text and curve anti-aliasing; fills, gradients, patterns, composites, images and pixels match) | 0.6% |
 
 The remaining text mismatch is glyph-edge anti-aliasing: CoreText versus
 tiny-skia (ADR-0002). Line positions, line breaks and ink bounding boxes match
@@ -107,10 +115,112 @@ so the capture is exactly what users see. Calibrate the UI by changing
 3. If the cause is vertical, check line heights and margins. If it is horizontal, check font selection (`cargo run -p chrominos-text --example fontinfo`) and shaping widths.
 4. Fix the stage that is wrong, add a unit test reproducing Blink's arithmetic, then tighten the page budget.
 
+### JavaScript
+
+Page scripts run before style (ADR-0010), and timers run to the same
+3000 ms virtual-time budget the harness gives Chrome. The two screenshots
+therefore capture the same script state. Script output and errors go to
+stderr as `[js] …`, ending with a timing summary
+(`N scripts, … fetch X ms, eval Y ms …; slowest: …`). To see which web APIs a
+site needs next, run `chrominos-compare url <site> 2>&1 | grep '\[js\] Uncaught'`.
+To see a site the way a no-JS engine does, run with `CHROMINOS_JS=0`. Chrome's
+equivalent is `--blink-settings=scriptEnabled=false`.
+
+Two switches help locate a site's script problems:
+
+* `CHROMINOS_JS_STACK=1` logs the whole stack of each uncaught error, not
+  only the innermost frame. Use it for loops interrupted by the time limit,
+  where the innermost frame is just wherever the deadline hit.
+* `CHROMINOS_NET_LOG=1` logs every request as `[net] start+duration method
+  size url`, with times in ms from the first request. The method is tagged
+  `GET(preload)` (preload scanner), `GET(shared)` (joined a download already
+  in flight), `GET(cache)` (served from the HTTP cache) or `GET(disk)` /
+  `GET(preload,disk)` (from the disk cache, which only the `chrominos`
+  binary enables; `CHROMINOS_CACHE=0` measures a cold load, and
+  `CHROMINOS_CACHE_DIR` points it at a scratch directory). Sort the lines by
+  start time to see a load's waterfall.
+* `chrominos render --timings` reports `first paint` (when the progressive
+  preview was ready) and `loaded` in seconds, then per-stage times.
+* `CHROMINOS_JS_PROBE='<expression>'` evaluates JavaScript after the page
+  settles and logs its value as `[js] probe: …`, like a DevTools console.
+  For example, wrap `document.documentElement.outerHTML` in
+  `JSON.stringify(…)` to capture the post-script DOM, then re-render it with
+  `CHROMINOS_JS=0` to bisect a CSS problem without the network.
+
+* `CHROMINOS_JS_STACK=1` also logs where each script navigation comes
+  from (`[js] console.info: navigate to … from …`): useful when a click
+  or key on a live site navigates somewhere unexpected.
+
+Script interaction (FR-JS-9) is tested in `chrominos-js` against a local
+HTTP server (`input_does_not_wait_for_the_network` uses a deliberately slow
+endpoint); on live sites, drive a `Page` with `click`, `edit` and
+`poll_scripts` the way the shell does, timing each call.
+
+Live sites vary between requests (Google serves different experiments, and
+CDNs drop connections), so judge a site change on several runs, never on one
+or two.
+
+### Web API surface: `scripts/api-diff.py`
+
+`scripts/api-inventory.html` lists every global, interface prototype member,
+static member and singleton member (`navigator`, `document`, …) a browser
+exposes, in a window and in a dedicated worker, by name only. `scripts/api-diff.py`
+loads it from disk in headless Chrome and in Chrominos (no network) and writes
+`missing.txt` and `extra.txt`, with a summary by interface. Members Chrome puts
+on a prototype and Chrominos on each instance are reported as missing; check a
+candidate on a live object (`'x' in obj`) before treating it as a gap. The
+current gaps are in SRS §6, item 6.7.
+
+### JavaScript oracles: `scripts/js-oracle.py SUITE`
+
+A suite is a directory `crates/chrominos-js/tests/SUITE/` with `cases.js`
+(a `CASES` array of expressions, plus helpers) and `expected.json`, Chrome's
+answers. `scripts/js-oracle.py SUITE` evaluates every case in headless
+Chrome and rewrites `expected.json`; `tests/SUITE.rs` runs the same cases in
+Chrominos through `tests/common/mod.rs` and lists each difference
+(`JS_ORACLE_REPORT=<file>` also writes them to a file). A case that throws
+records `"throws <ErrorName>"`. Suites: `intl`, `canvas`, `cssom` (FR-CSSOM-1)
+and `media` (FR-MEDIA-1). Asynchronous behaviour (event order, promise
+outcomes) is checked by unit tests whose expected strings were recorded by
+running the same page in headless Chrome, e.g.
+`media_events_autoplay_policy_and_link_sheets_follow_chrome`.
+
+`canvas` (FR-CANVAS-1, 220 cases) covers what pixels alone cannot: style and
+font serialisation, invalid values being ignored, exceptions, transforms,
+`ImageData`, hit testing, and single-pixel reads after fills, composites,
+clips, gradients, patterns, `drawImage` and `putImageData` (premultiplication
+rounding included). Rendering as a whole is compared by `tests/pages/095-canvas.html`.
+
+#### `intl`
+
+`crates/chrominos-js/tests/intl/cases.js` holds JavaScript expressions
+(hand-written cases plus tables generated over units, currencies, zones,
+styles). `scripts/js-oracle.py intl` evaluates them in headless Chrome
+(`--lang=en-US`, `TZ=UTC`, a local page) and writes Chrome's answers and
+version to `tests/intl/expected.json`; the test `intl_matches_chrome`
+evaluates the same expressions in Chrominos (default zone UTC through
+`ScriptOptions::time_zone`) and lists every case that differs. Re-record after
+a Chrome upgrade and review the diff: CLDR and tzdata change between releases.
+Avoid zones whose rules or names changed recently (Istanbul, Vancouver):
+Chrome's bundled tzdb and the system's disagree.
+
+### Debugging live sites: environment switches
+
+All are off by default and write to stderr (or files) only:
+
+| Variable | Effect |
+|---|---|
+| `CHROMINOS_JS_LOG=0` | silences the `[js]` console log (on by default in the shell) |
+| `CHROMINOS_JS_STACK=1` | full stacks in script errors |
+| `CHROMINOS_NET_LOG=1` | one `[net]` line per request: start time, duration, source (cache, disk, preload), size |
+| `CHROMINOS_MSG_LOG=1` | `[msg]` lines for cross-context messaging: workers, `MessagePort`s, `postMessage` between frames (delivered or dropped and why), frames loading or skipped, each page load's phases (`load phase: scripts done / subresources done / page ready after N ms`) and `tab N finished loading`; `[msg]` and `[js]` lines carry a wall-clock `ss.mmm` stamp and `[js]` lines name their script context (`ctx N`), so delays between contexts can be measured |
+| `CHROMINOS_FRAME_DUMP=<dir>` | a click in a frame writes the frame's DOM to `<dir>/frame-<node>.txt`; a page with frames rewrites its own DOM to `<dir>/frame-parent.txt` after each script change |
+
 ## 5. Probes (calibration methods)
 
-**Scripted probes.** Chrominos has no JavaScript, so states reached by
-script (scroll positions) are measured in headless Chrome with a probe page
+**Scripted probes.** Chrominos scripts cannot scroll or read layout yet
+(SRS FR-JS-5), so states reached by script (scroll positions) are
+measured in headless Chrome with a probe page
 that scrolls, reads `getBoundingClientRect()`, and prints the numbers via
 `--dump-dom`. The numbers become the expected values of unit tests that put
 Chrominos in the same state (`sticky_*_matches_chrome`). This found two

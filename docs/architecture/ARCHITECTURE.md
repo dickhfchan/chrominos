@@ -43,8 +43,8 @@ layer 4       └──────────▶ chrominos-engine ◀───
                                │  Page: load → parse → style → layout → paint → raster
 layer 3                    chrominos-paint
                        ┌───────┴──────────────┐
-layer 2           chrominos-layout       chrominos-ui
-                ┌──────┴─────┐                │
+layer 2           chrominos-layout       chrominos-ui     chrominos-js (rquickjs, tiny-skia)
+                ┌──────┴─────┐                │                 (dom, html, css, style, net, text)
 layer 1   chrominos-style  chrominos-html  chrominos-gfx (tiny-skia)
             │       │          │                │
 layer 0   chrominos-css  chrominos-dom   chrominos-text (fontdb, rustybuzz)   chrominos-net (ureq, url)
@@ -66,10 +66,11 @@ layer 0   chrominos-css  chrominos-dom   chrominos-text (fontdb, rustybuzz)   ch
 | `chrominos-style` | Cascade, inheritance, computed values, UA sheet | `core/css/resolver`, `html.css` |
 | `chrominos-text` | Font database, family resolution, metrics, shaping, glyph outlines | `platform/fonts` (+ HarfBuzz) |
 | `chrominos-gfx` | Display list, rasteriser, glyph cache, PNG I/O, image decoding (`Bitmap`, via the `image` crate) ([ADR-0002](../adr/0002-rustybuzz-and-tiny-skia.md)) | Skia + `cc/paint`, `platform/image-decoders` |
-| `chrominos-layout` | Box tree, block formatting context, inline formatting context, fragments, hit testing | `core/layout` (LayoutNG) |
+| `chrominos-layout` | Box tree, block formatting context, inline formatting context, flex and table layout (`table.rs`), fragments, hit testing | `core/layout` (LayoutNG) |
 | `chrominos-paint` | Fragments → display list in CSS 2 Appendix E order (stacking contexts, `z-index`, float and inline phases) | `core/paint` (`PaintLayerPainter`, `BoxPainter`) |
-| `chrominos-net` | URL fix-up and resource loading | `//net`, `components/url_formatter` |
-| `chrominos-engine` | `Page` facade that orchestrates the pipeline, stylesheet loading, viewport, links | `content/renderer`, `LocalFrameView` |
+| `chrominos-net` | URL fix-up and resource loading: HTTP cache in memory with in-flight sharing (`cache`) and on disk across runs (`disk`), cookie jar (`cookies`), per-host priority limits (`limiter`), `preload` | `//net` (`HttpCache`, socket pools), `components/url_formatter` |
+| `chrominos-js` | Script execution: classic scripts, DOM bindings (one `__host` function plus `prelude.js`), events, virtual-time timers, behind the `ScriptEngine` trait; after load a live `ScriptSession` on its own thread receives user input and is polled for timers and responses ([ADR-0010](../adr/0010-javascript-engine.md)); dedicated workers (`worker.rs`, one session each, owned by the creating context) and a process-wide mail registry for worker messages and transferred `MessagePort`s (`mail.rs`, [ADR-0011](../adr/0011-cross-context-messaging.md)), which wakes the embedder's event loop when mail arrives (`set_mail_waker`, re-exported by the engine as `set_script_waker`); `Intl` in `intl.js`, loaded on first use by `intl-stub.js`, with time zones from `jiff` ([ADR-0012](../adr/0012-intl-in-javascript.md)); Canvas 2D: state and paths in `canvas.js` (loaded on first use), one host operation per draw into tiny-skia pixmaps in `canvas.rs`, handed to the engine as `Document.canvases` ([ADR-0013](../adr/0013-canvas-2d.md)); CSSOM (sheets and rule lists read from source text) and media elements without decoding, in `prelude.js` | `bindings/core/v8`, `core/script`, V8 |
+| `chrominos-engine` | `Page` facade that orchestrates the pipeline, stylesheet loading, viewport, links; `<iframe>` browsing contexts (`frames`: each a nested `Page` loaded on its own thread, painted into the frame's content box, with input, navigation and `postMessage` routed by the parent); preload scanner (`preload`); progressive loading (`Page::load_progressive` hands a pre-script preview to the shell) | `content/renderer`, `LocalFrameView` |
 | `chrominos-ui` | Browser chrome model, layout and hit testing (`lib`), painting (`paint`), vector icons (`icons`), URL display (`url_display`), calibrated `metrics` and `theme` | `chrome/browser/ui/views`, `components/url_formatter` |
 | `chrominos-shell` | `chrominos` binary: window, input, threads, headless commands | `chrome/browser`, `BrowserView` |
 | `chrominos-compare` | Chrome oracle harness and report | (Chromium's web tests / `run_web_tests.py`, pixel mode) |
@@ -77,13 +78,17 @@ layer 0   chrominos-css  chrominos-dom   chrominos-text (fontdb, rustybuzz)   ch
 ## 4. Runtime view: the rendering pipeline
 
 ```
-bytes ─net─▶ String ─html::parse─▶ Document ─style::compute_styles─▶ StyleMap
+bytes ─net─▶ String ─html::parse_with_scripting─▶ Document ─js::run_scripts─▶ Document
+   ─style::compute_styles─▶ StyleMap
    ─layout::build_box_tree─▶ LayoutBox tree ─layout_document─▶ LayoutResult (fragments)
    ─paint::paint_document─▶ DisplayList ─gfx::Canvas::draw_display_list─▶ pixels
 ```
 
 `Page::update_rendering` re-runs style → layout → paint after a viewport
-change; parsing and loading happen once. Per-stage timings are in
+change; parsing, loading and scripts happen once. Scripts run to completion
+(including `load` and 3000 virtual ms of timers) before the first style
+pass, the state Chrome's headless screenshot captures. Scripts therefore
+see no layout yet (SRS FR-JS-5). Per-stage timings are in
 `Page::timings()` (`chrominos render --timings`).
 
 ### 4.1 Layout model
@@ -95,6 +100,8 @@ change; parsing and loading happen once. Per-stage timings are in
 * **Overflow and scrolling**: paint wraps the contents of every clipping box in `PushClip` (its padding box) and, for scroll containers, `PushOffset` (minus its scroll offset); layers painted from a stacking context's list carry the clip chain recorded while collecting them, filtered by containing-block rules. Scroll offsets live on the `Page` (≈ `PaintLayerScrollableArea`); scrolling only rebuilds the display list, not layout. Hit testing and `scroll_at` walk the fragment tree with the same offsets.
 * **Flexbox** (`flex.rs`, ≈ `FlexLayoutAlgorithm`): the box tree makes every in-flow child of a flex container an item (text runs become anonymous blocks; the cascade blockifies items). Items are laid out as independent formatting contexts through `layout_block` with width/height overrides: once to measure, then at their flexed and possibly stretched size. Reverse directions and `wrap-reverse` mirror the forward geometry.
 * **Images**: the engine fetches every `<img src>` concurrently (scoped threads, one decode per distinct URL) before style. Layout sees only natural sizes (`ImageSizes`, so `chrominos-layout` does not depend on `chrominos-gfx`); paint maps the element to its decoded `Bitmap` and emits `DisplayItem::Image` into the fragment's `replaced_content` rect. Unscaled images are drawn with nearest sampling and scaled ones bilinearly.
+* **Form controls**: `layout::control` turns `<input>`, `<button>`, `<select>` and `<textarea>` into ordinary boxes with generated content (an anonymous inner-editor block holding the value, placeholder or label, or a line break when empty, as in Blink) and Chrome's intrinsic sizes; checkboxes and radios are 13 px replaced boxes. The `FormControl` record travels on the box and its fragment to `paint::control`, which draws the native look unless the author styled the background or border (recorded by the cascade), in which case the CSS background and borders paint and only the select arrow or resize grip is added.
+* **Form interaction**: `engine::forms` keeps the focused control and caret on the `Page` and stores edits in the DOM (`value`/`checked` attributes, textarea text), so every edit re-runs style, layout and paint and selectors such as `:checked` stay right. `Page::click` and `Page::edit` return a `PageAction` (repaint, or navigate to a submitted GET form's URL); the shell routes clicks and, while a field has focus, keys to them.
 * **Rounded corners and transforms**: gfx's `RRect` (radii constrained per CSS Backgrounds §5.5) backs `FillRRect`, `FillRing` (borders) and `PushClipRRect`; the clip stack keeps a running rectangle plus shapes, intersected into one mask. A translation-only `transform` is a `PushOffset`; any other transform draws its stacking context into an offscreen layer that `PopTransform` composites through the device-space matrix, outside the clips that were active before the layer.
 * **Sticky and opacity** ([ADR-0009](../adr/0009-paint-tree-follows-dom-ancestry.md)): sticky offsets are computed in paint for scroll containers and in the rasteriser (`PushSticky`) for the viewport; `opacity` < 1 paints its stacking context into an offscreen layer (`PushOpacity`) composited by gfx.
 * **Positioning**: absolutely positioned boxes become `OofCandidate`s carrying their static position and bubble up the layout recursion to the nearest positioned ancestor (`fixed`: to the viewport), which lays them out against its padding box (≈ `NGOutOfFlowLayoutPart`). Relative offsets are applied to a placed fragment without affecting flow.
@@ -146,7 +153,10 @@ test, and the Chrome comparison suite with per-page budgets run with
 
 | Item | Impact | Mitigation |
 |---|---|---|
-| No flexbox, images, overflow clipping or JavaScript | Many real sites render incorrectly | SRS §6 backlog order |
+| No grid, tables, background `url()` images or inline SVG; scripts lack layout reads | Many real sites render incorrectly | SRS §6 backlog order |
+| Chained script loads (loaders fetching modules) dominate total load time (baidu.com: ~11–33 s) | The finished page arrives late, though a pre-script first paint shows in ~6 s (NFR-PERF-5) | Repaint after each script wave; HTTP revalidation and a disk cache across runs |
+| QuickJS is an interpreter written in C (behind `rquickjs`) | Slower than V8 on large bundles; a C toolchain is needed to build | `ScriptEngine` trait keeps a V8 backend possible (ADR-0010) |
+| QuickJS has no `Intl` | Pages formatting numbers, dates and lists | `Intl` in JavaScript with English data and `jiff` for time zones, loaded on first use (ADR-0012) |
 | Simplified tree builder | Misnested markup differs from Chrome | Adopt html5lib-tests and implement the full insertion modes |
 | Full relayout on every change | Fine for static pages; too slow for dynamic content | Introduce dirty bits once scripting lands |
 | Pixel expectations tied to the platform's fonts | Comparison numbers differ per OS | Budgets are per page; CI runs the comparison on macOS only |

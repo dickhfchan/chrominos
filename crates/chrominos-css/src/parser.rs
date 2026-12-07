@@ -10,6 +10,8 @@ use crate::media::MediaQueryList;
 use crate::properties::{Declaration, parse_declaration};
 use crate::selectors::{Selector, parse_selector_list};
 use crate::tokenizer::{Token, tokenize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A parsed stylesheet.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,6 +32,13 @@ pub enum CssRule {
         /// Nested rules.
         rules: Vec<CssRule>,
     },
+    /// `@font-face { … }`.
+    FontFace(crate::font_face::FontFaceRule),
+    /// Cascade layers declared here, in order (CSS Cascade 5 §6.4.2): an
+    /// `@layer a, b;` statement, or the name of an `@layer a { … }` block
+    /// (whose rules follow in a [`CssRule::Media`] group that always
+    /// applies). Names are full dotted paths (`outer.inner`).
+    LayerOrder(Vec<Arc<str>>),
     /// `@import url(...) media;` — recorded so the engine can fetch it.
     Import {
         /// The URL as written.
@@ -46,6 +55,8 @@ pub struct StyleRule {
     pub selectors: Vec<Selector>,
     /// Longhand declarations (shorthands already expanded).
     pub declarations: Vec<Declaration>,
+    /// The cascade layer the rule is in (full dotted name), if any.
+    pub layer: Option<Arc<str>>,
 }
 
 impl Stylesheet {
@@ -53,8 +64,25 @@ impl Stylesheet {
     #[must_use]
     pub fn parse(css: &str) -> Self {
         let tokens = tokenize(css);
-        let mut p = RuleParser { t: &tokens, pos: 0 };
+        let mut p = RuleParser { t: &tokens, pos: 0, layer: None };
         Self { rules: p.rule_list(true) }
+    }
+
+    /// The cascade layers this sheet declares, in order of first
+    /// appearance, outside media conditions that do not hold.
+    pub fn layer_names<'a>(&'a self, matches_media: &'a dyn Fn(&MediaQueryList) -> bool) -> Vec<Arc<str>> {
+        fn walk(rules: &[CssRule], m: &dyn Fn(&MediaQueryList) -> bool, out: &mut Vec<Arc<str>>) {
+            for r in rules {
+                match r {
+                    CssRule::LayerOrder(names) => out.extend(names.iter().cloned()),
+                    CssRule::Media { query, rules } if m(query) => walk(rules, m, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.rules, matches_media, &mut out);
+        out
     }
 
     /// Iterates over all style rules whose media conditions hold, in order.
@@ -73,10 +101,27 @@ impl Stylesheet {
                             stack.push(rules.iter());
                         }
                     }
-                    Some(CssRule::Import { .. }) => {}
+                    Some(CssRule::Import { .. } | CssRule::FontFace(_) | CssRule::LayerOrder(_)) => {}
                 }
             }
         })
+    }
+
+    /// Iterates over the `@font-face` rules whose media conditions hold,
+    /// in order.
+    pub fn font_faces<'a>(&'a self, matches_media: &'a dyn Fn(&MediaQueryList) -> bool) -> Vec<&'a crate::font_face::FontFaceRule> {
+        fn walk<'a>(rules: &'a [CssRule], m: &dyn Fn(&MediaQueryList) -> bool, out: &mut Vec<&'a crate::font_face::FontFaceRule>) {
+            for r in rules {
+                match r {
+                    CssRule::FontFace(f) => out.push(f),
+                    CssRule::Media { query, rules } if m(query) => walk(rules, m, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.rules, matches_media, &mut out);
+        out
     }
 }
 
@@ -90,6 +135,8 @@ pub fn parse_declaration_list(css: &str) -> Vec<Declaration> {
 struct RuleParser<'a> {
     t: &'a [Token],
     pos: usize,
+    /// The enclosing cascade layer.
+    layer: Option<Arc<str>>,
 }
 
 impl<'a> RuleParser<'a> {
@@ -149,7 +196,15 @@ impl<'a> RuleParser<'a> {
                 Token::Semicolon => {
                     let prelude = &self.t[start..self.pos];
                     self.pos += 1;
-                    return (name == "import").then(|| import_rule(prelude)).flatten();
+                    return match name {
+                        "import" => import_rule(prelude),
+                        // `@layer a, b.c;` declares layer order.
+                        "layer" => {
+                            let names = layer_names(prelude)?;
+                            Some(CssRule::LayerOrder(names.iter().map(|n| self.sublayer(n)).collect()))
+                        }
+                        _ => None,
+                    };
                 }
                 Token::LeftBrace => {
                     let prelude = &self.t[start..self.pos];
@@ -157,16 +212,35 @@ impl<'a> RuleParser<'a> {
                     let body = self.block();
                     return match name {
                         "media" => {
-                            let mut inner = RuleParser { t: body, pos: 0 };
+                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone() };
                             Some(CssRule::Media { query: MediaQueryList::parse(prelude), rules: inner.rule_list(false) })
                         }
                         "supports" => {
                             // Optimistically assume support; we parse
                             // unsupported values out anyway.
-                            let mut inner = RuleParser { t: body, pos: 0 };
+                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone() };
                             Some(CssRule::Media { query: MediaQueryList::all(), rules: inner.rule_list(false) })
                         }
-                        _ => None, // @font-face, @keyframes, @page …
+                        // `@layer name { … }` (CSS Cascade 5 §6.4.2): the
+                        // rules join the named layer; without a name, a
+                        // new anonymous layer no other rule can join.
+                        "layer" => {
+                            let names = layer_names(prelude)?;
+                            let full = match names.as_slice() {
+                                [] => {
+                                    static ANON: AtomicUsize = AtomicUsize::new(0);
+                                    self.sublayer(&format!("\u{0}anon{}", ANON.fetch_add(1, Ordering::Relaxed)))
+                                }
+                                [one] => self.sublayer(one),
+                                _ => return None, // a block takes at most one name
+                            };
+                            let mut inner = RuleParser { t: body, pos: 0, layer: Some(Arc::clone(&full)) };
+                            let mut rules = vec![CssRule::LayerOrder(vec![full])];
+                            rules.extend(inner.rule_list(false));
+                            Some(CssRule::Media { query: MediaQueryList::all(), rules })
+                        }
+                        "font-face" => crate::font_face::parse_font_face(body).map(CssRule::FontFace),
+                        _ => None, // @keyframes, @page …
                     };
                 }
                 _ => self.pos += 1,
@@ -183,12 +257,57 @@ impl<'a> RuleParser<'a> {
                 self.pos += 1;
                 let body = self.block();
                 let selectors = parse_selector_list(trim_ws(prelude))?;
-                return Some(CssRule::Style(StyleRule { selectors, declarations: declarations(body) }));
+                return Some(CssRule::Style(StyleRule { selectors, declarations: declarations(body), layer: self.layer.clone() }));
             }
             self.pos += 1;
         }
         None
     }
+}
+
+impl RuleParser<'_> {
+    /// The full name of layer `name` declared inside the current layer.
+    fn sublayer(&self, name: &str) -> Arc<str> {
+        match &self.layer {
+            Some(outer) => format!("{outer}.{name}").into(),
+            None => name.into(),
+        }
+    }
+}
+
+/// An `@layer` prelude: comma-separated dotted names (`a, b.c`); empty
+/// for an anonymous layer. `None` if malformed (the rule is dropped).
+fn layer_names(prelude: &[Token]) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut cur = String::new();
+    let mut want_ident = true;
+    for t in prelude {
+        match t {
+            Token::Whitespace => {}
+            Token::Ident(s) if want_ident => {
+                cur.push_str(s);
+                want_ident = false;
+            }
+            Token::Delim('.') if !want_ident => {
+                cur.push('.');
+                want_ident = true;
+            }
+            Token::Comma if !want_ident => {
+                names.push(std::mem::take(&mut cur));
+                want_ident = true;
+            }
+            _ => return None,
+        }
+    }
+    if !cur.is_empty() {
+        if want_ident {
+            return None; // trailing `.`
+        }
+        names.push(cur);
+    } else if !names.is_empty() {
+        return None; // trailing `,`
+    }
+    Some(names)
 }
 
 fn import_rule(prelude: &[Token]) -> Option<CssRule> {
@@ -286,6 +405,19 @@ mod tests {
         let s = Stylesheet::parse("@import url(\"a.css\"); @import 'b.css' print;");
         assert_eq!(s.rules.len(), 2);
         assert!(matches!(&s.rules[0], CssRule::Import { url, .. } if url == "a.css"));
+    }
+
+    #[test]
+    fn layer_rules() {
+        let s = Stylesheet::parse("@layer a, b.c; @layer b { @layer c { p { color: red } } @media (min-width: 1px) { q { color: red } } } @layer { r { color: red } } @layer x y { s { color: red } } t { color: red }");
+        let all = |_: &MediaQueryList| true;
+        let names: Vec<String> = s.layer_names(&all).iter().map(|n| n.to_string()).collect();
+        assert_eq!(names[..4], ["a", "b.c", "b", "b.c"]);
+        assert!(names[4].starts_with('\u{0}') && names.len() == 5, "one anonymous layer; the malformed block is dropped: {names:?}");
+        let layers: Vec<Option<String>> = s.style_rules(&all).map(|r| r.layer.as_ref().map(ToString::to_string)).collect();
+        assert_eq!(layers[..2], [Some("b.c".to_owned()), Some("b".to_owned())]);
+        assert_eq!(layers[3], None, "t is unlayered");
+        assert_eq!(layers.len(), 4);
     }
 
     #[test]

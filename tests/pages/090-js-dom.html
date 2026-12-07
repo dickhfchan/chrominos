@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="0.02">
+<title>JavaScript: DOM building and mutation, classes, styles, events, timers</title>
+<noscript><style>body { background: red; }</style></noscript>
+<style>
+  body { margin: 8px; }
+  .row { display: flex; gap: 10px; margin-bottom: 10px; }
+  .box { width: 80px; height: 60px; background: #ddd; }
+  .on { background: #1a73e8; }
+  .wide { width: 160px; }
+  .hidden { display: none; }
+  .gone { background: red; }
+</style>
+<div class="row" id="built"></div>
+<div class="row" id="static">
+  <div class="box gone" id="remove-me"></div>
+  <div class="box" id="toggle"></div>
+  <div class="box on" id="untoggle"></div>
+  <div class="box" id="styled"></div>
+  <div class="box" id="replace"></div>
+</div>
+<div class="row" id="timed"></div>
+<noscript><div class="box gone">scripting is off</div></noscript>
+<script>
+  // Build: createElement / appendChild / insertBefore / className / style.
+  const built = document.getElementById('built');
+  const colors = ['#ea4335', '#fbbc04', '#34a853', '#1a73e8', '#9334e6'];
+  for (const c of colors) {
+    const d = document.createElement('div');
+    d.className = 'box';
+    d.style.backgroundColor = c;
+    built.appendChild(d);
+  }
+  const first = document.createElement('div');
+  first.setAttribute('class', 'box wide');
+  first.style.background = '#0aa';
+  built.insertBefore(first, built.firstChild);
+
+  // Mutate: removeChild, classList, style, innerHTML, attributes.
+  const r = document.getElementById('remove-me');
+  r.parentNode.removeChild(r);
+  document.getElementById('toggle').classList.add('on');
+  document.getElementById('untoggle').classList.toggle('on');
+  const s = document.getElementById('styled');
+  s.style.height = '30px';
+  s.style.setProperty('border-left', '20px solid #34a853');
+  document.getElementById('replace').innerHTML = '<div style="width:40px;height:40px;background:#fbbc04"></div>';
+  document.querySelectorAll('#static .box').forEach((b, i) => b.setAttribute('data-i', String(i)));
+</script>
+<script>
+  // Events and timers (virtual time, within the 3 s budget).
+  const timed = document.getElementById('timed');
+  const add = (c, w) => {
+    const d = document.createElement('div');
+    d.className = 'box';
+    d.style.cssText = `background:${c};width:${w}px`;
+    timed.appendChild(d);
+  };
+  document.addEventListener('DOMContentLoaded', () => add('#ea4335', 40));
+  window.addEventListener('load', () => add('#fbbc04', 50));
+  setTimeout(() => add('#34a853', 60), 200);
+  setTimeout(() => add('#1a73e8', 70), 100);
+  let n = 0;
+  const iv = setInterval(() => { if (++n === 3) { clearInterval(iv); add('#9334e6', 80); } }, 300);
+  Promise.resolve().then(() => add('#555', 30));
+  setTimeout(() => add('red', 200), 60000); // beyond the budget: never runs
+</script>

@@ -174,8 +174,9 @@ fn parse_feature(tokens: &[Token]) -> Feature {
 
 /// Resolves a media-query length. Relative units use the initial font size
 /// (16px), per spec.
-fn to_px(l: Length, env: &MediaEnvironment) -> f32 {
-    match l {
+fn to_px(l: &Length, env: &MediaEnvironment) -> f32 {
+    match *l {
+        Length::Calc(ref node) => node.eval(&|l| to_px(l, env)).px,
         Length::Px(v) => v,
         Length::Em(v) | Length::Rem(v) => v * 16.0,
         Length::Ex(v) | Length::Ch(v) => v * 8.0,
@@ -200,8 +201,8 @@ impl MediaQuery {
     fn matches(&self, env: &MediaEnvironment) -> bool {
         let type_ok = matches!(self.media_type, MediaType::All | MediaType::Screen);
         let features_ok = self.features.iter().all(|f| match f {
-            Feature::Width(c, l) => compare(env.width, *c, to_px(*l, env)),
-            Feature::Height(c, l) => compare(env.height, *c, to_px(*l, env)),
+            Feature::Width(c, l) => compare(env.width, *c, to_px(l, env)),
+            Feature::Height(c, l) => compare(env.height, *c, to_px(l, env)),
             Feature::Keyword(name, value) => match (name.as_str(), value.as_deref()) {
                 ("orientation", Some(v)) => (v == "portrait") == (env.height >= env.width),
                 ("prefers-color-scheme", Some(v)) => v == "light",

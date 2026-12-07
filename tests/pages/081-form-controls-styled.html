@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="1">
+<title>Author-styled form controls: borders and backgrounds turn off the native look</title>
+<style>
+  body { margin: 16px; font: 14px Arial, sans-serif; }
+  .search { display: flex; width: 560px; margin-bottom: 16px; }
+  .search input { flex: 1; height: 40px; padding: 0 12px; border: 2px solid #4e6ef2; border-right: none; border-radius: 10px 0 0 10px; font-size: 16px; outline: none; }
+  .search button { width: 108px; border: none; border-radius: 0 10px 10px 0; background: #4e6ef2; color: #fff; font-size: 17px; }
+  .pill { display: block; width: 300px; height: 44px; margin-bottom: 16px; padding: 0 20px; border: 1px solid #dfe1e5; border-radius: 22px; background: #fff; font-size: 16px; }
+  .row { margin-bottom: 16px; }
+  .btn { padding: 8px 16px; border: 1px solid #f8f9fa; border-radius: 4px; background: #f8f9fa; color: #3c4043; font-size: 14px; margin-right: 8px; }
+  .bg-only { background: #fffbe6; }
+  .border-only { border: 1px solid #c00; }
+  .fancy { appearance: none; width: 18px; height: 18px; border: 2px solid #4e6ef2; border-radius: 4px; vertical-align: middle; margin: 0 8px 0 0; }
+  .fancy:checked { background: #4e6ef2; }
+  select.styled { border: 1px solid #999; border-radius: 6px; background: #fafafa; padding: 4px 8px; font-size: 14px; }
+  textarea.plain { border: 1px solid #ccc; resize: none; font: 14px/20px Arial; padding: 6px; width: 300px; height: 60px; }
+</style>
+<form class="search"><input placeholder="Search" value=""><button>百度一下</button></form>
+<input class="pill" placeholder="Search Google or type a URL">
+<div class="row"><button class="btn">Google Search</button><input type="submit" class="btn" value="I'm Feeling Lucky"><input class="bg-only" value="background only"> <input class="border-only" value="border only"></div>
+<div class="row"><input type="checkbox" class="fancy"><input type="checkbox" class="fancy" checked> <select class="styled"><option>Styled select</option></select> <button class="bg-only">bg button</button></div>
+<div class="row"><textarea class="plain">A plain textarea with author borders and no resize grip.</textarea></div>

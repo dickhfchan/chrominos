@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="2">
+<title>overflow-wrap: normal, break-word, anywhere (layout and min-content)</title>
+<style>
+  body { margin: 8px; font: 16px Arial, sans-serif; }
+  div { width: 200px; background: #e8f0fe; margin-bottom: 10px; }
+  .bw { overflow-wrap: break-word; }
+  .ww { word-wrap: break-word; }
+  .any { overflow-wrap: anywhere; }
+  .fl { float: left; width: auto; margin-right: 10px; background: #fce8e6; }
+  .clr { clear: both; width: auto; background: none; }
+  code { font: 13px monospace; }
+</style>
+<div id=n>Short https://www.example.com/search?q=averyveryverylongqueryvalue&amp;x=1 tail</div>
+<div id=bw class=bw>Short https://www.example.com/search?q=averyveryverylongqueryvalue&amp;x=1 tail</div>
+<div id=ww class=ww><code>https://www.google.com/search?hl=en&amp;source=hp&amp;biw=&amp;bih=&amp;q=rust+programming</code></div>
+<div id=any class=any>Short https://www.example.com/search?q=averyveryverylongqueryvalue&amp;x=1 tail</div>
+<div id=f1 class="fl bw">breakword_min_content</div>
+<div id=f2 class="fl any">anywhere_min_content</div>
+<div class=clr></div>

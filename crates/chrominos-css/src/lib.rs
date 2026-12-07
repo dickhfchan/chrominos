@@ -7,6 +7,9 @@
 //! | [`tokenizer`] | CSS Syntax §4 tokens | `css/parser/css_tokenizer` |
 //! | [`parser`] | rules, at-rules, declaration blocks | `css/parser/css_parser_impl` |
 //! | [`selectors`] | selector parsing, specificity, matching | `css/selector_checker` |
+//! | [`calc`] | `calc()`, `min()`, `max()`, `clamp()` | `css/css_math_expression_node` |
+//! | [`custom`] | custom properties, `var()` substitution | `css/css_variable_data` |
+//! | [`font_face`] | `@font-face` descriptors | `css/css_font_face_rule` |
 //! | [`values`] | colours, lengths, percentages | `css/css_primitive_value` |
 //! | [`properties`] | typed longhands, shorthand expansion | `css/properties/` |
 //! | [`media`] | media query evaluation | `css/media_query_evaluator` |
@@ -17,7 +20,11 @@
 //! assert_eq!(sheet.rules.len(), 1);
 //! ```
 
+pub mod background;
+pub mod calc;
 mod color_names;
+pub mod custom;
+pub mod font_face;
 pub mod media;
 pub mod parser;
 pub mod properties;
@@ -25,6 +32,7 @@ pub mod selectors;
 pub mod tokenizer;
 pub mod values;
 
+pub use font_face::{FontFaceRule, FontFaceSource};
 pub use media::{MediaEnvironment, MediaQueryList};
 pub use parser::{CssRule, StyleRule, Stylesheet, parse_declaration_list};
 pub use properties::{Declaration, DeclaredValue, PropertyId, PropertyValue, Side};

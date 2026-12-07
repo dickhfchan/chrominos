@@ -9,9 +9,14 @@ UI are compared side by side.
 > **Status: foundation milestone.** Static HTML and CSS documents with block and
 > inline layout, text, borders, lists, floats, positioning (relative, absolute,
 > fixed, sticky, `z-index`), images (PNG/JPEG/GIF/WebP/BMP), flexbox, `overflow`
-> clipping and scroll containers, `opacity`, 2-D `transform` and `border-radius`
-> render within about 0–2.3% pixel mismatch of Chrome. Grid, tables, CSS
-> background images and JavaScript are not implemented yet; see the
+> clipping and scroll containers, `opacity`, 2-D `transform`, `border-radius`
+> and form controls (drawn, not yet interactive) render within about 0–2.3%
+> pixel mismatch of Chrome. `calc()`/`min()`/`max()`/`clamp()`,
+> CSS custom properties and `@font-face` web fonts (TTF/OTF/WOFF) are supported.
+> JavaScript runs on QuickJS ([ADR-0010](docs/adr/0010-javascript-engine.md)): classic scripts, a DOM binding,
+> events and virtual-time timers. There is no `fetch`/XHR and no layout reads yet. `CHROMINOS_JS=0` disables scripts and
+> `CHROMINOS_JS_LOG=0` silences the `[js]` console log on stderr. Building needs a C compiler (Xcode command-line tools).
+> Grid, tables, CSS background images and WOFF2 are not implemented yet; see the
 > [backlog](docs/requirements/SRS.md#6-known-gaps-prioritised-backlog).
 
 ## Quick start
@@ -19,6 +24,7 @@ UI are compared side by side.
 ```sh
 cargo run --release -p chrominos-shell -- tests/pages/020-document.html   # open a window
 cargo run --release -p chrominos-shell -- https://example.com
+cargo run --release -p chrominos-shell -- https://example.com https://www.baidu.com   # one tab per URL
 ```
 
 | Shortcut | Action |

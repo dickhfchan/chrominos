@@ -222,6 +222,13 @@ pub enum DisplayItem {
         /// Colour.
         color: Color,
     },
+    /// Fill a rounded rectangle with a gradient (CSS Images 3 §3).
+    FillGradient {
+        /// The shape.
+        rrect: RRect,
+        /// The gradient, in document coordinates.
+        gradient: Gradient,
+    },
     /// Fill the ring between two rounded rectangles (a rounded border),
     /// optionally limited to a quadrilateral (one side's share of the
     /// border, for sides of different colours).
@@ -254,6 +261,39 @@ pub struct RRect {
     pub rect: RectF,
     /// Corner radii.
     pub radii: [(f32, f32); 4],
+}
+
+/// A colour gradient for [`DisplayItem::FillGradient`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gradient {
+    /// Its geometry.
+    pub shape: GradientShape,
+    /// Colour stops: offset along the gradient (0–1, ascending; may lie
+    /// outside 0–1 for repeating gradients) and colour.
+    pub stops: Vec<(f32, Color)>,
+    /// Whether the stops repeat beyond the gradient's ends.
+    pub repeat: bool,
+}
+
+/// The geometry of a [`Gradient`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientShape {
+    /// Along the line from `start` (offset 0) to `end` (offset 1).
+    Linear {
+        /// Start point.
+        start: (f32, f32),
+        /// End point.
+        end: (f32, f32),
+    },
+    /// An ellipse at `center` with radii `rx`, `ry` (offset 1).
+    Radial {
+        /// Centre.
+        center: (f32, f32),
+        /// Horizontal radius.
+        rx: f32,
+        /// Vertical radius.
+        ry: f32,
+    },
 }
 
 impl RRect {
@@ -561,6 +601,19 @@ impl Canvas {
         self.pixmap.fill_path(path, &Self::paint(color), rule, tiny_skia::Transform::identity(), mask.as_ref());
     }
 
+    fn fill_gradient(&mut self, path: &tiny_skia::Path, g: &Gradient, dx: f32, dy: f32, k: f32) {
+        let Some(shader) = gradient_shader(g, dx, dy, k) else {
+            // Degenerate geometry: CSS paints the last stop's colour.
+            if let Some(&(_, c)) = g.stops.last() {
+                self.fill_path(path, c);
+            }
+            return;
+        };
+        let mask = self.clip_mask();
+        let paint = tiny_skia::Paint { shader, anti_alias: true, ..Default::default() };
+        self.pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), mask.as_ref());
+    }
+
     fn fill_path(&mut self, path: &tiny_skia::Path, color: Color) {
         let mask = self.clip_mask();
         self.pixmap.fill_path(path, &Self::paint(color), tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), mask.as_ref());
@@ -727,6 +780,11 @@ impl Canvas {
                     self.fill_path(&p, *color);
                 }
             }
+            DisplayItem::FillGradient { rrect, gradient } => {
+                if let Some(p) = rrect.to_device(dx, dy, k).path() {
+                    self.fill_gradient(&p, gradient, dx, dy, k);
+                }
+            }
             DisplayItem::FillRing { outer, inner, color, wedge } => {
                 let (o, i) = (outer.to_device(dx, dy, k), inner.to_device(dx, dy, k));
                 let mut pb = tiny_skia::PathBuilder::new();
@@ -860,6 +918,16 @@ impl Bitmap {
         Ok(Self { pixmap })
     }
 
+    /// Creates a bitmap from premultiplied RGBA pixels (a canvas's).
+    ///
+    /// # Errors
+    /// Fails if the buffer does not match the size or the size is zero.
+    pub fn from_premultiplied(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, GfxError> {
+        let size = tiny_skia::IntSize::from_wh(width, height).ok_or(GfxError::InvalidSize)?;
+        let pixmap = tiny_skia::Pixmap::from_vec(rgba, size).ok_or(GfxError::InvalidSize)?;
+        Ok(Self { pixmap })
+    }
+
     /// Natural width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {
@@ -963,6 +1031,40 @@ fn rounded_rect_path(r: RectF, radius: f32) -> Option<tiny_skia::Path> {
     pb.cubic_to(x0, y0 + rad - k, x0 + rad - k, y0, x0 + rad, y0);
     pb.close();
     pb.finish()
+}
+
+/// A tiny-skia shader for `g` in device space. Stops are normalised to
+/// 0–1 (repeating gradients repeat their stop span, CSS Images 3 §3.5).
+fn gradient_shader(g: &Gradient, dx: f32, dy: f32, k: f32) -> Option<tiny_skia::Shader<'static>> {
+    let (first, last) = (g.stops.first()?.0, g.stops.last()?.0);
+    let (lo, span) = if g.repeat && last > first { (first, last - first) } else { (0.0, 1.0) };
+    let stops: Vec<tiny_skia::GradientStop> =
+        g.stops.iter().map(|&(o, c)| tiny_skia::GradientStop::new(((o - lo) / span).clamp(0.0, 1.0), to_sk(c))).collect();
+    let mode = if g.repeat { tiny_skia::SpreadMode::Repeat } else { tiny_skia::SpreadMode::Pad };
+    let dev = |(x, y): (f32, f32)| tiny_skia::Point::from_xy((x + dx) * k, (y + dy) * k);
+    match g.shape {
+        GradientShape::Linear { start, end } => {
+            let (s, e) = (dev(start), dev(end));
+            let (vx, vy) = (e.x - s.x, e.y - s.y);
+            let (s2, e2) = (
+                tiny_skia::Point::from_xy(s.x + vx * lo, s.y + vy * lo),
+                tiny_skia::Point::from_xy(s.x + vx * (lo + span), s.y + vy * (lo + span)),
+            );
+            tiny_skia::LinearGradient::new(s2, e2, stops, mode, tiny_skia::Transform::identity())
+        }
+        GradientShape::Radial { center, rx, ry } => {
+            if rx <= 0.0 || ry <= 0.0 {
+                return None;
+            }
+            // A unit circle at the origin, scaled to the ellipse.
+            let c = dev(center);
+            // A circle at the origin, scaled to the ellipse; the stop span
+            // (radii lo..lo+span of the unit circle) for repeating ones.
+            let t = tiny_skia::Transform::from_row(rx * k, 0.0, 0.0, ry * k, c.x, c.y);
+            let o = tiny_skia::Point::zero();
+            tiny_skia::RadialGradient::new(o, lo.max(0.0), o, lo + span, stops, mode, t)
+        }
+    }
 }
 
 #[cfg(test)]

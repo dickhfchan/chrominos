@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="1">
+<title>Tables: auto layout, spacing, colspan, vertical-align, anonymous tables</title>
+<style>
+  body { margin: 10px; font: 14px/1.2 sans-serif; }
+  table.a { border: 2px solid #333; margin-bottom: 12px; }
+  table.a td, table.a th { border: 1px solid #1a73e8; background: #e8f0fe; }
+  table.b { width: 500px; border-spacing: 6px 3px; background: #fce8e6; margin: 0 auto 12px; }
+  table.b td { background: #fff; padding: 4px 8px; }
+  .row { height: 60px; }
+  table.c { border-collapse: collapse; margin-bottom: 12px; }
+  table.c td { border: 1px solid #000; padding: 2px 6px; }
+  .center { display: table; height: 70px; width: 300px; background: #fef7e0; }
+  .center > div { display: table-cell; vertical-align: middle; padding-left: 10px; }
+  .box { display: inline-block; width: 24px; height: 24px; border: 2px solid #444; background: #fff; }
+  .cell { display: table-cell; width: 120px; height: 40px; background: #e6f4ea; vertical-align: bottom; }
+</style>
+<table class="a">
+  <thead><tr><th>Name</th><th>Kind</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Alpha</td><td>first</td><td>a somewhat longer cell</td></tr>
+    <tr><td colspan="2">spans two columns</td><td>x</td></tr>
+  </tbody>
+  <tfoot><tr><td>foot</td><td></td><td>end</td></tr></tfoot>
+</table>
+<table class="b">
+  <tr class="row">
+    <td style="vertical-align: top">top</td>
+    <td style="vertical-align: middle">middle</td>
+    <td style="vertical-align: bottom">bottom</td>
+    <td><span style="font-size: 24px">Big</span> base</td>
+  </tr>
+</table>
+<table class="c"><tr><td>collapsed</td><td>borders</td></tr><tr><td>one</td><td>two</td></tr></table>
+<div class="center"><div><span class="box"></span> centred in a table cell</div></div>
+<div class="cell">lone cell</div>
+<p>after</p>

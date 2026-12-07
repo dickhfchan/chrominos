@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 url.workspace = true
 ureq.workspace = true
+httpdate.workspace = true

@@ -101,6 +101,19 @@ impl ElementData {
     pub fn has_class(&self, class: &str) -> bool {
         self.classes().any(|c| c == class)
     }
+
+    /// Sets attribute `name` (lower-case), adding it if absent.
+    pub fn set_attr(&mut self, name: &str, value: &str) {
+        match self.attributes.iter_mut().find(|a| a.name == name) {
+            Some(a) => value.clone_into(&mut a.value),
+            None => self.attributes.push(Attribute::new(name, value)),
+        }
+    }
+
+    /// Removes attribute `name`, if present.
+    pub fn remove_attr(&mut self, name: &str) {
+        self.attributes.retain(|a| a.name != name);
+    }
 }
 
 /// The payload of a DOM node.
@@ -163,12 +176,27 @@ impl Node {
     }
 }
 
+/// The bitmap of a `<canvas>` element as script last drew it (HTML
+/// §4.12.5): premultiplied RGBA, row-major, `width × height × 4` bytes.
+/// Shared, so copying the document does not copy pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanvasPixels {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Premultiplied RGBA bytes.
+    pub rgba: std::sync::Arc<Vec<u8>>,
+}
+
 /// An HTML document: the arena that owns every node.
 #[derive(Clone)]
 pub struct Document {
     nodes: Vec<Node>,
     /// `true` when the parser saw no (or a legacy) doctype; enables quirks.
     pub quirks_mode: bool,
+    /// Bitmaps of `<canvas>` elements that script has drawn on, by element.
+    pub canvases: std::collections::HashMap<NodeId, CanvasPixels>,
 }
 
 impl Default for Document {
@@ -181,7 +209,7 @@ impl Document {
     /// Creates an empty document containing only the document node.
     #[must_use]
     pub fn new() -> Self {
-        Self { nodes: vec![Node::new(NodeData::Document)], quirks_mode: false }
+        Self { nodes: vec![Node::new(NodeData::Document)], quirks_mode: false, canvases: std::collections::HashMap::new() }
     }
 
     /// The document node.
@@ -201,6 +229,17 @@ impl Document {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         false
+    }
+
+    /// The id of the node at arena `index`, if it exists — the inverse of
+    /// [`NodeId::index`], for handles that crossed a boundary as numbers
+    /// (script bindings).
+    #[must_use]
+    pub fn node_id(&self, index: usize) -> Option<NodeId> {
+        if index >= self.nodes.len() {
+            return None;
+        }
+        u32::try_from(index).ok().map(NodeId)
     }
 
     /// Borrows a node.
@@ -259,6 +298,43 @@ impl Document {
             None => self.nodes[parent.index()].first_child = Some(child),
         }
         self.nodes[parent.index()].last_child = Some(child);
+    }
+
+    /// Inserts `child` into `parent` before `reference` (appends when
+    /// `reference` is `None` or not a child of `parent`), detaching it from
+    /// any previous parent first (DOM §4.2.3 "insert").
+    pub fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        let Some(reference) = reference.filter(|&r| r != child && self.nodes[r.index()].parent == Some(parent)) else {
+            self.append_child(parent, child);
+            return;
+        };
+        debug_assert_ne!(parent, child, "a node cannot be its own child");
+        self.detach(child);
+        let prev = self.nodes[reference.index()].prev_sibling;
+        {
+            let c = &mut self.nodes[child.index()];
+            c.parent = Some(parent);
+            c.prev_sibling = prev;
+            c.next_sibling = Some(reference);
+        }
+        self.nodes[reference.index()].prev_sibling = Some(child);
+        match prev {
+            Some(p) => self.nodes[p.index()].next_sibling = Some(child),
+            None => self.nodes[parent.index()].first_child = Some(child),
+        }
+    }
+
+    /// Whether `ancestor` is `node` or one of its ancestors.
+    #[must_use]
+    pub fn is_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if n == ancestor {
+                return true;
+            }
+            cur = self.nodes[n.index()].parent;
+        }
+        false
     }
 
     /// Appends text to `parent`, merging with a trailing text node if there is
@@ -519,5 +595,25 @@ mod tests {
         let e = d.node(body).as_element().unwrap();
         assert!(e.has_class("b"));
         assert!(!e.has_class("c"));
+    }
+
+    #[test]
+    fn insert_before_and_ancestry() {
+        let mut d = Document::new();
+        let p = d.create_element("div", vec![]);
+        d.append_child(d.root(), p);
+        let (a, b, c) = (d.create_text("a"), d.create_text("b"), d.create_text("c"));
+        d.append_child(p, c);
+        d.insert_before(p, a, Some(c));
+        d.insert_before(p, b, Some(c));
+        assert_eq!(d.text_content(p), "abc");
+        d.insert_before(p, c, Some(a)); // move to the front
+        assert_eq!(d.text_content(p), "cab");
+        d.insert_before(p, a, None);
+        assert_eq!(d.text_content(p), "cba");
+        assert_eq!(d.prev_sibling(c), None);
+        assert!(d.is_inclusive_ancestor(d.root(), b));
+        d.detach(p);
+        assert!(!d.is_inclusive_ancestor(d.root(), b));
     }
 }

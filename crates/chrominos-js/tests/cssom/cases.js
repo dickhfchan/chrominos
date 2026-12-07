@@ -1,0 +1,56 @@
+// CSSOM cases for the Chrome oracle (scripts/js-oracle.py cssom): sheets of
+// <style> and <link> elements, document.styleSheets, rule lists.
+
+// A connected <style> with `css`, removed again after `f` reads it.
+function S(css, f, attrs = {}) {
+  const el = document.createElement('style');
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  el.textContent = css;
+  document.head.appendChild(el);
+  try { return f(el.sheet, el); } finally { el.remove(); }
+}
+// The cssText of each rule.
+const texts = (list) => Array.from(list, (r) => r.cssText);
+function err(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }
+
+const CASES = [
+  "typeof CSSStyleSheet", "typeof CSSRule", "typeof CSSStyleRule", "typeof CSSMediaRule", "typeof StyleSheetList", "typeof CSSRuleList",
+  "CSSRule.STYLE_RULE + ' ' + CSSRule.MEDIA_RULE + ' ' + CSSRule.KEYFRAMES_RULE", "String(document.styleSheets)",
+  "document.styleSheets === document.styleSheets", "document.styleSheets.length",
+  "document.createElement('style').sheet", "document.createElement('link').sheet",
+  "(() => { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'data:text/css,a{}'; document.head.appendChild(l); const s = l.sheet; l.remove(); return s; })()",
+  "S('', (s) => String(s))", "S('', (s) => s instanceof CSSStyleSheet && s instanceof StyleSheet)", "S('', (s) => s.type + ' ' + s.href + ' ' + s.title + ' ' + s.disabled)",
+  "S('', (s, el) => s.ownerNode === el)", "S('', (s, el) => el.sheet === s)", "S('', (s) => s.ownerRule + ' ' + s.parentStyleSheet)",
+  "S('', (s) => s.media.mediaText + '|' + s.media.length, { media: 'screen,  print' })", "S('', (s) => s.title, { title: 'main' })",
+  "S('', (s) => document.styleSheets.length > 0 && document.styleSheets[document.styleSheets.length - 1] === s)",
+  "S('', (s) => document.styleSheets.item(document.styleSheets.length - 1) === s)",
+  "(() => { const el = document.createElement('style'); el.textContent = 'a{}'; document.head.appendChild(el); const s = el.sheet; el.remove(); return [s !== null, el.sheet].join(); })()",
+  "S('a { color: red }', (s) => s.cssRules.length)", "S('a { color: red }', (s) => s.cssRules[0].cssText)",
+  "S('a{color:red;background:blue}', (s) => s.cssRules[0].cssText)", "S('a, b > c { color: red; }', (s) => s.cssRules[0].selectorText)",
+  "S('a { color: red }', (s) => s.cssRules[0].type + ' ' + String(s.cssRules[0]))", "S('a { color: red }', (s) => s.cssRules[0].parentStyleSheet === s)",
+  "S('a { color: red }', (s) => s.cssRules[0].style.color)", "S('a { background-color: red }', (s) => s.cssRules[0].style.backgroundColor)",
+  "S('a { color: red !important }', (s) => s.cssRules[0].style.getPropertyPriority('color'))", "S('a { margin-top: 5px; color: red }', (s) => s.cssRules[0].style.length)",
+  "S('a { color: red }', (s) => s.cssRules[0].style.getPropertyValue('color'))", "S('a { color: red }', (s) => s.cssRules === s.cssRules)",
+  "S('a { color: red }', (s) => s.rules.length)", "S('a {} b {} c {}', (s) => texts(s.cssRules).join('|'))",
+  "S('/* x */ a { color: red } /* y */', (s) => texts(s.cssRules).join('|'))", "S('a { content: \"}\" } b {}', (s) => s.cssRules.length)",
+  "S('@media screen { a { color: red } }', (s) => s.cssRules[0].type + ' ' + s.cssRules[0].media.mediaText + ' ' + s.cssRules[0].cssRules.length)",
+  "S('@media screen { a { color: red } }', (s) => s.cssRules[0].cssText)", "S('@media screen { a { color: red } }', (s) => s.cssRules[0].cssRules[0].parentRule === s.cssRules[0])",
+  "S('@media screen { a { color: red } }', (s) => s.cssRules[0].conditionText)",
+  "S('@keyframes spin { from { opacity: 0 } to { opacity: 1 } }', (s) => s.cssRules[0].type + ' ' + s.cssRules[0].name + ' ' + s.cssRules[0].cssRules.length)",
+  "S('@keyframes spin { from { opacity: 0 } to { opacity: 1 } }', (s) => s.cssRules[0].cssRules[1].keyText)",
+  "S('@font-face { font-family: X; src: url(x.woff) }', (s) => s.cssRules[0].type)", "S('@supports (display: grid) { a {} }', (s) => s.cssRules[0].type + ' ' + s.cssRules[0].conditionText)",
+  "S('@import url(\"x.css\");', (s) => s.cssRules[0].type + ' ' + s.cssRules[0].href)",
+  "S('a {}', (s) => s.insertRule('b { color: blue }'))", "S('a {}', (s) => { s.insertRule('b { color: blue }', 1); return texts(s.cssRules).join('|'); })",
+  "S('a {}', (s) => { s.insertRule('b { color: blue }'); return s.cssRules[0].selectorText; })", "S('a {}', (s) => err(() => s.insertRule('b {}', 5)))",
+  "S('a {}', (s) => err(() => s.insertRule('not a rule')))", "S('a {} b {}', (s) => { s.deleteRule(0); return texts(s.cssRules).join('|'); })",
+  "S('a {}', (s) => err(() => s.deleteRule(3)))", "S('a {}', (s) => s.addRule('b', 'color: red'))", "S('a {}', (s) => { s.addRule('b', 'color: red'); return s.cssRules[1].cssText; })",
+  "S('a {}', (s) => { s.removeRule(0); return s.cssRules.length; })",
+  "S('a { color: red }', (s) => { s.cssRules[0].style.setProperty('color', 'blue'); return s.cssRules[0].cssText; })",
+  "S('a { color: red }', (s) => { s.cssRules[0].selectorText = 'b'; return s.cssRules[0].cssText; })",
+  "S('a {}', (s, el) => { el.textContent = 'b {} c {}'; return s.cssRules.length; })",
+  "S('a {}', (s) => { s.disabled = true; return s.disabled; })",
+  "S('a {}', (s) => s.cssRules.item(0) === s.cssRules[0] && s.cssRules.item(5) === null)",
+  "typeof document.body.style", "document.body.style instanceof CSSStyleDeclaration", "String(document.body.style)",
+];
+
+if (typeof module !== 'undefined') module.exports = CASES;

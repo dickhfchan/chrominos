@@ -32,20 +32,27 @@ chrominos-layout = { path = "crates/chrominos-layout" }
 chrominos-gfx = { path = "crates/chrominos-gfx" }
 chrominos-paint = { path = "crates/chrominos-paint" }
 chrominos-net = { path = "crates/chrominos-net" }
+chrominos-js = { path = "crates/chrominos-js" }
 chrominos-engine = { path = "crates/chrominos-engine" }
 chrominos-ui = { path = "crates/chrominos-ui" }
 
 # Third-party crates
 clap = { version = "4.6", features = ["derive"] }
 fontdb = "0.24"
+miniz_oxide = "0.8"
+httpdate = "1"
+rquickjs = "0.15"
 rustybuzz = "0.20"
 serde_json = "1"
 softbuffer = "0.4"
 tiny-skia = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 ttf-parser = "0.25"
+unicode-linebreak = "0.1"
 ureq = "3.5"
 url = "2.5"
+getrandom = "0.2"
+jiff = "0.2"
 winit = "0.30"
 
 [profile.dev.package."*"]

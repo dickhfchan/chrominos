@@ -38,14 +38,24 @@ pub struct LoadRequest {
     pub url: Url,
     /// Viewport to lay out for.
     pub viewport: Viewport,
+    /// A form's POST body (`application/x-www-form-urlencoded`), if any.
+    pub post: Option<String>,
+    /// What started the navigation (its `Referer` and Fetch Metadata).
+    pub context: chrominos_engine::NavigationContext,
 }
 
 /// Executes a load request (blocking). Run on a background thread.
 pub fn execute(req: &LoadRequest) -> Result<Page, String> {
+    execute_progressive(req, |_| {})
+}
+
+/// [`execute`], handing an early preview (the page before its scripts,
+/// images and web fonts finish) to `first_paint` while it loads.
+pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnOnce(Page) + Send) -> Result<Page, String> {
     if req.url.scheme() == "chrominos" {
         return Ok(Page::from_html(NEW_TAB_HTML, Some(req.url.clone()), req.viewport));
     }
-    Page::load(&req.url, req.viewport).map_err(|e| e.to_string())
+    Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| e.to_string())
 }
 
 /// An error page for a failed navigation.
@@ -56,7 +66,7 @@ pub fn error_page(url: &Url, error: &str, viewport: Viewport) -> Page {
         r#"<!DOCTYPE html><title>{u}</title>
 <style>body{{font-family:system-ui,sans-serif;color:#202124;margin:0}}
 main{{max-width:600px;margin:100px auto 0;padding:0 24px}} h1{{font-size:24px;font-weight:normal}}
-p{{color:#5f6368}} code{{color:#202124}}</style>
+p{{color:#5f6368}} code{{color:#202124;overflow-wrap:anywhere}}</style>
 <main><h1>This page can’t be displayed</h1><p><code>{u}</code></p><p>{e}</p></main>"#,
         u = esc(url.as_str()),
         e = esc(error)
@@ -79,6 +89,8 @@ pub struct Tab {
     /// Whether a navigation is in flight.
     pub loading: bool,
     pending_nav: u64,
+    /// Whether `page` is the preview of the navigation in flight.
+    previewing: bool,
 }
 
 impl Tab {
@@ -86,6 +98,21 @@ impl Tab {
     #[must_use]
     pub fn url(&self) -> Option<&Url> {
         self.history.get(self.index)
+    }
+
+    /// Takes over a URL the page changed without loading a new document
+    /// (`history.pushState()`): the current entry is updated in place, so
+    /// the address bar follows the page.
+    pub fn sync_url_from_page(&mut self) {
+        let Some(u) = self.page.as_ref().and_then(Page::url).cloned() else { return };
+        if self.loading {
+            return; // the page is a preview or about to be replaced
+        }
+        if let Some(cur) = self.history.get_mut(self.index)
+            && *cur != u
+        {
+            *cur = u;
+        }
     }
 
     /// The title shown in the tab strip.
@@ -147,7 +174,7 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0 });
+        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, previewing: false });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
     }
@@ -172,8 +199,46 @@ impl Browser {
         let viewport = self.viewport;
         let tab = &mut self.tabs[self.active];
         tab.loading = true;
+        tab.previewing = false;
         tab.pending_nav = nav_id;
-        LoadRequest { tab_id: tab.id, nav_id, url, viewport }
+        LoadRequest { tab_id: tab.id, nav_id, url, viewport, post: None, context: chrominos_engine::NavigationContext::default() }
+    }
+
+    /// Follows a page's `<meta http-equiv=refresh>` once its delay is over:
+    /// replaces the current history entry with `url`, as Chrome does. Does
+    /// nothing if the tab has navigated since (`nav_id` is stale) or is not
+    /// the active tab.
+    pub fn follow_refresh(&mut self, tab_id: u64, nav_id: u64, url: Url) -> Option<LoadRequest> {
+        let tab = self.tabs.get_mut(self.active).filter(|t| t.id == tab_id && t.pending_nav == nav_id && !t.loading)?;
+        let initiator = tab.page.as_ref().and_then(|p| p.url().cloned());
+        match tab.history.get_mut(tab.index) {
+            Some(entry) => *entry = url.clone(),
+            None => tab.history.push(url.clone()),
+        }
+        let mut req = self.request(url);
+        req.context = chrominos_engine::NavigationContext { initiator, scripted: true, frame: false };
+        Some(req)
+    }
+
+    /// Navigates the active tab as the user asked from its page (a link
+    /// or a form): the page is the navigation's initiator.
+    pub fn navigate_from_page(&mut self, url: Url, post: Option<String>) -> LoadRequest {
+        let initiator = self.tabs[self.active].page.as_ref().and_then(|p| p.url().cloned());
+        let mut req = match post {
+            Some(body) => self.navigate_post(url, body),
+            None => self.navigate(url),
+        };
+        req.context = chrominos_engine::NavigationContext::from_page(initiator.as_ref());
+        req
+    }
+
+    /// Submits a POST form in the active tab. The history entry records
+    /// only the URL, so going back or forward to it, or reloading, loads it
+    /// with GET (Chrome would offer to resubmit instead).
+    pub fn navigate_post(&mut self, url: Url, body: String) -> LoadRequest {
+        let mut req = self.navigate(url);
+        req.post = Some(body);
+        req
     }
 
     /// Navigates the active tab to a new URL (truncating forward history).
@@ -215,6 +280,21 @@ impl Browser {
         Some(self.request(url))
     }
 
+    /// Shows an early preview of navigation `nav_id` while it keeps
+    /// loading (Chrome's first paint). Returns whether it was applied.
+    pub fn preview(&mut self, tab_id: u64, nav_id: u64, mut page: Page) -> bool {
+        let viewport = self.viewport;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return false };
+        if tab.pending_nav != nav_id || !tab.loading {
+            return false; // superseded, or the finished page is already in
+        }
+        tab.scroll_y = 0.0;
+        page.set_viewport(viewport);
+        tab.page = Some(page);
+        tab.previewing = true;
+        true
+    }
+
     /// Delivers a finished load. Returns `true` if it was applied.
     pub fn complete(&mut self, tab_id: u64, nav_id: u64, result: Result<Page, String>, url: &Url) -> bool {
         let viewport = self.viewport;
@@ -223,9 +303,23 @@ impl Browser {
             return false; // superseded
         }
         tab.loading = false;
-        tab.scroll_y = 0.0;
         let mut page = result.unwrap_or_else(|e| error_page(url, &e, viewport));
         page.set_viewport(viewport);
+        // What the user did on the preview carries over: typing, focus,
+        // scrolling (in Chrome the two are one document).
+        match tab.page.as_ref().filter(|_| tab.previewing) {
+            Some(preview) => {
+                page.adopt_user_state(preview);
+                tab.scroll_y = tab.scroll_y.min((page.document_height() - viewport.height as f32).max(0.0));
+            }
+            None => tab.scroll_y = 0.0,
+        }
+        tab.previewing = false;
+        // After HTTP redirects the entry (and the omnibox) shows where the
+        // page actually came from, as in Chrome.
+        if let (Some(final_url), Some(entry)) = (page.url(), tab.history.get_mut(tab.index)) {
+            final_url.clone_into(entry);
+        }
         tab.page = Some(page);
         true
     }
@@ -337,6 +431,29 @@ mod tests {
         assert!(!b.active_tab().loading);
     }
 
+    // FR-UI-13
+    #[test]
+    fn meta_refresh_replaces_the_entry_unless_superseded() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let r = b.new_tab(url("data:text/html,a"));
+        load_now(&mut b, &r);
+        let next = b.follow_refresh(r.tab_id, r.nav_id, url("data:text/html,b")).expect("refresh follows");
+        load_now(&mut b, &next);
+        assert!(!b.active_tab().can_go_back(), "the refresh replaced the history entry");
+        // A refresh timer from an older navigation is ignored.
+        assert!(b.follow_refresh(r.tab_id, r.nav_id, url("data:text/html,c")).is_none());
+    }
+
+    // FR-UI-14
+    #[test]
+    fn redirects_update_the_history_entry() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let r = b.new_tab(url("https://google.com/"));
+        let page = Page::from_html("<title>G</title>", Some(url("https://www.google.com/")), r.viewport);
+        assert!(b.complete(r.tab_id, r.nav_id, Ok(page), &r.url));
+        assert_eq!(b.active_tab().url().map(Url::as_str), Some("https://www.google.com/"));
+    }
+
     #[test]
     fn errors_render_error_page() {
         let mut b = Browser::new(Viewport::new(800, 600));
@@ -362,7 +479,7 @@ mod tests {
 
     #[test]
     fn new_tab_page_renders() {
-        let req = LoadRequest { tab_id: 1, nav_id: 1, url: url(NEW_TAB_URL), viewport: Viewport::new(800, 600) };
+        let req = LoadRequest { tab_id: 1, nav_id: 1, url: url(NEW_TAB_URL), viewport: Viewport::new(800, 600), post: None, context: chrominos_engine::NavigationContext::default() };
         assert_eq!(execute(&req).unwrap().title(), "New Tab");
     }
 }

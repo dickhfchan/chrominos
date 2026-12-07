@@ -9,7 +9,7 @@
 
 use crate::browser::{self, Browser, LoadRequest};
 use crate::frame;
-use chrominos_engine::{Page, Viewport};
+use chrominos_engine::{EditKey, Page, PageAction, Viewport};
 use chrominos_net::Url;
 use chrominos_ui::{BrowserUi, UiAction};
 use std::num::NonZeroU32;
@@ -17,7 +17,7 @@ use std::rc::Rc;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -28,7 +28,26 @@ pub enum UserEvent {
         /// The request that was executed.
         req: LoadRequest,
         /// The rendered page or an error message.
-        result: Result<Page, String>,
+        result: Box<Result<Page, String>>,
+    },
+    /// An early preview of a navigation in progress.
+    Preview {
+        /// The request being executed.
+        req: LoadRequest,
+        /// The page before its scripts, images and web fonts finish.
+        page: Box<Page>,
+    },
+    /// Mail arrived for a page's or frame's scripts (from a worker or
+    /// another frame): the event loop wakes so `about_to_wait` polls it.
+    Wake,
+    /// A page's `<meta http-equiv=refresh>` delay ran out.
+    Refresh {
+        /// The tab.
+        tab_id: u64,
+        /// The navigation that loaded the refreshing page.
+        nav_id: u64,
+        /// Where to go.
+        url: Url,
     },
 }
 
@@ -44,23 +63,29 @@ struct App {
     state: Option<WindowState>,
     browser: Browser,
     ui: BrowserUi,
-    start_url: Url,
+    /// The pages to open, one tab each (the first is shown).
+    start_urls: Vec<Url>,
     modifiers: ModifiersState,
     cursor: PhysicalPosition<f64>,
 }
 
-/// Runs the browser until the window closes.
+/// Runs the browser until the window closes, with a tab for each of
+/// `start_urls` (at least one).
 ///
 /// # Errors
 /// Fails if the event loop cannot be created.
-pub fn run(start_url: Url) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(start_urls: Vec<Url>) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let waker = event_loop.create_proxy();
+    chrominos_engine::set_script_waker(move || {
+        let _ = waker.send_event(UserEvent::Wake);
+    });
     let mut app = App {
         proxy: event_loop.create_proxy(),
         state: None,
         browser: Browser::new(Viewport::new(1200, 800)),
         ui: BrowserUi::default(),
-        start_url,
+        start_urls,
         modifiers: ModifiersState::empty(),
         cursor: PhysicalPosition::new(0.0, 0.0),
     };
@@ -95,14 +120,33 @@ impl App {
         std::thread::Builder::new()
             .name(format!("loader-{}", req.nav_id))
             .spawn(move || {
-                let result = browser::execute(&req);
-                let _ = proxy.send_event(UserEvent::Loaded { req, result });
+                let early = proxy.clone();
+                let preview_req = req.clone();
+                let result = browser::execute_progressive(&req, move |page| {
+                    let _ = early.send_event(UserEvent::Preview { req: preview_req, page: Box::new(page) });
+                });
+                let _ = proxy.send_event(UserEvent::Loaded { req, result: Box::new(result) });
             })
             .expect("failed to spawn loader thread");
         self.refresh();
     }
 
+    /// Starts the timer for the loaded page's declarative refresh, if any.
+    fn schedule_meta_refresh(&self, tab_id: u64, nav_id: u64) {
+        let Some(tab) = self.browser.tabs.iter().find(|t| t.id == tab_id) else { return };
+        let Some((delay, url)) = tab.page.as_ref().and_then(Page::meta_refresh) else { return };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs_f32(delay.min(86_400.0)));
+            let _ = proxy.send_event(UserEvent::Refresh { tab_id, nav_id, url });
+        });
+    }
+
     fn refresh(&mut self) {
+        let active = self.browser.active;
+        if let Some(tab) = self.browser.tabs.get_mut(active) {
+            tab.sync_url_from_page();
+        }
         self.browser.sync_ui(&mut self.ui);
         if let Some(s) = &self.state {
             s.window.set_title(&format!("{} - Chrominos", self.browser.active_tab().title()));
@@ -132,6 +176,7 @@ impl App {
             UiAction::Forward => self.browser.forward(),
             UiAction::Reload => self.browser.reload(),
             UiAction::FocusOmnibox => {
+                self.active_page_mut().map(Page::blur);
                 self.ui.omnibox.focused = true;
                 self.ui.omnibox.select_all = true;
                 None
@@ -166,12 +211,31 @@ impl App {
         }
     }
 
+    /// The active tab's page, if loaded.
+    fn active_page_mut(&mut self) -> Option<&mut Page> {
+        let i = self.browser.active;
+        self.browser.tabs.get_mut(i).and_then(|t| t.page.as_mut())
+    }
+
+    /// Starts the navigation a form submission asked for. Returns whether
+    /// there was one.
+    fn page_action(&mut self, action: PageAction) -> bool {
+        let req = match action {
+            PageAction::Navigate(url) => self.browser.navigate_from_page(url, None),
+            PageAction::Post { url, body } => self.browser.navigate_from_page(url, Some(body)),
+            PageAction::Ignored | PageAction::Repaint => return false,
+        };
+        self.start(req);
+        true
+    }
+
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let k = f64::from(self.scale());
         #[allow(clippy::cast_possible_truncation)]
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
         let (w, _) = self.css_size();
         if let Some(action) = self.ui.hit_test(w, x, y) {
+            self.active_page_mut().map(Page::blur);
             self.ui_action(action, event_loop);
             return;
         }
@@ -185,10 +249,12 @@ impl App {
         self.ui.omnibox.focused = false;
         let top = BrowserUi::top_height();
         if y >= top {
-            let tab = self.browser.active_tab();
-            if let Some(url) = tab.page.as_ref().and_then(|p| p.link_at(x, y - top + tab.scroll_y)) {
-                let req = self.browser.navigate(url);
-                self.start(req);
+            let doc_y = y - top + self.browser.active_tab().scroll_y;
+            // The page handles the click: its scripts, then form controls
+            // and links.
+            if let Some(action) = self.active_page_mut().map(|p| p.click(x, doc_y))
+                && self.page_action(action)
+            {
                 return;
             }
         }
@@ -204,9 +270,11 @@ impl App {
         let top = BrowserUi::top_height();
         let tab = self.browser.active_tab();
         let over_link = y >= top && tab.page.as_ref().and_then(|p| p.link_at(x, y - top + tab.scroll_y)).is_some();
+        let over_field = y >= top && tab.page.as_ref().is_some_and(|p| p.is_text_control_at(x, y - top + tab.scroll_y));
         if let Some(s) = &self.state {
             s.window.set_cursor(match hovered {
                 Some(UiAction::FocusOmnibox) => CursorIcon::Text,
+                _ if over_field => CursorIcon::Text,
                 _ if over_link => CursorIcon::Pointer,
                 _ => CursorIcon::Default,
             });
@@ -295,6 +363,31 @@ impl App {
             return;
         }
 
+        // A focused form field takes the keyboard (FR-FORM-4).
+        if self.active_page_mut().is_some_and(|p| p.focused_control().is_some()) {
+            let edit = match &event.logical_key {
+                Key::Named(NamedKey::Backspace) => Some(EditKey::Backspace),
+                Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
+                Key::Named(NamedKey::ArrowLeft) => Some(EditKey::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(EditKey::Right),
+                Key::Named(NamedKey::Home | NamedKey::ArrowUp) => Some(EditKey::Home),
+                Key::Named(NamedKey::End | NamedKey::ArrowDown) => Some(EditKey::End),
+                Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
+                Key::Named(NamedKey::Escape | NamedKey::Tab) => {
+                    self.active_page_mut().map(Page::blur);
+                    None
+                }
+                _ => event.text.as_ref().filter(|t| !t.chars().any(char::is_control)).map(|t| EditKey::Text(t.to_string())),
+            };
+            if let Some(action) = edit.and_then(|e| self.active_page_mut().map(|p| p.edit(e)))
+                && self.page_action(action)
+            {
+                return;
+            }
+            self.refresh();
+            return;
+        }
+
         let scroll = match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => Some(40.0),
             Key::Named(NamedKey::ArrowUp) => Some(-40.0),
@@ -345,17 +438,73 @@ impl ApplicationHandler<UserEvent> for App {
         let surface = softbuffer::Surface::new(&context, Rc::clone(&window)).expect("softbuffer surface");
         self.state = Some(WindowState { window, surface, _context: context });
         self.update_viewport();
-        let req = self.browser.new_tab(self.start_url.clone());
-        self.start(req);
+        for url in self.start_urls.clone() {
+            let req = self.browser.new_tab(url);
+            self.start(req);
+        }
+        self.browser.select(0);
+    }
+
+    /// The page event loop between inputs: runs the timers and response
+    /// handlers of pages whose scripts are due, then sleeps until the next
+    /// one is (FR-JS-9).
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = std::time::Instant::now();
+        let active = self.browser.active;
+        let mut actions = Vec::new();
+        for (i, tab) in self.browser.tabs.iter_mut().enumerate() {
+            if tab.loading {
+                continue; // a preview has no scripts; the final page is coming
+            }
+            if let Some(page) = tab.page.as_mut()
+                && page.script_wake().is_some_and(|t| t <= now)
+            {
+                let action = page.poll_scripts();
+                if i == active {
+                    actions.push(action);
+                }
+            }
+        }
+        let mut repaint = false;
+        for action in actions {
+            match action {
+                PageAction::Repaint => repaint = true,
+                PageAction::Ignored => {}
+                other => {
+                    self.page_action(other);
+                }
+            }
+        }
+        if repaint {
+            self.refresh();
+        }
+        let next = self.browser.tabs.iter().filter(|t| !t.loading).filter_map(|t| t.page.as_ref()?.script_wake()).min();
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Loaded { req, result } => {
-                if self.browser.complete(req.tab_id, req.nav_id, result, &req.url) {
+            UserEvent::Wake => {} // about_to_wait polls the pages next
+            UserEvent::Preview { req, page } => {
+                if self.browser.preview(req.tab_id, req.nav_id, *page) {
                     self.update_viewport();
                 }
                 self.refresh();
+            }
+            UserEvent::Loaded { req, result } => {
+                if std::env::var_os("CHROMINOS_MSG_LOG").is_some_and(|v| v != "0") {
+                    eprintln!("[msg {}] tab {} finished loading {}", chrominos_engine::log_clock(), req.tab_id, req.url.as_str().chars().take(90).collect::<String>());
+                }
+                if self.browser.complete(req.tab_id, req.nav_id, *result, &req.url) {
+                    self.update_viewport();
+                    self.schedule_meta_refresh(req.tab_id, req.nav_id);
+                }
+                self.refresh();
+            }
+            UserEvent::Refresh { tab_id, nav_id, url } => {
+                if let Some(req) = self.browser.follow_refresh(tab_id, nav_id, url) {
+                    self.start(req);
+                }
             }
         }
     }

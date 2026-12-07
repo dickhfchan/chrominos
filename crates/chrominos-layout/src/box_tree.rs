@@ -14,13 +14,17 @@
 //!   LayoutNG); between blocks they stay block children.
 //! * `text-transform` is applied to text here.
 //!
-//! Approximations (see SRS §Known gaps): table parts are laid out as blocks
-//! (rows) and atomic inlines (cells); flex/grid containers as blocks; an
-//! inline element containing block-level children is treated as a block
-//! instead of being split ("block-in-inline").
+//! * Table parts are completed with anonymous tables, rows and cells (CSS 2
+//!   §17.2.1) so that [`crate::table`] always sees table → (row group →) row
+//!   → cell.
+//!
+//! Approximations (see SRS §Known gaps): grid containers are laid out as
+//! blocks; an inline element containing block-level children is treated as
+//! a block instead of being split ("block-in-inline").
 //!
 //! [CSS 2 §9.2]: https://www.w3.org/TR/CSS2/visuren.html#box-gen
 
+use crate::control::{self, FormControl};
 use chrominos_css::properties::{Display, ListStyleType, TextTransform};
 use chrominos_dom::{Document, NodeData, NodeId};
 use chrominos_style::{ComputedStyle, StyleMap};
@@ -59,6 +63,10 @@ pub struct LayoutBox {
     pub marker: Option<Marker>,
     /// For replaced elements (`<img>`): the natural size in CSS px.
     pub replaced: Option<(f32, f32)>,
+    /// For form controls: the control's type and state.
+    pub control: Option<Arc<FormControl>>,
+    /// For table cells: the number of columns spanned (`<td colspan>`).
+    pub colspan: u16,
 }
 
 /// Natural sizes of the document's loaded images, by element.
@@ -140,14 +148,33 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
             children: Vec::new(),
             marker: None,
             replaced: None,
+            control: None,
+            colspan: 1,
         }];
     }
 
     if el.local_name == "img" {
         return vec![image_box(el, style, node, images)];
     }
+    if el.local_name == "iframe" {
+        // A replaced box with HTML's default object size, 300×150 (the
+        // `width`/`height` attributes arrive as CSS); the embedder paints
+        // the nested document into its content box.
+        let natural: ImageSizes = std::iter::once((node, (300.0, 150.0))).collect();
+        return vec![image_box(el, style, node, &natural)];
+    }
+    if el.local_name == "canvas" {
+        // A replaced box whose natural size is the bitmap's: the `width` and
+        // `height` attributes, 300×150 by default (HTML §4.12.5). Its
+        // children are fallback content and are not rendered.
+        let natural: ImageSizes = std::iter::once((node, canvas_size(el))).collect();
+        return vec![image_box(el, style, node, &natural)];
+    }
+    if let Some(b) = control::build(doc, styles, node, el, style) {
+        return vec![b];
+    }
 
-    let mut children = Vec::new();
+    let mut children: Vec<LayoutBox> = generated_box(styles, node, false).into_iter().collect();
     let mut list_ordinal = el.attr("start").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(1);
     for child in doc.children(node) {
         match &doc.node(child).data {
@@ -158,6 +185,8 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
                 children: Vec::new(),
                 marker: None,
                 replaced: None,
+                control: None,
+                colspan: 1,
             }),
             NodeData::Element(_) => {
                 for mut b in build(doc, styles, images, child) {
@@ -172,28 +201,54 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
         }
     }
 
+    children.extend(generated_box(styles, node, true));
+
     if style.display == Display::Contents {
         return children;
     }
 
     let mut kind = match style.display {
         Display::Inline => LayoutBoxKind::Inline,
-        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::TableCell => {
-            LayoutBoxKind::AtomicInline
-        }
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable => LayoutBoxKind::AtomicInline,
         _ => LayoutBoxKind::Block,
     };
     // Block-in-inline approximation: promote the inline to a block.
     if kind == LayoutBoxKind::Inline && children.iter().any(LayoutBox::is_in_flow_block) {
         kind = LayoutBoxKind::Block;
     }
-    let mut b = LayoutBox { kind, style: Arc::clone(style), node: Some(node), children, marker: None, replaced: None };
-    if style.is_flex_container() {
-        fixup_flex_children(&mut b);
-    } else if b.kind != LayoutBoxKind::Inline {
-        fixup_block_children(&mut b);
+    let colspan = if style.display == Display::TableCell {
+        el.attr("colspan").and_then(|v| v.trim().parse::<u16>().ok()).map_or(1, |n| n.clamp(1, 1000))
+    } else {
+        1
+    };
+    let mut b = LayoutBox { kind, style: Arc::clone(style), node: Some(node), children, marker: None, replaced: None, control: None, colspan };
+    if el.local_name == "button" {
+        control::button(doc, node, el, &mut b);
     }
+    fixup_children(&mut b);
     vec![b]
+}
+
+/// The box of an element's `::before` (or `::after`) pseudo-element (CSS
+/// Pseudo 4 §2.1): an inline, block or atomic box, as its `display` says,
+/// holding the evaluated `content` as text. It has no DOM node.
+fn generated_box(styles: &StyleMap, node: NodeId, after: bool) -> Option<LayoutBox> {
+    let g = styles.generated(node, after)?;
+    let style = &g.style;
+    let leaf = |kind, children| LayoutBox { kind, style: Arc::clone(style), node: None, children, marker: None, replaced: None, control: None, colspan: 1 };
+    let children = if g.text.is_empty() {
+        Vec::new()
+    } else {
+        vec![leaf(LayoutBoxKind::Text(apply_text_transform(&g.text, style.text_transform)), Vec::new())]
+    };
+    let kind = match style.display {
+        Display::Inline | Display::Contents => LayoutBoxKind::Inline,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable => LayoutBoxKind::AtomicInline,
+        _ => LayoutBoxKind::Block,
+    };
+    let mut b = leaf(kind, children);
+    fixup_children(&mut b);
+    Some(b)
 }
 
 /// The box for an `<img>` (HTML §15.4.1): a replaced box with the image's
@@ -222,6 +277,8 @@ fn image_box(el: &chrominos_dom::ElementData, style: &Arc<ComputedStyle>, node: 
             children: Vec::new(),
             marker: None,
             replaced: None,
+            control: None,
+            colspan: 1,
         };
         return LayoutBox {
             kind: LayoutBoxKind::Inline,
@@ -230,6 +287,8 @@ fn image_box(el: &chrominos_dom::ElementData, style: &Arc<ComputedStyle>, node: 
             children: vec![text],
             marker: None,
             replaced: None,
+            control: None,
+            colspan: 1,
         };
     }
     LayoutBox {
@@ -239,6 +298,8 @@ fn image_box(el: &chrominos_dom::ElementData, style: &Arc<ComputedStyle>, node: 
         children: Vec::new(),
         marker: None,
         replaced: Some(natural.unwrap_or(BROKEN_IMAGE_SIZE)),
+        control: None,
+        colspan: 1,
     }
 }
 
@@ -257,6 +318,155 @@ fn is_collapsible_whitespace_only(b: &LayoutBox) -> bool {
 /// Flex containers (CSS Flexbox §4): every in-flow child is a flex item;
 /// each contiguous run of text becomes an anonymous block item, and runs of
 /// collapsible white space are dropped.
+/// Completes `b`'s children for its formatting context.
+fn fixup_children(b: &mut LayoutBox) {
+    match b.style.display {
+        _ if b.style.is_flex_container() => fixup_flex_children(b),
+        Display::Table | Display::InlineTable => fixup_table_children(b),
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => fixup_row_group_children(b),
+        Display::TableRow => fixup_row_children(b),
+        _ if b.kind != LayoutBoxKind::Inline => {
+            wrap_orphan_table_parts(b);
+            fixup_block_children(b);
+        }
+        _ => {}
+    }
+}
+
+fn is_row_group(d: Display) -> bool {
+    matches!(d, Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup)
+}
+
+/// A child that is a table part (not text, not out of flow).
+fn table_part(b: &LayoutBox) -> Option<Display> {
+    let d = b.style.display;
+    let part = is_row_group(d)
+        || matches!(d, Display::TableRow | Display::TableCell | Display::TableCaption | Display::TableColumn | Display::TableColumnGroup);
+    (part && !matches!(b.kind, LayoutBoxKind::Text(_)) && !b.style.is_out_of_flow()).then_some(d)
+}
+
+/// An anonymous table part around `children`, inheriting from `parent`.
+fn anonymous(parent: &ComputedStyle, display: Display, children: Vec<LayoutBox>) -> LayoutBox {
+    let mut style = parent.inherit();
+    style.display = display;
+    if display == Display::Table {
+        // An anonymous table is not a `<table>`: no UA spacing (CSS 2 §17.2.1).
+        style.border_spacing = (0.0, 0.0);
+    }
+    let mut b = LayoutBox {
+        kind: LayoutBoxKind::AnonymousBlock,
+        style: Arc::new(style),
+        node: None,
+        children,
+        marker: None,
+        replaced: None,
+        control: None,
+        colspan: 1,
+    };
+    fixup_children(&mut b);
+    b
+}
+
+/// Table parts whose parent is not the right kind of table box get an
+/// anonymous table around each run of them (CSS 2 §17.2.1 rule 3): a
+/// lone `display: table-cell` becomes a one-cell table.
+fn wrap_orphan_table_parts(b: &mut LayoutBox) {
+    if !b.children.iter().any(|c| table_part(c).is_some_and(|d| d != Display::TableCaption)) {
+        return;
+    }
+    let parent = Arc::clone(&b.style);
+    let mut out = Vec::new();
+    let mut run: Vec<LayoutBox> = Vec::new();
+    let flush = |run: &mut Vec<LayoutBox>, out: &mut Vec<LayoutBox>| {
+        // Whitespace between the parts belongs to the anonymous table.
+        let trailing: Vec<LayoutBox> = {
+            let keep = run.iter().rposition(|c| !is_collapsible_whitespace_only(c)).map_or(0, |i| i + 1);
+            run.split_off(keep)
+        };
+        if !run.is_empty() {
+            out.push(anonymous(&parent, Display::Table, std::mem::take(run)));
+        }
+        out.extend(trailing);
+    };
+    for child in std::mem::take(&mut b.children) {
+        let part = table_part(&child).is_some_and(|d| d != Display::TableCaption);
+        if part || (!run.is_empty() && is_collapsible_whitespace_only(&child)) {
+            run.push(child);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(child);
+        }
+    }
+    flush(&mut run, &mut out);
+    b.children = out;
+}
+
+/// A table's children: captions, row groups and rows; anything else is
+/// wrapped in anonymous rows (and those in cells). Columns are dropped
+/// (their widths are not used).
+fn fixup_table_children(b: &mut LayoutBox) {
+    let parent = Arc::clone(&b.style);
+    let mut out = Vec::new();
+    let mut run: Vec<LayoutBox> = Vec::new();
+    for child in std::mem::take(&mut b.children) {
+        match table_part(&child) {
+            Some(d) if is_row_group(d) || d == Display::TableRow || d == Display::TableCaption => {
+                flush_into(&parent, Display::TableRow, &mut run, &mut out);
+                out.push(child);
+            }
+            Some(Display::TableColumn | Display::TableColumnGroup) => {}
+            _ if child.is_out_of_flow() => out.push(child),
+            _ => run.push(child),
+        }
+    }
+    flush_into(&parent, Display::TableRow, &mut run, &mut out);
+    b.children = out;
+}
+
+/// A row group's children are rows.
+fn fixup_row_group_children(b: &mut LayoutBox) {
+    let parent = Arc::clone(&b.style);
+    let mut out = Vec::new();
+    let mut run: Vec<LayoutBox> = Vec::new();
+    for child in std::mem::take(&mut b.children) {
+        if table_part(&child) == Some(Display::TableRow) {
+            flush_into(&parent, Display::TableRow, &mut run, &mut out);
+            out.push(child);
+        } else if !child.is_out_of_flow() {
+            run.push(child);
+        }
+    }
+    flush_into(&parent, Display::TableRow, &mut run, &mut out);
+    b.children = out;
+}
+
+/// A row's children are cells.
+fn fixup_row_children(b: &mut LayoutBox) {
+    let parent = Arc::clone(&b.style);
+    let mut out = Vec::new();
+    let mut run: Vec<LayoutBox> = Vec::new();
+    for child in std::mem::take(&mut b.children) {
+        if table_part(&child) == Some(Display::TableCell) {
+            flush_into(&parent, Display::TableCell, &mut run, &mut out);
+            out.push(child);
+        } else if !child.is_out_of_flow() {
+            run.push(child);
+        }
+    }
+    flush_into(&parent, Display::TableCell, &mut run, &mut out);
+    b.children = out;
+}
+
+/// Wraps a run of misplaced children in an anonymous `display` box, unless
+/// it is only collapsible whitespace (which is dropped).
+fn flush_into(parent: &ComputedStyle, display: Display, run: &mut Vec<LayoutBox>, out: &mut Vec<LayoutBox>) {
+    if run.iter().all(is_collapsible_whitespace_only) {
+        run.clear();
+        return;
+    }
+    out.push(anonymous(parent, display, std::mem::take(run)));
+}
+
 fn fixup_flex_children(b: &mut LayoutBox) {
     let anon_style = Arc::new({
         let mut s = b.style.inherit();
@@ -274,6 +484,8 @@ fn fixup_flex_children(b: &mut LayoutBox) {
                 children: std::mem::take(run),
                 marker: None,
                 replaced: None,
+                control: None,
+                colspan: 1,
             });
         }
         run.clear();
@@ -325,6 +537,8 @@ fn fixup_block_children(b: &mut LayoutBox) {
             children: std::mem::take(run),
             marker: None,
             replaced: None,
+            control: None,
+            colspan: 1,
         });
     };
     for child in old {
@@ -423,6 +637,24 @@ fn roman(n: i64) -> String {
         }
     }
     out
+}
+
+/// A `<canvas>` element's bitmap size: its `width`/`height` attributes
+/// parsed as non-negative integers (HTML §2.3.4.1), 300×150 when absent or
+/// invalid.
+#[must_use]
+pub fn canvas_size(el: &chrominos_dom::ElementData) -> (f32, f32) {
+    let dim = |name: &str, default: f32| {
+        el.attr(name)
+            .and_then(|v| {
+                let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+                let v = v.strip_prefix('+').unwrap_or(v);
+                let digits: String = v.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<u32>().ok()
+            })
+            .map_or(default, |n| n as f32)
+    };
+    (dim("width", 300.0), dim("height", 150.0))
 }
 
 #[cfg(test)]

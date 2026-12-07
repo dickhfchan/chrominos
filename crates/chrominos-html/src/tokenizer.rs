@@ -60,13 +60,24 @@ pub struct Tokenizer<'a> {
     mode: TextMode,
     /// The end tag that terminates RAWTEXT/RCDATA (e.g. `"style"`).
     appropriate_end_tag: String,
+    /// The parser's scripting flag (HTML §13.2.3.5): when set,
+    /// `<noscript>` content is raw text.
+    scripting: bool,
 }
 
 impl<'a> Tokenizer<'a> {
     /// Creates a tokenizer at the start of `src`.
     #[must_use]
     pub fn new(src: &'a str) -> Self {
-        Self { src, pos: 0, mode: TextMode::Data, appropriate_end_tag: String::new() }
+        Self { src, pos: 0, mode: TextMode::Data, appropriate_end_tag: String::new(), scripting: false }
+    }
+
+    /// Sets the scripting flag: when on, `<noscript>` content is tokenized
+    /// as raw text (HTML §13.2.5.1, "RAWTEXT state").
+    #[must_use]
+    pub fn with_scripting(mut self, scripting: bool) -> Self {
+        self.scripting = scripting;
+        self
     }
 
     fn rest(&self) -> &'a str {
@@ -98,7 +109,10 @@ impl<'a> Tokenizer<'a> {
     fn enter_text_mode_for(&mut self, tag: &str) {
         self.mode = match tag {
             "title" | "textarea" => TextMode::RcData,
-            "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" => TextMode::RawText,
+            "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" => TextMode::RawText,
+            // With the scripting flag on, `<noscript>` is a raw-text element
+            // (§13.2.6.4.4, §13.2.6.4.7); off, its content is markup.
+            "noscript" if self.scripting => TextMode::RawText,
             _ => return,
         };
         self.appropriate_end_tag = tag.to_owned();

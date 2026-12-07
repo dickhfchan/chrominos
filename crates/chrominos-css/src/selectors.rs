@@ -46,6 +46,50 @@ pub trait Element: Copy {
     fn is_link(&self) -> bool {
         matches!(self.local_name(), "a" | "area") && self.attr("href").is_some()
     }
+    /// `:checked`: a checked checkbox or radio button, or a selected
+    /// `<option>` (HTML §4.16.3, from the content attributes).
+    fn is_checked(&self) -> bool {
+        match self.local_name() {
+            "input" => {
+                self.attr("checked").is_some()
+                    && self.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
+            }
+            "option" => self.attr("selected").is_some(),
+            _ => false,
+        }
+    }
+    /// `:disabled`: a form control with the `disabled` attribute or inside
+    /// a disabled `<fieldset>` (the first-legend exception is ignored).
+    fn is_disabled(&self) -> bool {
+        if !matches!(self.local_name(), "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset") {
+            return false;
+        }
+        if self.attr("disabled").is_some() {
+            return true;
+        }
+        let mut p = self.parent_element();
+        while let Some(e) = p {
+            if e.local_name() == "fieldset" && e.attr("disabled").is_some() {
+                return true;
+            }
+            p = e.parent_element();
+        }
+        false
+    }
+    /// `:enabled`: a form control that is not disabled.
+    fn is_enabled(&self) -> bool {
+        matches!(self.local_name(), "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset") && !self.is_disabled()
+    }
+    /// `:placeholder-shown`: an `<input>` or `<textarea>` showing its
+    /// placeholder because its value is empty.
+    fn is_placeholder_shown(&self) -> bool {
+        let empty_value = match self.local_name() {
+            "input" => self.attr("value").is_none_or(str::is_empty),
+            "textarea" => self.is_empty(),
+            _ => return false,
+        };
+        empty_value && self.attr("placeholder").is_some_and(|p| !p.is_empty())
+    }
 }
 
 /// Selector specificity `(ids, classes, types)`, compared lexicographically.
@@ -116,6 +160,14 @@ pub enum PseudoClass {
     Is(Vec<Selector>),
     /// `:where(list)` — like `:is` but zero specificity.
     Where(Vec<Selector>),
+    /// `:checked`
+    Checked,
+    /// `:disabled`
+    Disabled,
+    /// `:enabled`
+    Enabled,
+    /// `:placeholder-shown`
+    PlaceholderShown,
     /// A user-action or form state that is never true on a static page.
     Never,
 }
@@ -155,6 +207,8 @@ pub enum PseudoElement {
     After,
     /// `::marker`
     Marker,
+    /// `::placeholder` (also `::-webkit-input-placeholder`)
+    Placeholder,
     /// Anything else (`::placeholder`, `::selection`, …).
     Other,
 }
@@ -272,6 +326,10 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
             PseudoClass::Root => el.is_root(),
             PseudoClass::Empty => el.is_empty(),
             PseudoClass::Link => el.is_link(),
+            PseudoClass::Checked => el.is_checked(),
+            PseudoClass::Disabled => el.is_disabled(),
+            PseudoClass::Enabled => el.is_enabled(),
+            PseudoClass::PlaceholderShown => el.is_placeholder_shown(),
             PseudoClass::NthChild(a, b) => {
                 let mut index = 1;
                 let mut cur = el.prev_sibling_element();
@@ -517,6 +575,7 @@ impl<'a> SelParser<'a> {
                     "before" => PseudoElement::Before,
                     "after" => PseudoElement::After,
                     "marker" => PseudoElement::Marker,
+                    "placeholder" | "-webkit-input-placeholder" => PseudoElement::Placeholder,
                     _ => PseudoElement::Other,
                 })
             }
@@ -546,10 +605,21 @@ impl<'a> SelParser<'a> {
                     "before" => return Some(Err(PseudoElement::Before)),
                     "after" => return Some(Err(PseudoElement::After)),
                     "first-line" | "first-letter" => return Some(Err(PseudoElement::Other)),
-                    "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "checked" | "disabled"
-                    | "indeterminate" | "invalid" | "placeholder-shown" | "autofill" | "-webkit-autofill" | "default" | "required"
-                    | "read-only" | "fullscreen" | "modal" | "open" => PseudoClass::Never,
-                    "enabled" | "read-write" | "optional" | "valid" | "scope" | "defined" => {
+                    "checked" => PseudoClass::Checked,
+                    "disabled" => PseudoClass::Disabled,
+                    "enabled" => PseudoClass::Enabled,
+                    "placeholder-shown" => PseudoClass::PlaceholderShown,
+                    "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "indeterminate"
+                    | "invalid" | "autofill" | "-webkit-autofill" | "default" | "required" | "read-only" | "fullscreen" | "modal"
+                    | "open" => PseudoClass::Never,
+                    // `:host` matches only a shadow host, from inside its
+                    // shadow tree: never in a document stylesheet. It must
+                    // still parse, or `:root, :host { … }` (Tailwind 4's
+                    // theme) is dropped as a whole.
+                    "host" | "popover-open" | "user-invalid" | "user-valid" | "out-of-range" | "playing" | "paused"
+                    | "picture-in-picture" | "-webkit-full-screen" => PseudoClass::Never,
+                    "in-range" => PseudoClass::Is(Vec::new()).negate(),
+                    "read-write" | "optional" | "valid" | "scope" | "defined" => {
                         // Approximations that hold for typical static content.
                         PseudoClass::Is(Vec::new()).negate()
                     }
@@ -746,6 +816,36 @@ mod tests {
     fn m(s: &str, i: usize) -> bool {
         let t = tree();
         sel(s).matches(El(&t, i))
+    }
+
+    #[test]
+    fn form_state_pseudo_classes() {
+        let t = Tree(vec![
+            ("form", vec![], None),                                              // 0
+            ("input", vec![("type", "checkbox"), ("checked", "")], Some(0)),     // 1
+            ("input", vec![("type", "text"), ("checked", "")], Some(0)),         // 2
+            ("fieldset", vec![("disabled", "")], Some(0)),                       // 3
+            ("button", vec![], Some(3)),                                         // 4
+            ("input", vec![("placeholder", "Search")], Some(0)),                 // 5
+            ("input", vec![("placeholder", "Search"), ("value", "x")], Some(0)), // 6
+            ("option", vec![("selected", "")], Some(0)),                         // 7
+        ]);
+        let m = |s: &str, i: usize| sel(s).matches(El(&t, i));
+        assert!(m(":checked", 1));
+        assert!(!m(":checked", 2), "only checkboxes and radios are checked");
+        assert!(m("option:checked", 7));
+        assert!(m(":disabled", 4), "inside a disabled fieldset");
+        assert!(!m(":enabled", 4));
+        assert!(m(":enabled", 1));
+        assert!(!m(":enabled", 0), "a form is not a control");
+        assert!(m(":placeholder-shown", 5));
+        // `:host` parses and matches nothing outside a shadow tree, so a
+        // list with it still applies through its other selectors.
+        assert!(parse_selector_list(&crate::tokenizer::tokenize(":root, :host")).is_some());
+        assert!(!m(":host", 5));
+        assert!(!m(":placeholder-shown", 6));
+        assert_eq!(sel("input::placeholder").pseudo_element, Some(PseudoElement::Placeholder));
+        assert_eq!(sel("input::-webkit-input-placeholder").pseudo_element, Some(PseudoElement::Placeholder));
     }
 
     #[test]

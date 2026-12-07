@@ -69,10 +69,11 @@ pub enum Token {
 /// Tokenizes a full stylesheet / declaration list.
 #[must_use]
 pub fn tokenize(input: &str) -> Vec<Token> {
-    let mut t = Lexer { chars: input.chars().collect(), pos: 0 };
+    let mut t = Lexer { chars: input.chars().collect(), pos: 0, pending: Vec::new() };
     let mut out = Vec::new();
     while let Some(tok) = t.next_token() {
         out.push(tok);
+        out.append(&mut t.pending);
     }
     out
 }
@@ -80,6 +81,8 @@ pub fn tokenize(input: &str) -> Vec<Token> {
 struct Lexer {
     chars: Vec<char>,
     pos: usize,
+    /// Tokens to emit after the current one (an unquoted `url(…)`).
+    pending: Vec<Token>,
 }
 
 fn is_name_start(c: char) -> bool {
@@ -143,6 +146,47 @@ impl Lexer {
             self.bump();
         }
         u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).filter(|&c| c != '\0').unwrap_or('\u{FFFD}')
+    }
+
+    /// After `url(`: whether the argument is a quoted string.
+    fn quoted_url_follows(&self) -> bool {
+        let mut i = 0;
+        while self.peek_at(i).is_some_and(char::is_whitespace) {
+            i += 1;
+        }
+        matches!(self.peek_at(i), Some('"' | '\''))
+    }
+
+    /// Consumes an unquoted URL up to and including `)`. Returns the URL
+    /// and whether the `)` was found (a bad URL is consumed to `)` and
+    /// yields an empty string).
+    fn url_body(&mut self) -> (String, bool) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.pos += 1;
+        }
+        let mut url = String::new();
+        let mut bad = false;
+        loop {
+            if self.valid_escape_at(0) {
+                self.pos += 1;
+                url.push(self.escape());
+                continue;
+            }
+            match self.bump() {
+                None => return (if bad { String::new() } else { url }, false),
+                Some(')') => return (if bad { String::new() } else { url }, true),
+                Some(c) if c.is_whitespace() => {
+                    while self.peek().is_some_and(char::is_whitespace) {
+                        self.pos += 1;
+                    }
+                    if !matches!(self.peek(), Some(')') | None) {
+                        bad = true;
+                    }
+                }
+                Some('"' | '\'' | '(') => bad = true,
+                Some(c) => url.push(c),
+            }
+        }
     }
 
     fn name(&mut self) -> String {
@@ -307,6 +351,16 @@ impl Lexer {
                 let name = self.name();
                 if self.peek() == Some('(') {
                     self.pos += 1;
+                    if name.eq_ignore_ascii_case("url") && !self.quoted_url_follows() {
+                        // An unquoted URL (`<url-token>`, CSS Syntax 3
+                        // §4.3.6) is emitted in the same shape as the quoted
+                        // form: `url(` String `)`.
+                        let (url, closed) = self.url_body();
+                        self.pending.push(Token::String(url));
+                        if closed {
+                            self.pending.push(Token::RightParen);
+                        }
+                    }
                     Token::Function(name.to_ascii_lowercase())
                 } else {
                     Token::Ident(name)
@@ -363,6 +417,24 @@ mod tests {
     #[test]
     fn hash_colors_are_not_ids_when_starting_with_digit() {
         assert_eq!(tokenize("#123"), vec![Hash { value: "123".into(), is_id: false }]);
+    }
+
+    #[test]
+    fn unquoted_urls() {
+        assert_eq!(
+            tokenize("url( //a.com/x.woff?t=1# ) url('q')"),
+            vec![
+                Function("url".into()),
+                String("//a.com/x.woff?t=1#".into()),
+                RightParen,
+                Whitespace,
+                Function("url".into()),
+                String("q".into()),
+                RightParen
+            ]
+        );
+        assert_eq!(tokenize("url(a b)"), vec![Function("url".into()), String(std::string::String::new()), RightParen], "bad url");
+        assert_eq!(tokenize("url(a\\)b)"), vec![Function("url".into()), String("a)b".into()), RightParen], "escaped paren");
     }
 
     #[test]

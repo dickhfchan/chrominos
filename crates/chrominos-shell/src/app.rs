@@ -67,6 +67,11 @@ struct App {
     start_urls: Vec<Url>,
     modifiers: ModifiersState,
     cursor: PhysicalPosition<f64>,
+    /// The primary button went down in the page and is still down: the
+    /// page gets the moves and the release wherever the pointer goes.
+    page_pressed: bool,
+    /// The pointer is over the page (it was told when it left).
+    page_hovered: bool,
 }
 
 /// Runs the browser until the window closes, with a tab for each of
@@ -88,6 +93,8 @@ pub fn run(start_urls: Vec<Url>) -> Result<(), Box<dyn std::error::Error>> {
         start_urls,
         modifiers: ModifiersState::empty(),
         cursor: PhysicalPosition::new(0.0, 0.0),
+        page_pressed: false,
+        page_hovered: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -252,13 +259,63 @@ impl App {
             let doc_y = y - top + self.browser.active_tab().scroll_y;
             // The page handles the click: its scripts, then form controls
             // and links.
-            if let Some(action) = self.active_page_mut().map(|p| p.click(x, doc_y))
+            // The press reaches the page's scripts now; the release (in
+            // `release`) brings the click and its default action.
+            self.page_pressed = true;
+            if let Some(action) = self.active_page_mut().map(|p| p.pointer_down(x, doc_y))
                 && self.page_action(action)
             {
                 return;
             }
         }
         self.refresh();
+    }
+
+    /// The pointer in CSS pixels: viewport `x`, and `y` in the page's
+    /// document (it may be above the page, over the browser's UI).
+    fn page_point(&self) -> (f32, f32, bool) {
+        let k = f64::from(self.scale());
+        #[allow(clippy::cast_possible_truncation)]
+        let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
+        let top = BrowserUi::top_height();
+        (x, y - top + self.browser.active_tab().scroll_y, y >= top)
+    }
+
+    /// The primary button came up: the page gets the release if it got
+    /// the press.
+    fn release(&mut self) {
+        if !std::mem::take(&mut self.page_pressed) {
+            return;
+        }
+        let (x, doc_y, _) = self.page_point();
+        if let Some(action) = self.active_page_mut().map(|p| p.pointer_up(x, doc_y))
+            && (self.page_action(action.clone()) || matches!(action, PageAction::Ignored))
+        {
+            return;
+        }
+        self.refresh();
+    }
+
+    /// Tells the page where the pointer is: moves over it (or anywhere
+    /// during a drag that began in it), or that it left.
+    fn pointer_to_page(&mut self) {
+        let (x, doc_y, over_page) = self.page_point();
+        let action = if over_page || self.page_pressed {
+            self.page_hovered = true;
+            let buttons = u16::from(self.page_pressed);
+            self.active_page_mut().map(|p| p.pointer_move(x, doc_y, buttons))
+        } else if std::mem::take(&mut self.page_hovered) {
+            self.active_page_mut().map(Page::pointer_leave)
+        } else {
+            None
+        };
+        match action {
+            Some(PageAction::Repaint) => self.refresh(),
+            Some(a @ (PageAction::Navigate(_) | PageAction::Post { .. })) => {
+                self.page_action(a);
+            }
+            _ => {}
+        }
     }
 
     fn hover(&mut self) {
@@ -521,9 +578,20 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
                 self.hover();
+                self.pointer_to_page();
+            }
+            WindowEvent::CursorLeft { .. } if !self.page_pressed => {
+                if std::mem::take(&mut self.page_hovered)
+                    && let Some(PageAction::Repaint) = self.active_page_mut().map(Page::pointer_leave)
+                {
+                    self.refresh();
+                }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.click(event_loop);
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.release();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 #[allow(clippy::cast_possible_truncation)]

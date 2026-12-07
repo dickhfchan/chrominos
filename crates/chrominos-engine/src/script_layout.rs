@@ -1,0 +1,286 @@
+//! Layout for the page's scripts (FR-JS-5, ADR-0016): the engine's
+//! [`chrominos_js::LayoutProvider`]. While a script task runs, the script
+//! thread holds the document, so geometry reads lay it out there, with the
+//! inputs the page shares before each task ([`Shared::update`]): the
+//! viewport and its scroll position, scroll containers' offsets, image
+//! sizes and web fonts. Stylesheets are gathered from the document itself,
+//! as script may have added or changed them; during the load the parser's
+//! linked sheets are fetched first if they have not arrived (Chrome runs no
+//! script before them), while one script inserted applies once loaded.
+
+use crate::{SheetKey, Viewport, extent, find_fragment, gather_stylesheets, hit_test, padding_box, parse_linked_sheet, scroll_range};
+use chrominos_css::{MediaEnvironment, Stylesheet};
+use chrominos_dom::{Document, NodeId};
+use chrominos_js::{ElementBoxes, PageLayout};
+use chrominos_layout::{BoxFragment, BoxKind, Fragment, ImageSizes, LayoutContext, LayoutResult, Rect};
+use chrominos_style::{Position, StyleContext, StyleMap};
+use chrominos_text::{FontContext, WebFonts};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use url::Url;
+
+/// What the page shares with its scripts' layout.
+pub(crate) struct Inputs {
+    base: Option<Url>,
+    viewport: Viewport,
+    viewport_scroll: (f32, f32),
+    scroll_offsets: HashMap<NodeId, (f32, f32)>,
+    /// Natural sizes of the images the engine loaded (scripts' own are in
+    /// the document).
+    images: ImageSizes,
+    web_fonts: Arc<WebFonts>,
+    /// Parsed stylesheets, by source.
+    sheets: HashMap<SheetKey, Vec<Stylesheet>>,
+    /// The parser's linked stylesheets, fetched before the first layout
+    /// during the load.
+    parser_sheets: Vec<Url>,
+    /// After the load: nothing is waited for.
+    live: bool,
+}
+
+/// The page's end of its scripts' layout.
+#[derive(Clone)]
+pub(crate) struct Shared(Arc<Mutex<Inputs>>);
+
+impl Shared {
+    pub(crate) fn new(base: Option<Url>, viewport: Viewport, parser_sheets: Vec<Url>) -> Self {
+        Self(Arc::new(Mutex::new(Inputs {
+            base,
+            viewport,
+            viewport_scroll: (0.0, 0.0),
+            scroll_offsets: HashMap::new(),
+            images: ImageSizes::new(),
+            web_fonts: Arc::new(WebFonts::new()),
+            sheets: HashMap::new(),
+            parser_sheets,
+            live: false,
+        })))
+    }
+
+    /// Changes the shared inputs (between script tasks).
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Inputs)) {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The handle for [`chrominos_js::ScriptOptions::layout`].
+    pub(crate) fn handle(&self) -> chrominos_js::LayoutHandle {
+        chrominos_js::LayoutHandle(Arc::new(self.clone()))
+    }
+}
+
+impl Inputs {
+    /// Takes the page's current state.
+    pub(crate) fn set(&mut self, viewport: Viewport, viewport_scroll: (f32, f32), scroll_offsets: &HashMap<NodeId, (f32, f32)>, images: &ImageSizes, web_fonts: &Arc<WebFonts>) {
+        self.viewport = viewport;
+        self.viewport_scroll = viewport_scroll;
+        self.scroll_offsets.clone_from(scroll_offsets);
+        self.images.clone_from(images);
+        self.web_fonts = Arc::clone(web_fonts);
+        self.live = true;
+    }
+}
+
+impl chrominos_js::LayoutProvider for Shared {
+    fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout> {
+        let mut i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = &mut *i;
+        if !i.live {
+            for url in std::mem::take(&mut i.parser_sheets) {
+                let key = SheetKey::Linked(url.clone());
+                if !i.sheets.contains_key(&key)
+                    && let Ok(res) = chrominos_net::fetch(&url)
+                {
+                    i.sheets.insert(key, parse_linked_sheet(&res));
+                }
+            }
+        }
+        let sheets = gather_stylesheets(doc, i.base.as_ref(), &mut i.sheets);
+        #[allow(clippy::cast_precision_loss)]
+        let (w, h) = (i.viewport.width as f32, i.viewport.height as f32);
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h }, scripting: true, undisplayed: true };
+        let styles = chrominos_style::compute_styles(doc, &ctx);
+        // Images scripts decoded size their boxes too.
+        let mut images = i.images.clone();
+        #[allow(clippy::cast_precision_loss)]
+        images.extend(doc.images.iter().map(|(&n, px)| (n, (px.width as f32, px.height as f32))));
+        let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(&i.web_fonts), viewport_width: w, viewport_height: h, images: &images };
+        let result = chrominos_layout::layout_document(doc, &styles, &lctx);
+        // Offsets script set this task, on scroll containers, within range.
+        let mut offsets = i.scroll_offsets.clone();
+        if let Some(root) = &result.root {
+            for (&n, &(x, y)) in scrolls {
+                if let Some(f) = find_fragment(root, n).filter(|f| f.style.is_scroll_container()) {
+                    let (mx, my) = scroll_range(f);
+                    offsets.insert(n, (x.clamp(0.0, mx), y.clamp(0.0, my)));
+                }
+            }
+        }
+        let mut boxes = HashMap::new();
+        if let Some(root) = &result.root {
+            index(root, (0.0, 0.0), false, &offsets, &mut boxes);
+        }
+        Box::new(Laid { result, styles, boxes, scroll_offsets: offsets, viewport: (w, h), viewport_scroll: i.viewport_scroll })
+    }
+
+    fn viewport_scroll(&self) -> (f32, f32) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).viewport_scroll
+    }
+}
+
+/// A box of an element, where it is shown.
+struct Placed {
+    /// Border box in document coordinates, moved by the scroll offsets of
+    /// the scroll containers around it (viewport coordinates when `fixed`).
+    rect: Rect,
+    /// The border box where layout put it, before any scrolling.
+    laid: Rect,
+    /// In a `position: fixed` subtree: it does not move with the viewport.
+    fixed: bool,
+}
+
+/// Records every element's boxes, in tree order.
+fn index(f: &BoxFragment, shift: (f32, f32), fixed: bool, offsets: &HashMap<NodeId, (f32, f32)>, out: &mut HashMap<NodeId, Vec<Placed>>) {
+    // A fixed box escapes the scrolling of the containers around it.
+    let (shift, fixed) = if f.style.position == Position::Fixed { ((0.0, 0.0), true) } else { (shift, fixed) };
+    if let Some(n) = f.node
+        && f.kind != BoxKind::Anonymous
+    {
+        let b = f.border_box;
+        out.entry(n).or_default().push(Placed { rect: Rect::new(b.x + shift.0, b.y + shift.1, b.width, b.height), laid: b, fixed });
+    }
+    let mut inner = shift;
+    if f.style.clips_overflow()
+        && let Some((sx, sy)) = f.node.and_then(|n| offsets.get(&n))
+    {
+        inner = (inner.0 - sx, inner.1 - sy);
+    }
+    for c in &f.children {
+        if let Fragment::Box(b) = c {
+            index(b, inner, fixed, offsets, out);
+        }
+    }
+}
+
+/// One layout of the document, for one script task.
+struct Laid {
+    result: LayoutResult,
+    styles: StyleMap,
+    boxes: HashMap<NodeId, Vec<Placed>>,
+    scroll_offsets: HashMap<NodeId, (f32, f32)>,
+    viewport: (f32, f32),
+    viewport_scroll: (f32, f32),
+}
+
+impl Laid {
+    /// The bounding box of an element's boxes where layout put them
+    /// (scrolling moves none of the `offset*` values).
+    fn bounds(&self, node: NodeId) -> Option<Rect> {
+        let placed = self.boxes.get(&node)?;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in placed {
+            x0 = x0.min(p.laid.x);
+            y0 = y0.min(p.laid.y);
+            x1 = x1.max(p.laid.right());
+            y1 = y1.max(p.laid.bottom());
+        }
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
+    /// `offsetParent` (CSSOM View §7): the nearest positioned ancestor,
+    /// `<body>`, or, for a box that is not positioned, a `<td>`, `<th>` or
+    /// `<table>`; none for the root, `<body>` and fixed boxes.
+    fn offset_parent(&self, doc: &Document, node: NodeId) -> Option<NodeId> {
+        let style = self.styles.get(node)?;
+        let name = |n: NodeId| doc.node(n).as_element().map(|e| e.local_name.as_str());
+        if matches!(name(node), Some("html" | "body")) || style.position == Position::Fixed {
+            return None;
+        }
+        let statically = style.position == Position::Static;
+        let mut a = doc.node(node).parent();
+        while let Some(p) = a {
+            doc.node(p).as_element()?;
+            let positioned = self.styles.get(p).is_some_and(|s| s.position != Position::Static);
+            if positioned || name(p) == Some("body") || (statically && matches!(name(p), Some("td" | "th" | "table"))) {
+                return Some(p);
+            }
+            a = doc.node(p).parent();
+        }
+        None
+    }
+}
+
+impl PageLayout for Laid {
+    fn element(&self, doc: &Document, node: NodeId) -> Option<ElementBoxes> {
+        let placed = self.boxes.get(&node)?;
+        let (vx, vy) = self.viewport_scroll;
+        let client_rects =
+            placed.iter().map(|p| if p.fixed { [p.rect.x, p.rect.y, p.rect.width, p.rect.height] } else { [p.rect.x - vx, p.rect.y - vy, p.rect.width, p.rect.height] }).collect();
+        let bounds = self.bounds(node)?;
+        let is_root = doc.document_element() == Some(node);
+
+        // offset*: relative to the offset parent's padding edge, or to the
+        // document for none or `<body>`.
+        let offset_parent = self.offset_parent(doc, node);
+        let (mut ox, mut oy) = (bounds.x, bounds.y);
+        if let Some(p) = offset_parent.filter(|&p| doc.body() != Some(p))
+            && let Some(pb) = self.boxes.get(&p).and_then(|v| v.first())
+        {
+            let bw = self.styles.get(p).map_or([0.0; 4], |s| s.border_width);
+            ox = bounds.x - pb.laid.x - bw[3];
+            oy = bounds.y - pb.laid.y - bw[0];
+        }
+        // `<body>`'s offsets are zero (CSSOM View §7).
+        if doc.body() == Some(node) {
+            (ox, oy) = (0.0, 0.0);
+        }
+        let offset = [ox, oy, bounds.width, bounds.height];
+
+        // client* and scroll*: the padding box of its (block-level or
+        // atomic) box; zero for inline boxes. The root's are the viewport's.
+        let frag = self.result.root.as_ref().and_then(|r| find_fragment(r, node));
+        let (client, scroll) = if is_root {
+            let (sx, sy) = self.viewport_scroll;
+            ([0.0, 0.0, self.viewport.0, self.viewport.1], [sx, sy, self.result.document_width, self.result.document_height])
+        } else if let Some(f) = frag {
+            // A table's box is its wrapper, which has no border: Chrome
+            // gives its border box as the client area.
+            let table = matches!(f.style.display, chrominos_css::properties::Display::Table | chrominos_css::properties::Display::InlineTable);
+            let pb = if table { f.border_box } else { padding_box(f) };
+            let bw = f.style.border_width;
+            let (sx, sy) = self.scroll_offsets.get(&node).copied().unwrap_or_default();
+            let (sw, sh) = scroll_size(f, pb);
+            ([bw[3].round(), bw[0].round(), pb.width, pb.height], [sx, sy, sw, sh])
+        } else {
+            ([0.0; 4], [0.0; 4])
+        };
+        Some(ElementBoxes { client_rects, offset_parent, offset, client, scroll })
+    }
+
+    fn element_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.result.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets))
+    }
+
+    fn document_size(&self) -> (f32, f32) {
+        (self.result.document_width, self.result.document_height)
+    }
+
+    fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>> {
+        crate::computed_style::Resolver { doc, styles: &self.styles, root: self.result.root.as_ref(), viewport: self.viewport }.resolve(node)
+    }
+}
+
+/// `scrollWidth`/`scrollHeight`: the padding box, or the content
+/// overflowing it with the end padding (CSS Overflow 3 §2.2), if larger.
+fn scroll_size(f: &BoxFragment, pb: Rect) -> (f32, f32) {
+    let (mut right, mut bottom) = (pb.right(), pb.bottom());
+    for c in &f.children {
+        let (r, b) = extent(c);
+        right = right.max(r);
+        bottom = bottom.max(b);
+    }
+    let px = |l: chrominos_style::LengthPercentage| l.resolve(0.0);
+    let (end_x, end_y) = (px(f.style.padding[1]), px(f.style.padding[2]));
+    let w = if right > pb.right() { right + end_x - pb.x } else { pb.width };
+    let h = if bottom > pb.bottom() { bottom + end_y - pb.y } else { pb.height };
+    (w.max(pb.width), h.max(pb.height))
+}

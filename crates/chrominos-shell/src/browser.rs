@@ -314,6 +314,7 @@ impl Browser {
             }
             None => tab.scroll_y = 0.0,
         }
+        page.set_viewport_scroll(0.0, tab.scroll_y);
         tab.previewing = false;
         // After HTTP redirects the entry (and the omnibox) shows where the
         // page actually came from, as in Chrome.
@@ -365,6 +366,10 @@ impl Browser {
         let tab = &mut self.tabs[self.active];
         let max = tab.page.as_ref().filter(|p| p.viewport_scrolls()).map_or(0.0, |p| (p.document_height() - vh).max(0.0));
         tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
+        // Scripts measure against the viewport (`scrollY`, client rects).
+        if let Some(p) = tab.page.as_mut() {
+            p.set_viewport_scroll(0.0, tab.scroll_y);
+        }
     }
 
     /// Synchronises the UI model with browser state (keeps omnibox edits

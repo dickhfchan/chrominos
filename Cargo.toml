@@ -52,6 +52,8 @@ unicode-linebreak = "0.1"
 ureq = "3.5"
 url = "2.5"
 getrandom = "0.2"
+ring = "0.17"
+aes = "0.9"
 jiff = "0.2"
 winit = "0.30"
 

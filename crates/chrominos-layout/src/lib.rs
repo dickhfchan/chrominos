@@ -112,6 +112,47 @@ impl LayoutResult {
     }
 }
 
+/// Puts the positioned children of every box back in tree order, each in
+/// one of the slots the positioned children held (CSS 2 Appendix E paints
+/// them, and hit testing finds them, in tree order within a layer).
+fn order_positioned(f: &mut BoxFragment, order: &std::collections::HashMap<chrominos_dom::NodeId, usize>) {
+    /// Where a box is in tree order: its element's, or its first
+    /// descendant element's for an anonymous box.
+    fn rank(f: &BoxFragment, order: &std::collections::HashMap<chrominos_dom::NodeId, usize>) -> usize {
+        f.node.and_then(|n| order.get(&n).copied()).or_else(|| {
+            f.children.iter().find_map(|c| match c {
+                Fragment::Box(b) => Some(rank(b, order)),
+                _ => None,
+            })
+        }).unwrap_or(usize::MAX)
+    }
+    let positioned = |c: &Fragment| matches!(c, Fragment::Box(b) if b.style.is_positioned());
+    if f.children.iter().filter(|c| positioned(c)).count() > 1 {
+        let children = std::mem::take(&mut f.children);
+        let mut stacked: Vec<Fragment> = Vec::new();
+        let mut slots = Vec::with_capacity(children.len());
+        for c in children {
+            if positioned(&c) {
+                stacked.push(c);
+                slots.push(None);
+            } else {
+                slots.push(Some(c));
+            }
+        }
+        stacked.sort_by_key(|c| match c {
+            Fragment::Box(b) => rank(b, order),
+            _ => usize::MAX,
+        });
+        let mut stacked = stacked.into_iter();
+        f.children = slots.into_iter().filter_map(|s| s.or_else(|| stacked.next())).collect();
+    }
+    for c in &mut f.children {
+        if let Fragment::Box(b) = c {
+            order_positioned(b, order);
+        }
+    }
+}
+
 /// Lays out a styled document in a viewport.
 #[must_use]
 pub fn layout_document(doc: &Document, styles: &StyleMap, ctx: &LayoutContext<'_>) -> LayoutResult {
@@ -130,12 +171,19 @@ pub fn layout_document(doc: &Document, styles: &StyleMap, ctx: &LayoutContext<'_
     // Boxes without a positioned ancestor, and fixed boxes, are positioned
     // against the initial containing block (the viewport at scroll 0).
     let icb = Rect::new(0.0, 0.0, vw, vh);
-    let mut pending = out.oof;
-    while let Some(c) = pending.pop() {
+    // In tree order: siblings are attached in the order they paint and are
+    // hit (CSS 2 Appendix E), so a later box covers an earlier one.
+    let mut pending: std::collections::VecDeque<_> = out.oof.into();
+    while let Some(c) = pending.pop_front() {
         let (frag, more) = positioned::layout_absolute(ctx, &c, icb);
         positioned::attach(&mut root, c.parent, frag);
         pending.extend(more);
     }
+    // Out-of-flow boxes were attached after their parents' in-flow
+    // children; among positioned siblings (the ones that stack), restore
+    // tree order, so a later box covers an earlier one at the same z-index.
+    let order: std::collections::HashMap<chrominos_dom::NodeId, usize> = doc.descendants(doc.root()).enumerate().map(|(i, n)| (n, i)).collect();
+    order_positioned(&mut root, &order);
     let mb = root_box.style.margin[2].resolve(vw).unwrap_or(0.0);
     let (right, bottom) = scrollable_extent(&root);
     LayoutResult {

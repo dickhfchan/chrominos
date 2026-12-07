@@ -321,52 +321,38 @@ fn retry_idempotent<T>(idempotent: bool, mut f: impl FnMut() -> Result<T, NetErr
 
 /// One network fetch: the resource and its HTTP freshness lifetime.
 fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Option<&NavigationContext>) -> Result<(Resource, Duration), NetError> {
-    use ureq::ResponseExt;
     let _permit = limiter::acquire(&host_key(url), priority);
-    let agent = agent();
-    let mut headers: Vec<(&str, String)> = CLIENT_HINTS.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
-    headers.push(("accept", ACCEPT.to_owned()));
-    headers.push(("accept-language", "en-US,en;q=0.9".to_owned()));
-    if let Some(nav) = nav {
-        headers.push(("upgrade-insecure-requests", "1".to_owned()));
-        headers.push(("sec-fetch-site", nav.site(url).to_owned()));
-        headers.push(("sec-fetch-mode", "navigate".to_owned()));
-        if !nav.scripted {
-            headers.push(("sec-fetch-user", "?1".to_owned()));
-        }
-        headers.push(("sec-fetch-dest", if nav.frame { "iframe" } else { "document" }.to_owned()));
-        if let Some(r) = nav.referrer(url) {
-            headers.push(("referer", r));
-        }
-    }
-    if let Some(c) = cookies::header_for(url) {
-        headers.push(("cookie", c));
-    }
-    let resp = match post {
-        // A 301/302/303 answer to the POST is followed with GET.
-        Some(body) => {
-            let mut r = agent.post(url.as_str()).header("content-type", "application/x-www-form-urlencoded");
-            if let Some(nav) = nav
-                && let Some(o) = nav.initiator.as_ref().filter(|u| matches!(u.scheme(), "http" | "https"))
-            {
-                r = r.header("origin", o.origin().ascii_serialization());
+    // The headers of each request in the redirect chain: `sec-fetch-site`
+    // and `referer` depend on the URL being requested.
+    let headers_for = |at: &Url| {
+        let mut headers: Vec<(String, String)> = CLIENT_HINTS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        headers.push(("accept".into(), ACCEPT.to_owned()));
+        headers.push(("accept-language".into(), "en-US,en;q=0.9".to_owned()));
+        if let Some(nav) = nav {
+            headers.push(("upgrade-insecure-requests".into(), "1".to_owned()));
+            headers.push(("sec-fetch-site".into(), nav.site(at).to_owned()));
+            headers.push(("sec-fetch-mode".into(), "navigate".to_owned()));
+            if !nav.scripted {
+                headers.push(("sec-fetch-user".into(), "?1".to_owned()));
             }
-            for (k, v) in &headers {
-                r = r.header(*k, v.as_str());
+            headers.push(("sec-fetch-dest".into(), if nav.frame { "iframe" } else { "document" }.to_owned()));
+            if let Some(r) = nav.referrer(at) {
+                headers.push(("referer".into(), r));
             }
-            r.send(body)
         }
-        None => {
-            let mut r = agent.get(url.as_str());
-            for (k, v) in &headers {
-                r = r.header(*k, v.as_str());
-            }
-            r.call()
-        }
+        headers
     };
-    let mut resp = resp.map_err(|e| NetError::Http(e.to_string()))?;
-    store_cookies(url, &resp);
-    let final_url = Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| url.clone());
+    let body = post.map(|b| {
+        let mut h = vec![("content-type".to_owned(), "application/x-www-form-urlencoded".to_owned())];
+        if let Some(nav) = nav
+            && let Some(o) = nav.initiator.as_ref().filter(|u| matches!(u.scheme(), "http" | "https"))
+        {
+            h.push(("origin".to_owned(), o.origin().ascii_serialization()));
+        }
+        (b.as_bytes().to_vec(), h)
+    });
+    let method = if post.is_some() { "POST" } else { "GET" };
+    let (final_url, mut resp) = send_following(method, url, body, &headers_for, true)?;
     let mime_type = resp
         .headers()
         .get("content-type")
@@ -383,14 +369,69 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     Ok((Resource { url: final_url, mime_type, body, status }, fresh))
 }
 
-/// Keeps the cookies a response sets (the response's own URL, after
-/// redirects, is the setting origin).
-fn store_cookies(requested: &Url, resp: &ureq::http::Response<ureq::Body>) {
-    use ureq::ResponseExt;
-    let url = Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| requested.clone());
+/// A request body and the headers that describe it (dropped with it when
+/// a redirect turns the request into a GET).
+type RequestBody = (Vec<u8>, Vec<(String, String)>);
+
+/// Sends a request and follows its redirects (Fetch §4.4 "HTTP-redirect
+/// fetch"), up to 20. Each request in the chain gets the headers
+/// `headers_for` gives its URL and, with `credentials`, that URL's cookies;
+/// each response's cookies are stored before the next request is made, so
+/// a cookie set on a redirect (a login, a consent or an abuse-check
+/// answer) goes with the request it redirects to. A 301 or 302 to a POST,
+/// or a 303 to anything but GET or HEAD, continues as a GET without the
+/// body; 307 and 308 keep method and body. Returns the last URL and its
+/// response.
+fn send_following(
+    method: &str,
+    url: &Url,
+    mut body: Option<RequestBody>,
+    headers_for: &dyn Fn(&Url) -> Vec<(String, String)>,
+    credentials: bool,
+) -> Result<(Url, ureq::http::Response<ureq::Body>), NetError> {
+    let mut method = method.to_owned();
+    let mut url = url.clone();
+    for _ in 0..=20 {
+        let mut builder = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str());
+        for (k, v) in headers_for(&url) {
+            builder = builder.header(k, v);
+        }
+        if let Some((_, h)) = &body {
+            for (k, v) in h {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+        }
+        if credentials && let Some(c) = cookies::header_for(&url) {
+            builder = builder.header("cookie", c);
+        }
+        let request = match &body {
+            Some((b, _)) => agent().run(builder.body(b.clone()).map_err(|e| NetError::Http(e.to_string()))?),
+            None => agent().run(builder.body(()).map_err(|e| NetError::Http(e.to_string()))?),
+        };
+        let resp = request.map_err(|e| NetError::Http(e.to_string()))?;
+        if credentials {
+            store_cookies(&url, &resp);
+        }
+        let status = resp.status().as_u16();
+        let next = matches!(status, 301 | 302 | 303 | 307 | 308)
+            .then(|| resp.headers().get("location").and_then(|v| v.to_str().ok()).and_then(|l| url.join(l).ok()))
+            .flatten()
+            .filter(|u| matches!(u.scheme(), "http" | "https"));
+        let Some(next) = next else { return Ok((url, resp)) };
+        if (matches!(status, 301 | 302) && method == "POST") || (status == 303 && method != "GET" && method != "HEAD") {
+            method = "GET".to_owned();
+            body = None;
+        }
+        url = next;
+    }
+    Err(NetError::Http(format!("too many redirects ({url})")))
+}
+
+/// Keeps the cookies a response sets, for the URL it answered.
+fn store_cookies(url: &Url, resp: &ureq::http::Response<ureq::Body>) {
     for v in resp.headers().get_all("set-cookie") {
         if let Ok(line) = v.to_str() {
-            cookies::set_from_header(&url, line);
+            cookies::set_from_header(url, line);
         }
     }
 }
@@ -421,6 +462,9 @@ fn agent() -> &'static ureq::Agent {
             .timeout_global(Some(Duration::from_secs(60)))
             .user_agent(USER_AGENT)
             .http_status_as_error(false)
+            // Redirects are followed by `send_following`, which keeps
+            // each response's cookies.
+            .max_redirects(0)
             .build()
             .into()
     })
@@ -496,36 +540,33 @@ pub fn request(req: &Request) -> Result<Response, NetError> {
 }
 
 fn request_once(req: &Request) -> Result<Response, NetError> {
-    use ureq::ResponseExt;
     let _permit = limiter::acquire(&host_key(&req.url), Priority::High);
-    let mut builder = ureq::http::Request::builder().method(req.method.as_str()).uri(req.url.as_str());
     let has = |name: &str| req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
-    if !has("accept") {
-        builder = builder.header("accept", "*/*");
-    }
-    if !has("accept-language") {
-        builder = builder.header("accept-language", "en-US,en;q=0.9");
-    }
-    for (k, v) in CLIENT_HINTS {
-        builder = builder.header(k, v);
-    }
-    for (k, v) in &req.headers {
-        builder = builder.header(k.as_str(), v.as_str());
-    }
-    if req.credentials
-        && let Some(c) = cookies::header_for(&req.url)
-    {
-        builder = builder.header("cookie", c);
-    }
-    let resp = match &req.body {
-        Some(body) => agent().run(builder.body(body.clone()).map_err(|e| NetError::Http(e.to_string()))?),
-        None => agent().run(builder.body(()).map_err(|e| NetError::Http(e.to_string()))?),
+    // Author headers that describe the body go with it.
+    let body_header = |k: &str| k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-language") || k.eq_ignore_ascii_case("content-encoding");
+    let headers_for = |_: &Url| {
+        let mut h: Vec<(String, String)> = Vec::new();
+        if !has("accept") {
+            h.push(("accept".into(), "*/*".into()));
+        }
+        if !has("accept-language") {
+            h.push(("accept-language".into(), "en-US,en;q=0.9".into()));
+        }
+        h.extend(CLIENT_HINTS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+        h.extend(req.headers.iter().filter(|(k, _)| !body_header(k)).cloned());
+        h
     };
-    let mut resp = resp.map_err(|e| NetError::Http(e.to_string()))?;
-    if req.credentials {
-        store_cookies(&req.url, &resp);
-    }
-    let url = Url::parse(&resp.get_uri().to_string()).unwrap_or_else(|_| req.url.clone());
+    let body_headers: Vec<(String, String)> = req.headers.iter().filter(|(k, _)| body_header(k)).cloned().collect();
+    let body = req.body.clone().map(|b| (b, body_headers.clone()));
+    // Without a body the body headers still apply (a GET with a content-type).
+    let headers_for = |at: &Url| {
+        let mut h = headers_for(at);
+        if req.body.is_none() {
+            h.extend(body_headers.iter().cloned());
+        }
+        h
+    };
+    let (url, mut resp) = send_following(&req.method, &req.url, body, &headers_for, req.credentials)?;
     let status = resp.status();
     let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned()))).collect();
     let body = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| NetError::Http(e.to_string()))?;
@@ -709,6 +750,62 @@ mod tests {
         // A plain fetch is not a navigation.
         let head = fetch(&url).unwrap().text();
         assert!(!head.contains("sec-fetch-mode") && head.contains("sec-ch-ua:"), "{head}");
+    }
+
+    /// A server for redirect chains: `/form` answers 302 to `/next` and
+    /// sets a cookie, `/keep` answers 307 to `/next`; `/next` answers with
+    /// the request line, headers and body it received.
+    fn redirect_server() -> Url {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(8) {
+                let mut stream = stream.unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut head, mut len) = (String::new(), String::new(), 0usize);
+                while r.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    let l = line.to_ascii_lowercase();
+                    if let Some(v) = l.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&l);
+                    line.clear();
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let answer = if head.contains(" /form ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: redirect_test=passed; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else if head.contains(" /keep ") {
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    let text = format!("{head}\r\n{}", String::from_utf8_lossy(&body));
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+                };
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn cookies_set_on_a_redirect_go_with_the_request_it_leads_to() {
+        let base = redirect_server();
+        // A form POST answered by 302 + Set-Cookie continues as a GET that
+        // carries the cookie (Google's abuse-check form answers this way).
+        let r = fetch_with_body(&base.join("form").unwrap(), Some("a=1")).unwrap();
+        let text = r.text();
+        assert_eq!(r.url.path(), "/next");
+        assert!(text.starts_with("get /next "), "{text}");
+        assert!(text.contains("cookie: redirect_test=passed\r\n"), "{text}");
+        assert!(!text.contains("content-type: application/x-www-form-urlencoded"), "{text}");
+        // A 307 keeps the method and the body.
+        let req = Request { method: "POST".into(), url: base.join("keep").unwrap(), headers: vec![("content-type".into(), "text/plain".into())], body: Some(b"payload".to_vec()), credentials: true };
+        let r = request(&req).unwrap();
+        let text = String::from_utf8_lossy(&r.body).into_owned();
+        assert_eq!(r.url.path(), "/next");
+        assert!(text.starts_with("post /next ") && text.ends_with("\r\npayload") && text.contains("content-type: text/plain"), "{text}");
+        assert!(text.contains("redirect_test=passed"), "{text}");
     }
 
     #[test]

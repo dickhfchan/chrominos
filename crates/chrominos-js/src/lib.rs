@@ -33,7 +33,9 @@
 
 pub mod engine;
 mod host;
+mod layout;
 mod canvas;
+mod crypto;
 mod mail;
 mod net;
 pub mod quickjs;
@@ -41,6 +43,7 @@ pub(crate) mod worker;
 
 pub use mail::{clock, set_mail_waker};
 pub use worker::WorkerInit;
+pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout};
 
 use chrominos_dom::{Document, NodeId};
 use engine::{HostValue, ScriptEngine};
@@ -83,6 +86,10 @@ pub struct ScriptOptions {
     /// The default time zone (an IANA name) instead of the system's, as
     /// DevTools' `Emulation.setTimezoneOverride` sets it in Chrome.
     pub time_zone: Option<String>,
+    /// Lays the document out for scripts' geometry reads (FR-JS-5). Without
+    /// one, `getBoundingClientRect()` and the `offset*`/`client*`/`scroll*`
+    /// members read zeros.
+    pub layout: Option<LayoutHandle>,
 }
 
 impl Default for ScriptOptions {
@@ -99,6 +106,7 @@ impl Default for ScriptOptions {
             window_name: String::new(),
             worker: None,
             time_zone: None,
+            layout: None,
         }
     }
 }
@@ -118,6 +126,8 @@ pub struct ScriptReport {
     pub budget_exhausted: bool,
     /// Messages posted to other windows during the load.
     pub messages: Vec<OutMessage>,
+    /// Scroll offsets script set on scroll containers during the load.
+    pub scrolls: Vec<(NodeId, f32, f32)>,
     /// The last navigation the scripts asked for during the load (e.g.
     /// `location.replace()` after a challenge script set a cookie). The
     /// embedder performs it, replacing the history entry (HTML: the
@@ -196,19 +206,40 @@ fn is_classic_script(doc: &Document, n: NodeId) -> bool {
     }
 }
 
+/// With `CHROMINOS_JS_STACK=1`, the source line a `SyntaxError` points at
+/// (`… (at name:LINE:COL)`), shortened, to find which script failed to
+/// parse; empty otherwise.
+fn syntax_error_line(message: &str, source: &str) -> String {
+    if !message.starts_with("SyntaxError") || !std::env::var_os("CHROMINOS_JS_STACK").is_some_and(|v| v != "0") {
+        return String::new();
+    }
+    let Some(pos) = message.trim_end_matches(')').rsplit(':').nth(1).and_then(|l| l.parse::<usize>().ok()) else { return String::new() };
+    let Some(text) = source.lines().nth(pos.saturating_sub(1)) else { return String::new() };
+    let short: String = text.trim().chars().take(160).collect();
+    format!(" [line {pos}: {short}]")
+}
+
 /// A script's source: inline text or the fetched `src`.
 enum Source {
     Inline(String),
     External(Url, Result<String, String>),
+    /// An empty or invalid `src`: nothing runs; the element gets `error`.
+    BadSrc,
 }
 
-fn script_source(doc: &Document, n: NodeId, base: Option<&Url>) -> Option<(Url, Option<String>)> {
+/// `None` without a `src` attribute; `Some(Err)` when it is empty or not
+/// a URL, which HTML §4.12.1.1 "prepare the script element" answers with
+/// an `error` event and no fetch (an empty `src` must not load the page
+/// itself as a script).
+fn script_source(doc: &Document, n: NodeId, base: Option<&Url>) -> Option<Result<Url, ()>> {
     let src = doc.node(n).as_element()?.attr("src")?.trim().to_owned();
-    let url = match base {
-        Some(b) => b.join(&src).ok()?,
-        None => Url::parse(&src).ok()?,
-    };
-    Some((url, None))
+    if src.is_empty() {
+        return Some(Err(()));
+    }
+    Some(match base {
+        Some(b) => b.join(&src).map_err(drop),
+        None => Url::parse(&src).map_err(drop),
+    })
 }
 
 pub(crate) fn fetch(url: &Url) -> Result<String, String> {
@@ -227,7 +258,8 @@ fn fetch_all(doc: &Document, scripts: &[NodeId], base: Option<&Url>) -> Vec<Sour
         let handles: Vec<_> = scripts
             .iter()
             .map(|&n| match script_source(doc, n, base) {
-                Some((url, _)) => scope.spawn(move || {
+                Some(Err(())) => scope.spawn(|| Source::BadSrc),
+                Some(Ok(url)) => scope.spawn(move || {
                     let t = Instant::now();
                     let r = fetch(&url);
                     if t.elapsed() > SLOW_FETCH {
@@ -353,6 +385,47 @@ pub enum UserInput {
         /// Viewport y.
         y: f32,
     },
+    /// The pointer moved to viewport position `(x, y)` (UI Events §3.4):
+    /// over/out/enter/leave as the hovered element changes, then
+    /// `pointermove` and `mousemove` at `target` when `moved`. `target`
+    /// `None`: the pointer left this document (into a frame's document, or
+    /// out of the page). `moved` is false over an `<iframe>`, whose own
+    /// document gets the moves; this one only hovers the element.
+    PointerMove {
+        /// The hit element, if the pointer is still over this document.
+        target: Option<NodeId>,
+        /// Viewport x.
+        x: f32,
+        /// Viewport y.
+        y: f32,
+        /// The pressed buttons (`MouseEvent.buttons`: 1 the primary).
+        buttons: u16,
+        /// Whether to fire `pointermove`/`mousemove`.
+        moved: bool,
+    },
+    /// The primary button went down over `target`: `pointerdown`,
+    /// `mousedown`, and the focus moves (unless `mousedown` is canceled).
+    PointerDown {
+        /// The hit element.
+        target: NodeId,
+        /// Viewport x.
+        x: f32,
+        /// Viewport y.
+        y: f32,
+    },
+    /// The primary button came up over `target`: `pointerup`, `mouseup`,
+    /// then `click` at the nearest common ancestor of the pressed and
+    /// released elements (and `dblclick` on a second click). The default
+    /// action may run only when `click` reached `target` itself uncanceled
+    /// and `mousedown` was not canceled either.
+    PointerUp {
+        /// The hit element.
+        target: NodeId,
+        /// Viewport x.
+        x: f32,
+        /// Viewport y.
+        y: f32,
+    },
     /// `keydown` (and `keypress` for characters and Enter) at the focused
     /// element, or the body.
     KeyDown(Key),
@@ -415,6 +488,9 @@ pub struct InputOutcome {
     pub wake_in: Option<Duration>,
     /// `postMessage` calls to other windows, for the embedder to deliver.
     pub messages: Vec<OutMessage>,
+    /// Scroll offsets script set on scroll containers (`scrollTop = …`),
+    /// for the embedder to apply (it clamps them).
+    pub scrolls: Vec<(NodeId, f32, f32)>,
 }
 
 /// A `postMessage` to another window (HTML §9.4.3), as structured-clone
@@ -581,6 +657,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
     host.borrow_mut().parent_origin = opts.parent_origin.clone();
     host.borrow_mut().window_name.clone_from(&opts.window_name);
     host.borrow_mut().time_zone.clone_from(&opts.time_zone);
+    host.borrow_mut().layout.clone_from(&opts.layout);
     host.borrow_mut().ctx = ctx;
     host.borrow_mut().worker.clone_from(&opts.worker);
     host.borrow_mut().started.extend(parser_scripts.iter().copied());
@@ -642,6 +719,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
         let mut h = host.borrow_mut();
         report.navigation = h.navigation.take();
         report.messages = std::mem::take(&mut h.outbox);
+        report.scrolls = std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect();
         h.url_change = None;
         h.focus_request = None;
         h.dirty = false;
@@ -710,7 +788,13 @@ impl Runner {
     }
 
     fn task(&mut self, doc: Document, input: Option<&UserInput>) -> (Document, InputOutcome) {
-        self.host.borrow_mut().doc = doc;
+        {
+            let mut h = self.host.borrow_mut();
+            h.doc = doc;
+            // The embedder may have changed the document, the viewport or
+            // a scroll position since the last task.
+            h.forget_layout();
+        }
         // Each input gets a fresh budget, like a task in its own right.
         self.report = ScriptReport::default();
         self.opts.script_budget = self.opts.script_budget.max(INPUT_SCRIPT_BUDGET);
@@ -742,6 +826,7 @@ impl Runner {
             url: h.url_change.take(),
             wake_in,
             messages: std::mem::take(&mut h.outbox),
+            scrolls: std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect(),
         };
         let h = &mut *h;
         h.canvas.flush(&mut h.doc);
@@ -797,8 +882,21 @@ impl Runner {
 
     /// Fires `input`'s DOM events; returns whether the default action may run.
     fn dispatch_input(&mut self, input: &UserInput) -> bool {
+        // Pointer positions arrive in document coordinates; events carry
+        // them relative to the viewport (`pageX` adds the scroll back).
+        let (sx, sy) = self.host.borrow().viewport_scroll();
+        let at = |x: f32, y: f32| {
+            let (x, y) = (x - sx, y - sy);
+            format!("clientX:{x},clientY:{y},screenX:{x},screenY:{y}")
+        };
         let (kind, target, init) = match input {
-            UserInput::Click { target, x, y } => ("click", Some(*target), format!("{{clientX:{x},clientY:{y},screenX:{x},screenY:{y}}}")),
+            UserInput::Click { target, x, y } => ("click", Some(*target), format!("{{{}}}", at(*x, *y))),
+            UserInput::PointerMove { target: None, .. } => ("leave", None, "{}".to_owned()),
+            UserInput::PointerMove { target: Some(t), x, y, buttons, moved } => {
+                (if *moved { "move" } else { "hover" }, Some(*t), format!("{{{},buttons:{buttons}}}", at(*x, *y)))
+            }
+            UserInput::PointerDown { target, x, y } => ("down", Some(*target), format!("{{{}}}", at(*x, *y))),
+            UserInput::PointerUp { target, x, y } => ("up", Some(*target), format!("{{{}}}", at(*x, *y))),
             UserInput::KeyDown(k) | UserInput::KeyUp(k) => (
                 if matches!(input, UserInput::KeyDown(_)) { "keydown" } else { "keyup" },
                 None,
@@ -869,7 +967,12 @@ impl Runner {
 
     /// Runs one script element's source.
     fn execute(&mut self, n: NodeId, source: Source) {
+        if matches!(source, Source::BadSrc) {
+            self.eval_hook(&format!("__scriptDone({}, false)", n.index()));
+            return;
+        }
         let (name, text) = match source {
+            Source::BadSrc => unreachable!("handled above"),
             Source::Inline(t) => (self.host.borrow().base.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string), Ok(t)),
             Source::External(url, r) => (url.to_string(), r),
         };
@@ -883,7 +986,8 @@ impl Runner {
                 self.host.borrow_mut().current_script = None;
                 self.report.scripts_run += 1;
                 if let Err(e) = r {
-                    self.error(e.0);
+                    let line = syntax_error_line(&e.0, &text);
+                    self.error(e.0 + &line);
                 }
                 self.jobs();
                 let took = t.elapsed().saturating_sub(self.net_wait.get() - w0);
@@ -930,7 +1034,8 @@ impl Runner {
                         script_source(&h.doc, n, h.base.as_ref())
                     };
                     match found {
-                        Some((url, _)) => {
+                        Some(Err(())) => self.execute(n, Source::BadSrc),
+                        Some(Ok(url)) => {
                             let u = url.clone();
                             self.loading.push((n, std::thread::spawn(move || Source::External(url, fetch(&u)))));
                         }
@@ -1222,7 +1327,9 @@ mod tests {
     }
 
     /// A one-thread HTTP server answering `n` requests: `/echo` returns
-    /// the method, an `x-test` header and the body; `/json` returns JSON;
+    /// the method, an `x-test` header and the body; `/hex` returns the
+    /// body's bytes in hex and its content type; `/bin` returns bytes that
+    /// are not UTF-8, after a byte order mark; `/json` returns JSON;
     /// `/moved` redirects to `/json`; `/missing` is a 404.
     fn serve(n: usize) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -1236,7 +1343,7 @@ mod tests {
                 r.read_line(&mut line).unwrap();
                 let mut parts = line.split_whitespace();
                 let (method, path) = (parts.next().unwrap_or("").to_owned(), parts.next().unwrap_or("").to_owned());
-                let (mut len, mut xtest) = (0usize, String::new());
+                let (mut len, mut xtest, mut ctype) = (0usize, String::new(), String::new());
                 loop {
                     let mut h = String::new();
                     r.read_line(&mut h).unwrap();
@@ -1247,6 +1354,7 @@ mod tests {
                     match k.to_ascii_lowercase().as_str() {
                         "content-length" => len = v.trim().parse().unwrap_or(0),
                         "x-test" => xtest = v.trim().to_owned(),
+                        "content-type" => ctype = v.trim().to_owned(),
                         _ => {}
                     }
                 }
@@ -1254,6 +1362,13 @@ mod tests {
                 r.read_exact(&mut body).unwrap();
                 let (status, extra, out) = match path.as_str() {
                     "/echo" => ("200 OK", "", format!("{method}|{xtest}|{}", String::from_utf8_lossy(&body))),
+                    "/hex" => ("200 OK", "", format!("{}|{ctype}", body.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+                    "/bin" => {
+                        let bytes = b"\xEF\xBB\xBF\x00\xFF\x80A";
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                        let _ = stream.write_all(bytes);
+                        continue;
+                    }
                     "/json" => ("200 OK", "Content-Type: application/json\r\n", "{\"n\":[1,2]}".to_owned()),
                     "/moved" => ("302 Found", "Location: /json\r\n", String::new()),
                     "/slow.js" => {
@@ -1557,6 +1672,114 @@ mod tests {
     }
 
     #[test]
+    fn pointer_moves_presses_and_releases_fire_ui_events_in_order() {
+        // UI Events §3.4/§3.5 and Pointer Events: boundary events as the
+        // hovered element changes (pointer before mouse; leave outward,
+        // enter inward), moves with buttons and movement, and a drag from
+        // one element to another clicking their common ancestor only.
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<body><div id=p><span id=a>a</span><span id=b>b</span></div><p id=out></p><script>
+              const [p, a, b, out] = ['p', 'a', 'b', 'out'].map((id) => document.getElementById(id));
+              const name = (n) => (n && n.id) || (n === document.body ? 'body' : n ? n.nodeName : 'null');
+              for (const t of ['pointerover', 'pointerenter', 'pointerout', 'pointerleave', 'mouseover', 'mouseenter', 'mouseout', 'mouseleave',
+                'pointermove', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick']) {
+                for (const el of [p, a, b]) el.addEventListener(t, (e) => {
+                  if (e.currentTarget !== e.target && !/enter|leave/.test(t)) return; // each event once, at its target
+                  let s = t + '@' + name(e.currentTarget);
+                  if (/over|out|enter|leave/.test(t)) s += '<' + name(e.relatedTarget);
+                  if (/move/.test(t)) s += ':' + e.buttons + ',' + e.movementX;
+                  if (/down|up|click/.test(t) && !/pointer/.test(t)) s += '#' + e.detail;
+                  if (!e.isTrusted) s += '!untrusted';
+                  out.textContent += s + ' ';
+                });
+              }
+            </script>"#,
+            true,
+        );
+        let (_, s) = start_session(&mut doc, None, &ScriptOptions::default());
+        let s = s.unwrap();
+        let (a, b) = (by_id(&doc, "a"), by_id(&doc, "b"));
+        // What the listeners wrote since the last look.
+        let seen = std::cell::Cell::new(0);
+        let new_text = |doc: &Document| {
+            let all = doc.text_content(by_id(doc, "out"));
+            let fresh = all[seen.get()..].trim().to_owned();
+            seen.set(all.len());
+            fresh
+        };
+        let step = |doc: &mut Document, input: UserInput| {
+            s.dispatch(doc, input);
+            new_text(doc)
+        };
+        assert_eq!(
+            step(&mut doc, UserInput::PointerMove { target: Some(a), x: 5.0, y: 5.0, buttons: 0, moved: true }),
+            "pointerover@a<null pointerenter@p<null pointerenter@a<null mouseover@a<null mouseenter@p<null mouseenter@a<null pointermove@a:0,0 mousemove@a:0,0"
+        );
+        assert_eq!(
+            step(&mut doc, UserInput::PointerMove { target: Some(b), x: 25.0, y: 5.0, buttons: 0, moved: true }),
+            "pointerout@a<b pointerleave@a<b pointerover@b<a pointerenter@b<a mouseout@a<b mouseleave@a<b mouseover@b<a mouseenter@b<a pointermove@b:0,20 mousemove@b:0,20"
+        );
+        assert_eq!(step(&mut doc, UserInput::PointerDown { target: b, x: 25.0, y: 5.0 }), "pointerdown@b mousedown@b#1");
+        // A drag back to a: moves carry the pressed button.
+        assert_eq!(
+            step(&mut doc, UserInput::PointerMove { target: Some(a), x: 6.0, y: 5.0, buttons: 1, moved: true }),
+            "pointerout@b<a pointerleave@b<a pointerover@a<b pointerenter@a<b mouseout@b<a mouseleave@b<a mouseover@a<b mouseenter@a<b pointermove@a:1,-19 mousemove@a:1,-19"
+        );
+        let up = s.dispatch(&mut doc, UserInput::PointerUp { target: a, x: 6.0, y: 5.0 });
+        assert!(!up.default_allowed, "pressed on b, released on a: no default action");
+        assert_eq!(new_text(&doc), "pointerup@a mouseup@a#1 click@p#1", "click goes to the common ancestor");
+        // Two quick clicks at one place: detail counts, then dblclick.
+        s.dispatch(&mut doc, UserInput::PointerDown { target: a, x: 6.0, y: 5.0 });
+        assert!(s.dispatch(&mut doc, UserInput::PointerUp { target: a, x: 6.0, y: 5.0 }).default_allowed);
+        s.dispatch(&mut doc, UserInput::PointerDown { target: a, x: 6.0, y: 5.0 });
+        s.dispatch(&mut doc, UserInput::PointerUp { target: a, x: 6.0, y: 5.0 });
+        assert_eq!(
+            new_text(&doc),
+            "pointerdown@a mousedown@a#1 pointerup@a mouseup@a#1 click@a#1 pointerdown@a mousedown@a#2 pointerup@a mouseup@a#2 click@a#2 dblclick@a#2"
+        );
+        // Leaving the document.
+        assert_eq!(
+            step(&mut doc, UserInput::PointerMove { target: None, x: 0.0, y: 0.0, buttons: 0, moved: false }),
+            "pointerout@a<null pointerleave@a<null pointerleave@p<null mouseout@a<null mouseleave@a<null mouseleave@p<null"
+        );
+    }
+
+    #[test]
+    fn binary_bodies_cross_the_network_byte_for_byte() {
+        // A protobuf-style POST (reCAPTCHA's reload is one) must reach the
+        // server as the same bytes; a binary answer must reach the script
+        // as the same bytes. Both went through UTF-8 text and came out with
+        // U+FFFD in place of the bytes that are not UTF-8.
+        let base = serve(6);
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<body><script>
+              const out = [];
+              const post = (body, type) => { const x = new XMLHttpRequest(); x.open('POST', '/hex', false); if (type) x.setRequestHeader('content-type', type); x.send(body); return x.responseText; };
+              out.push(post(new Uint8Array([0, 255, 128, 65]), 'application/x-protobuffer'));
+              out.push(post(new Uint8Array([9, 0xc3, 0x28, 7]).subarray(1, 3).buffer.slice(1, 3)));
+              out.push(post(new Blob([new Uint8Array([0xfe, 1])], { type: 'x/y' })));
+              out.push(post('é'));
+              // FormData: multipart with the boundary in the content type.
+              const fd = new FormData(); fd.append('k', 'v');
+              const [hex, type] = post(fd).split('|');
+              const b = type.split('boundary=')[1];
+              const sent = hex.match(/../g).map((h) => String.fromCharCode(parseInt(h, 16))).join('');
+              out.push(type.startsWith('multipart/form-data; boundary=----WebKitFormBoundary') && sent === `--${b}\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--${b}--\r\n`);
+              const x = new XMLHttpRequest(); x.open('GET', '/bin', false); x.responseType = 'arraybuffer'; x.send();
+              out.push([...new Uint8Array(x.response)].join('.'));
+              document.body.append(out.join(' '));
+            </script>"#,
+            true,
+        );
+        let r = run_scripts(&mut doc, Some(&Url::parse(&base).unwrap()), &ScriptOptions::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(
+            output(&doc).trim(),
+            "00ff8041|application/x-protobuffer c328| fe01|x/y c3a9|text/plain;charset=UTF-8 true 239.187.191.0.255.128.65"
+        );
+    }
+
+    #[test]
     fn network_waits_do_not_count_against_the_script_limit() {
         let base = serve(1);
         let opts = ScriptOptions { script_budget: Duration::from_millis(100), ..ScriptOptions::default() };
@@ -1766,6 +1989,23 @@ out();
             doc.text_content(pre),
             "sync sheet true | sheets 2 | play NotAllowedError | v2 NotAllowedError | link load true | v:loadstart:2:null | v:error:3:4 | m NotSupportedError false | t 3 true 4"
         );
+    }
+
+    #[test]
+    fn empty_or_invalid_script_src_fires_error_without_fetching() {
+        // HTML §4.12.1.1: an empty `src` must not fetch the page itself
+        // (Taobao inserted one and Chrominos ran its HTML as script).
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<body><script>const log = (m) => { const p = document.createElement('p'); p.textContent = m; document.body.append(p); };</script>
+            <script src="" onerror="log('empty:error')">log('empty:ran')</script>
+            <script src="https://[bad" onerror="log('invalid:error')">log('invalid:ran')</script>
+            <script>const s = document.createElement('script'); s.src = ''; s.onerror = () => log('inserted:error'); document.body.append(s);</script>"#,
+            true,
+        );
+        let base = Url::parse("https://unreachable.invalid/").unwrap();
+        let report = run_scripts(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(output(&doc).split_whitespace().collect::<String>(), "empty:errorinvalid:errorinserted:error");
     }
 
     #[test]

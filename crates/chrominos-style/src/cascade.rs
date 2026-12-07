@@ -45,6 +45,10 @@ pub struct StyleMap {
     placeholders: HashMap<NodeId, Arc<ComputedStyle>>,
     /// `::before` / `::after` boxes, keyed by element and `is_after`.
     generated: HashMap<(NodeId, bool), Generated>,
+    /// Elements in `display: none` subtrees, styled only when
+    /// [`StyleContext::undisplayed`] asks (`getComputedStyle` reads them;
+    /// they generate no boxes, so layout never sees them).
+    undisplayed: HashMap<NodeId, Arc<ComputedStyle>>,
 }
 
 /// A `::before` or `::after` pseudo-element that generates a box (its
@@ -58,6 +62,14 @@ pub struct Generated {
 }
 
 impl StyleMap {
+    /// The computed style of an element, displayed or not: elements in
+    /// `display: none` subtrees only when the map was computed with
+    /// [`StyleContext::undisplayed`].
+    #[must_use]
+    pub fn computed(&self, node: NodeId) -> Option<&Arc<ComputedStyle>> {
+        self.get(node).or_else(|| self.undisplayed.get(&node))
+    }
+
     /// The computed style of an element, or `None` for non-elements and
     /// elements inside `display: none` subtrees.
     #[must_use]
@@ -93,6 +105,9 @@ pub struct StyleContext<'a> {
     /// Whether scripting is enabled: then `<noscript>` is hidden (HTML
     /// §15.3.1, `noscript { display: none !important }`).
     pub scripting: bool,
+    /// Whether to style elements in `display: none` subtrees too, for
+    /// [`StyleMap::computed`] (CSSOM's `getComputedStyle`).
+    pub undisplayed: bool,
 }
 
 /// A matched declaration with its sort key.
@@ -192,12 +207,13 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         }
     }
 
-    let mut map = StyleMap { styles: vec![None; doc.len()], placeholders: HashMap::new(), generated: HashMap::new() };
+    let mut map = StyleMap { styles: vec![None; doc.len()], placeholders: HashMap::new(), generated: HashMap::new(), undisplayed: HashMap::new() };
     let Some(root) = doc.document_element() else { return map };
     let mut root_font_size = DEFAULT_FONT_SIZE;
     // Iterative DFS carrying the parent style.
-    let mut stack: Vec<(NodeId, Option<Arc<ComputedStyle>>)> = vec![(root, None)];
-    while let Some((node, parent_style)) = stack.pop() {
+    // The flag marks elements inside a `display: none` subtree.
+    let mut stack: Vec<(NodeId, Option<Arc<ComputedStyle>>, bool)> = vec![(root, None, false)];
+    while let Some((node, parent_style, undisplayed)) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
         let dom_el = DomElement::new(doc, node);
 
@@ -241,8 +257,16 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
             // The root element is always blockified (CSS Display 3 §2.7).
             style.display = blockify(style.display);
         }
-        if style.display == Display::None {
-            continue; // No styles for the subtree: it generates no boxes.
+        if undisplayed || style.display == Display::None {
+            // No styles in the map for the subtree: it generates no boxes.
+            if ctx.undisplayed {
+                let style = Arc::new(style);
+                map.undisplayed.insert(node, Arc::clone(&style));
+                for child in doc.children(node).collect::<Vec<_>>().into_iter().rev() {
+                    stack.push((child, Some(Arc::clone(&style)), true));
+                }
+            }
+            continue;
         }
         let style = Arc::new(style);
         map.styles[node.index()] = Some(Arc::clone(&style));
@@ -277,7 +301,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         }
         let children: Vec<NodeId> = doc.children(node).collect();
         for child in children.into_iter().rev() {
-            stack.push((child, Some(Arc::clone(&style))));
+            stack.push((child, Some(Arc::clone(&style)), false));
         }
     }
     map
@@ -901,7 +925,7 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Stylesheet::parse(css)];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -1178,7 +1202,7 @@ mod tests {
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
         let sheets = [Stylesheet::parse("noscript { display: block !important }")];
         for (scripting, shown) in [(false, true), (true, false)] {
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting, undisplayed: false };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
         }
     }
@@ -1193,7 +1217,7 @@ mod tests {
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
         )];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");

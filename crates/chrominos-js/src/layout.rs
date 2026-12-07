@@ -1,0 +1,70 @@
+//! Layout for scripts (FR-JS-5, CSSOM View §6–7, ADR-0016).
+//!
+//! Scripts read geometry synchronously: `getBoundingClientRect()`,
+//! `offsetWidth`, `clientHeight`, `scrollTop`, `elementFromPoint()`. Layout
+//! lives above this crate (`chrominos-layout` is a sibling in layer 2), so
+//! the embedder supplies it as a [`LayoutProvider`] in
+//! [`crate::ScriptOptions::layout`] (dependency inversion, as
+//! `chrominos-css` does with `selectors::Element`). The provider lays out
+//! the document the script thread holds, with the embedder's stylesheets,
+//! fonts, image sizes and scroll positions; the host keeps the result until
+//! script changes the document or the task ends (Blink's "update style and
+//! layout tree" before a layout read).
+
+use chrominos_dom::{Document, NodeId};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Lays out a document for its scripts. Called on the script thread, with
+/// the document the scripts hold.
+pub trait LayoutProvider: Send + Sync {
+    /// Styles and lays out `doc` as the embedder would show it now, with
+    /// the scroll offsets script set during this task (`scrolls`, clamped
+    /// to each scroll container's range) over the embedder's.
+    fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout>;
+    /// The viewport's scroll position (`window.scrollX`/`scrollY`).
+    fn viewport_scroll(&self) -> (f32, f32);
+}
+
+/// One layout of a document, queried by element.
+pub trait PageLayout {
+    /// The boxes of `node`, or `None` when it generates none
+    /// (`display: none`, not connected, not an element).
+    fn element(&self, doc: &Document, node: NodeId) -> Option<ElementBoxes>;
+    /// The topmost element at document position `(x, y)` that takes
+    /// pointer events (`document.elementFromPoint`).
+    fn element_at(&self, x: f32, y: f32) -> Option<NodeId>;
+    /// The document's scrollable size (`documentElement.scrollWidth` /
+    /// `scrollHeight`).
+    fn document_size(&self) -> (f32, f32);
+    /// The resolved values of `node`'s properties as `(name, value)`
+    /// pairs, serialised as CSS (`getComputedStyle`, CSSOM §9), or `None`
+    /// when it has no computed style (not an element, not connected).
+    fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>>;
+}
+
+/// An element's geometry, in CSS px.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElementBoxes {
+    /// Border boxes of its fragments (one per line for an inline box),
+    /// relative to the viewport: `getClientRects()`.
+    pub client_rects: Vec<[f32; 4]>,
+    /// `offsetParent`.
+    pub offset_parent: Option<NodeId>,
+    /// `offsetLeft`, `offsetTop`, `offsetWidth`, `offsetHeight`.
+    pub offset: [f32; 4],
+    /// `clientLeft`, `clientTop`, `clientWidth`, `clientHeight`.
+    pub client: [f32; 4],
+    /// `scrollLeft`, `scrollTop`, `scrollWidth`, `scrollHeight`.
+    pub scroll: [f32; 4],
+}
+
+/// A [`LayoutProvider`] to hand to the script thread.
+#[derive(Clone)]
+pub struct LayoutHandle(pub Arc<dyn LayoutProvider>);
+
+impl std::fmt::Debug for LayoutHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LayoutHandle")
+    }
+}

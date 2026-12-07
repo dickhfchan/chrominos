@@ -57,6 +57,8 @@ pub(crate) struct Canvases {
     /// By `<img>` element (node index).
     images: HashMap<usize, Decoded>,
     dirty: HashSet<usize>,
+    /// `<img>` elements whose decoded image changed since the last flush.
+    dirty_images: HashSet<usize>,
 }
 
 /// Drawing state shared by every operation.
@@ -595,7 +597,7 @@ fn parse_color(s: &str) -> Option<[f32; 4]> {
 impl Canvases {
     /// Whether some bitmap changed since the last [`Canvases::flush`].
     pub(crate) fn has_changes(&self) -> bool {
-        !self.dirty.is_empty()
+        !self.dirty.is_empty() || !self.dirty_images.is_empty()
     }
 
     /// Copies the bitmaps script changed into the document, which owns
@@ -612,11 +614,26 @@ impl Canvases {
                 }
             }
         }
+        // Decoded <img> images, for the engine to paint the ones script
+        // loaded (FR-JS-15).
+        for index in self.dirty_images.drain() {
+            let Some(node) = doc.node_id(index) else { continue };
+            match self.images.get(&index) {
+                Some(d) => {
+                    let p = &d.pixmap;
+                    doc.images.insert(node, CanvasPixels { width: p.width(), height: p.height(), rgba: Arc::new(p.data().to_vec()) });
+                }
+                None => {
+                    doc.images.remove(&node);
+                }
+            }
+        }
     }
 
     /// Decodes an `<img>` element's image (`imgTake`/`imgBytes`), giving
     /// its natural size.
     pub(crate) fn decode_image(&mut self, node: usize, bytes: &[u8], tainted: bool) -> HostValue {
+        self.dirty_images.insert(node);
         let Ok(img) = image::load_from_memory(bytes) else {
             self.images.remove(&node);
             return HostValue::Null;
@@ -1010,7 +1027,9 @@ impl Canvases {
                 None => HostValue::Null,
             },
             "imgDrop" => {
-                self.images.remove(&node);
+                if self.images.remove(&node).is_some() {
+                    self.dirty_images.insert(node);
+                }
                 HostValue::Undefined
             }
             _ => HostValue::Undefined,

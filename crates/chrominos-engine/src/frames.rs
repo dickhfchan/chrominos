@@ -17,7 +17,7 @@
 //! * **Messaging**: `postMessage` between the page and its frames, see
 //!   [`Page::route_messages`].
 
-use crate::{Page, PageAction, Viewport, find_fragment, resolve};
+use crate::{Page, PageAction, Viewport, find_fragment, paint_layer, resolve};
 use chrominos_dom::NodeId;
 use chrominos_gfx::{Canvas, RectF};
 use chrominos_net::Url;
@@ -189,53 +189,44 @@ impl Page {
     }
 
     /// The content box of `<iframe>` `node`, in document coordinates.
-    fn frame_rect(&self, node: NodeId) -> Option<RectF> {
+    pub(crate) fn frame_rect(&self, node: NodeId) -> Option<RectF> {
         let r = find_fragment(self.layout.root.as_ref()?, node)?.replaced_content?;
         Some(RectF::new(r.x, r.y, r.width, r.height))
     }
 
-    /// The loaded frame whose content box contains document point
-    /// `(x, y)`, with the point in the frame's coordinates.
-    fn frame_at(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
-        self.frames.iter().find_map(|(&n, f)| {
-            if !matches!(f.state, FrameState::Ready(_)) {
-                return None;
-            }
-            let r = self.frame_rect(n)?;
-            (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).then_some((n, x - r.x, y - r.y))
-        })
+    /// The loaded frame that is the hit-test target at document point
+    /// `(x, y)`, with the point in the frame's coordinates. The page's own
+    /// hit test decides, so a frame that is `visibility: hidden`, has
+    /// `pointer-events: none` or lies under another box does not take the
+    /// pointer (reCAPTCHA keeps its challenge frame hidden over the page
+    /// until it has a challenge to show).
+    pub(crate) fn frame_at(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
+        let n = super::hit_test(self.layout.root.as_ref()?, x, y, &self.scroll_offsets)?;
+        if !matches!(self.frames.get(&n)?.state, FrameState::Ready(_)) {
+            return None;
+        }
+        let r = self.frame_rect(n)?;
+        (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).then_some((n, x - r.x, y - r.y))
     }
 
-    fn frame_page(&mut self, node: NodeId) -> Option<&mut Page> {
+    pub(crate) fn frame_page(&mut self, node: NodeId) -> Option<&mut Page> {
         match &mut self.frames.get_mut(&node)?.state {
             FrameState::Ready(p) => Some(p),
             _ => None,
         }
     }
 
-    /// Sends a click to the frame under `(x, y)`, if any: `Some` with the
-    /// parent's action when a frame took it. The frame keeps the keyboard
-    /// focus afterwards.
-    pub(crate) fn click_frame(&mut self, x: f32, y: f32) -> Option<PageAction> {
-        let Some((node, fx, fy)) = self.frame_at(x, y) else {
-            self.focused_frame = None;
-            return None;
-        };
-        self.focused_frame = Some(node);
-        self.focus = None;
-        let page = self.frame_page(node)?;
-        let action = page.click(fx, fy);
-        trace(|| format!("click at ({fx:.0}, {fy:.0}) in frame {}: {action:?}", page.url().map_or("?", Url::as_str)));
-        // `CHROMINOS_FRAME_DUMP=<dir>`: the clicked frame's live DOM, for
-        // reproducing its rendering offline (debugging aid).
-        if let Some(dir) = std::env::var_os("CHROMINOS_FRAME_DUMP") {
-            let path = std::path::Path::new(&dir).join(format!("frame-{}.txt", node.index()));
-            let _ = std::fs::write(&path, page.document().debug_tree(page.document().root()));
-            trace(|| format!("dumped frame DOM to {}", path.display()));
-            let parent = std::path::Path::new(&dir).join("frame-parent.txt");
-            let _ = std::fs::write(&parent, format!("{}\n{}", self.frame_summary(), self.document.debug_tree(self.document.root())));
-        }
-        Some(self.frame_action(node, action))
+    /// `CHROMINOS_FRAME_DUMP=<dir>`: the clicked frame's live DOM, for
+    /// reproducing its rendering offline (debugging aid).
+    pub(crate) fn dump_clicked_frame(&mut self, node: NodeId) {
+        let Some(dir) = std::env::var_os("CHROMINOS_FRAME_DUMP") else { return };
+        let summary = self.frame_summary();
+        let parent_tree = self.document.debug_tree(self.document.root());
+        let Some(page) = self.frame_page(node) else { return };
+        let path = std::path::Path::new(&dir).join(format!("frame-{}.txt", node.index()));
+        let _ = std::fs::write(&path, page.document().debug_tree(page.document().root()));
+        trace(|| format!("dumped frame DOM to {}", path.display()));
+        let _ = std::fs::write(std::path::Path::new(&dir).join("frame-parent.txt"), format!("{summary}\n{parent_tree}"));
     }
 
     /// Sends a key to the focused frame, if any.
@@ -247,7 +238,7 @@ impl Page {
 
     /// What the parent does with a frame's action: navigations stay in
     /// the frame.
-    fn frame_action(&mut self, node: NodeId, action: PageAction) -> PageAction {
+    pub(crate) fn frame_action(&mut self, node: NodeId, action: PageAction) -> PageAction {
         match action {
             PageAction::Navigate(u) => {
                 self.navigate_frame(node, u);
@@ -258,7 +249,7 @@ impl Page {
                 self.navigate_frame(node, url);
                 PageAction::Repaint
             }
-            PageAction::Repaint | PageAction::Ignored => PageAction::Repaint,
+            other => other,
         }
     }
 
@@ -279,11 +270,77 @@ impl Page {
         }
     }
 
-    /// Paints the loaded frames into their content boxes.
+    /// The page's frames in paint order, bottom first: the order the page
+    /// paints their boxes in (CSS 2 Appendix E within each parent, as the
+    /// hit test orders them), so a frame stacked above another (reCAPTCHA's
+    /// challenge, `z-index: 2000000000`, over its checkbox) is painted over
+    /// it.
+    fn frames_in_paint_order(&self) -> Vec<NodeId> {
+        fn walk(f: &chrominos_layout::BoxFragment, frames: &HashMap<NodeId, Frame>, out: &mut Vec<NodeId>) {
+            if let Some(n) = f.node.filter(|n| frames.contains_key(n)) {
+                out.push(n);
+            }
+            let mut children: Vec<&chrominos_layout::BoxFragment> = f
+                .children
+                .iter()
+                .filter_map(|c| match c {
+                    chrominos_layout::Fragment::Box(b) => Some(b),
+                    _ => None,
+                })
+                .collect();
+            children.sort_by_key(|b| paint_layer(b)); // stable: tree order within a layer
+            for b in children {
+                walk(b, frames, out);
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = &self.layout.root {
+            walk(root, &self.frames, &mut out);
+        }
+        out.dedup();
+        out
+    }
+
+    /// For the messaging trace: the element hit at `(x, y)` and every frame
+    /// in paint order with its box and visibility.
+    pub(crate) fn trace_press(&self, x: f32, y: f32) {
+        trace(|| {
+            let describe = |n: NodeId| {
+                let el = self.document.node(n).as_element();
+                let tag = el.map_or("?", |e| e.local_name.as_str());
+                let id = el.and_then(|e| e.attr("id")).map(|i| format!("#{i}")).unwrap_or_default();
+                format!("<{tag}{id}> node {}", n.index())
+            };
+            let hit = self.layout.root.as_ref().and_then(|r| super::hit_test(r, x, y, &self.scroll_offsets)).map_or_else(|| "nothing".to_owned(), describe);
+            let frames: Vec<String> = self
+                .frames_in_paint_order()
+                .into_iter()
+                .map(|n| {
+                    let f = self.layout.root.as_ref().and_then(|r| find_fragment(r, n));
+                    let vis = f.is_some_and(|f| f.style.visibility == chrominos_css::properties::Visibility::Visible);
+                    let url = match &self.frames[&n].state {
+                        FrameState::Ready(p) => p.url().map_or("?".to_owned(), |u| u.path().to_owned()),
+                        _ => "(loading)".to_owned(),
+                    };
+                    let r = self.frame_rect(n).map_or_else(|| "no box".to_owned(), |r| format!("{:.0},{:.0} {:.0}x{:.0}", r.x, r.y, r.w, r.h));
+                    format!("{} {url} at {r}{}", describe(n), if vis { "" } else { " hidden" })
+                })
+                .collect();
+            format!("press at ({x:.0}, {y:.0}) hits {hit}; frames bottom to top: {}", frames.join(" | "))
+        });
+    }
+
+    /// Paints the loaded frames into their content boxes, in paint order.
     pub(crate) fn paint_frames(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
-        for (&node, frame) in &self.frames {
+        for node in self.frames_in_paint_order() {
+            let Some(frame) = self.frames.get(&node) else { continue };
             let FrameState::Ready(page) = &frame.state else { continue };
             let Some(r) = self.frame_rect(node) else { continue };
+            // `visibility: hidden` (inherited from a hidden container, as
+            // reCAPTCHA's challenge frame is until it has a challenge).
+            if self.layout.root.as_ref().and_then(|root| find_fragment(root, node)).is_some_and(|f| f.style.visibility != chrominos_css::properties::Visibility::Visible) {
+                continue;
+            }
             let (x, y) = (origin_x + r.x, origin_y + r.y - scroll_y);
             canvas.push_clip(RectF::new(x, y, r.w, r.h));
             canvas.fill_rect(RectF::new(x, y, r.w, r.h), chrominos_gfx::Color::WHITE);
@@ -305,11 +362,13 @@ impl Page {
         for m in to_frames {
             let chrominos_js::OutMessage::ToFrame { frame, data, target_origin } = m else { continue };
             let origin = self.origin();
-            if let Some(page) = self.frame_page(frame)
-                && origin_allows(&target_origin, page.url())
-            {
-                page.receive_message(&data, &origin, chrominos_js::MessageSource::Parent);
-                any = true;
+            match self.frame_page(frame) {
+                Some(page) if origin_allows(&target_origin, page.url()) => {
+                    page.receive_message(&data, &origin, chrominos_js::MessageSource::Parent);
+                    any = true;
+                }
+                Some(page) => trace(|| format!("message to frame {} dropped: target origin {target_origin} does not match", page.url().map_or("?", Url::as_str))),
+                None => trace(|| format!("message to frame node {} dropped: its document is not loaded: {}", frame.index(), short(&data))),
             }
         }
         // Frames → parent, and frame → sibling frame (`parent.frames[name]`).
@@ -326,15 +385,21 @@ impl Page {
                     }
                     chrominos_js::OutMessage::ToSibling { name, data, target_origin } => {
                         let from = self.frame_name(node);
-                        if let Some(to) = self.frames.keys().copied().find(|&n| self.frame_name(n) == name)
-                            && let Some(page) = self.frame_page(to)
-                            && origin_allows(&target_origin, page.url())
-                        {
-                            page.receive_message(&data, &sender, chrominos_js::MessageSource::Sibling(from));
-                            any = true;
+                        let to = self.frames.keys().copied().find(|&n| self.frame_name(n) == name);
+                        match to.and_then(|to| self.frame_page(to)) {
+                            Some(page) if origin_allows(&target_origin, page.url()) => {
+                                page.receive_message(&data, &sender, chrominos_js::MessageSource::Sibling(from));
+                                any = true;
+                            }
+                            Some(_) => trace(|| format!("message from frame {from:?} to frame {name:?} dropped: target origin {target_origin} does not match")),
+                            None if to.is_some() => trace(|| format!("message from frame {from:?} to frame {name:?} dropped: its document is not loaded: {}", short(&data))),
+                            None => trace(|| format!("message from frame {from:?} to frame {name:?} dropped: no such frame: {}", short(&data))),
                         }
                     }
-                    _ => {}
+                    chrominos_js::OutMessage::ToParent { target_origin, data } => {
+                        trace(|| format!("message to parent dropped: target origin {target_origin} does not match: {}", short(&data)));
+                    }
+                    chrominos_js::OutMessage::ToFrame { .. } => {}
                 }
             }
         }
@@ -391,6 +456,11 @@ pub(crate) fn origin_allows(target: &str, receiver: Option<&Url>) -> bool {
 }
 
 /// `CHROMINOS_MSG_LOG=1`: logs cross-window messages (debugging aid).
+/// The start of a message's data, for traces.
+fn short(data: &str) -> String {
+    data.chars().take(120).collect()
+}
+
 pub(crate) fn trace(line: impl FnOnce() -> String) {
     if std::env::var_os("CHROMINOS_MSG_LOG").is_some_and(|v| v != "0") {
         eprintln!("[msg {}] {}", chrominos_js::clock(), line().chars().take(300).collect::<String>());

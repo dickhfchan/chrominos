@@ -5,7 +5,14 @@ Evaluates every expression in crates/chrominos-js/tests/SUITE/cases.js in
 headless Chrome (a local page: no network) and writes the results to
 crates/chrominos-js/tests/SUITE/expected.json, which the Rust test
 crates/chrominos-js/tests/SUITE.rs compares Chrominos against. Suites:
-`intl` (FR-JS-12) and `canvas` (FR-CANVAS-1).
+`intl` (FR-JS-12), `canvas` (FR-CANVAS-1), `cssom`, `media` and
+`platform` (FR-JS-14). A case may return a promise; its settled value is
+recorded (the Rust side then uses `common::check_async`).
+
+Suites that need layout live in crates/chrominos-engine/tests/SUITE
+(`geometry` and `computed`, FR-JS-5): the engine's test runs them through a `Page`, and
+Chrome runs them with an 800×600 viewport, the one the test uses
+(headless Chrome's window size counts 87 px of browser frame).
 
     scripts/js-oracle.py intl            # rewrite intl/expected.json
     scripts/js-oracle.py canvas --print  # print instead of writing
@@ -22,6 +29,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "crates", "chrominos-js", "tests")
+ENGINE_TESTS = os.path.join(ROOT, "crates", "chrominos-engine", "tests")
 
 
 def find_chrome():
@@ -36,23 +44,31 @@ def find_chrome():
 RUNNER = """<!doctype html><meta charset="utf-8"><pre id="out"></pre>
 <script>%s</script>
 <script>
-const results = CASES.map((src) => {
+// A case may return a promise (crypto.subtle, a worker's answer): its
+// settled value is recorded, a rejection as "rejects <name>".
+const show = (v) => JSON.stringify(v === undefined ? '(undefined)' : v) ?? JSON.stringify('(' + typeof v + ')');
+Promise.all(CASES.map((src) => {
+  let v;
   try {
-    const v = (0, eval)(src);
-    return JSON.stringify(v === undefined ? '(undefined)' : v);
+    v = (0, eval)(src);
   } catch (e) {
     return JSON.stringify('throws ' + e.name);
   }
+  return v instanceof Promise ? v.then(show, (e) => JSON.stringify('rejects ' + (e && e.name))) : show(v);
+})).then((results) => {
+  document.getElementById('out').textContent = JSON.stringify({ ua: navigator.userAgent, results });
 });
-document.getElementById('out').textContent = JSON.stringify({ ua: navigator.userAgent, results });
 </script>"""
 
 
 def main():
     suites = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if len(suites) != 1 or not os.path.isdir(os.path.join(TESTS, suites[0])):
-        sys.exit("usage: js-oracle.py SUITE [--print]   (SUITE: a directory under crates/chrominos-js/tests)")
-    DIR = os.path.join(TESTS, suites[0])
+    dirs = [os.path.join(t, suites[0]) for t in (TESTS, ENGINE_TESTS)] if len(suites) == 1 else []
+    dirs = [d for d in dirs if os.path.isfile(os.path.join(d, "cases.js"))]
+    if not dirs:
+        sys.exit("usage: js-oracle.py SUITE [--print]   (SUITE: a directory under crates/chrominos-js/tests or crates/chrominos-engine/tests)")
+    DIR = dirs[0]
+    layout = DIR.startswith(ENGINE_TESTS)
     with open(os.path.join(DIR, "cases.js"), encoding="utf-8") as f:
         cases_js = f.read()
     tmp = tempfile.mkdtemp(prefix="intl-oracle-")
@@ -60,7 +76,8 @@ def main():
     with open(page, "w", encoding="utf-8") as f:
         f.write(RUNNER % cases_js.replace("</script", "<\\/script"))
     html = subprocess.run(
-        [find_chrome(), "--headless", "--disable-gpu", "--lang=en-US", f"--user-data-dir={tmp}/profile", "--dump-dom", "file://" + page],
+        [find_chrome(), "--headless", "--disable-gpu", "--lang=en-US", "--virtual-time-budget=10000", "--allow-file-access-from-files", f"--user-data-dir={tmp}/profile"]
+        + (["--window-size=800,687", "--hide-scrollbars"] if layout else []) + ["--dump-dom", "file://" + page],
         capture_output=True, text=True, timeout=120, env={**os.environ, "TZ": "UTC", "LANG": "en_US.UTF-8"}).stdout
     start = html.index('<pre id="out">') + len('<pre id="out">')
     text = html[start:html.index("</pre>", start)].replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&nbsp;", "\u00a0").replace("&amp;", "&")

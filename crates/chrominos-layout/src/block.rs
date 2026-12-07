@@ -654,7 +654,9 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
     let height = mt + bb.height + mb;
     let mut fragment = out.fragment;
     let mut oof = out.oof;
-    let (dx, dy) = positioned::relative_offset(s, avail, None);
+    // Percentages of `top`/`bottom` resolve against the containing block's
+    // height when it is definite (CSS 2 §9.3.2), as for block boxes.
+    let (dx, dy) = positioned::relative_offset(s, avail, cb_height);
     fragment.translate(dx, dy);
     positioned::translate_all(&mut oof, dx, dy);
     // A checkbox or radio button sits on the baseline with its border box;

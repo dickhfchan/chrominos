@@ -17,6 +17,7 @@
 //!     author_sheets: &sheets,
 //!     viewport: MediaEnvironment { width: 800.0, height: 600.0 },
 //!     scripting: false,
+//!     undisplayed: false,
 //! };
 //! let styles = compute_styles(&doc, &ctx);
 //! assert_eq!(styles.get(html).unwrap().color, chrominos_css::Rgba::rgb(255, 0, 0));

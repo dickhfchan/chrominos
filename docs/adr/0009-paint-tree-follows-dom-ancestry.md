@@ -24,3 +24,14 @@ is built.
 * \+ `061-opacity-sticky` matches Chrome at 0.00%; viewport and scroller sticky positions match values measured in Chrome.
 * − Code that walks fragments for scroll extent or hit testing must remember that an absolutely positioned child of a non-positioned clipping box is not clipped by it (handled in `scrollable_extent`; scroll-container ranges and hit testing still approximate it).
 * − Sticky inside a scroll container inside a scrolled stacking context nests correctly only for one level of scroll containers between the box and its stacking context root.
+
+## Amendment (2026-12-06): tree order among positioned siblings
+Attaching appends the out-of-flow fragment after its parent's in-flow
+children, so a fixed or absolute box came after a later, relatively
+positioned sibling, and paint and hit testing (which order siblings by
+layer, then by fragment order) put it on top. reCAPTCHA's challenge
+container has a fixed full-page overlay first and the challenge's relative
+wrapper last, both at the same `z-index`: clicks on the challenge hit the
+overlay, which closes it. After layout, `layout_document` puts the
+positioned children of every box back in tree order, in the slots they held
+(`order_positioned`); other children keep their places.

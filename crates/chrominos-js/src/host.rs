@@ -61,11 +61,65 @@ pub(crate) struct Host {
     pub time_zone: Option<String>,
     /// Canvas bitmaps and decoded `<img>` images (FR-CANVAS-1).
     pub canvas: crate::canvas::Canvases,
+    /// Lays the document out for geometry reads (FR-JS-5).
+    pub layout: Option<crate::LayoutHandle>,
+    /// The last layout, until the document changes or the task ends.
+    laid_out: Option<Box<dyn crate::PageLayout>>,
+    /// Scroll offsets script set on scroll containers this task
+    /// (`scrollTop = …`), for the embedder to apply.
+    pub scrolls: std::collections::HashMap<NodeId, (f32, f32)>,
 }
 
 impl Host {
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, laid_out: None, scrolls: std::collections::HashMap::new() }
+    }
+
+    /// Drops the cached layout: the document, the viewport or a scroll
+    /// position changed.
+    pub(crate) fn forget_layout(&mut self) {
+        self.laid_out = None;
+    }
+
+    /// The viewport's scroll position, `(0, 0)` without a layout provider.
+    pub(crate) fn viewport_scroll(&self) -> (f32, f32) {
+        self.layout.as_ref().map_or((0.0, 0.0), |l| l.0.viewport_scroll())
+    }
+
+    /// The document's current layout, laid out on first use after a
+    /// change (images script decoded since are published first, so they
+    /// size their boxes).
+    fn laid_out(&mut self) -> Option<&dyn crate::PageLayout> {
+        self.lay_out();
+        self.laid_out.as_deref()
+    }
+
+    fn lay_out(&mut self) {
+        if self.laid_out.is_none()
+            && let Some(provider) = self.layout.clone()
+        {
+            self.canvas.flush(&mut self.doc);
+            self.laid_out = Some(provider.0.layout(&self.doc, &self.scrolls));
+        }
+    }
+
+    /// The `geom` op: an element's boxes as `[clientRects (x, y, w, h,
+    /// …), offsetParent, offset[4], client[4], scroll[4]]`, null when it
+    /// has none, undefined without a layout provider.
+    fn geometry(&mut self, node: Option<NodeId>) -> HostValue {
+        let Some(n) = node.filter(|&n| self.is_element(n) && self.is_connected(n)) else { return HostValue::Null };
+        self.lay_out();
+        let Some(layout) = self.laid_out.as_deref() else { return HostValue::Undefined };
+        let Some(b) = layout.element(&self.doc, n) else { return HostValue::Null };
+        let nums = |v: &[f32]| HostValue::Array(v.iter().map(|&x| HostValue::Number(f64::from(x))).collect());
+        let rects: Vec<f32> = b.client_rects.iter().flatten().copied().collect();
+        HostValue::Array(vec![
+            nums(&rects),
+            b.offset_parent.map_or(HostValue::Null, |p| HostValue::Number(p.index() as f64)),
+            nums(&b.offset),
+            nums(&b.client),
+            nums(&b.scroll),
+        ])
     }
 
     /// The id of a worker this context started, from script.
@@ -125,8 +179,9 @@ impl Host {
         let id = |n: NodeId| HostValue::Number(n.index() as f64);
         let opt = |n: Option<NodeId>| n.map_or(HostValue::Null, id);
         let ids = |v: Vec<NodeId>| HostValue::Array(v.into_iter().map(id).collect());
-        if matches!(op, "insert" | "remove" | "setAttr" | "removeAttr" | "setTextContent" | "setInnerHTML") {
-            self.dirty = true;
+        if matches!(op, "insert" | "remove" | "setAttr" | "removeAttr" | "setTextContent" | "setInnerHTML" | "touch" | "imgTake" | "imgBytes" | "imgDrop") {
+            self.dirty |= !op.starts_with("img");
+            self.laid_out = None;
         }
         match op {
             "documentElement" => opt(self.doc.document_element()),
@@ -333,6 +388,7 @@ impl Host {
             "netTake" => self.net.take(self.base.as_ref(), args),
             "netReady" => self.net.ready(args),
             "framed" => HostValue::Bool(self.framed),
+            op if op.starts_with("crypto") => crate::crypto::call(op, args),
             "parentOrigin" => self.parent_origin.clone().map_or(HostValue::Null, HostValue::String),
             "windowName" => HostValue::String(self.window_name.clone()),
             // ---- workers and transferred ports (see crate::mail) ----
@@ -465,6 +521,57 @@ impl Host {
                 }
                 HostValue::Undefined
             }
+            // Geometry (FR-JS-5, CSSOM View): coordinates relative to the
+            // viewport, as scripts see them.
+            "geom" => self.geometry(self.node(arg(0))),
+            // `getComputedStyle`: [name, value, name, value, …]; null without
+            // a computed style, undefined without a layout provider.
+            "computedStyle" => {
+                let Some(n) = self.node(arg(0)).filter(|&n| self.is_element(n) && self.is_connected(n)) else { return HostValue::Null };
+                self.lay_out();
+                let Some(layout) = self.laid_out.as_deref() else { return HostValue::Undefined };
+                match layout.computed_style(&self.doc, n) {
+                    Some(props) => HostValue::Array(props.into_iter().flat_map(|(k, v)| [HostValue::String(k.to_owned()), HostValue::String(v)]).collect()),
+                    None => HostValue::Null,
+                }
+            }
+            "geomAt" => {
+                let (sx, sy) = self.viewport_scroll();
+                #[allow(clippy::cast_possible_truncation)]
+                let (x, y) = (arg(0).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32, arg(1).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32);
+                let Some(layout) = self.laid_out() else { return HostValue::Null };
+                opt(layout.element_at(x + sx, y + sy))
+            }
+            // `scrollTop`/`scrollLeft` set, or `scrollTo()` on an element:
+            // either axis may be left as it is (null).
+            "scrollSet" => {
+                let Some(n) = self.node(arg(0)).filter(|&n| self.is_element(n) && self.is_connected(n)) else { return HostValue::Undefined };
+                if self.doc.document_element() == Some(n) || self.doc.body() == Some(n) {
+                    return HostValue::Undefined; // the viewport's: not supported yet
+                }
+                let cur = match self.geometry(Some(n)) {
+                    HostValue::Array(g) => match g.get(4) {
+                        Some(HostValue::Array(s)) => (s[0].as_number().unwrap_or(0.0), s[1].as_number().unwrap_or(0.0)),
+                        _ => return HostValue::Undefined,
+                    },
+                    _ => return HostValue::Undefined,
+                };
+                let num = |v: Option<&HostValue>, cur: f64| v.and_then(HostValue::as_number).filter(|x| x.is_finite()).unwrap_or(cur);
+                #[allow(clippy::cast_possible_truncation)]
+                let to = (num(arg(1), cur.0).max(0.0) as f32, num(arg(2), cur.1).max(0.0) as f32);
+                self.scrolls.insert(n, to);
+                self.laid_out = None;
+                HostValue::Undefined
+            }
+            "geomDoc" => {
+                let Some(layout) = self.laid_out() else { return HostValue::Null };
+                let (w, h) = layout.document_size();
+                HostValue::Array(vec![HostValue::Number(f64::from(w)), HostValue::Number(f64::from(h))])
+            }
+            "viewportScroll" => {
+                let (x, y) = self.viewport_scroll();
+                HostValue::Array(vec![HostValue::Number(f64::from(x)), HostValue::Number(f64::from(y))])
+            }
             "touch" => {
                 self.dirty = true;
                 HostValue::Undefined
@@ -508,14 +615,19 @@ impl Host {
                 // it is drawn on (HTML §4.12.5.4); data: URLs do not.
                 let page = self.base.as_ref().map(|b| b.origin().ascii_serialization());
                 let tainted = no_cors && resp.url.scheme() != "data" && Some(resp.url.origin().ascii_serialization()) != page;
-                self.canvas.decode_image(node.index(), &resp.body, tainted)
+                let r = self.canvas.decode_image(node.index(), &resp.body, tainted);
+                // The engine paints the image (FR-JS-15): lay out again.
+                self.dirty |= self.canvas.has_changes();
+                r
             }
             // imgBytes(img, bytes) → [width, height] or null: an image from a
             // blob: URL, whose bytes the prelude holds.
             "imgBytes" => {
                 let Some(node) = self.node(arg(0)) else { return HostValue::Null };
                 let bytes: Vec<u8> = s(1).chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(0)).collect();
-                self.canvas.decode_image(node.index(), &bytes, false)
+                let r = self.canvas.decode_image(node.index(), &bytes, false);
+                self.dirty |= self.canvas.has_changes();
+                r
             }
             "subresourceStart" => {
                 let href = args.first().map(|v| v.as_str().into_owned()).unwrap_or_default();
@@ -530,6 +642,7 @@ impl Host {
             }
             "live" => HostValue::Bool(self.live),
             "urlParts" => crate::net::url_parts(args),
+            "apiLog" => HostValue::Bool(std::env::var_os("CHROMINOS_API_LOG").is_some_and(|v| v != "0")),
             "fullStacks" => HostValue::Bool(std::env::var_os("CHROMINOS_JS_STACK").is_some_and(|v| v != "0")),
             _ => HostValue::Undefined,
         }

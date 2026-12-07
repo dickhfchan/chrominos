@@ -38,7 +38,7 @@ replaceable:
 * Real sites run their scripts with fast startup and a small binary. The safe-Rust rule holds for our code.
 * A C toolchain is now a build requirement (documented in the README). The build stays fully offline and reproducible from crates.io sources.
 * Each host op crosses the boundary once per call. Wrapper objects are cached per node, so `===` identity holds. Bulk DOM work is slower than native bindings, which is acceptable until profiling says otherwise.
-* Milestone-1 semantics are simplified (SRS §6): classic scripts run after parsing in document order (deferred, not parser-blocking), `async` behaves like `defer`, module scripts are skipped and `nomodule` fallbacks run, and scripts see no layout (`getBoundingClientRect` returns zeros, `getComputedStyle` reads inline style only).
+* Milestone-1 semantics are simplified (SRS §6): classic scripts run after parsing in document order (deferred, not parser-blocking), `async` behaves like `defer`, module scripts are skipped and `nomodule` fallbacks run, and scripts see no layout (`getBoundingClientRect` returns zeros, `getComputedStyle` reads inline style only; geometry and computed style since [ADR-0016](0016-layout-for-scripts.md)).
 * Moving to V8 later means writing `v8.rs` implementing `ScriptEngine`. The trigger is when site bundles hit the page budget or conformance gaps in QuickJS.
 
 ## Amendment (2026-12-05): live script context after load

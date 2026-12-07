@@ -1,0 +1,165 @@
+//! The mouse pointer (FR-INPUT-1): moves, presses and releases reach the
+//! page's scripts as they happen, as UI Events (§3.4 mouse events, §3.5
+//! click) and Pointer Events, and are routed into frames. A press keeps
+//! the pointer's events in the document it went down in until the release
+//! (implicit capture), so a drag that leaves a frame still reaches it.
+
+use crate::frames::trace;
+use crate::{Page, PageAction, hit_test};
+use chrominos_dom::NodeId;
+use chrominos_js::UserInput;
+
+/// Where the primary button went down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pressed {
+    /// In the document of this `<iframe>`.
+    Frame(NodeId),
+    /// In this document, over this element (if any).
+    Doc(Option<NodeId>),
+}
+
+impl Page {
+    /// The pointer moved to document position `(x, y)` with `buttons`
+    /// pressed (`MouseEvent.buttons`: 1 the primary).
+    pub fn pointer_move(&mut self, x: f32, y: f32, buttons: u16) -> PageAction {
+        if let Some(Pressed::Frame(node)) = self.pressed {
+            let Some((fx, fy)) = self.frame_point(node, x, y) else { return PageAction::Ignored };
+            let action = self.frame_page(node).map_or(PageAction::Ignored, |p| p.pointer_move(fx, fy, buttons));
+            return self.frame_action(node, action);
+        }
+        if let Some((node, fx, fy)) = self.frame_at(x, y) {
+            let left = if self.hovered_frame == Some(node) { PageAction::Ignored } else { self.leave_hovered_frame() };
+            self.hovered_frame = Some(node);
+            // This document hovers the <iframe>; its own document gets the moves.
+            let here = self.pointer_script(UserInput::PointerMove { target: Some(node), x, y, buttons, moved: false });
+            let inner = self.frame_page(node).map_or(PageAction::Ignored, |p| p.pointer_move(fx, fy, buttons));
+            let inner = self.frame_action(node, inner);
+            return merge(merge(left, here), inner);
+        }
+        let left = self.leave_hovered_frame();
+        let target = self.hit_during_press(x, y);
+        merge(left, self.pointer_script(UserInput::PointerMove { target, x, y, buttons, moved: true }))
+    }
+
+    /// The pointer left the page (into the browser's own UI, or out of the
+    /// window): `mouseout`/`mouseleave` and their pointer events.
+    pub fn pointer_leave(&mut self) -> PageAction {
+        let left = self.leave_hovered_frame();
+        merge(left, self.pointer_script(UserInput::PointerMove { target: None, x: 0.0, y: 0.0, buttons: 0, moved: false }))
+    }
+
+    /// The primary button went down at document position `(x, y)`:
+    /// `pointerdown`/`mousedown`, and the keyboard focus moves (to a frame
+    /// pressed in).
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> PageAction {
+        if !self.frames.is_empty() {
+            self.trace_press(x, y);
+        }
+        if let Some((node, fx, fy)) = self.frame_at(x, y) {
+            self.focused_frame = Some(node);
+            self.focus = None;
+            self.pressed = Some(Pressed::Frame(node));
+            let Some(page) = self.frame_page(node) else { return PageAction::Repaint };
+            let action = page.pointer_down(fx, fy);
+            trace(|| format!("press at ({fx:.0}, {fy:.0}) in frame {}", page.url().map_or("?", url::Url::as_str)));
+            return repaint_if_ignored(self.frame_action(node, action));
+        }
+        self.focused_frame = None;
+        let target = self.hit(x, y);
+        self.pressed = Some(Pressed::Doc(target));
+        match target {
+            Some(t) => self.pointer_script(UserInput::PointerDown { target: t, x, y }),
+            None => PageAction::Ignored,
+        }
+    }
+
+    /// The primary button came up at document position `(x, y)`:
+    /// `pointerup`/`mouseup`, `click`, and the click's default action
+    /// ([`Page::click`]) unless the scripts canceled it or the press began
+    /// over another element. Ignored without a press in this page.
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> PageAction {
+        match self.pressed.take() {
+            None => PageAction::Ignored,
+            Some(Pressed::Frame(node)) => {
+                let Some((fx, fy)) = self.frame_point(node, x, y) else { return PageAction::Repaint };
+                let Some(page) = self.frame_page(node) else { return PageAction::Repaint };
+                let action = page.pointer_up(fx, fy);
+                trace(|| format!("click at ({fx:.0}, {fy:.0}) in frame {}: {action:?}", page.url().map_or("?", url::Url::as_str)));
+                self.dump_clicked_frame(node);
+                repaint_if_ignored(self.frame_action(node, action))
+            }
+            Some(Pressed::Doc(down)) => {
+                self.pressed = Some(Pressed::Doc(down)); // for hit_during_press
+                let target = self.hit_during_press(x, y);
+                self.pressed = None;
+                let mut changed = false;
+                if let Some(t) = target {
+                    let r = self.script_input(UserInput::PointerUp { target: t, x, y });
+                    if let Some(action) = r.action {
+                        return action;
+                    }
+                    if !r.allowed {
+                        return PageAction::Repaint;
+                    }
+                    changed = r.changed;
+                }
+                if target != down {
+                    // A drag from one element to another: no default action.
+                    return if changed { PageAction::Repaint } else { PageAction::Ignored };
+                }
+                self.click_default(target, x, y)
+            }
+        }
+    }
+
+    /// The element hit at document position `(x, y)`.
+    fn hit(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets))
+    }
+
+    /// The element hit at `(x, y)`; while the button is down after a
+    /// press in this document, the document element when nothing is there
+    /// (the pointer left the frame's box): the document keeps the drag.
+    fn hit_during_press(&self, x: f32, y: f32) -> Option<NodeId> {
+        self.hit(x, y).or_else(|| matches!(self.pressed, Some(Pressed::Doc(_))).then(|| self.document.document_element()).flatten())
+    }
+
+    /// Document point `(x, y)` in the coordinates of frame `node` (outside
+    /// its box during a drag).
+    fn frame_point(&self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
+        let r = self.frame_rect(node)?;
+        Some((x - r.x, y - r.y))
+    }
+
+    /// Tells the frame the pointer was over, if any, that it left.
+    fn leave_hovered_frame(&mut self) -> PageAction {
+        let Some(node) = self.hovered_frame.take() else { return PageAction::Ignored };
+        let action = self.frame_page(node).map_or(PageAction::Ignored, Page::pointer_leave);
+        self.frame_action(node, action)
+    }
+
+    /// Sends a pointer input to this page's scripts: what to do after it
+    /// (a repaint if they changed the document).
+    fn pointer_script(&mut self, input: UserInput) -> PageAction {
+        if self.script.is_none() {
+            return PageAction::Ignored;
+        }
+        let r = self.script_input(input);
+        r.action.unwrap_or(if r.changed { PageAction::Repaint } else { PageAction::Ignored })
+    }
+}
+
+/// The more significant of two actions: a navigation or submission over a
+/// repaint over nothing.
+fn merge(a: PageAction, b: PageAction) -> PageAction {
+    match (&a, &b) {
+        (PageAction::Navigate(_) | PageAction::Post { .. }, _) => a,
+        (_, PageAction::Navigate(_) | PageAction::Post { .. }) | (PageAction::Ignored, _) => b,
+        _ => a,
+    }
+}
+
+/// A press or release in a frame changes the focus: repaint.
+fn repaint_if_ignored(action: PageAction) -> PageAction {
+    if matches!(action, PageAction::Ignored) { PageAction::Repaint } else { action }
+}

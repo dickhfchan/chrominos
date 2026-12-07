@@ -21,3 +21,6 @@ chrominos-gfx.workspace = true
 chrominos-net.workspace = true
 chrominos-js.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

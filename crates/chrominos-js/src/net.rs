@@ -59,8 +59,10 @@ pub(crate) struct Requests {
 }
 
 impl Requests {
-    /// `netStart(method, url, headers: [[name, value]…], body | null)` →
-    /// request id, or `null` for an unparsable URL.
+    /// `netStart(method, url, headers: [[name, value]…], body | null,
+    /// binary)` → request id, or `null` for an unparsable URL. A text body
+    /// is sent as UTF-8; a binary one is a string of chars U+0000–U+00FF,
+    /// one per byte (ArrayBuffer, typed array and Blob bodies).
     pub(crate) fn start(&mut self, base: Option<&Url>, args: &[HostValue]) -> HostValue {
         let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
         let Ok(url) = Url::parse(&s(1)) else { return HostValue::Null };
@@ -82,8 +84,10 @@ impl Requests {
         if !credentials {
             headers.push(("origin".into(), page_origin));
         }
+        let binary = matches!(args.get(4), Some(HostValue::Bool(true)));
         let body = match args.get(3) {
             None | Some(HostValue::Null | HostValue::Undefined) => None,
+            Some(v) if binary => Some(v.as_str().chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect()),
             Some(v) => Some(v.as_str().into_owned().into_bytes()),
         };
         let req = chrominos_net::Request { method: s(0).to_ascii_uppercase(), url: url.clone(), headers, body, credentials };
@@ -118,8 +122,11 @@ impl Requests {
         HostValue::Number(f64::from(self.next))
     }
 
-    /// `netTake(id)` → `[status, statusText, url, [[name, value]…], body]`,
-    /// or `[0, message]` for a network error (including a CORS failure).
+    /// `netTake(id)` → `[status, statusText, url, [[name, value]…], text,
+    /// raw]`, or `[0, message]` for a network error (including a CORS
+    /// failure). `text` is the body decoded as UTF-8 (without a byte order
+    /// mark); `raw` is the bytes as a binary string when they are not
+    /// exactly the UTF-8 of `text`, else `null`.
     /// Blocks until the response has arrived.
     /// `netReady(id)`: whether the response (or failure) has arrived, so
     /// `netTake` will not wait.
@@ -180,12 +187,18 @@ impl Requests {
         let headers =
             resp.headers.iter().map(|(k, v)| HostValue::Array(vec![HostValue::String(k.clone()), HostValue::String(v.clone())])).collect();
         let bytes = resp.body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&resp.body);
+        let raw = if bytes.len() == resp.body.len() && std::str::from_utf8(bytes).is_ok() {
+            HostValue::Null
+        } else {
+            HostValue::String(resp.body.iter().map(|&b| char::from(b)).collect())
+        };
         HostValue::Array(vec![
             HostValue::Number(f64::from(resp.status)),
             HostValue::String(resp.status_text.clone()),
             HostValue::String(resp.url.to_string()),
             HostValue::Array(headers),
             HostValue::String(String::from_utf8_lossy(bytes).into_owned()),
+            raw,
         ])
     }
 }

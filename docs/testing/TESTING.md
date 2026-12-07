@@ -130,7 +130,9 @@ Two switches help locate a site's script problems:
 
 * `CHROMINOS_JS_STACK=1` logs the whole stack of each uncaught error, not
   only the innermost frame. Use it for loops interrupted by the time limit,
-  where the innermost frame is just wherever the deadline hit.
+  where the innermost frame is just wherever the deadline hit. A script
+  that fails to parse also shows the line the `SyntaxError` points at, which
+  tells which script it was (an HTML page fetched as a script, say).
 * `CHROMINOS_NET_LOG=1` logs every request as `[net] start+duration method
   size url`, with times in ms from the first request. The method is tagged
   `GET(preload)` (preload scanner), `GET(shared)` (joined a download already
@@ -146,6 +148,14 @@ Two switches help locate a site's script problems:
   For example, wrap `document.documentElement.outerHTML` in
   `JSON.stringify(…)` to capture the post-script DOM, then re-render it with
   `CHROMINOS_JS=0` to bisect a CSS problem without the network.
+
+* `CHROMINOS_API_LOG=1` logs each member a page looks up that Chrominos
+  does not have, once per script context, as `[js] console.info: missing
+  API window.X` (globals), `dom.X` (any element, the document or another
+  event target), `navigator.X` or `screen.X`. Run it with the other logs to
+  see which web APIs a failing site reached for just before it failed.
+  Feature detection makes some lines expected (another browser's
+  globals, say); handler names (`on…`) are left out.
 
 * `CHROMINOS_JS_STACK=1` also logs where each script navigation comes
   from (`[js] console.info: navigate to … from …`): useful when a click
@@ -173,16 +183,25 @@ current gaps are in SRS §6, item 6.7.
 
 ### JavaScript oracles: `scripts/js-oracle.py SUITE`
 
-A suite is a directory `crates/chrominos-js/tests/SUITE/` with `cases.js`
+A suite is a directory `crates/chrominos-js/tests/SUITE/` (or, when it
+needs layout, `crates/chrominos-engine/tests/SUITE/`) with `cases.js`
 (a `CASES` array of expressions, plus helpers) and `expected.json`, Chrome's
 answers. `scripts/js-oracle.py SUITE` evaluates every case in headless
 Chrome and rewrites `expected.json`; `tests/SUITE.rs` runs the same cases in
 Chrominos through `tests/common/mod.rs` and lists each difference
-(`JS_ORACLE_REPORT=<file>` also writes them to a file). A case that throws
-records `"throws <ErrorName>"`. Suites: `intl`, `canvas`, `cssom` (FR-CSSOM-1)
-and `media` (FR-MEDIA-1). Asynchronous behaviour (event order, promise
-outcomes) is checked by unit tests whose expected strings were recorded by
-running the same page in headless Chrome, e.g.
+(`JS_ORACLE_REPORT=<file>` also writes them to a file; the engine's suites, which share one test binary, add `.SUITE` to its name). A case that throws
+records `"throws <ErrorName>"`. A case may return a promise: the oracle records
+its settled value (a rejection as `"rejects <ErrorName>"`), and the Rust side
+runs such a suite in a live session with `common::check_async`, so cases can
+use Web Crypto or ask a worker (`inWorker(src)` in `platform/cases.js`).
+Suites: `intl`, `canvas`, `cssom` (FR-CSSOM-1), `media` (FR-MEDIA-1) and
+`platform` (FR-JS-14: event and worker-global layout, handler attributes,
+Web Crypto, `DOMRect`, document collections, interface tags, body bytes,
+`TextDecoder`, `FormData`, and the members `CHROMINOS_API_LOG` showed Google's
+pages looking for: `window.chrome`, `Navigator`, permissions, battery,
+storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
+`tabIndex`, `Screen`; 266 cases). Event order across tasks is checked by unit tests whose expected
+strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 
 `canvas` (FR-CANVAS-1, 220 cases) covers what pixels alone cannot: style and
@@ -190,6 +209,26 @@ font serialisation, invalid values being ignored, exceptions, transforms,
 `ImageData`, hit testing, and single-pixel reads after fills, composites,
 clips, gradients, patterns, `drawImage` and `putImageData` (premultiplication
 rounding included). Rendering as a whole is compared by `tests/pages/095-canvas.html`.
+
+`geometry` (FR-JS-5, ADR-0016, 74 cases) needs layout, so it lives in
+`crates/chrominos-engine/tests/geometry/`: `tests/geometry.rs` loads the
+cases into a `Page` with an 800×600 viewport, and the oracle runs Chrome
+with the same viewport (`--window-size=800,687`: headless Chrome's window
+size counts 87 px of browser frame; `--hide-scrollbars`). The fixture is
+inserted by `cases.js` itself. It covers client rectangles, offset parents
+and offsets (tables, positioned, fixed and percentage-positioned boxes),
+client and scroll sizes, scrolling by script (clamping, client boxes moving,
+offsets not), `elementFromPoint`, and reads after DOM, class and stylesheet
+changes. The viewport's scroll, which only the shell sets, is tested by
+`scripts_measure_against_the_scrolled_viewport`.
+
+`computed` (FR-JS-5, 45 cases) sits beside it (`tests/computed/`, the same
+runner in `tests/geometry.rs`): `getComputedStyle` keywords, colours,
+inheritance, used box values, insets of relative, absolute and fixed boxes,
+flex values, transforms, liveness, read-only errors, and elements under
+`display: none` or not in the document. Keep fixture heights explicit
+where a percentage resolves against them: a height that comes from text
+depends on font metrics, which the suite does not test.
 
 #### `intl`
 
@@ -204,6 +243,18 @@ a Chrome upgrade and review the diff: CLDR and tzdata change between releases.
 Avoid zones whose rules or names changed recently (Istanbul, Vancouver):
 Chrome's bundled tzdb and the system's disagree.
 
+### Input oracle: `scripts/pointer-oracle.mjs`
+
+Event order for real mouse input cannot be recorded by evaluating
+expressions. `node scripts/pointer-oracle.mjs` (Node 22+, for its built-in
+WebSocket) starts headless Chrome, loads a page with the listeners and boxes
+of the test `pointer_moves_presses_and_releases_fire_ui_events_in_order`,
+replays its moves, presses and releases through the DevTools protocol
+(`Input.dispatchMouseEvent`) and prints the events each step fired. The
+test's expected strings are that output (FR-INPUT-1); rerun it when changing
+the pointer sequence or after a Chrome upgrade. Leaving the document cannot
+be replayed this way and is checked against the specification only.
+
 ### Debugging live sites: environment switches
 
 All are off by default and write to stderr (or files) only:
@@ -212,17 +263,18 @@ All are off by default and write to stderr (or files) only:
 |---|---|
 | `CHROMINOS_JS_LOG=0` | silences the `[js]` console log (on by default in the shell) |
 | `CHROMINOS_JS_STACK=1` | full stacks in script errors |
+| `CHROMINOS_API_LOG=1` | `[js]` lines naming each member a page looks up that Chrominos lacks (window, DOM objects, `navigator`, `screen`), once per context |
 | `CHROMINOS_NET_LOG=1` | one `[net]` line per request: start time, duration, source (cache, disk, preload), size |
-| `CHROMINOS_MSG_LOG=1` | `[msg]` lines for cross-context messaging: workers, `MessagePort`s, `postMessage` between frames (delivered or dropped and why), frames loading or skipped, each page load's phases (`load phase: scripts done / subresources done / page ready after N ms`) and `tab N finished loading`; `[msg]` and `[js]` lines carry a wall-clock `ss.mmm` stamp and `[js]` lines name their script context (`ctx N`), so delays between contexts can be measured |
+| `CHROMINOS_MSG_LOG=1` | `[msg]` lines for cross-context messaging: workers, `MessagePort`s, `postMessage` between frames (delivered or dropped and why), frames loading or skipped, each press in a page with frames (the element hit and every frame's box and visibility, bottom to top), each page load's phases (`load phase: scripts done / subresources done / page ready after N ms`) and `tab N finished loading`; `[msg]` and `[js]` lines carry a wall-clock `ss.mmm` stamp and `[js]` lines name their script context (`ctx N`), so delays between contexts can be measured |
 | `CHROMINOS_FRAME_DUMP=<dir>` | a click in a frame writes the frame's DOM to `<dir>/frame-<node>.txt`; a page with frames rewrites its own DOM to `<dir>/frame-parent.txt` after each script change |
 
 ## 5. Probes (calibration methods)
 
-**Scripted probes.** Chrominos scripts cannot scroll or read layout yet
-(SRS FR-JS-5), so states reached by script (scroll positions) are
-measured in headless Chrome with a probe page
+**Scripted probes.** Before scripts could read layout (SRS FR-JS-5, now
+covered by the `geometry` oracle suite), states reached by script (scroll
+positions) were measured in headless Chrome with a probe page
 that scrolls, reads `getBoundingClientRect()`, and prints the numbers via
-`--dump-dom`. The numbers become the expected values of unit tests that put
+`--dump-dom`. The numbers became the expected values of unit tests that put
 Chrominos in the same state (`sticky_*_matches_chrome`). This found two
 rules the spec text does not make obvious: the sticky limit applies to the
 *margin* box, and a scroller's padding deflates the sticky view rectangle.

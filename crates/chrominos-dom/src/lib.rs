@@ -197,6 +197,10 @@ pub struct Document {
     pub quirks_mode: bool,
     /// Bitmaps of `<canvas>` elements that script has drawn on, by element.
     pub canvases: std::collections::HashMap<NodeId, CanvasPixels>,
+    /// Decoded images of `<img>` elements that scripts loaded after the
+    /// page's own image loading (premultiplied RGBA), for the engine to
+    /// paint.
+    pub images: std::collections::HashMap<NodeId, CanvasPixels>,
 }
 
 impl Default for Document {
@@ -209,7 +213,12 @@ impl Document {
     /// Creates an empty document containing only the document node.
     #[must_use]
     pub fn new() -> Self {
-        Self { nodes: vec![Node::new(NodeData::Document)], quirks_mode: false, canvases: std::collections::HashMap::new() }
+        Self {
+            nodes: vec![Node::new(NodeData::Document)],
+            quirks_mode: false,
+            canvases: std::collections::HashMap::new(),
+            images: std::collections::HashMap::new(),
+        }
     }
 
     /// The document node.

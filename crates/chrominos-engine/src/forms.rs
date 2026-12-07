@@ -89,21 +89,20 @@ impl Page {
     /// text control (placing the caret under the pointer), toggles a
     /// checkbox, checks a radio button, submits a form or follows a link
     /// (as [`PageAction::Navigate`]). Clicking elsewhere removes the focus.
-    /// Page scripts see the click first and can cancel all of this.
+    /// Page scripts see the click first and can cancel all of this. A
+    /// press and release at one point ([`Page::pointer_down`],
+    /// [`Page::pointer_up`]).
     pub fn click(&mut self, x: f32, y: f32) -> PageAction {
-        if let Some(action) = self.click_frame(x, y) {
-            return action;
+        let down = self.pointer_down(x, y);
+        if let PageAction::Navigate(_) | PageAction::Post { .. } = down {
+            return down;
         }
-        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets));
-        if let Some(t) = target {
-            let r = self.script_input(UserInput::Click { target: t, x, y });
-            if let Some(action) = r.action {
-                return action;
-            }
-            if !r.allowed {
-                return PageAction::Repaint;
-            }
-        }
+        self.pointer_up(x, y)
+    }
+
+    /// A click's default action at `target` (FR-FORM-4): what
+    /// [`Page::click`] describes, after the scripts allowed it.
+    pub(crate) fn click_default(&mut self, target: Option<NodeId>, x: f32, y: f32) -> PageAction {
         let control = target.and_then(|n| self.control_ancestor(n));
         let had_focus = self.focus.take().is_some();
         let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
@@ -316,7 +315,8 @@ impl Page {
     /// Delivers `input` to the page's scripts and applies what they asked
     /// for. Without scripts, the default action is allowed.
     pub(crate) fn script_input(&mut self, input: UserInput) -> ScriptResult {
-        let Some(session) = &self.script else { return ScriptResult { allowed: true, action: None } };
+        self.share_layout_inputs();
+        let Some(session) = &self.script else { return ScriptResult { allowed: true, changed: false, action: None } };
         let outcome = session.dispatch(&mut self.document, input);
         self.apply_script_outcome(outcome)
     }
@@ -343,14 +343,16 @@ impl Page {
         let frames_changed = self.poll_frames();
         let due = self.script_wake.is_some_and(|t| t <= std::time::Instant::now())
             || self.script.as_ref().is_some_and(chrominos_js::ScriptSession::has_mail);
-        let Some(session) = self.script.as_ref().filter(|_| due) else {
+        if self.script.is_none() || !due {
             if self.script.is_none() {
                 self.script_wake = None;
             }
             return if frames_changed { PageAction::Repaint } else { PageAction::Ignored };
         };
+        self.share_layout_inputs();
+        let Some(session) = self.script.as_ref() else { return PageAction::Ignored };
         let outcome = session.poll(&mut self.document);
-        let changed = outcome.dom_changed || outcome.focus.is_some() || frames_changed;
+        let changed = outcome.dom_changed || outcome.focus.is_some() || !outcome.scrolls.is_empty() || frames_changed;
         match self.apply_script_outcome(outcome).action {
             Some(action) => action,
             None if changed => PageAction::Repaint,
@@ -360,6 +362,7 @@ impl Page {
 
     fn apply_script_outcome(&mut self, outcome: chrominos_js::InputOutcome) -> ScriptResult {
         self.script_wake = outcome.wake_in.map(|d| std::time::Instant::now() + d);
+        let scrolled = !outcome.scrolls.is_empty();
         self.outbox.extend(outcome.messages.iter().cloned());
         if let Some(u) = outcome.url.clone() {
             self.url = Some(u); // history.pushState(): same document, new URL
@@ -373,6 +376,10 @@ impl Page {
             self.update_rendering();
             self.sync_frames();
             self.dump_if_framing();
+        }
+        // After the relayout, so the new content's scroll ranges apply.
+        for &(node, x, y) in &outcome.scrolls {
+            self.set_scroll_offset(node, x, y);
         }
         match outcome.focus {
             Some(Some(n)) if self.control_ancestor(n).is_some_and(|(c, ty)| c == n && matches!(ty, ControlType::Text | ControlType::TextArea)) => {
@@ -389,9 +396,9 @@ impl Page {
         let action = match outcome.navigation {
             Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
             Some(Navigation::SubmitForm(form)) => Some(self.submit(form, None).unwrap_or(PageAction::Repaint)),
-            None => outcome.dom_changed.then_some(PageAction::Repaint),
+            None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
         };
-        ScriptResult { allowed: outcome.default_allowed, action: action.filter(|a| !matches!(a, PageAction::Repaint)) }
+        ScriptResult { allowed: outcome.default_allowed, changed: outcome.dom_changed || scrolled, action: action.filter(|a| !matches!(a, PageAction::Repaint)) }
     }
 
     fn is_connected(&self, node: NodeId) -> bool {
@@ -784,9 +791,11 @@ fn caret_geometry(inner: &BoxFragment, value: &str, caret: usize) -> Option<(f32
 /// The part of a [`chrominos_js::InputOutcome`] the input handlers act on.
 pub(crate) struct ScriptResult {
     /// The default action may run.
-    allowed: bool,
+    pub(crate) allowed: bool,
+    /// The scripts changed the document.
+    pub(crate) changed: bool,
     /// Something to do instead: a navigation or form submission.
-    action: Option<PageAction>,
+    pub(crate) action: Option<PageAction>,
 }
 
 /// The `KeyboardEvent` key and code for an editing key (UI Events

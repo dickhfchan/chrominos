@@ -39,7 +39,7 @@ pub fn set_interactive_loads(on: bool) {
 /// Runs `doc`'s scripts, printing console output and uncaught errors to
 /// stderr (prefixed `[js]`). The returned session keeps the page's script
 /// context alive for user input (SRS FR-JS-9).
-pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport) -> Ran {
+pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle) -> Ran {
     let interactive = INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed);
     let opts = chrominos_js::ScriptOptions {
         virtual_time_ms: if interactive { 0.0 } else { chrominos_js::ScriptOptions::default().virtual_time_ms },
@@ -48,13 +48,14 @@ pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport) -> Ran {
         framed: FRAMED.with(|f| f.borrow().is_some()),
         window_name: FRAMED.with(|f| f.borrow().clone()).unwrap_or_default(),
         parent_origin: FRAME_PARENT.with(|f| f.borrow().clone()),
+        layout: Some(layout),
         ..chrominos_js::ScriptOptions::default()
     };
     let (report, session) = chrominos_js::start_session(doc, base, &opts);
     if opts.echo_console {
         eprintln!("[js] {}", report.summary());
     }
-    Ran { session, navigation: report.navigation, messages: report.messages }
+    Ran { session, navigation: report.navigation, messages: report.messages, scrolls: report.scrolls }
 }
 
 /// What running a document's scripts left for the page.
@@ -66,4 +67,6 @@ pub struct Ran {
     pub navigation: Option<chrominos_js::Navigation>,
     /// Messages posted to other windows during the load.
     pub messages: Vec<chrominos_js::OutMessage>,
+    /// Scroll offsets script set on scroll containers during the load.
+    pub scrolls: Vec<(chrominos_dom::NodeId, f32, f32)>,
 }

@@ -1,0 +1,260 @@
+// Platform API cases for the Chrome oracle (scripts/js-oracle.py platform):
+// events laid out as Web IDL places them (members on prototypes), event
+// handler content attributes, Web Crypto, the worker global, ProgressEvent
+// and DOMRect. Cases may return
+// promises: their settled values are compared.
+
+function err(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }
+const own = (o) => Object.getOwnPropertyNames(o).sort().join();
+const enc = (s) => new TextEncoder().encode(s);
+const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+const hmacKey = (hash = 'SHA-256', extractable = true) => crypto.subtle.importKey('raw', enc('key'), { name: 'HMAC', hash }, extractable, ['sign', 'verify']);
+const aesKey = (bits) => crypto.subtle.importKey('raw', new Uint8Array(bits / 8).fill(1), 'AES-GCM', true, ['encrypt', 'decrypt']);
+const FOX = 'The quick brown fox jumps over the lazy dog';
+// An element with handler attribute `name` set to `src`.
+const withHandler = (tag, name, src) => { const e = document.createElement(tag); e.setAttribute(name, src); return e; };
+// Evaluates `src` in a new dedicated worker and settles with its answer.
+function inWorker(src) {
+  const body = `let r; try { r = (0, eval)(${JSON.stringify(src)}); } catch (e) { r = 'throws ' + e.name; }
+    Promise.resolve(r).then((v) => postMessage(v === undefined ? '(undefined)' : v), (e) => postMessage('rejects ' + (e && e.name)));`;
+  return new Promise((resolve) => {
+    const w = new Worker(URL.createObjectURL(new Blob([body], { type: 'text/javascript' })));
+    w.onmessage = (e) => { resolve(e.data); w.terminate(); };
+    w.onerror = () => resolve('worker error');
+  });
+}
+
+const CASES = [
+  // ---- Events: members are prototype accessors; isTrusted is the instance's own.
+  "own(Event.prototype)", "own(new Event('x'))", "own(CustomEvent.prototype)", "own(MessageEvent.prototype)", "own(UIEvent.prototype)",
+  "own(ErrorEvent.prototype)", "own(ProgressEvent.prototype)", "own(PromiseRejectionEvent.prototype)", "own(FocusEvent.prototype)",
+  "[Event.NONE, Event.CAPTURING_PHASE, Event.AT_TARGET, Event.BUBBLING_PHASE, Event.prototype.AT_TARGET].join()",
+  "typeof Object.getOwnPropertyDescriptor(Event.prototype, 'type').get", "typeof Object.getOwnPropertyDescriptor(Event.prototype, 'type').set",
+  "typeof Object.getOwnPropertyDescriptor(Event.prototype, 'returnValue').set", "typeof Object.getOwnPropertyDescriptor(new Event('x'), 'isTrusted').get",
+  "err(() => Event.prototype.type)", "err(() => Event.prototype.bubbles)", "Object.prototype.toString.call(new Event('x'))",
+  "(() => { const e = new Event('x'); e.target = 5; e.type = 'y'; return [e.target, e.type].join(); })()",
+  "(() => { const e = new Event('x'); return [e.eventPhase, e.composed, e.srcElement, e.composedPath().length, e.returnValue, e.cancelBubble, e.timeStamp >= 0, e.isTrusted].join(); })()",
+  "(() => { const e = new Event('x', {cancelable: true}); e.returnValue = false; return [e.defaultPrevented, e.returnValue].join(); })()",
+  "(() => { const e = new Event('x'); e.returnValue = false; return [e.defaultPrevented, e.returnValue].join(); })()",
+  "(() => { const e = new Event('x'); e.cancelBubble = true; return e.cancelBubble; })()",
+  "(() => { const e = new Event('x', {composed: true}); return e.composed; })()",
+  "(() => { const e = new Event('x'); e.initEvent('y', true, true); return [e.type, e.bubbles, e.cancelable].join(); })()",
+  "(() => { const e = new Event('x'); e.initEvent('y'); return [e.type, e.bubbles, e.cancelable].join(); })()",
+  "(() => { const d = document.createElement('div'), s = document.createElement('span'); d.append(s); const r = [];"
+    + " d.addEventListener('x', (e) => r.push('d' + e.eventPhase + (e.currentTarget === d) + (e.target === s) + e.composedPath().length + (e.srcElement === s)));"
+    + " d.addEventListener('x', (e) => r.push('dc' + e.eventPhase), true); s.addEventListener('x', (e) => r.push('s' + e.eventPhase));"
+    + " s.dispatchEvent(new Event('x', {bubbles: true})); return r.join(); })()",
+  "(() => { const e = new Event('x'); document.dispatchEvent(e); return [e.eventPhase, e.currentTarget, e.target === document, e.composedPath().length].join(); })()",
+  "(() => { const d = document.createElement('div'); let n = 0; d.addEventListener('x', (e) => { e.cancelBubble = true; n++; }); d.addEventListener('x', () => n++); d.dispatchEvent(new Event('x')); return n; })()",
+  "(() => { const d = document.createElement('div'); let v; d.addEventListener('x', (e) => { e.preventDefault(); v = e.returnValue; }); return [d.dispatchEvent(new Event('x', {cancelable: true})), v].join(); })()",
+  "(() => { const e = new MessageEvent('message', {data: 1, origin: 'o', lastEventId: 'l'}); return [e.data, e.origin, e.lastEventId, e.source, e.ports.length, Array.isArray(e.ports), Object.isFrozen(e.ports)].join(); })()",
+  "(() => { const e = new MessageEvent('m'); return [e.data, e.origin, e.lastEventId, e.source, e.ports.length].join('|'); })()",
+  "(() => { const e = new MessageEvent('m'); e.initMessageEvent('n', true, true, 2, 'o2', 'id', null, []); return [e.type, e.bubbles, e.data, e.origin, e.lastEventId].join(); })()",
+  "(() => { const e = new MessageEvent('m'); return e.ports === e.ports; })()",
+  "(() => { const e = new ProgressEvent('progress', {loaded: 5, total: 10, lengthComputable: true}); return [e.type, e.loaded, e.total, e.lengthComputable].join(); })()",
+  "(() => { const e = new ProgressEvent('p'); return [e.loaded, e.total, e.lengthComputable, e instanceof Event].join(); })()",
+  "(() => { const e = new ErrorEvent('error', {message: 'm', filename: 'f', lineno: 3, colno: 4}); return [e.message, e.filename, e.lineno, e.colno, e.error].join(); })()",
+  "(() => { const e = new ErrorEvent('error'); return [e.message, e.filename, e.lineno, e.colno, e.error].join('|'); })()",
+  "(() => { const e = new CustomEvent('c'); e.initCustomEvent('d', true, false, 7); return [e.type, e.bubbles, e.detail].join(); })()",
+  "(() => { const e = new CustomEvent('c'); return e.detail; })()",
+  "(() => { const e = new UIEvent('u', {detail: 3}); return [e.detail, e.view, e.which].join(); })()",
+  "(() => { const e = new FocusEvent('focus'); return [e.relatedTarget, e.detail].join(); })()",
+  "(() => { const p = Promise.reject(1); p.catch(() => {}); const e = new PromiseRejectionEvent('unhandledrejection', {promise: p, reason: 2}); return [e.promise === p, e.reason].join(); })()",
+  "err(() => new PromiseRejectionEvent('x'))", "err(() => new Event())", "err(() => Event('x'))",
+  "(() => { const xhr = new XMLHttpRequest(); return [typeof xhr.upload, Object.prototype.toString.call(xhr.upload)].join(); })()",
+
+  // ---- Event handler content attributes (HTML §8.1.8.1)
+  "typeof withHandler('div', 'onclick', 'return 1').onclick", "withHandler('div', 'onclick', 'return 1').onclick.name",
+  "String(withHandler('div', 'onclick', 'return 1').onclick)", "withHandler('div', 'onclick', 'return 1').onclick.length",
+  "(() => { const d = withHandler('div', 'onclick', 'return 1'); return d.onclick === d.onclick; })()",
+  "(() => { const d = withHandler('div', 'onclick', 'return 1'); const f = d.onclick; d.setAttribute('onclick', 'return 2'); return [f === d.onclick, d.onclick()].join(); })()",
+  "(() => { const d = withHandler('div', 'onclick', 'return 1'); d.removeAttribute('onclick'); return d.onclick; })()",
+  "(() => { const d = withHandler('div', 'onclick', 'return 1'); d.onclick = () => 5; return d.onclick() + ' ' + d.getAttribute('onclick'); })()",
+  "(() => { const d = withHandler('div', 'onclick', 'return 1'); d.onclick = () => 5; d.setAttribute('onclick', 'return 3'); return d.onclick(); })()",
+  "(() => { const d = withHandler('div', 'onclick', 'return 1'); d.onclick = null; return d.onclick; })()",
+  "(() => { const d = document.createElement('div'); d.onclick = () => 5; d.setAttribute('onclick', 'return 3'); d.removeAttribute('onclick'); return d.onclick; })()",
+  "(() => { let r; const old = window.onerror; window.onerror = () => { r = 'reported'; return true; }; const v = withHandler('div', 'onclick', '}{').onclick; window.onerror = old; return v + ' ' + r; })()",
+  "(() => { const d = withHandler('div', 'onclick', 'return [this.id, event.type, typeof getElementById, typeof querySelector, id].join()'); d.id = 'x'; return d.dispatchEvent(new Event('click')) + ' ' + d.onclick(new Event('t')); })()",
+  "(() => { const f = document.createElement('form'); f.id = 'F'; const i = withHandler('input', 'onclick', 'return [this.localName, form.id, value, typeof getElementById].join()'); i.value = 'v'; f.append(i); return i.onclick(); })()",
+  "(() => { const i = withHandler('input', 'onclick', 'return [typeof form, form].join()'); return i.onclick(); })()",
+  "(() => { globalThis.__n = 0; const d = withHandler('div', 'onclick', '__n++'); d.click(); d.click(); return __n; })()",
+  "(() => { const a = withHandler('a', 'onclick', 'return false'); const e = new MouseEvent('click', {cancelable: true}); a.dispatchEvent(e); return e.defaultPrevented; })()",
+  "(() => { const a = withHandler('a', 'onclick', 'return true'); const e = new MouseEvent('click', {cancelable: true}); a.dispatchEvent(e); return e.defaultPrevented; })()",
+  "(() => { const r = []; const d = withHandler('div', 'onclick', 'r.push(1)'); globalThis.r = r; d.addEventListener('click', () => r.push(2)); d.click(); return r.join(); })()",
+  "(() => { const f = () => 1; document.body.onload = f; const r = [window.onload === f, document.body.onload === f, document.body.hasAttribute('onload')]; window.onload = null; return r.join(); })()",
+  "(() => { document.body.setAttribute('onresize', 'return this === window'); const r = [typeof window.onresize, window.onresize && window.onresize.call(window), String(document.body.onresize === window.onresize)]; document.body.removeAttribute('onresize'); return r.join() + ' ' + window.onresize; })()",
+  "(() => { document.body.setAttribute('onerror', 'return 1'); const s = String(window.onerror); document.body.removeAttribute('onerror'); return s; })()",
+  "(() => { const d = withHandler('div', 'onload', 'return 1'); return typeof d.onload + ' ' + typeof window.onload; })()",
+  "(() => { const d = withHandler('div', 'onfoo', 'return 1'); return typeof d.onfoo; })()",
+
+  // ---- Document collections
+  "[document.scripts.length, document.images.length, document.links.length, document.forms.length, document.anchors.length, document.embeds.length, document.plugins.length, document.applets.length].join()",
+  "(() => { const d = document.createElement('div'); d.innerHTML = '<form id=f name=n></form><a name=x></a><a href=#y></a><img><embed>'; document.body.append(d); const r = [document.forms.length, document.anchors.length, document.links.length, document.images.length, document.embeds.length, document.forms.namedItem('n') === document.forms[0], document.forms.item(0).id, document.scripts[0].localName]; d.remove(); return r.join(); })()",
+  "typeof document.scripts.item + typeof document.scripts.namedItem",
+  "(() => { const d = document.createElement('div'); d.innerHTML = '<meta name=greyEnv content=1><p id=p class=c></p><i name=n></i>'; return [d.getElementsByTagName('meta').namedItem('greyEnv').content, d.children.item(1).id, d.children.namedItem('p').localName, d.getElementsByClassName('c').namedItem('p').id, d.children.namedItem('n'), d.children.namedItem('')].join('|'); })()",
+  "typeof document.querySelectorAll('p').namedItem",
+  "[document, document.body, document.createElement('div'), document.createElement('x-y'), document.createTextNode(''), document.createComment(''), document.createDocumentFragment(), new Headers(), new URLSearchParams(), new Blob([]), new TextEncoder(), new AbortController(), new MessageChannel()].map((o) => Object.prototype.toString.call(o)).join()",
+
+  // ---- Bodies keep their bytes (Fetch §5.2 "extract a body")
+  "new Response(new Uint8Array([0, 255, 128, 65])).arrayBuffer().then((b) => [...new Uint8Array(b)].join('.'))",
+  "new Response(new Uint8Array([0xc3, 0x28])).text().then((t) => [...t].map((c) => c.charCodeAt(0)).join('.'))",
+  "new Response(new Blob([new Uint8Array([1, 254])], {type: 'a/b'})).blob().then((b) => b.size + ' ' + b.type + ' ' + Object.prototype.toString.call(b))",
+  "new Response(new Uint8Array([5, 250])).bytes().then((b) => b.constructor.name + ' ' + [...b].join('.'))",
+  "[new Response('x'), new Response(new Uint8Array(1)), new Response(new Blob([], {type: 'q/r'})), new Response(new URLSearchParams('a=1'))].map((r) => r.headers.get('content-type')).join()",
+  "new Response('é').arrayBuffer().then((b) => [...new Uint8Array(b)].join('.'))",
+  "new Response(new Uint8Array([0xef, 0xbb, 0xbf, 0x68])).text().then((t) => t.length + t)",
+  "new Response(new Uint8Array([0xef, 0xbb, 0xbf, 0x68])).arrayBuffer().then((b) => b.byteLength)",
+  "new Request('https://example.com/', {method: 'POST', body: new Uint8Array([0, 200])}).arrayBuffer().then((b) => [...new Uint8Array(b)].join('.'))",
+
+  // ---- FormData (XHR §5, HTML §4.10.21)
+  "(() => { const f = new FormData(); f.append('a', 1); f.append('a', 'x'); f.append('b', 'y'); f.set('a', 'z'); f.append(2, true); return JSON.stringify([...f]) + f.get('a') + f.getAll('a').length + f.has('b') + f.get('q'); })()",
+  "(() => { const f = new FormData(); f.append('f', new Blob(['hi'], {type: 't/x'})); f.append('g', new File(['x'], 'n.txt'), 'o.txt'); f.append('h', new Blob([])); const a = f.get('f'), b = f.get('g'), c = f.get('h'); return [a instanceof File, a.name, a.type, a.size, b.name, c.name, c.type].join(); })()",
+  "(() => { const f = new FormData(); f.append('a', '1'); f.append('b', '2'); f.append('a', '3'); f.delete('a'); const r = []; f.forEach((v, k, t) => r.push(k + '=' + v + (t === f))); return r.join() + '|' + [...f.keys()] + '|' + [...f.values()]; })()",
+  "(() => { const r = []; for (const f of [() => new FormData(document.body), () => new FormData().append('a'), () => new FormData().append('a', 'b', 'c'), () => FormData.prototype.get.call({}, 'a')]) { try { f(); r.push('ok'); } catch (e) { r.push(e.name); } } return r.join(); })()",
+  "[Object.prototype.toString.call(new FormData()), typeof FormData.prototype[Symbol.iterator], FormData.prototype[Symbol.iterator] === FormData.prototype.entries, Object.keys(FormData.prototype).join()].join('|')",
+  "(() => { const d = document.createElement('div'); d.innerHTML = '<form id=ff><input name=t value=v1><input name=d value=no disabled><input type=checkbox name=c><input type=checkbox name=c2 checked><input type=checkbox name=c3 value=yes checked><input type=radio name=r value=r1><input type=radio name=r value=r2 checked><select name=s><option>o1<option selected value=v2>o2</select><select name=m multiple><option selected>a<option selected>b</select><textarea name=ta>line</textarea><button name=b value=bv>go</button><input type=submit name=sub value=s><input name=\'\' value=x><input type=file name=fi><fieldset disabled><input name=fd value=1></fieldset></form><input form=ff name=outside value=o>'; document.body.append(d); const f = new FormData(d.firstChild); const r = [...f].map(([k, v]) => k + '=' + (typeof v === 'string' ? v : 'File:' + v.name + ':' + v.type)).join('&'); const sub = [...new FormData(d.firstChild, d.querySelector('button'))].map(([k]) => k).join(); d.remove(); return r + '|' + sub; })()",
+  "(() => { const f = new FormData(); f.append('a', 'x\\ny\\rz'); f.append('q\"n', '1'); f.append('f', new File(['ab'], 'a\"b.txt', {type: 'text/plain'})); f.append('g', new Blob([new Uint8Array([0, 255])])); const r = new Response(f); const t = r.headers.get('content-type'); const b = t.split('boundary=')[1]; return r.arrayBuffer().then((buf) => [t.replace(b, 'B'), /^----WebKitFormBoundary[A-Za-z0-9]{16}$/.test(b), [...new Uint8Array(buf)].map((c) => c < 32 || c > 126 ? '<' + c + '>' : String.fromCharCode(c)).join('').split(b).join('B')].join('|')); })()",
+  "new URLSearchParams(Object.assign(new FormData(), {}) instanceof FormData ? (() => { const f = new FormData(); f.append('a', 'b c'); f.append('d', 'e'); return f; })() : []).toString()",
+  "inWorker('typeof FormData')",
+
+  // ---- TextDecoder (Encoding §9.1.1)
+  "(() => { const d = new TextDecoder(); return [[0xf0, 0x9f, 0x98], [0xc0, 0xaf], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80], [0xe2, 0x82, 0x41], [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x41]].map((b) => [...d.decode(new Uint8Array(b))].map((c) => c.codePointAt(0).toString(16)).join(' ')).join('|'); })()",
+  "(() => { const d = new TextDecoder(); return d.decode(new Uint8Array([0xe2, 0x82]), {stream: true}) + '/' + d.decode(new Uint8Array([0xac])) + '/' + d.decode(new Uint8Array([0xe2]), {stream: true}).length + d.decode().length; })()",
+  "(() => { try { new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([0xff])); return 'no'; } catch (e) { return e.name; } })()",
+  "(() => { const d = new TextDecoder('utf-8', {ignoreBOM: true}); return [d.fatal, d.ignoreBOM, d.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])).length, new TextDecoder().fatal].join(); })()",
+
+  // ---- Web Crypto
+  "Object.prototype.toString.call(crypto)", "crypto instanceof Crypto", "own(Crypto.prototype)", "own(SubtleCrypto.prototype)", "own(CryptoKey.prototype)",
+  "crypto.subtle instanceof SubtleCrypto", "crypto.subtle === crypto.subtle", "Object.prototype.toString.call(crypto.subtle)",
+  "err(() => new Crypto())", "err(() => new SubtleCrypto())", "err(() => new CryptoKey())", "Object.keys(crypto).length",
+  "err(() => crypto.getRandomValues(new Float32Array(1)))", "err(() => crypto.getRandomValues(new Uint8Array(65537)))",
+  "crypto.getRandomValues(new Uint8Array(65536)).length", "/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID())",
+  "crypto.subtle.digest('SHA-256', enc('abc')).then(hex)", "crypto.subtle.digest('SHA-1', enc('abc')).then(hex)",
+  "crypto.subtle.digest('sha-384', enc('abc')).then(hex)", "crypto.subtle.digest({name: 'SHA-512'}, enc('abc')).then(hex)",
+  "crypto.subtle.digest('SHA-256', new Uint8Array(0)).then(hex)", "crypto.subtle.digest('SHA-256', new Uint8Array(enc('xabcx').buffer, 1, 3)).then(hex)",
+  "crypto.subtle.digest('SHA-256', new DataView(enc('abc').buffer)).then(hex)", "crypto.subtle.digest('SHA-256', enc('abc').buffer).then((b) => b instanceof ArrayBuffer)",
+  "crypto.subtle.digest('MD5', enc('a'))", "crypto.subtle.digest('SHA-256', 'abc')", "crypto.subtle.digest({}, enc('a'))", "crypto.subtle.digest('SHA-256')",
+  "hmacKey().then((k) => [k.type, k.extractable, k.usages.join(), JSON.stringify(k.algorithm), Object.prototype.toString.call(k), k.algorithm === k.algorithm, k.usages === k.usages].join('|'))",
+  "hmacKey().then((k) => crypto.subtle.sign('HMAC', k, enc(FOX))).then(hex)",
+  "hmacKey('SHA-1').then((k) => crypto.subtle.sign({name: 'HMAC'}, k, enc(FOX))).then(hex)",
+  "hmacKey('SHA-512').then((k) => crypto.subtle.sign('hmac', k, enc(FOX))).then(hex)",
+  "hmacKey().then((k) => crypto.subtle.sign('HMAC', k, enc(FOX)).then((s) => crypto.subtle.verify('HMAC', k, s, enc(FOX))))",
+  "hmacKey().then((k) => crypto.subtle.verify('HMAC', k, new Uint8Array(32), enc(FOX)))",
+  "hmacKey().then((k) => crypto.subtle.exportKey('raw', k)).then(hex)",
+  "hmacKey().then((k) => crypto.subtle.exportKey('jwk', k)).then((j) => JSON.stringify(j))",
+  "hmacKey('SHA-256', false).then((k) => crypto.subtle.exportKey('raw', k))",
+  "crypto.subtle.importKey('raw', enc('key'), {name: 'HMAC', hash: 'SHA-256'}, true, ['encrypt'])",
+  "crypto.subtle.importKey('raw', enc('key'), {name: 'HMAC', hash: 'SHA-256'}, true, [])",
+  "crypto.subtle.importKey('raw', enc('key'), {name: 'HMAC'}, true, ['sign'])",
+  "crypto.subtle.importKey('raw', new Uint8Array(0), {name: 'HMAC', hash: 'SHA-256'}, true, ['sign'])",
+  "crypto.subtle.importKey('spki', enc('key'), {name: 'HMAC', hash: 'SHA-256'}, true, ['sign'])",
+  "crypto.subtle.importKey('raw', enc('key'), {name: 'RSA-PSS'}, true, ['sign'])",
+  "crypto.subtle.importKey('jwk', {kty: 'oct', k: 'a2V5', alg: 'HS256'}, {name: 'HMAC', hash: 'SHA-256'}, true, ['sign']).then((k) => crypto.subtle.sign('HMAC', k, enc(FOX))).then(hex)",
+  "crypto.subtle.importKey('raw', enc('key'), {name: 'HMAC', hash: 'SHA-256'}, true, ['verify', 'sign']).then((k) => k.usages.join())",
+  "crypto.subtle.importKey('raw', enc('key'), {name: 'HMAC', hash: 'SHA-256'}, true, ['verify']).then((k) => crypto.subtle.sign('HMAC', k, enc(FOX)))",
+  "crypto.subtle.importKey('raw', enc('key'), {name: 'HMAC', hash: {name: 'sha-1'}, length: 24}, true, ['sign']).then((k) => JSON.stringify(k.algorithm))",
+  "crypto.subtle.generateKey({name: 'HMAC', hash: 'SHA-512'}, true, ['sign']).then((k) => JSON.stringify(k.algorithm) + ' ' + k.type)",
+  "crypto.subtle.generateKey({name: 'HMAC', hash: 'SHA-256'}, true, ['sign']).then((k) => crypto.subtle.exportKey('raw', k)).then((b) => b.byteLength)",
+  "aesKey(128).then((k) => [k.type, k.usages.join(), JSON.stringify(k.algorithm)].join('|'))",
+  "aesKey(128).then((k) => crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, k, enc('hello'))).then(hex)",
+  "aesKey(256).then((k) => crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12).fill(2), additionalData: enc('ad')}, k, enc('hello'))).then(hex)",
+  "aesKey(256).then((k) => crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, k, enc(FOX)).then((c) => crypto.subtle.decrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, k, c))).then((p) => new TextDecoder().decode(p))",
+  "aesKey(128).then((k) => crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, k, enc('hello')).then((c) => { const b = new Uint8Array(c); b[0] ^= 1; return crypto.subtle.decrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, k, b); }))",
+  "aesKey(128).then((k) => crypto.subtle.encrypt({name: 'AES-GCM'}, k, enc('hello')))",
+  "aesKey(128).then((k) => crypto.subtle.exportKey('jwk', k)).then((j) => JSON.stringify(j))",
+  "crypto.subtle.importKey('raw', new Uint8Array(24), 'AES-GCM', true, ['encrypt'])",
+  "crypto.subtle.importKey('raw', new Uint8Array(10), 'AES-GCM', true, ['encrypt'])",
+  "crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', true, ['sign'])",
+  "crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', true, ['decrypt', 'encrypt', 'unwrapKey', 'wrapKey']).then((k) => k.usages.join())",
+  "crypto.subtle.generateKey({name: 'AES-GCM', length: 256}, false, ['encrypt']).then((k) => JSON.stringify(k.algorithm) + ' ' + k.extractable)",
+  "crypto.subtle.generateKey({name: 'AES-GCM', length: 100}, false, ['encrypt'])",
+  "hmacKey().then((k) => crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, k, enc('x')))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CBC', true, ['encrypt', 'decrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CBC', iv: new Uint8Array(16)}, k, enc(FOX))).then(hex)",
+  "crypto.subtle.importKey('raw', new Uint8Array(32).fill(3), 'AES-CBC', true, ['encrypt', 'decrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CBC', iv: new Uint8Array(16).fill(9)}, k, new Uint8Array(0)).then((c) => crypto.subtle.decrypt({name: 'AES-CBC', iv: new Uint8Array(16).fill(9)}, k, c).then((p) => hex(c) + ' ' + p.byteLength)))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CBC', true, ['decrypt']).then((k) => crypto.subtle.decrypt({name: 'AES-CBC', iv: new Uint8Array(16)}, k, new Uint8Array(16)))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CBC', true, ['encrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CBC', iv: new Uint8Array(8)}, k, enc('x')))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CBC', true, ['encrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CBC'}, k, enc('x')))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CBC', true, ['encrypt']).then((k) => crypto.subtle.exportKey('jwk', k)).then((j) => j.alg + ' ' + JSON.stringify(k => 0))",
+  "crypto.subtle.generateKey({name: 'AES-CBC', length: 128}, true, ['encrypt']).then((k) => JSON.stringify(k.algorithm))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CTR', true, ['encrypt', 'decrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CTR', counter: new Uint8Array(16).fill(255), length: 8}, k, enc(FOX))).then(hex)",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CTR', true, ['encrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CTR', counter: new Uint8Array(16), length: 0}, k, enc('x')))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CTR', true, ['encrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CTR', counter: new Uint8Array(16)}, k, enc('x')))",
+  "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CTR', true, ['encrypt']).then((k) => crypto.subtle.exportKey('jwk', k)).then((j) => j.alg)",
+  "aesKey(128).then((k) => crypto.subtle.sign('HMAC', k, enc('x')))",
+
+  // ---- DOMRect
+  "own(DOMRectReadOnly.prototype)", "own(DOMRect.prototype)", "Object.getPrototypeOf(DOMRect.prototype) === DOMRectReadOnly.prototype",
+  "(() => { const r = new DOMRect(1, 2, 3, 4); return [r.x, r.y, r.width, r.height, r.top, r.right, r.bottom, r.left].join(); })()",
+  "(() => { const r = new DOMRect(5, 5, -2, -3); return [r.top, r.right, r.bottom, r.left].join(); })()",
+  "(() => { const r = new DOMRect(); r.x = 3; r.width = 2; return [r.x, r.right, JSON.stringify(r)].join(' '); })()",
+  "(() => { const r = new DOMRectReadOnly(1, 2, 3, 4); r.x = 9; return r.x; })()",
+  "JSON.stringify(DOMRect.fromRect({x: 1, width: 2}))", "DOMRect.fromRect() instanceof DOMRect", "DOMRectReadOnly.fromRect() instanceof DOMRect",
+  "document.body.getBoundingClientRect() instanceof DOMRect", "Object.prototype.toString.call(document.body.getBoundingClientRect())",
+  "document.body.getClientRects()[0] instanceof DOMRect",
+
+  // ---- The worker global
+  "inWorker('Object.prototype.toString.call(self)')", "inWorker('Object.prototype.toString.call(navigator)')",
+  "inWorker('Object.prototype.toString.call(location)')", "inWorker('navigator instanceof WorkerNavigator && location instanceof WorkerLocation')",
+  "inWorker('Object.getOwnPropertyNames(WorkerLocation.prototype).sort().join()')", "inWorker('location.protocol')",
+  "inWorker('[\"userAgent\", \"language\", \"languages\", \"onLine\", \"hardwareConcurrency\", \"platform\", \"appVersion\", \"product\", \"appName\", \"appCodeName\", \"deviceMemory\", \"userAgentData\"].map((k) => k in navigator).join()')",
+  "inWorker('navigator.userAgent === ' + JSON.stringify(navigator.userAgent))",
+  "inWorker('err => 0; [Object.getPrototypeOf(self) === DedicatedWorkerGlobalScope.prototype, Object.getPrototypeOf(DedicatedWorkerGlobalScope.prototype) === WorkerGlobalScope.prototype, Object.getPrototypeOf(WorkerGlobalScope.prototype) === EventTarget.prototype].join()')",
+  "inWorker('[\"setTimeout\", \"atob\", \"fetch\", \"importScripts\", \"crypto\", \"navigator\", \"location\", \"self\", \"onerror\", \"performance\", \"postMessage\", \"close\", \"name\", \"onmessage\"].map((k) => k + \":\" + self.hasOwnProperty(k) + WorkerGlobalScope.prototype.hasOwnProperty(k) + DedicatedWorkerGlobalScope.prototype.hasOwnProperty(k)).join()')",
+  "inWorker('self instanceof WorkerGlobalScope && self instanceof EventTarget')", "inWorker('typeof WorkerGlobalScope + typeof DedicatedWorkerGlobalScope')",
+  "inWorker('[typeof crypto.subtle, typeof Crypto, typeof CryptoKey, typeof ProgressEvent, typeof DOMRect, typeof MessageEvent, typeof Event].join()')",
+  "inWorker('crypto.subtle.digest(\"SHA-256\", new TextEncoder().encode(\"abc\")).then((b) => new Uint8Array(b)[0])')",
+  "inWorker('Object.prototype.toString.call(new MessageEvent(\"m\")) + typeof new Event(\"x\").composedPath')",
+  "inWorker('[self.self === self, globalThis === self, typeof window, typeof document].join()')",
+  "Object.prototype.toString.call(window) + ' ' + (window instanceof Window)",
+
+  // ---- Chrome's members pages look for (found by CHROMINOS_API_LOG).
+  // window.chrome.
+  "typeof chrome", "Object.keys(chrome).sort().join()", "typeof chrome.loadTimes + typeof chrome.csi", "Object.keys(chrome.app).sort().join()",
+  "[chrome.app.isInstalled, typeof chrome.app.getDetails, typeof chrome.app.InstallState, chrome.app.InstallState && chrome.app.InstallState.INSTALLED].join()",
+  "Object.keys(chrome.loadTimes()).sort().join()", "Object.keys(chrome.csi()).sort().join()",
+  // Navigator as an interface: members on the prototype.
+  "typeof Navigator", "navigator instanceof Navigator", "Object.prototype.toString.call(navigator)", "Object.keys(navigator).length",
+  "['userAgent', 'webdriver', 'plugins', 'languages', 'javaEnabled', 'sendBeacon', 'permissions', 'connection', 'getBattery', 'storage'].map((k) => k + ':' + Navigator.prototype.hasOwnProperty(k)).join()",
+  "typeof Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get", "err(() => new Navigator())", "err(() => Navigator.prototype.userAgent)",
+  "navigator.webdriver", "navigator.vendor",
+  // Permissions.
+  "typeof Permissions + typeof PermissionStatus", "navigator.permissions instanceof Permissions", "Object.prototype.toString.call(navigator.permissions)",
+  "navigator.permissions.query({ name: 'geolocation' }).then((s) => [s instanceof PermissionStatus, s instanceof EventTarget, s.name, typeof s.state, s.onchange].join())",
+  "navigator.permissions.query({ name: 'bogus' }).then(() => 'resolved', (e) => e.name)", "navigator.permissions.query().then(() => 'resolved', (e) => e.name)",
+  // Network information, battery, storage.
+  "typeof NetworkInformation", "navigator.connection instanceof NetworkInformation && navigator.connection instanceof EventTarget",
+  "['effectiveType', 'rtt', 'downlink', 'saveData'].map((k) => typeof navigator.connection[k]).join()",
+  "typeof BatteryManager", "navigator.getBattery().then((b) => [b instanceof BatteryManager, typeof b.level, typeof b.charging, typeof b.chargingTime, typeof b.dischargingTime].join())",
+  "navigator.getBattery().then((b) => navigator.getBattery().then((c) => b === c))",
+  "typeof StorageManager", "navigator.storage instanceof StorageManager", "navigator.storage.estimate().then((e) => typeof e.quota + typeof e.usage)",
+  "navigator.storage.persisted().then((v) => typeof v)",
+  // PerformanceObserver.
+  "typeof PerformanceObserver", "Array.isArray(PerformanceObserver.supportedEntryTypes) && PerformanceObserver.supportedEntryTypes.includes('mark')",
+  "err(() => new PerformanceObserver())", "err(() => PerformanceObserver())", "(() => { const o = new PerformanceObserver(() => {}); return [typeof o.observe, typeof o.disconnect, o.takeRecords().length].join(); })()",
+  "err(() => new PerformanceObserver(() => {}).observe())", "err(() => new PerformanceObserver(() => {}).observe({ entryTypes: ['mark'] }))",
+  "new Promise((r) => { new PerformanceObserver((l, o) => { r(l.getEntries().map((e) => e.name).join() + ':' + (o instanceof PerformanceObserver)); o.disconnect(); }).observe({ type: 'mark' }); performance.mark('m1'); })",
+  // Trusted Types.
+  "typeof trustedTypes + typeof TrustedTypePolicyFactory + typeof TrustedHTML + typeof TrustedScript + typeof TrustedScriptURL",
+  "trustedTypes instanceof TrustedTypePolicyFactory",
+  "(() => { const p = trustedTypes.createPolicy('t1', { createHTML: (s) => s + '!', createScriptURL: (s) => s }); const h = p.createHTML('a'); return [p.name, String(h), h instanceof TrustedHTML, trustedTypes.isHTML(h), trustedTypes.isHTML('a'), err(() => p.createScript('x')), String(p.createScriptURL('u')), JSON.stringify(h)].join(); })()",
+  "(() => { const p = trustedTypes.createPolicy('t2', {}); return err(() => p.createHTML('x')); })()",
+  "[trustedTypes.emptyHTML instanceof TrustedHTML, String(trustedTypes.emptyHTML), String(trustedTypes.emptyScript), trustedTypes.defaultPolicy].join()",
+  "(() => { const d = document.createElement('div'); d.innerHTML = trustedTypes.createPolicy('t3', { createHTML: (s) => s }).createHTML('<b>x</b>'); return d.firstChild.nodeName; })()",
+  // Document members.
+  "(() => { const f = document.createElement('div'); f.innerHTML = '<input name=nm1><a name=nm1></a><b name=nm2></b>'; document.body.append(f); const r = document.getElementsByName('nm1'); const out = [r.length, r instanceof NodeList, r[0].nodeName].join(); f.remove(); return out + ',' + r.length; })()",
+  "document.contentType", "document.prerendering", "typeof document.hasStorageAccess", "document.hasStorageAccess() instanceof Promise",
+  // Element members.
+  "['div', 'a', 'button', 'input', 'select', 'textarea', 'iframe', 'span', 'summary'].map((t) => document.createElement(t).tabIndex).join()",
+  "(() => { const a = document.createElement('a'); a.href = '#'; const d = document.createElement('div'); d.setAttribute('tabindex', '3'); const e = document.createElement('div'); e.tabIndex = -2; const x = document.createElement('div'); x.setAttribute('tabindex', 'z'); return [a.tabIndex, d.tabIndex, e.getAttribute('tabindex'), x.tabIndex].join(); })()",
+  "['tabIndex', 'nonce', 'autofocus', 'inert'].map((k) => k + ':' + HTMLElement.prototype.hasOwnProperty(k)).join()",
+  "(() => { const d = document.createElement('div'); const a = d.nonce; d.nonce = 'n1'; return [a, d.nonce, d.getAttribute('nonce')].join(); })()",
+  "(() => { const i = document.createElement('input'); const f = document.createElement('form'); const a = [i.autocomplete, f.autocomplete]; i.setAttribute('autocomplete', 'OFF'); f.setAttribute('autocomplete', 'bogus'); return a.concat([i.autocomplete, f.autocomplete]).join(); })()",
+  "['HTMLInputElement', 'HTMLFormElement', 'HTMLSelectElement', 'HTMLTextAreaElement'].map((c) => window[c].prototype.hasOwnProperty('autocomplete')).join()",
+  // Screen.
+  "typeof Screen + ' ' + (screen instanceof Screen) + ' ' + Object.prototype.toString.call(screen)",
+  "['availLeft', 'availTop', 'availWidth', 'width', 'colorDepth', 'pixelDepth', 'orientation', 'isExtended'].map((k) => typeof screen[k]).join()",
+  "[screen.availLeft, screen.availTop, screen.isExtended, Object.keys(screen).length].join()",
+  "typeof ScreenOrientation + ' ' + (screen.orientation instanceof ScreenOrientation) + ' ' + screen.orientation.angle",
+  // WebKitCSSMatrix: an alias of DOMMatrix.
+  "typeof WebKitCSSMatrix + ' ' + (WebKitCSSMatrix === DOMMatrix)",
+];

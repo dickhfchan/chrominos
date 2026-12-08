@@ -96,7 +96,25 @@ pub struct ScriptOptions {
     /// that paints them. Without one, every media source fails as
     /// unsupported.
     pub media: Option<chrominos_media::Media>,
+    /// Receives the document as the load has built it so far, between
+    /// tasks and at most every [`PROGRESS_EVERY`], so the embedder can
+    /// paint it while scripts and their requests are still running
+    /// (Chrome renders between tasks during a load).
+    pub progress: Option<Progress>,
 }
+
+/// A callback for [`ScriptOptions::progress`].
+#[derive(Clone)]
+pub struct Progress(pub std::sync::Arc<dyn Fn(Document) + Send + Sync>);
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Progress")
+    }
+}
+
+/// The most often [`ScriptOptions::progress`] is called.
+pub const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
 impl Default for ScriptOptions {
     fn default() -> Self {
@@ -114,6 +132,7 @@ impl Default for ScriptOptions {
             time_zone: None,
             layout: None,
             media: None,
+            progress: None,
         }
     }
 }
@@ -710,7 +729,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
     // whole document, in document order.
     let (blocking, deferred): (Vec<_>, Vec<_>) = runnable.iter().copied().zip(sources).partition(|(n, _)| opts.worker.is_some() || !is_deferred(&host.borrow().doc, *n));
     let mut parsing = ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n));
-    let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new() };
+    let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new(), last_progress: None };
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
     }
@@ -725,6 +744,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
             }
             run.execute(n, source);
             run.drain_pending();
+            run.progress();
         }
         parsing.parse_through(&mut run.host.borrow_mut().doc, None);
         for (n, source) in deferred {
@@ -733,6 +753,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
             }
             run.execute(n, source);
             run.drain_pending();
+            run.progress();
         }
         for event in ["DOMContentLoaded", "load"] {
             run.eval_hook(&format!("__fire('{event}')"));
@@ -842,6 +863,8 @@ struct Runner {
     load_net_waited: Duration,
     /// Scripts inserted after load, still being fetched.
     loading: Vec<(NodeId, std::thread::JoinHandle<Source>)>,
+    /// When [`ScriptOptions::progress`] was last called.
+    last_progress: Option<Instant>,
 }
 
 /// The longest a page load holds virtual time for responses in flight;
@@ -1046,6 +1069,24 @@ impl Runner {
         self.eval_hook(&format!("__user('{kind}', {id}, {init})")) != HostValue::Bool(false)
     }
 
+    /// Hands the document built so far to [`ScriptOptions::progress`],
+    /// during the load only and at most every [`PROGRESS_EVERY`]. Called
+    /// between tasks, never inside one.
+    fn progress(&mut self) {
+        let Some(Progress(f)) = self.opts.progress.clone() else { return };
+        if self.live_clock.is_some() || self.last_progress.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+            return;
+        }
+        let snapshot = {
+            let mut h = self.host.borrow_mut();
+            let h = &mut *h;
+            h.canvas.flush(&mut h.doc);
+            h.doc.clone()
+        };
+        f(snapshot);
+        self.last_progress = Some(Instant::now());
+    }
+
     /// Script execution time used so far.
     fn used(&self) -> Duration {
         self.report.eval_time + self.report.event_time
@@ -1162,6 +1203,8 @@ impl Runner {
                 }
                 continue;
             }
+            // The page as built so far, before waiting for the network.
+            self.progress();
             let t = Instant::now();
             let sources = {
                 let h = self.host.borrow();
@@ -1238,6 +1281,7 @@ impl Runner {
         if next.is_none_or(|d| d <= now || d > limit) {
             return false; // work is due now, or none is left within the budget
         }
+        self.progress();
         let t = Instant::now();
         let ctx = self.host.borrow().ctx;
         let mut arrived = false;
@@ -1889,6 +1933,44 @@ document.getElementById('o').textContent = out.join(' | ');
             doc.text_content(by_id(&doc, "o")),
             "[object HTMLDocument] T <p class=\"a\">x<script>window.ran=1</script><noscript><b>n</b></noscript></p> 1 false undefined HTML 1 | true function <body></body> | TypeError: Failed to execute 'parseFromString' on 'DOMParser': The provided value 'text/plain' is not a valid enum value of type SupportedType. | TypeError: Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only 1 present."
         );
+    }
+
+    /// While a load waits for a script another script inserted, the
+    /// embedder receives the document built so far, to paint (the window
+    /// showed only the pre-script document until Taobao's 25 s load ended).
+    #[test]
+    fn the_load_reports_its_progress_between_tasks() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                std::thread::sleep(Duration::from_millis(800));
+                let body = "document.body.append(Object.assign(document.createElement('p'), { id: 'late' }));";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let html = format!(
+            "<body><script>document.body.append(Object.assign(document.createElement('p'), {{ id: 'early' }})); \
+             document.body.append(Object.assign(document.createElement('script'), {{ src: 'http://{addr}/slow.js' }}));</script>"
+        );
+        let mut doc = chrominos_html::parse_with_scripting(&html, true);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let has = |d: &Document, id: &str| d.descendants(d.root()).any(|n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id)));
+        let opts = ScriptOptions {
+            progress: Some(Progress(std::sync::Arc::new(move |d: Document| log.lock().unwrap().push((has(&d, "early"), has(&d, "late")))))),
+            ..ScriptOptions::default()
+        };
+        let r = run_scripts(&mut doc, Some(&Url::parse(&format!("http://{addr}/")).unwrap()), &opts);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(has(&doc, "late"), "the slow script ran");
+        assert!(seen.lock().unwrap().contains(&(true, false)), "a snapshot with the first script's work, before the slow one: {:?}", seen.lock().unwrap());
     }
 
     #[test]

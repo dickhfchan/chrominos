@@ -52,7 +52,7 @@ pub(crate) fn interactive_loads() -> bool {
 pub(crate) const WINDOW_SCRIPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) const WINDOW_PAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
-pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media) -> Ran {
+pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media, progress: Option<chrominos_js::Progress>) -> Ran {
     let interactive = INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed);
     let defaults = chrominos_js::ScriptOptions::default();
     let opts = chrominos_js::ScriptOptions {
@@ -66,6 +66,7 @@ pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: c
         parent_origin: FRAME_PARENT.with(|f| f.borrow().clone()),
         layout: Some(layout),
         media: Some(media),
+        progress,
         ..chrominos_js::ScriptOptions::default()
     };
     let (report, session) = chrominos_js::start_session(doc, base, &opts);

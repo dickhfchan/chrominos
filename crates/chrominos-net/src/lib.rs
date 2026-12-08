@@ -13,6 +13,7 @@ pub mod encoding;
 mod limiter;
 mod replay;
 
+pub use cookies::{enable_cookie_store, save_if_changed as save_cookies};
 pub use disk::enable_disk_cache;
 pub use limiter::Priority;
 

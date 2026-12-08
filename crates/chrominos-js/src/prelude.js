@@ -5266,7 +5266,9 @@
     if (!u.length) throw domError('SyntaxError', `Failed to execute '${what}' on 'SubtleCrypto': Usages cannot be empty when creating a key.`);
     return Object.freeze ? USAGES.filter((x) => u.includes(x)) : u;
   }
+  const KDF = ['PBKDF2', 'HKDF'];
   function makeKey(raw, alg, extractable, usages) {
+    if (KDF.includes(alg.name)) return new CryptoKey(NEW_CRYPTO, { raw, type: 'secret', extractable: false, algorithm: { name: alg.name }, usages });
     const algo = alg.name === 'HMAC' ? { name: 'HMAC', hash: { name: alg.hash }, length: raw.length * 8 } : { name: alg.name, length: raw.length * 8 };
     if (alg.name === 'HMAC' && alg.length !== undefined) algo.length = alg.length;
     return new CryptoKey(NEW_CRYPTO, { raw, type: 'secret', extractable: !!extractable, algorithm: algo, usages });
@@ -5292,6 +5294,33 @@
     return { iv, aad: alg.additionalData === undefined ? '' : bufferBytes(alg.additionalData, what) };
   }
   const job = (f) => new Promise((resolve) => resolve(f()));
+  // The bytes PBKDF2 or HKDF derives from `key` (a binary string), for
+  // deriveBits and deriveKey: `length` in bits, a multiple of 8.
+  function derive(a, key, length, op, what) {
+    if (!KDF.includes(a.name)) {
+      if (KNOWN.includes(a.name) && !['ECDH', 'X25519'].includes(a.name)) throw domError('NotSupportedError', `Failed to execute '${what}' on 'SubtleCrypto': Algorithm: Unrecognized name`);
+      throw notSupported(what);
+    }
+    const dict = a.name === 'PBKDF2' ? 'Pbkdf2Params' : 'HkdfParams';
+    const need = a.name === 'PBKDF2' ? ['hash', 'iterations', 'salt'] : ['hash', 'info', 'salt'];
+    for (const m of need) {
+      if (a[m] === undefined) throw new TypeError(`Failed to execute '${what}' on 'SubtleCrypto': ${dict}: ${m}: Missing required property`);
+    }
+    const hash = algorithm(a.hash, what).name;
+    if (!HASHES.includes(hash)) throw domError('NotSupportedError', `Failed to execute '${what}' on 'SubtleCrypto': ${dict}: hash: Must be a SHA algorithm`);
+    const salt = bufferBytes(a.salt, what);
+    const k = useKey(key, a.name, op, what);
+    if (length === null) throw domError('OperationError', `Failed to execute '${what}' on 'SubtleCrypto': Length not specified`);
+    const bits = Number(length) >>> 0;
+    if (bits % 8) throw domError('OperationError', `Failed to execute '${what}' on 'SubtleCrypto': Length must be a multiple of 8 bits`);
+    if (a.name === 'PBKDF2') {
+      const iterations = Number(a.iterations) >>> 0;
+      if (!iterations) throw domError('OperationError', `Failed to execute '${what}' on 'SubtleCrypto': PBKDF2 requires iterations > 0`);
+      if (!bits) throw domError('OperationError', `Failed to execute '${what}' on 'SubtleCrypto': Length must not be zero`);
+      return hostResult(H('cryptoPbkdf2', hash, k.raw, salt, iterations, bits / 8), what);
+    }
+    return hostResult(H('cryptoHkdf', hash, k.raw, salt, bufferBytes(a.info, what), bits / 8), what);
+  }
   class SubtleCrypto {
     constructor(t) { if (t !== NEW_CRYPTO) throw illegalCtor(); }
     digest(alg, data) {
@@ -5307,6 +5336,15 @@
       return job(() => {
         const a = algorithm(alg, 'importKey');
         format = String(format);
+        // PBKDF2 and HKDF (WebCrypto §29.4, §30.4): raw secrets that only
+        // derive, never extractable.
+        if (KDF.includes(a.name)) {
+          if (format !== 'raw') throw notSupported('importKey');
+          const raw = bufferBytes(keyData, 'importKey');
+          const u = checkUsages(usages, ['deriveKey', 'deriveBits'], 'importKey');
+          if (extractable) throw domError('SyntaxError', `Failed to execute 'importKey' on 'SubtleCrypto': Import of ${a.name} keys must not be extractable.`);
+          return makeKey(raw, a, false, u);
+        }
         if (a.name === 'HMAC' || AES.includes(a.name)) {
           if (a.name === 'HMAC') a.hash = hashOf(a.hash, 'importKey');
           let raw;
@@ -5339,6 +5377,8 @@
       return job(() => {
         const k = keys.get(key);
         if (!k) throw new TypeError("Failed to execute 'exportKey' on 'SubtleCrypto': parameter 2 is not of type 'CryptoKey'.");
+        // PBKDF2 and HKDF keys have no export format (Chrome checks before extractability).
+        if (KDF.includes(k.algorithm.name)) throw notSupported('exportKey');
         if (!k.extractable) throw domError('InvalidAccessError', "Failed to execute 'exportKey' on 'SubtleCrypto': key is not extractable");
         if (format === 'raw') return toBuffer(k.raw);
         if (format === 'jwk') {
@@ -5392,8 +5432,34 @@
     }
     encrypt(alg, key, data) { return cipher(true, 'encrypt', alg, key, data); }
     decrypt(alg, key, data) { return cipher(false, 'decrypt', alg, key, data); }
-    deriveBits() { return job(() => { throw notSupported('deriveBits'); }); }
-    deriveKey() { return job(() => { throw notSupported('deriveKey'); }); }
+    deriveBits(alg, key, length) {
+      return job(() => {
+        if (arguments.length < 2) throw new TypeError(`Failed to execute 'deriveBits' on 'SubtleCrypto': 2 arguments required, but only ${arguments.length} present.`);
+        return toBuffer(derive(algorithm(alg, 'deriveBits'), key, length === undefined ? null : length, 'deriveBits', 'deriveBits'));
+      });
+    }
+    // deriveKey (WebCrypto §14.3.7): as many bits as the derived key's
+    // algorithm needs, imported as that key.
+    deriveKey(alg, key, derivedType, extractable, usages) {
+      return job(() => {
+        if (arguments.length < 5) throw new TypeError(`Failed to execute 'deriveKey' on 'SubtleCrypto': 5 arguments required, but only ${arguments.length} present.`);
+        const a = algorithm(alg, 'deriveKey');
+        const d = algorithm(derivedType, 'deriveKey');
+        let bits;
+        if (AES.includes(d.name)) {
+          bits = Number(d.length);
+          if (bits !== 128 && bits !== 192 && bits !== 256) throw domError('OperationError', "Failed to execute 'deriveKey' on 'SubtleCrypto': AES key length must be 128 or 256 bits");
+        } else if (d.name === 'HMAC') {
+          const h = hashOf(d.hash, 'deriveKey');
+          bits = d.length !== undefined ? Number(d.length) : (h === 'SHA-384' || h === 'SHA-512' ? 1024 : 512);
+          if (!bits) throw domError('OperationError', "Failed to execute 'deriveKey' on 'SubtleCrypto': HMAC key length must not be zero");
+        } else if (KDF.includes(d.name)) {
+          throw domError('OperationError', "Failed to execute 'deriveKey' on 'SubtleCrypto': Cannot derive a key of this type");
+        } else throw notSupported('deriveKey');
+        const raw = derive(a, key, Math.ceil(bits / 8) * 8, 'deriveKey', 'deriveKey');
+        return this.importKey('raw', toBuffer(raw), derivedType, extractable, usages);
+      });
+    }
     wrapKey() { return job(() => { throw notSupported('wrapKey'); }); }
     unwrapKey() { return job(() => { throw notSupported('unwrapKey'); }); }
     encapsulateKey() { return job(() => { throw notSupported('encapsulateKey'); }); }

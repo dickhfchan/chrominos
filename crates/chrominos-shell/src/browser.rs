@@ -51,7 +51,7 @@ pub fn execute(req: &LoadRequest) -> Result<Page, String> {
 
 /// [`execute`], handing an early preview (the page before its scripts,
 /// images and web fonts finish) to `first_paint` while it loads.
-pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnOnce(Page) + Send) -> Result<Page, String> {
+pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Send) -> Result<Page, String> {
     if req.url.scheme() == "chrominos" {
         return Ok(Page::from_html(NEW_TAB_HTML, Some(req.url.clone()), req.viewport));
     }
@@ -299,8 +299,16 @@ impl Browser {
         if tab.pending_nav != nav_id || !tab.loading {
             return false; // superseded, or the finished page is already in
         }
-        tab.scroll_y = 0.0;
         page.set_viewport(viewport);
+        // A later preview of the same load keeps what the user did on the
+        // one before (typing, focus, scrolling), as the finished page does.
+        match tab.page.as_ref().filter(|_| tab.previewing) {
+            Some(before) => {
+                page.adopt_user_state(before);
+                page.set_viewport_scroll(0.0, tab.scroll_y);
+            }
+            None => tab.scroll_y = 0.0,
+        }
         tab.page = Some(page);
         tab.previewing = true;
         true

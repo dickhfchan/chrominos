@@ -1,12 +1,12 @@
 //! The byte operations behind `crypto.subtle` (Web Cryptography API):
-//! digests, HMAC and AES-GCM with `ring`; AES-CBC and AES-CTR (which `ring`
+//! digests, HMAC, AES-GCM, PBKDF2 and HKDF with `ring`; AES-CBC and AES-CTR (which `ring`
 //! lacks) as modes over the `aes` block cipher. Key handling, algorithm
 //! normalisation and errors are in the prelude; bytes cross as "binary
 //! strings" (one char per byte), as canvas pixels do.
 
 use crate::engine::HostValue;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use ring::{aead, digest, hmac};
+use ring::{aead, digest, hkdf, hmac, pbkdf2};
 
 /// One `crypto*` host operation; `Null` when it fails (the prelude rejects
 /// with `OperationError`, or `NotSupportedError` for what it did not
@@ -31,9 +31,59 @@ pub(crate) fn call(op: &str, args: &[HostValue]) -> HostValue {
             Some(HostValue::Number(n)) if (1.0..=128.0).contains(n) => aes_ctr(&bytes(0), &bytes(1), *n as u32, bytes(3)),
             _ => None,
         },
+        // (hash, password, salt, iterations, length in bytes)
+        "cryptoPbkdf2" => match (args.get(3), args.get(4)) {
+            (Some(HostValue::Number(i)), Some(HostValue::Number(n))) if *i >= 1.0 && *i <= f64::from(u32::MAX) && *n >= 0.0 => {
+                pbkdf2_derive(text(0), &bytes(1), &bytes(2), *i as u32, *n as usize)
+            }
+            _ => None,
+        },
+        // (hash, key material, salt, info, length in bytes)
+        "cryptoHkdf" => match args.get(4) {
+            Some(HostValue::Number(n)) if *n >= 0.0 => hkdf_derive(text(0), &bytes(1), &bytes(2), &bytes(3), *n as usize),
+            _ => None,
+        },
         _ => None,
     };
     out.map_or(HostValue::Null, |b| HostValue::String(latin1(&b)))
+}
+
+/// PBKDF2 (RFC 8018 §5.2) with HMAC over `hash`.
+fn pbkdf2_derive(hash: &str, password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Option<Vec<u8>> {
+    let alg = match hash {
+        "SHA-1" => pbkdf2::PBKDF2_HMAC_SHA1,
+        "SHA-256" => pbkdf2::PBKDF2_HMAC_SHA256,
+        "SHA-384" => pbkdf2::PBKDF2_HMAC_SHA384,
+        "SHA-512" => pbkdf2::PBKDF2_HMAC_SHA512,
+        _ => return None,
+    };
+    let mut out = vec![0; len];
+    pbkdf2::derive(alg, std::num::NonZeroU32::new(iterations)?, salt, password, &mut out);
+    Some(out)
+}
+
+/// An HKDF output length, as `ring` asks for one.
+struct Len(usize);
+
+impl hkdf::KeyType for Len {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// HKDF (RFC 5869): extract with `salt`, expand with `info`. `None` past
+/// 255 hash lengths, as the RFC limits it.
+fn hkdf_derive(hash: &str, ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Option<Vec<u8>> {
+    let alg = match hash {
+        "SHA-1" => hkdf::HKDF_SHA1_FOR_LEGACY_USE_ONLY,
+        "SHA-256" => hkdf::HKDF_SHA256,
+        "SHA-384" => hkdf::HKDF_SHA384,
+        "SHA-512" => hkdf::HKDF_SHA512,
+        _ => return None,
+    };
+    let mut out = vec![0; len];
+    hkdf::Salt::new(alg, salt).extract(ikm).expand(&[info], Len(len)).ok()?.fill(&mut out).ok()?;
+    Some(out)
 }
 
 fn digest_alg(name: &str) -> Option<&'static digest::Algorithm> {

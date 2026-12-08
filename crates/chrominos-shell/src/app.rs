@@ -140,7 +140,7 @@ impl App {
                 let early = proxy.clone();
                 let preview_req = req.clone();
                 let result = browser::execute_progressive(&req, move |page| {
-                    let _ = early.send_event(UserEvent::Preview { req: preview_req, page: Box::new(page) });
+                    let _ = early.send_event(UserEvent::Preview { req: preview_req.clone(), page: Box::new(page) });
                 });
                 let _ = proxy.send_event(UserEvent::Loaded { req, result: Box::new(result) });
             })

@@ -9,6 +9,7 @@ const own = (o) => Object.getOwnPropertyNames(o).sort().join();
 const enc = (s) => new TextEncoder().encode(s);
 const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
 const hmacKey = (hash = 'SHA-256', extractable = true) => crypto.subtle.importKey('raw', enc('key'), { name: 'HMAC', hash }, extractable, ['sign', 'verify']);
+const pbkdf2Key = () => crypto.subtle.importKey('raw', enc('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
 const aesKey = (bits) => crypto.subtle.importKey('raw', new Uint8Array(bits / 8).fill(1), 'AES-GCM', true, ['encrypt', 'decrypt']);
 const FOX = 'The quick brown fox jumps over the lazy dog';
 // An element with handler attribute `name` set to `src`.
@@ -169,6 +170,35 @@ const CASES = [
   "crypto.subtle.generateKey({name: 'AES-GCM', length: 256}, false, ['encrypt']).then((k) => JSON.stringify(k.algorithm) + ' ' + k.extractable)",
   "crypto.subtle.generateKey({name: 'AES-GCM', length: 100}, false, ['encrypt'])",
   "hmacKey().then((k) => crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, k, enc('x')))",
+  "pbkdf2Key().then((k) => [k.type, k.extractable, k.usages.join(), JSON.stringify(k.algorithm)].join('|'))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: enc('salt'), iterations: 2, hash: 'SHA-1'}, k, 160)).then(hex)",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'pbkdf2', salt: enc('salt'), iterations: 4096, hash: {name: 'SHA-256'}}, k, 256)).then(hex)",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: new Uint8Array(0), iterations: 1, hash: 'SHA-512'}, k, 8)).then(hex)",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: enc('s'), iterations: 0, hash: 'SHA-256'}, k, 256))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: enc('s'), iterations: 1, hash: 'SHA-256'}, k, 12))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: enc('s'), iterations: 1, hash: 'SHA-256'}, k, null))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: enc('s'), iterations: 1, hash: 'SHA-256'}, k))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: enc('s'), iterations: 1}, k, 256))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'PBKDF2', salt: enc('s'), iterations: 1, hash: 'MD5'}, k, 256))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveBits({name: 'HKDF', salt: enc('s'), info: enc('i'), hash: 'SHA-256'}, k, 256))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveKey({name: 'PBKDF2', salt: enc('salt'), iterations: 1000, hash: 'SHA-256'}, k, {name: 'AES-GCM', length: 256}, true, ['encrypt']).then((d) => crypto.subtle.exportKey('raw', d))).then(hex)",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveKey({name: 'PBKDF2', salt: enc('salt'), iterations: 1000, hash: 'SHA-256'}, k, {name: 'HMAC', hash: 'SHA-384'}, true, ['sign']).then((d) => JSON.stringify(d.algorithm)))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveKey({name: 'PBKDF2', salt: enc('salt'), iterations: 1000, hash: 'SHA-256'}, k, {name: 'AES-GCM', length: 100}, true, ['encrypt']))",
+  "pbkdf2Key().then((k) => crypto.subtle.deriveKey({name: 'PBKDF2', salt: enc('salt'), iterations: 1, hash: 'SHA-256'}, k, {name: 'AES-CBC', length: 128}, false, ['sign']))",
+  "crypto.subtle.importKey('raw', enc('password'), 'PBKDF2', false, ['deriveBits']).then((k) => crypto.subtle.deriveKey({name: 'PBKDF2', salt: enc('s'), iterations: 1, hash: 'SHA-256'}, k, {name: 'AES-GCM', length: 128}, true, ['encrypt']))",
+  "crypto.subtle.importKey('raw', enc('password'), 'PBKDF2', true, ['deriveBits'])",
+  "crypto.subtle.importKey('raw', enc('password'), 'PBKDF2', false, ['sign'])",
+  "crypto.subtle.importKey('raw', enc('password'), 'PBKDF2', false, [])",
+  "crypto.subtle.importKey('jwk', {kty: 'oct', k: 'a2V5'}, 'PBKDF2', false, ['deriveBits'])",
+  "pbkdf2Key().then((k) => crypto.subtle.exportKey('raw', k))",
+  "pbkdf2Key().then((k) => crypto.subtle.sign('HMAC', k, enc('x')))",
+  "crypto.subtle.importKey('raw', new Uint8Array(22).fill(11), 'HKDF', false, ['deriveBits']).then((k) => crypto.subtle.deriveBits({name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array([0,1,2,3,4,5,6,7,8,9,10,11,12]), info: new Uint8Array([240,241,242,243,244,245,246,247,248,249])}, k, 336)).then(hex)",
+  "crypto.subtle.importKey('raw', enc('ikm'), 'HKDF', false, ['deriveKey']).then((k) => [JSON.stringify(k.algorithm), k.usages.join()].join('|'))",
+  "crypto.subtle.importKey('raw', enc('ikm'), 'HKDF', false, ['deriveBits']).then((k) => crypto.subtle.deriveBits({name: 'HKDF', hash: 'SHA-1', salt: new Uint8Array(0), info: new Uint8Array(0)}, k, 0)).then(hex)",
+  "crypto.subtle.importKey('raw', enc('ikm'), 'HKDF', false, ['deriveBits']).then((k) => crypto.subtle.deriveBits({name: 'HKDF', hash: 'SHA-256', salt: enc('s'), info: enc('i')}, k, 256 * 255 + 8))",
+  "crypto.subtle.importKey('raw', enc('ikm'), 'HKDF', false, ['deriveBits']).then((k) => crypto.subtle.deriveBits({name: 'HKDF', hash: 'SHA-256', salt: enc('s')}, k, 256))",
+  "crypto.subtle.importKey('raw', enc('ikm'), 'HKDF', false, ['deriveKey']).then((k) => crypto.subtle.deriveKey({name: 'HKDF', hash: 'SHA-512', salt: enc('s'), info: enc('i')}, k, {name: 'HMAC', hash: 'SHA-256', length: 64}, true, ['sign']).then((d) => crypto.subtle.exportKey('raw', d))).then(hex)",
+  "crypto.subtle.importKey('raw', enc('ikm'), 'HKDF', false, ['deriveKey']).then((k) => crypto.subtle.deriveKey({name: 'HKDF', hash: 'SHA-256', salt: enc('s'), info: enc('i')}, k, 'PBKDF2', false, ['deriveBits']))",
   "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CBC', true, ['encrypt', 'decrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CBC', iv: new Uint8Array(16)}, k, enc(FOX))).then(hex)",
   "crypto.subtle.importKey('raw', new Uint8Array(32).fill(3), 'AES-CBC', true, ['encrypt', 'decrypt']).then((k) => crypto.subtle.encrypt({name: 'AES-CBC', iv: new Uint8Array(16).fill(9)}, k, new Uint8Array(0)).then((c) => crypto.subtle.decrypt({name: 'AES-CBC', iv: new Uint8Array(16).fill(9)}, k, c).then((p) => hex(c) + ' ' + p.byteLength)))",
   "crypto.subtle.importKey('raw', new Uint8Array(16).fill(3), 'AES-CBC', true, ['decrypt']).then((k) => crypto.subtle.decrypt({name: 'AES-CBC', iv: new Uint8Array(16)}, k, new Uint8Array(16)))",

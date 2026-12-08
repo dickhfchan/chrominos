@@ -195,7 +195,7 @@ impl Page {
     ///
     /// # Errors
     /// As [`Page::load`].
-    pub fn load_progressive(url: &Url, body: Option<&str>, viewport: Viewport, first_paint: impl FnOnce(Page) + Send) -> Result<Self, EngineError> {
+    pub fn load_progressive(url: &Url, body: Option<&str>, viewport: Viewport, first_paint: impl FnMut(Page) + Send) -> Result<Self, EngineError> {
         Self::load_navigation(url, body, &NavigationContext::default(), viewport, first_paint)
     }
 
@@ -204,7 +204,7 @@ impl Page {
     ///
     /// # Errors
     /// As [`Page::load`].
-    pub fn load_navigation(url: &Url, body: Option<&str>, nav: &NavigationContext, viewport: Viewport, first_paint: impl FnOnce(Page) + Send) -> Result<Self, EngineError> {
+    pub fn load_navigation(url: &Url, body: Option<&str>, nav: &NavigationContext, viewport: Viewport, first_paint: impl FnMut(Page) + Send) -> Result<Self, EngineError> {
         let res = chrominos_net::fetch_document(url, body, nav)?;
         let html = match res.mime_type.as_str() {
             "text/html" | "application/xhtml+xml" | "" => res.text(),
@@ -228,7 +228,7 @@ impl Page {
     /// `first_paint` while the scripts run; the returned page is the
     /// finished one.
     #[must_use]
-    pub fn from_html_progressive(html: &str, base_url: Option<Url>, viewport: Viewport, first_paint: impl FnOnce(Page) + Send) -> Self {
+    pub fn from_html_progressive(html: &str, base_url: Option<Url>, viewport: Viewport, first_paint: impl FnMut(Page) + Send) -> Self {
         let t0 = Instant::now();
         let scripting = script::enabled();
         let mut document = chrominos_html::parse_with_scripting(html, scripting);
@@ -243,20 +243,56 @@ impl Page {
         let has_scripts = scripting && document.descendants(document.root()).any(|n| document.node(n).as_element().is_some_and(|e| e.local_name == "script"));
         let shared = script_layout::Shared::new(base_url.clone(), viewport, linked_sheet_urls(&document, base_url.as_ref()));
         let media = chrominos_media::Media::new(!script::interactive_loads());
+        // Previews while scripts run: the pre-script document first, then
+        // (in the window) the document as scripts have built it so far,
+        // every half second at most, each with the stylesheets and the
+        // images that have arrived. A preview worker builds them; it skips
+        // to the newest snapshot and stops when the scripts are done, so
+        // every preview is delivered before the finished page.
+        let (snapshots, newest) = std::sync::mpsc::channel::<Document>();
+        let scripts_done = std::sync::atomic::AtomicBool::new(false);
+        let progress = (has_scripts && script::interactive_loads()).then(|| {
+            let tx = snapshots.clone();
+            chrominos_js::Progress(Arc::new(move |d| {
+                let _ = tx.send(d);
+            }))
+        });
         let script::Ran { session, navigation: load_navigation, messages, scrolls } = std::thread::scope(|scope| {
             if has_scripts {
-                let snapshot = document.clone();
-                let (base, memo) = (base_url.clone(), &memo);
+                let _ = snapshots.send(document.clone());
+                let (base, memo, done) = (base_url.clone(), &memo, &scripts_done);
+                let mut first_paint = first_paint;
                 scope.spawn(move || {
-                    let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo);
-                    let res = Subresources { stylesheets, web_fonts: WebFonts::new(), images: Images::default(), parse: Duration::ZERO };
-                    // No players: the preview must not start decoders.
-                    let mut preview = Self::assemble(snapshot, base, viewport, res, None, chrominos_media::Media::inert());
-                    preview.update_rendering();
-                    first_paint(preview);
+                    let decoded = InterimImages::default();
+                    let mut first = true;
+                    loop {
+                        let mut snapshot = match newest.recv_timeout(Duration::from_millis(20)) {
+                            Ok(d) => d,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !done.load(std::sync::atomic::Ordering::Acquire) => continue,
+                            Err(_) => return,
+                        };
+                        while let Ok(d) = newest.try_recv() {
+                            snapshot = d;
+                        }
+                        if !first && done.load(std::sync::atomic::Ordering::Acquire) {
+                            return; // the finished page is coming
+                        }
+                        let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo);
+                        // The first preview waits for no image; later ones
+                        // show those that have arrived.
+                        let images = if first { Images::default() } else { arrived_images(&snapshot, base.as_ref(), &decoded) };
+                        let res = Subresources { stylesheets, web_fonts: WebFonts::new(), images, parse: Duration::ZERO };
+                        // No players: a preview must not start decoders.
+                        let mut preview = Self::assemble(snapshot, base.clone(), viewport, res, None, chrominos_media::Media::inert());
+                        preview.update_rendering();
+                        first_paint(preview);
+                        first = false;
+                    }
                 });
             }
-            if scripting { script::run(&mut document, base_url.as_ref(), viewport, shared.handle(), media.clone()) } else { script::Ran::default() }
+            let ran = if scripting { script::run(&mut document, base_url.as_ref(), viewport, shared.handle(), media.clone(), progress) } else { script::Ran::default() };
+            scripts_done.store(true, std::sync::atomic::Ordering::Release);
+            ran
         });
         let parse = t0.elapsed(); // includes script execution
         let label = base_url.as_ref().map_or_else(String::new, |u| u.as_str().chars().take(90).collect::<String>());
@@ -1340,6 +1376,31 @@ impl Images {
 /// Fetches and decodes every `<img src>` concurrently (Blink's
 /// `ImageLoader` + `ImageResource`). Failures leave the element broken.
 fn load_images(doc: &Document, base: Option<&Url>) -> Images {
+    images_from(doc, base, &|u: &Url| {
+        let res = chrominos_net::fetch(u).ok()?;
+        Bitmap::decode(&res.body).ok().map(Arc::new)
+    })
+}
+
+/// Decoded images by URL for a load's interim previews: an image is
+/// decoded once, when its response has arrived.
+type InterimImages = std::sync::Mutex<HashMap<String, Arc<Bitmap>>>;
+
+/// The `<img>` bitmaps whose responses have already arrived, without
+/// waiting or fetching (interim previews during a load).
+fn arrived_images(doc: &Document, base: Option<&Url>, decoded: &InterimImages) -> Images {
+    images_from(doc, base, &|u: &Url| {
+        if let Some(b) = decoded.lock().ok()?.get(u.as_str()) {
+            return Some(Arc::clone(b));
+        }
+        let res = chrominos_net::cached(u)?;
+        let b = Arc::new(Bitmap::decode(&res.body).ok()?);
+        decoded.lock().ok()?.insert(u.as_str().to_owned(), Arc::clone(&b));
+        Some(b)
+    })
+}
+
+fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option<Arc<Bitmap>> + Sync)) -> Images {
     let requests: Vec<(NodeId, Url)> = doc
         .shadow_including_descendants(doc.root())
         .into_iter()
@@ -1361,10 +1422,7 @@ fn load_images(doc: &Document, base: Option<&Url>) -> Images {
         let handles: Vec<_> = unique
             .iter()
             .map(|u| {
-                scope.spawn(move || {
-                    let res = chrominos_net::fetch(u).ok()?;
-                    Bitmap::decode(&res.body).ok().map(|b| (u.as_str(), Arc::new(b)))
-                })
+                scope.spawn(move || get(u).map(|b| (u.as_str(), b)))
             })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()

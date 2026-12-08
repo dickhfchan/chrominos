@@ -97,7 +97,14 @@ fn main() -> ExitCode {
                 cli.urls.iter().map(|u| parse_url(u)).collect()
             };
             chrominos_engine::set_interactive_loads(true);
-            urls.and_then(|u| app::run(u).map_err(|e| e.to_string()))
+            // The window keeps its logins across restarts; headless
+            // renders and comparisons start with no cookies.
+            if let Some(file) = cookie_file() {
+                chrominos_net::enable_cookie_store(&file);
+            }
+            let r = urls.and_then(|u| app::run(u).map_err(|e| e.to_string()));
+            chrominos_net::save_cookies();
+            r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings }) => render(&url, &output, width, height, full_page, timings),
         Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu }) => screenshot_ui(&url, &output, width, height, scale, menu),
@@ -117,7 +124,7 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     let start = std::time::Instant::now();
     let first_paint = std::sync::Mutex::new(None);
     let mut page = Page::load_progressive(&url, None, Viewport::new(width, height), |_| {
-        *first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(start.elapsed());
+        first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(start.elapsed());
     })
     .map_err(|e| e.to_string())?;
     let loaded = start.elapsed();
@@ -189,6 +196,25 @@ fn dump_fragment(doc: &chrominos_dom::Document, f: &BoxFragment, depth: usize) {
 /// Where the HTTP cache keeps responses between runs (SRS FR-NET-11):
 /// `CHROMINOS_CACHE_DIR`, else the platform cache directory. Set
 /// `CHROMINOS_CACHE=0` to keep the cache in memory only.
+/// The window's cookie store: `CHROMINOS_COOKIES=0` turns it off,
+/// `CHROMINOS_PROFILE_DIR` moves it; by default it is in the user's
+/// application data (not the cache, which may be cleared).
+fn cookie_file() -> Option<std::path::PathBuf> {
+    if std::env::var_os("CHROMINOS_COOKIES").is_some_and(|v| v == "0") {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("CHROMINOS_PROFILE_DIR") {
+        return Some(std::path::PathBuf::from(dir).join("Cookies"));
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Chrominos")
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map_or_else(|| home.join(".local/share"), Into::into).join("chrominos")
+    };
+    Some(dir.join("Cookies"))
+}
+
 fn cache_dir() -> Option<std::path::PathBuf> {
     if std::env::var_os("CHROMINOS_CACHE").is_some_and(|v| v == "0") {
         return None;

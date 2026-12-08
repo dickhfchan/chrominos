@@ -9,10 +9,17 @@
 //! `Secure` (sent over HTTPS only, set only from HTTPS), `HttpOnly`
 //! (hidden from and not settable by `document.cookie`), replacement by
 //! (name, domain, path), and sending longest paths first.
+//! Persistence ([`enable_cookie_store`], the window only): cookies with an
+//! expiry outlive the process, as in Chrome's default "open the New Tab
+//! page" start-up; session cookies end with it. The store is a text file
+//! (mode 0600: it holds sign-in tokens), rewritten at most once a second
+//! after a change, through a temporary file and a rename.
 //! Not implemented: `SameSite` (cookies go with every request their
 //! domain and path match), the public suffix list, cookie prefixes,
-//! persistence across runs, and per-site limits.
+//! and per-site limits.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use url::Url;
@@ -33,6 +40,133 @@ struct Cookie {
 fn jar() -> &'static Mutex<Vec<Cookie>> {
     static JAR: OnceLock<Mutex<Vec<Cookie>>> = OnceLock::new();
     JAR.get_or_init(Mutex::default)
+}
+
+static STORE: OnceLock<PathBuf> = OnceLock::new();
+/// A persistent cookie changed since the store was last written.
+static DIRTY: AtomicBool = AtomicBool::new(false);
+const STORE_TAG: &str = "chrominos-cookies 1";
+
+/// Keeps cookies that have an expiry in the file `path` (its directory
+/// created if needed): loads those still valid now, and writes changes
+/// back from then on. The first call wins; later ones are ignored.
+pub fn enable_cookie_store(path: &Path) {
+    if STORE.set(path.to_owned()).is_err() {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let stored = std::fs::read_to_string(path).map(|s| parse_store(&s, SystemTime::now())).unwrap_or_default();
+    {
+        let mut jar = jar().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fresh = std::mem::take(&mut *jar);
+        *jar = stored;
+        // Cookies set before the store was enabled replace stored ones.
+        for c in fresh {
+            match jar.iter().position(|o| o.name == c.name && o.domain == c.domain && o.path == c.path) {
+                Some(i) => jar[i] = c,
+                None => jar.push(c),
+            }
+        }
+    }
+    std::thread::Builder::new()
+        .name("cookie-store".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                save_if_changed();
+            }
+        })
+        .ok();
+}
+
+/// Writes the store now if a persistent cookie changed.
+pub fn save_if_changed() {
+    let Some(path) = STORE.get() else { return };
+    if !DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let text = {
+        let jar = jar().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        format_store(&jar, SystemTime::now())
+    };
+    if write_private(path, &text).is_err() {
+        DIRTY.store(true, Ordering::Release); // try again next time
+    }
+}
+
+/// Writes `text` to `path` through a temporary file readable by the
+/// owner only, so a reader never sees a partial store.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// `%`, tab, CR and LF escaped, so a field fits in a tab-separated line.
+fn escape(s: &str) -> String {
+    s.replace('%', "%25").replace('\t', "%09").replace('\n', "%0A").replace('\r', "%0D")
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("%09", "\t").replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
+}
+
+/// The store's text: a tag line, then one line per unexpired cookie with
+/// an expiry, in creation order: domain, host-only, path, expiry (Unix
+/// seconds), secure, HttpOnly, name, value.
+fn format_store(jar: &[Cookie], now: SystemTime) -> String {
+    let mut out = format!("{STORE_TAG}\n");
+    for c in jar {
+        let Some(exp) = c.expires.filter(|&e| e > now) else { continue };
+        let secs = exp.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let flag = |b: bool| if b { '1' } else { '0' };
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{secs}\t{}\t{}\t{}\t{}\n",
+            escape(&c.domain),
+            flag(c.host_only),
+            escape(&c.path),
+            flag(c.secure),
+            flag(c.http_only),
+            escape(&c.name),
+            escape(&c.value)
+        ));
+    }
+    out
+}
+
+/// The cookies in a store's text still valid at `now`; an unknown
+/// format reads as empty.
+fn parse_store(text: &str, now: SystemTime) -> Vec<Cookie> {
+    let mut lines = text.lines();
+    if lines.next() != Some(STORE_TAG) {
+        return Vec::new();
+    }
+    lines
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            let [domain, host_only, path, secs, secure, http_only, name, value] = f[..] else { return None };
+            let expires = SystemTime::UNIX_EPOCH + Duration::from_secs(secs.parse().ok()?);
+            (expires > now).then(|| Cookie {
+                name: unescape(name),
+                value: unescape(value),
+                domain: unescape(domain),
+                host_only: host_only == "1",
+                path: unescape(path),
+                expires: Some(expires),
+                secure: secure == "1",
+                http_only: http_only == "1",
+            })
+        })
+        .collect()
 }
 
 /// Where a cookie line comes from.
@@ -167,7 +301,11 @@ fn set(url: &Url, line: &str, origin: Origin) {
         return; // script cannot overwrite an HttpOnly cookie
     }
     let live = c.expires.is_none_or(|e| e > SystemTime::now());
-    match jar.iter().position(same) {
+    let old = jar.iter().position(same);
+    if c.expires.is_some() || old.is_some_and(|i| jar[i].expires.is_some()) {
+        DIRTY.store(true, Ordering::Release);
+    }
+    match old {
         // Replacing keeps the old cookie's creation time, so its place in
         // the order (RFC 6265 §5.3 step 11.3).
         Some(i) if live => jar[i] = c,
@@ -215,5 +353,53 @@ mod tests {
         set_from_script(&page, "g=bad\nvalue; Path=/");
         set_from_header(&page, "h=x\u{7f}y");
         assert_eq!(script_cookies(&page), "a=7");
+    }
+
+    /// Logins survive a restart of the window: cookies with an expiry are
+    /// stored and read back with their flags; session and expired cookies
+    /// are not (Taobao asked for a new login after every restart).
+    #[test]
+    fn persistent_cookies_round_trip_through_the_store() {
+        let now = SystemTime::now();
+        let year = now + Duration::from_secs(365 * 86400);
+        let mk = |name: &str, value: &str, expires, http_only| Cookie {
+            name: name.into(),
+            value: value.into(),
+            domain: "taobao.test".into(),
+            host_only: false,
+            path: "/".into(),
+            expires,
+            secure: true,
+            http_only,
+        };
+        let jar = vec![
+            mk("token", "a\tb%c=d", Some(year), true),
+            mk("session", "x", None, false),
+            mk("old", "y", Some(now - Duration::from_secs(5)), false),
+            mk("pref", "", Some(year), false),
+        ];
+        let text = format_store(&jar, now);
+        assert_eq!(text.lines().count(), 3, "tag, token, pref: {text}");
+        let back = parse_store(&text, now);
+        let mut want = vec![jar[0].clone(), jar[3].clone()];
+        for c in &mut want {
+            c.expires = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(year.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()));
+        }
+        assert_eq!(back, want);
+        // A cookie that expired while the window was closed is dropped.
+        assert!(parse_store(&text, year + Duration::from_secs(1)).is_empty());
+        assert!(parse_store("something else\n", now).is_empty());
+        // The file is private to its owner.
+        let dir = std::env::temp_dir().join(format!("chrominos-cookie-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Cookies");
+        write_private(&path, &text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(parse_store(&std::fs::read_to_string(&path).unwrap(), now), back);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

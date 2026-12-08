@@ -504,9 +504,12 @@ impl Page {
     /// Paints the visible part of the document into `canvas`, whose top-left
     /// corresponds to document position `(0, scroll_y)`, offset by
     /// `(origin_x, origin_y)` on the canvas.
+    /// Frames are drawn where their `<iframe>` paints (a display-list
+    /// embed), so boxes stacked above a frame cover it.
     pub fn paint_into(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
-        canvas.draw_scrolled(&self.display_list, FontContext::global(), origin_x, origin_y, scroll_y);
-        self.paint_frames(canvas, origin_x, origin_y, scroll_y);
+        canvas.draw_scrolled_with(&self.display_list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| {
+            self.paint_frame(c, id, area);
+        });
     }
 
     /// Renders the viewport to a new canvas.
@@ -788,41 +791,171 @@ fn scroll_containers_at(f: &BoxFragment, x: f32, y: f32, offsets: &HashMap<NodeI
     }
 }
 
-/// Hit testing that honours clipping and scroll offsets.
-pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, offsets: &HashMap<NodeId, (f32, f32)>) -> Option<NodeId> {
-    let (mut cx, mut cy) = (x, y);
-    // `clip` hides the box and everything in it outside its rectangle.
-    if let Some(r) = chrominos_paint::css_clip(f)
-        && !(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
-    {
+type Offsets = HashMap<NodeId, (f32, f32)>;
+
+/// Hit testing that honours clipping, scroll offsets and stacking (CSS 2
+/// Appendix E, as [`chrominos_paint`] paints): within each stacking
+/// context the topmost of its layers (positioned boxes and nested
+/// contexts, from anywhere below it, by `z-index` then tree order), then
+/// its normal-flow content, then its negative layers. A flex item with
+/// `z-index: 1` is therefore hit before an absolutely positioned
+/// `z-index: auto` box drawn over it from a cousin branch (Google's
+/// sign-in field under its outline).
+pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
+    hit_context(f, x, y, offsets)
+}
+
+fn in_rect(r: chrominos_layout::Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+/// Whether `clip` (CSS 2 §11.1.2) leaves the point visible.
+fn inside_css_clip(f: &BoxFragment, x: f32, y: f32) -> bool {
+    chrominos_paint::css_clip(f).is_none_or(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+}
+
+/// The point in `f`'s contents' coordinates (after its scroll offset), or
+/// `None` when `f` clips its overflow and the point is outside its
+/// padding box.
+fn enter(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<(f32, f32)> {
+    if !f.style.clips_overflow() {
+        return Some((x, y));
+    }
+    if !in_rect(padding_box(f), x, y) {
         return None;
     }
-    if f.style.clips_overflow() {
-        let inside = padding_box(f).contains(x, y);
-        if inside && let Some((sx, sy)) = f.node.and_then(|n| offsets.get(&n)) {
-            cx += sx;
-            cy += sy;
-        }
-        if !inside {
-            return if f.border_box.contains(x, y) && hit_testable(f) { f.node } else { None };
-        }
+    let (sx, sy) = f.node.and_then(|n| offsets.get(&n)).copied().unwrap_or((0.0, 0.0));
+    Some((x + sx, y + sy))
+}
+
+fn box_children(f: &BoxFragment) -> impl DoubleEndedIterator<Item = &BoxFragment> {
+    f.children.iter().filter_map(|c| match c {
+        chrominos_layout::Fragment::Box(b) => Some(b),
+        _ => None,
+    })
+}
+
+/// A layer of a stacking context and the point in its coordinates
+/// (`None`: a clip above it hides the point).
+struct HitLayer<'f> {
+    b: &'f BoxFragment,
+    at: Option<(f32, f32)>,
+}
+
+/// Hit tests the stacking context `f` at `(x, y)` (in `f`'s coordinates).
+fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
+    if !inside_css_clip(f, x, y) {
+        return None;
     }
-    // Topmost first: the reverse of the order boxes are painted in.
-    let mut children: Vec<&BoxFragment> = f
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            chrominos_layout::Fragment::Box(b) => Some(b),
-            _ => None,
-        })
-        .collect();
-    children.sort_by_key(|b| paint_layer(b)); // stable: tree order within a layer
-    for b in children.into_iter().rev() {
-        if let Some(n) = hit_test(b, cx, cy, offsets) {
+    let inner = enter(f, x, y, offsets);
+    let mut layers = Vec::new();
+    if let Some(base) = inner {
+        collect_hit_layers(f, base, (x, y), &[], offsets, &mut layers);
+    }
+    // Stable: equal `z-index` keeps tree order; `auto` sorts as 0.
+    layers.sort_by_key(|l| l.b.style.used_z_index().unwrap_or(0));
+    let split = layers.partition_point(|l| l.b.style.used_z_index().unwrap_or(0) < 0);
+    for l in layers[split..].iter().rev() {
+        if let Some(n) = hit_layer(l, offsets) {
             return Some(n);
         }
     }
-    if f.border_box.contains(x, y) && hit_testable(f) { f.node } else { None }
+    if let Some((ix, iy)) = inner
+        && let Some(n) = hit_flow(f, ix, iy, offsets)
+    {
+        return Some(n);
+    }
+    for l in layers[..split].iter().rev() {
+        if let Some(n) = hit_layer(l, offsets) {
+            return Some(n);
+        }
+    }
+    (f.border_box.contains(x, y) && hit_testable(f)).then_some(f.node).flatten()
+}
+
+fn hit_layer(l: &HitLayer<'_>, offsets: &Offsets) -> Option<NodeId> {
+    let (x, y) = l.at?;
+    if l.b.style.creates_stacking_context() {
+        return hit_context(l.b, x, y, offsets);
+    }
+    // A positioned `z-index: auto` box: its own flow content (its layers
+    // are among its context's).
+    if !inside_css_clip(l.b, x, y) {
+        return None;
+    }
+    if let Some((ix, iy)) = enter(l.b, x, y, offsets)
+        && let Some(n) = hit_flow(l.b, ix, iy, offsets)
+    {
+        return Some(n);
+    }
+    (l.b.border_box.contains(x, y) && hit_testable(l.b)).then_some(l.b.node).flatten()
+}
+
+/// The normal-flow content of `f` (not its layers), topmost first: floats
+/// over in-flow boxes, later over earlier.
+fn hit_flow(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
+    let mut kids: Vec<&BoxFragment> = box_children(f).filter(|b| !chrominos_paint::is_layer(b)).collect();
+    kids.sort_by_key(|b| b.style.is_floating()); // stable: tree order within each
+    for b in kids.into_iter().rev() {
+        if !inside_css_clip(b, x, y) {
+            continue;
+        }
+        if let Some((ix, iy)) = enter(b, x, y, offsets)
+            && let Some(n) = hit_flow(b, ix, iy, offsets)
+        {
+            return Some(n);
+        }
+        if b.border_box.contains(x, y) && hit_testable(b) {
+            return b.node;
+        }
+    }
+    None
+}
+
+/// The layers of the stacking context below `f`, in tree order, as
+/// `chrominos_paint` collects them. `chain` holds the clipping boxes passed
+/// since the context root, each with whether it also clips absolutely
+/// positioned descendants (a positioned box was passed since); `base` is
+/// the point in the root's contents, `fixed_at` the point for `fixed`
+/// boxes.
+fn collect_hit_layers<'f>(
+    f: &'f BoxFragment,
+    base: (f32, f32),
+    fixed_at: (f32, f32),
+    chain: &[(&'f BoxFragment, bool)],
+    offsets: &Offsets,
+    out: &mut Vec<HitLayer<'f>>,
+) {
+    use chrominos_style::Position;
+    for b in box_children(f) {
+        let mut inner = chain.to_vec();
+        if chrominos_paint::is_layer(b) {
+            let at = match b.style.position {
+                Position::Fixed => Some(fixed_at),
+                pos => {
+                    // Through each clip that applies, in order; an absolute
+                    // box escapes clips its containing block is outside of.
+                    let abs = pos == Position::Absolute;
+                    chain.iter().filter(|e| !abs || e.1).try_fold(base, |p, e| {
+                        if inside_css_clip(e.0, p.0, p.1) { enter(e.0, p.0, p.1, offsets) } else { None }
+                    })
+                }
+            };
+            out.push(HitLayer { b, at });
+            if b.style.creates_stacking_context() {
+                continue;
+            }
+            if b.style.is_positioned() {
+                for e in &mut inner {
+                    e.1 = true;
+                }
+            }
+        }
+        if b.style.clips_overflow() || chrominos_paint::css_clip(b).is_some() {
+            inner.push((b, chrominos_paint::is_layer(b)));
+        }
+        collect_hit_layers(b, base, fixed_at, &inner, offsets, out);
+    }
 }
 
 /// Whether a box itself can be the target of a pointer event: not
@@ -838,8 +971,8 @@ fn hit_testable(f: &BoxFragment) -> bool {
 /// `z-index: auto`/`0` in tree order, then positive `z-index` ascending.
 pub(crate) fn paint_layer(b: &BoxFragment) -> (i8, i32) {
     let st = &b.style;
-    if st.is_positioned() {
-        match st.z_index {
+    if st.is_positioned() || st.used_z_index().is_some() {
+        match st.used_z_index() {
             Some(z) if z < 0 => (0, z),
             Some(z) if z > 0 => (4, z),
             _ => (3, 0),
@@ -1417,6 +1550,26 @@ mod tests {
         );
         let focused_id = |p: &Page| p.focused_control().and_then(|n| p.document().node(n).as_element()?.attr("id").map(str::to_owned));
         for (y, id) in [(10.0, Some("a")), (50.0, Some("b")), (90.0, Some("c")), (130.0, None)] {
+            p.click(20.0, y);
+            assert_eq!(focused_id(&p).as_deref(), id, "click at y={y}");
+        }
+    }
+
+    #[test]
+    fn z_index_on_flex_items_and_across_branches_decides_the_click() {
+        // Google's sign-in field: the input is a static flex item with
+        // `z-index: 1`, nested one level down; the field's outline is an
+        // absolutely positioned `z-index: auto` sibling of the input's
+        // parent, later in tree order (CSS Flexbox 1 §4.3, CSS 2 App. E).
+        let mut p = page(
+            "<!doctype html><style>body{margin:0} .f{display:flex;position:relative;width:300px;height:40px}             .w{display:flex;position:relative} input{z-index:1;width:200px;height:30px}             .o{position:absolute;inset:0}</style>             <div class=f><div class=w><input id=a></div><div class=o></div></div>             <div class=f><div class=w><input id=b style='z-index:auto'></div><div class=o></div></div>             <div style='position:relative;height:40px'><div><input id=c style='z-index:1'></div><div class=o></div></div>             <div class=f><div class=w><input id=d style='z-index:-1'></div><div class=o style='pointer-events:none'></div></div>",
+        );
+        let focused_id = |p: &Page| p.focused_control().and_then(|n| p.document().node(n).as_element()?.attr("id").map(str::to_owned));
+        // a: wins by z-index; b: no z-index, the outline is on top; c: not
+        // a flex item, so `z-index` does not apply; d: a negative layer of
+        // the root context, under its positioned wrappers.
+        for (y, id) in [(10.0, Some("a")), (50.0, None), (90.0, None), (130.0, None)] {
+            p.blur();
             p.click(20.0, y);
             assert_eq!(focused_id(&p).as_deref(), id, "click at y={y}");
         }
@@ -2054,6 +2207,34 @@ mod tests {
             p.poll_scripts();
         }
         assert!(matches!(p.frame_at(50.0, 50.0), Some((n, _, _)) if p.document().node(n).as_element().and_then(|e| e.attr("id")) == Some("top")), "and takes the pointer");
+    }
+
+    #[test]
+    fn frames_paint_in_place_under_what_covers_them() {
+        // Google's sign-in parks a 300×150 frame at the top-left with
+        // `z-index: -1` under its full-page background: it showed as a
+        // white box because frames were painted after the whole page.
+        let frame = |color: &str| format!("data:text/html,<body style='margin:0;background:{color}'>");
+        let html = format!(
+            "<!doctype html><body style='margin:0;position:relative'>\
+             <iframe frameborder=0 width=100 height=100 style='position:absolute;left:0;top:0;z-index:-1' src=\"{}\"></iframe>\
+             <div style='height:100px;background:rgb(0,0,255)'></div>\
+             <div style='position:relative;width:200px;height:100px'><iframe frameborder=0 width=200 height=100 src=\"{}\"></iframe>\
+               <div style='position:absolute;left:0;top:0;width:100px;height:100px;background:rgb(0,0,255)'></div></div>\
+             <div style='overflow:hidden;width:50px;height:100px'><iframe frameborder=0 width=200 height=100 src=\"{}\"></iframe></div>",
+            frame("rgb(255,0,0)"),
+            frame("rgb(0,128,0)"),
+            frame("rgb(0,128,0)")
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(400, 300));
+        poll_until(&mut p, |p| pixel_at(p, 0.0, 150, 150) == [0, 128, 0, 255] && pixel_at(p, 0.0, 25, 250) == [0, 128, 0, 255]);
+        for _ in 0..5 {
+            p.poll_scripts();
+        }
+        assert_eq!(pixel_at(&p, 0.0, 50, 50), [0, 0, 255, 255], "a z-index: -1 frame is under the flow");
+        assert_eq!(pixel_at(&p, 0.0, 50, 150), [0, 0, 255, 255], "a positioned box later in the tree covers a frame");
+        assert_eq!(pixel_at(&p, 0.0, 150, 150), [0, 128, 0, 255], "the frame shows where uncovered");
+        assert_eq!(pixel_at(&p, 0.0, 100, 250), [255, 255, 255, 255], "overflow: hidden clips a frame");
     }
 
     #[test]

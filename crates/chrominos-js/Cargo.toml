@@ -24,6 +24,7 @@ jiff.workspace = true
 chrominos-text.workspace = true
 tiny-skia.workspace = true
 image.workspace = true
+miniz_oxide.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

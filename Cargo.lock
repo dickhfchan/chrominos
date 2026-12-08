@@ -343,6 +343,7 @@ dependencies = [
  "getrandom 0.2.17",
  "image",
  "jiff",
+ "miniz_oxide 0.8.9",
  "ring",
  "rquickjs",
  "serde_json",

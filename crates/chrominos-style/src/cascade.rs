@@ -323,6 +323,10 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         let is_root = parent_style.is_none();
         let parent = parent_style.as_deref();
         let mut style = compute(&winners, parent, root_font_size, &env);
+        style.flex_or_grid_item = parent.is_some_and(|p| {
+            use chrominos_css::properties::Display;
+            matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+        }) && !matches!(style.position, crate::Position::Absolute | crate::Position::Fixed);
         // Author backgrounds and borders turn off a control's native look
         // (Blink's `LayoutTheme::IsControlStyled`).
         let by_author = |f: fn(PropertyId) -> bool| author.iter().any(|(id, a)| *a && f(*id));

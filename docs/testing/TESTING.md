@@ -210,13 +210,13 @@ Suites: `intl`, `canvas`, `cssom` (FR-CSSOM-1), `media` (FR-MEDIA-1), `traversal
 `NodeIterator`, `importNode`/`adoptNode`, observer interfaces; 33 cases),
 `components` (FR-JS-17: custom elements and reactions, shadow roots, slots,
 event retargeting, templates, constructed stylesheets, `createHTMLDocument`,
-which members a plain element has, popovers, `document.all`; 47 cases; how shadow trees are styled is in the engine's `computed` suite) and
+which members a plain element has, popovers, `document.all`, `sandbox`/`relList` token lists, constraint validation; 53 cases; how shadow trees are styled is in the engine's `computed` suite) and
 `platform` (FR-JS-14: event and worker-global layout, handler attributes,
 Web Crypto, `DOMRect`, document collections, interface tags, body bytes,
 `TextDecoder`, `FormData`, and the members `CHROMINOS_API_LOG` showed Google's
 pages looking for: `window.chrome`, `Navigator`, permissions, battery,
 storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
-`tabIndex`, `Screen`, WHATWG Streams; 280 cases). Event order across tasks is checked by unit tests whose expected
+`tabIndex`, `Screen`, WHATWG Streams, Compression Streams; 284 cases). Event order across tasks is checked by unit tests whose expected
 strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 

@@ -6,8 +6,16 @@
 // classList, style, dataset, events (no capture phase), virtual-time timers.
 (function (g) {
   'use strict';
-  const H = g.__host;
+  const hostCall = g.__host;
   delete g.__host;
+  // Changes to anything layout depends on, counted: observers recompute
+  // only after one (or now and then, for changes the embedder made).
+  let layoutGeneration = 0;
+  const mutatingOps = new Set(['insert', 'remove', 'setAttr', 'removeAttr', 'setTextContent', 'setInnerHTML', 'touch', 'attachShadow', 'ceDefined', 'adoptSheets', 'popover', 'scrollSet']);
+  const H = (op, ...args) => {
+    if (mutatingOps.has(op)) layoutGeneration++;
+    return hostCall(op, ...args);
+  };
   const markHTMLDDA = g.__markHTMLDDA;
   delete g.__markHTMLDDA;
   // Platform APIs return native promises even after a page replaces the
@@ -969,7 +977,13 @@
     });
   }
   class DOMTokenList {
-    constructor(el, attr) { this.__el = el; this.__attr = attr; }
+    // `supported`: the attribute's supported tokens (DOM §7.1), lower case;
+    // none for `classList`, whose `supports` then throws.
+    constructor(el, attr, supported) { this.__el = el; this.__attr = attr; this.__supported = supported || null; }
+    supports(t) {
+      if (!this.__supported) throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
+      return this.__supported.includes(String(t).toLowerCase());
+    }
     __get() { return (aGet(this.__el, this.__attr) || '').split(/\s+/).filter(Boolean); }
     __set(a) { aSet(this.__el, this.__attr, a.join(' ')); }
     get length() { return this.__get().length; }
@@ -1311,6 +1325,23 @@
         configurable: true, enumerable: true,
       });
     }
+    // Token-list attributes ([PutForwards=value]) with their supported
+    // tokens (HTML §4.8.5 `sandbox`, §4.6.7 link types).
+    const tokens = (prop, attr, protos, supported) => {
+      for (const p of protos) {
+        Object.defineProperty(p, prop, {
+          get() { return new DOMTokenList(this, attr, supported); },
+          set(v) { aSet(this, attr, v); },
+          configurable: true, enumerable: true,
+        });
+      }
+    };
+    tokens('sandbox', 'sandbox', on(['HTMLIFrameElement']), ['allow-downloads', 'allow-forms', 'allow-modals', 'allow-orientation-lock', 'allow-pointer-lock',
+      'allow-popups', 'allow-popups-to-escape-sandbox', 'allow-presentation', 'allow-same-origin', 'allow-scripts',
+      'allow-storage-access-by-user-activation', 'allow-top-navigation', 'allow-top-navigation-by-user-activation', 'allow-top-navigation-to-custom-protocols']);
+    tokens('relList', 'rel', on(['HTMLLinkElement']), ['alternate', 'dns-prefetch', 'icon', 'manifest', 'modulepreload', 'next', 'preconnect', 'prefetch',
+      'preload', 'stylesheet']);
+    tokens('relList', 'rel', on(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLFormElement']), ['noopener', 'noreferrer', 'opener']);
     for (const p of on(['HTMLAnchorElement', 'HTMLOptionElement', 'HTMLScriptElement', 'HTMLTitleElement'])) {
       Object.defineProperty(p, 'text', { get() { return this.textContent; }, set(v) { this.textContent = v; }, configurable: true, enumerable: true });
     }
@@ -1330,6 +1361,215 @@
       enumerable: true,
       configurable: true,
     });
+  }
+  // Set below: whether a form's controls are valid, firing `invalid` on
+  // those that are not (for `requestSubmit`).
+  let formValidates = () => true;
+  // Constraint validation (HTML §4.10.20.3): `validity` (one live
+  // ValidityState per element), `willValidate`, `validationMessage`,
+  // `setCustomValidity`, `checkValidity`/`reportValidity` (firing a
+  // cancelable `invalid`; no bubble UI), on controls and on forms. Google's
+  // sign-in reads `validity.badInput` in its "Next" handler.
+  {
+    const custom = new WeakMap();
+    const states = new WeakMap();
+    const inputType = (el) => {
+      const t = (aGet(el, 'type') || '').toLowerCase();
+      return /^(hidden|text|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button)$/.test(t) ? t : 'text';
+    };
+    const valueOf = (el) => (el.localName === 'textarea' ? el.value : aGet(el, 'value') || '');
+    const selectOptions = (el) => qsa(el, 'option');
+    // The selected option of a single select: the last with `selected`,
+    // else the first that is not disabled (HTML §4.10.7 "selectedness").
+    const selectedOptions = (el) => {
+      const opts = selectOptions(el);
+      const sel = opts.filter((o) => aHas(o, 'selected'));
+      if (aHas(el, 'multiple')) return sel;
+      if (sel.length) return [sel[sel.length - 1]];
+      const first = opts.find((o) => !aHas(o, 'disabled'));
+      return first ? [first] : [];
+    };
+    const optionValue = (o) => { const v = aGet(o, 'value'); return v === null ? o.textContent.replace(/\s+/g, ' ').trim() : v; };
+    // Barred from constraint validation (HTML §4.10.20.2 and the
+    // per-element rules): disabled, read-only text controls, hidden,
+    // reset and button inputs, non-submit buttons, inside a datalist;
+    // fieldset, output and object never validate.
+    const candidate = (el) => {
+      const n = el.localName;
+      if (!/^(input|select|textarea|button)$/.test(n)) return false;
+      if (aHas(el, 'disabled') || (el.closest('fieldset[disabled]') && !inFirstLegend(el))) return false;
+      if (el.closest('datalist')) return false;
+      if (n === 'input') {
+        const t = inputType(el);
+        if (t === 'hidden' || t === 'reset' || t === 'button') return false;
+        if (aHas(el, 'readonly') && !/^(checkbox|radio|file|color|range|submit|image)$/.test(t)) return false;
+      }
+      if (n === 'textarea' && aHas(el, 'readonly')) return false;
+      if (n === 'button') { const t = (aGet(el, 'type') || 'submit').toLowerCase(); if (t === 'reset' || t === 'button') return false; }
+      return true;
+    };
+    const inFirstLegend = (el) => {
+      const fs = el.closest('fieldset[disabled]');
+      const legend = fs && [...fs.children].find((c) => c.localName === 'legend');
+      return !!(legend && legend.contains(el));
+    };
+    const emailRe = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+    const num = (s) => (s !== null && /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(s.trim()) && s.trim() === s ? parseFloat(s) : null);
+    const textLike = (t) => /^(text|search|tel|url|email|password)$/.test(t);
+    // Each flag, computed from the element's state now.
+    const flags = (el) => {
+      const f = { valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false,
+        rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: false };
+      if (!candidate(el)) return f;
+      f.customError = !!custom.get(el);
+      const n = el.localName;
+      const required = aHas(el, 'required');
+      if (n === 'select') {
+        if (required) {
+          const sel = selectedOptions(el);
+          const opts = selectOptions(el);
+          const size = parseInt(aGet(el, 'size') || '', 10);
+          const placeholder = !aHas(el, 'multiple') && !(size > 1) && opts[0] && opts[0].parentNode === el && optionValue(opts[0]) === '' ? opts[0] : null;
+          f.valueMissing = sel.length === 0 || (sel.length === 1 && sel[0] === placeholder);
+        }
+        return f;
+      }
+      if (n === 'textarea') {
+        f.valueMissing = required && valueOf(el) === '';
+        return f;
+      }
+      if (n !== 'input') return f;
+      const t = inputType(el);
+      const v = valueOf(el);
+      if (t === 'checkbox') { f.valueMissing = required && !aHas(el, 'checked'); return f; }
+      if (t === 'radio') {
+        const name = aGet(el, 'name');
+        const group = name ? qsa(el.form || nRoot(el, false), 'input').filter((r) => inputType(r) === 'radio' && aGet(r, 'name') === name && r.form === el.form) : [el];
+        f.valueMissing = group.some((r) => aHas(r, 'required')) && !group.some((r) => aHas(r, 'checked'));
+        return f;
+      }
+      if (t === 'submit' || t === 'image' || t === 'range' || t === 'color') return f;
+      f.valueMissing = required && v === '';
+      if (v === '') return f;
+      if (t === 'email') {
+        const parts = aHas(el, 'multiple') ? v.split(',').map((s) => s.trim()) : [v];
+        f.typeMismatch = parts.some((p) => !emailRe.test(p));
+      } else if (t === 'url') {
+        try { new URL(v); } catch (e) { f.typeMismatch = true; }
+      }
+      const pattern = aGet(el, 'pattern');
+      if (pattern !== null && textLike(t)) {
+        let re = null;
+        try { re = new RegExp('^(?:' + pattern + ')$', 'v'); } catch (e) { try { re = new RegExp('^(?:' + pattern + ')$', 'u'); } catch (e2) { re = null; } }
+        if (re) {
+          const vals = t === 'email' && aHas(el, 'multiple') ? v.split(',').map((s) => s.trim()) : [v];
+          f.patternMismatch = vals.some((x) => !re.test(x));
+        }
+      }
+      if (t === 'number') {
+        const x = num(v);
+        if (x === null) { f.badInput = true; return f; }
+        const min = num(aGet(el, 'min'));
+        const max = num(aGet(el, 'max'));
+        if (min !== null && x < min) f.rangeUnderflow = true;
+        if (max !== null && x > max) f.rangeOverflow = true;
+        const stepAttr = aGet(el, 'step');
+        if (!(stepAttr && stepAttr.toLowerCase() === 'any')) {
+          const s = num(stepAttr);
+          const step = s !== null && s > 0 ? s : 1;
+          // The step base (HTML §4.10.5.3.8): `min`, else the `value`
+          // attribute (the default value), else zero.
+          const dflt = num(aGet(el, 'value'));
+          const base = min !== null ? min : dflt !== null ? dflt : 0;
+          const q = (x - base) / step;
+          if (Math.abs(q - Math.round(q)) > 1e-9) f.stepMismatch = true;
+        }
+      }
+      return f;
+    };
+    class ValidityState {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      get valid() { const f = flags(this.__el); return !Object.keys(f).some((k) => f[k]); }
+    }
+    for (const k of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError']) {
+      Object.defineProperty(ValidityState.prototype, k, { get() { return flags(this.__el)[k]; }, configurable: true, enumerable: true });
+    }
+    Object.defineProperty(ValidityState.prototype, 'valid', { enumerable: true });
+    Object.defineProperty(ValidityState.prototype, Symbol.toStringTag, { value: 'ValidityState', configurable: true });
+    g.ValidityState = ValidityState;
+    Object.defineProperty(g, 'ValidityState', { enumerable: false });
+    const validityOf = (el) => {
+      let v = states.get(el);
+      if (!v) { v = Object.create(ValidityState.prototype); Object.defineProperty(v, '__el', { value: el }); states.set(el, v); }
+      return v;
+    };
+    const invalid = (el) => candidate(el) && !validityOf(el).valid;
+    // Chrome's messages for the common cases.
+    const message = (el) => {
+      if (!candidate(el)) return '';
+      const f = flags(el);
+      if (f.customError) return custom.get(el);
+      const t = el.localName === 'input' ? inputType(el) : el.localName;
+      if (f.valueMissing) {
+        if (t === 'checkbox') return 'Please check this box if you want to proceed.';
+        if (t === 'radio') return 'Please select one of these options.';
+        if (t === 'select') return 'Please select an item in the list.';
+        if (t === 'file') return 'Please select a file.';
+        return 'Please fill out this field.';
+      }
+      if (f.typeMismatch) {
+        if (t === 'url') return 'Please enter a URL.';
+        const v = valueOf(el);
+        const at = v.indexOf('@');
+        if (at < 0) return "Please include an '@' in the email address. '" + v + "' is missing an '@'.";
+        if (at === 0) return "Please enter a part followed by '@'. '" + v + "' is incomplete.";
+        if (at === v.length - 1) return "Please enter a part following '@'. '" + v + "' is incomplete.";
+        return 'Please enter an email address.';
+      }
+      if (f.badInput) return 'Please enter a number.';
+      if (f.patternMismatch) return 'Please match the requested format.';
+      if (f.rangeUnderflow) return 'Value must be greater than or equal to ' + aGet(el, 'min') + '.';
+      if (f.rangeOverflow) return 'Value must be less than or equal to ' + aGet(el, 'max') + '.';
+      if (f.stepMismatch) return 'Please enter a valid value.';
+      return '';
+    };
+    const check = (el) => {
+      if (!invalid(el)) return true;
+      el.dispatchEvent(new Event('invalid', { cancelable: true }));
+      return false;
+    };
+    const controls = ['HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLFieldSetElement', 'HTMLOutputElement', 'HTMLObjectElement'];
+    for (const name of controls) {
+      const p = g[name].prototype;
+      Object.defineProperties(p, {
+        validity: { get() { return validityOf(this); }, configurable: true, enumerable: true },
+        willValidate: { get() { return candidate(this); }, configurable: true, enumerable: true },
+        validationMessage: { get() { return message(this); }, configurable: true, enumerable: true },
+        checkValidity: { value: function checkValidity() { return check(this); }, writable: true, configurable: true, enumerable: true },
+        reportValidity: { value: function reportValidity() { return check(this); }, writable: true, configurable: true, enumerable: true },
+        setCustomValidity: { value: function setCustomValidity(m) {
+          if (arguments.length < 1) throw new TypeError("Failed to execute 'setCustomValidity' on '" + name + "': 1 argument required, but only 0 present.");
+          custom.set(this, String(m));
+        }, writable: true, configurable: true, enumerable: true },
+      });
+    }
+    // A form's controls in tree order (its descendants and those whose
+    // `form` attribute names it).
+    const formControls = (form) => {
+      const id = aGet(form, 'id');
+      const scope = nRoot(form, false);
+      return qsa(scope, 'input,select,textarea,button').filter((c) => c.form === form || (!id && form.contains(c) && !aHas(c, 'form')));
+    };
+    const checkForm = (form) => {
+      let ok = true;
+      for (const c of formControls(form)) if (!check(c)) ok = false;
+      return ok;
+    };
+    Object.defineProperties(g.HTMLFormElement.prototype, {
+      checkValidity: { value: function checkValidity() { return checkForm(this); }, writable: true, configurable: true, enumerable: true },
+      reportValidity: { value: function reportValidity() { return checkForm(this); }, writable: true, configurable: true, enumerable: true },
+    });
+    formValidates = checkForm;
   }
   // Text control selection (HTML §4.10.20): tracked per element; the
   // embedder's caret is not mirrored, so it defaults to the value's end.
@@ -1703,6 +1943,10 @@
   Object.assign(g.HTMLFormElement.prototype, {
     submit() { H('submitForm', this.__id); },
     requestSubmit(submitter) {
+      // Interactive validation first (HTML §4.10.21.3 step 6.2), unless the
+      // form or the submitter opts out.
+      const skip = aHas(this, 'novalidate') || (submitter && aHas(submitter, 'formnovalidate'));
+      if (!skip && !formValidates(this)) return;
       const e = new Event('submit', { bubbles: true, cancelable: true });
       e.submitter = submitter || null;
       if (this.dispatchEvent(e)) H('submitForm', this.__id);
@@ -2621,13 +2865,16 @@
       }, readableStrategy === undefined ? { highWaterMark: 0 } : readableStrategy);
       this.writable = new WritableStream({
         start() { return started; },
+        // A failed transform or flush errors both sides (Streams §6.4.3).
         write(chunk) {
-          if (transformer.transform) return transformer.transform.call(transformer, chunk, c);
-          c.enqueue(chunk);
-          return undefined;
+          let p;
+          try { p = resolved(transformer.transform ? transformer.transform.call(transformer, chunk, c) : c.enqueue(chunk)); } catch (e) { p = Promise.reject(e); }
+          return p.then(undefined, (e) => { t.rc.error(e); throw e; });
         },
         close() {
-          return resolved(transformer.flush ? transformer.flush.call(transformer, c) : undefined).then(() => { try { t.rc.close(); } catch (e) { /* closed */ } });
+          let p;
+          try { p = resolved(transformer.flush ? transformer.flush.call(transformer, c) : undefined); } catch (e) { p = Promise.reject(e); }
+          return p.then(() => { try { t.rc.close(); } catch (e) { /* closed */ } }, (e) => { t.rc.error(e); throw e; });
         },
         abort(reason) { t.rc.error(reason); return transformer.cancel ? transformer.cancel.call(transformer, reason) : undefined; },
       }, writableStrategy);
@@ -2678,6 +2925,42 @@
     get encoding() { return this.__dec.encoding; }
     get fatal() { return this.__dec.fatal; }
     get ignoreBOM() { return this.__dec.ignoreBOM; }
+  }
+  // Compression Streams (WHATWG Compression): `gzip`, `deflate` (zlib)
+  // and `deflate-raw`. The data is gathered and (de)compressed by the host
+  // at the end of the stream, so the output comes as one chunk.
+  const compressionFormat = (cls, format) => {
+    const f = String(format);
+    if (f !== 'gzip' && f !== 'deflate' && f !== 'deflate-raw') throw new TypeError("Failed to construct '" + cls + "': Unsupported compression format: '" + f + "'");
+    return f;
+  };
+  const chunkBytes = (chunk) => {
+    if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+    if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    throw new TypeError("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
+  };
+  const codecStream = (self, op, format) => {
+    const parts = [];
+    const ts = new TransformStream({
+      transform(chunk) { parts.push(binOf(chunkBytes(chunk)).str); },
+      flush(c) {
+        const r = H(op, format, parts.join(''));
+        if (Array.isArray(r)) throw new TypeError(r[0]);
+        const out = bytesOfBin(r);
+        if (out.length) c.enqueue(out);
+      },
+    });
+    Object.defineProperty(self, '__ts', { value: ts });
+  };
+  class CompressionStream {
+    constructor(format) { codecStream(this, 'compress', compressionFormat('CompressionStream', format)); }
+    get readable() { return this.__ts.readable; }
+    get writable() { return this.__ts.writable; }
+  }
+  class DecompressionStream {
+    constructor(format) { codecStream(this, 'decompress', compressionFormat('DecompressionStream', format)); }
+    get readable() { return this.__ts.readable; }
+    get writable() { return this.__ts.writable; }
   }
   // Reads a stream of strings or byte chunks to the end, as a Bin.
   const readAllBytes = (stream) => {
@@ -4143,6 +4426,8 @@
     }
     text() { return Promise.resolve(new TextDecoder().decode(this.__bytes)); }
     arrayBuffer() { return Promise.resolve(this.__bytes.slice().buffer); }
+    // File API §3.3.4: the bytes as a stream of Uint8Array chunks.
+    stream() { const b = this.__bytes.slice(); return new ReadableStream({ start(c) { if (b.length) c.enqueue(b); c.close(); } }); }
     bytes() { return Promise.resolve(this.__bytes.slice()); }
     get [Symbol.toStringTag]() { return 'Blob'; }
   }
@@ -5260,16 +5545,29 @@
   // Observations are taken from layout when observing starts and then on
   // each animation frame, delivering entries whose sizes (or intersection)
   // changed (Resize Observer §3, Intersection Observer §3.2).
+  // Each frame checks them only if the document changed since the last
+  // check, or every 250 ms for changes made outside script (a window
+  // resize, typing): each check is a layout, and checking every frame kept
+  // a forced layout running 60 times a second for as long as anything was
+  // observed (Google's sign-in). The frame timer is the prelude's own, not
+  // the page's (wrapped) `requestAnimationFrame`.
   const sizeObservers = new Set();
   let observerFramePending = false;
-  function scheduleObservers() {
+  let observedGeneration = -1;
+  let observedAt = -Infinity;
+  function scheduleObservers(changed) {
+    if (changed) observedGeneration = -1;
     if (observerFramePending || !sizeObservers.size) return;
     observerFramePending = true;
-    g.requestAnimationFrame(() => {
+    addTimer(() => {
       observerFramePending = false;
-      for (const o of [...sizeObservers]) o.__check();
+      if (layoutGeneration !== observedGeneration || vnow - observedAt >= 250) {
+        observedGeneration = layoutGeneration;
+        observedAt = vnow;
+        for (const o of [...sizeObservers]) o.__check();
+      }
       scheduleObservers();
-    });
+    }, 16, [], false);
   }
   class ResizeObserverSize {
     constructor(inline, block) { this.inlineSize = inline; this.blockSize = block; Object.freeze(this); }
@@ -5298,7 +5596,7 @@
       if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
       if (!this.__targets.has(target)) this.__targets.set(target, null);
       sizeObservers.add(this);
-      scheduleObservers();
+      scheduleObservers(true);
     }
     unobserve(target) { this.__targets.delete(target); if (!this.__targets.size) sizeObservers.delete(this); }
     disconnect() { this.__targets.clear(); sizeObservers.delete(this); }
@@ -5329,7 +5627,7 @@
       if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
       if (!this.__targets.has(target)) this.__targets.set(target, null);
       sizeObservers.add(this);
-      scheduleObservers();
+      scheduleObservers(true);
     }
     unobserve(target) { this.__targets.delete(target); if (!this.__targets.size) sizeObservers.delete(this); }
     disconnect() { this.__targets.clear(); sizeObservers.delete(this); }
@@ -5378,7 +5676,7 @@
     DOMException, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter,
     WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy,
-    TextEncoderStream, TextDecoderStream,
+    TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream,
     Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload,
     innerWidth: vw, innerHeight: vh, outerWidth: vw, outerHeight: vh, devicePixelRatio: 1,
     scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0,

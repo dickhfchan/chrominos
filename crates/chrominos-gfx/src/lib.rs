@@ -209,6 +209,15 @@ pub enum DisplayItem {
     PushMask(std::sync::Arc<[MaskLayer]>),
     /// End of masked content.
     PopMask,
+    /// Where embedded content (a frame's page) is drawn, in paint order:
+    /// [`Canvas::draw_scrolled_with`] hands `id` and the area, moved to
+    /// canvas coordinates, to its caller. Nothing is drawn otherwise.
+    Embed {
+        /// The embedder's id for the content (a node index).
+        id: usize,
+        /// The content box.
+        rect: RectF,
+    },
     /// Until the matching `PopFixed`, items do not scroll
     /// (`position: fixed` content): see [`Canvas::draw_scrolled`].
     PushFixed,
@@ -846,7 +855,24 @@ impl Canvas {
     /// Executes a display list at `(dx, dy)` scrolled vertically by
     /// `scroll_y`: items between `PushFixed`/`PopFixed` ignore the scroll.
     pub fn draw_scrolled(&mut self, list: &DisplayList, fonts: &FontContext, dx: f32, dy: f32, scroll_y: f32) {
+        self.draw_scrolled_with(list, fonts, dx, dy, scroll_y, &mut |_, _, _| {});
+    }
+
+    /// [`Canvas::draw_scrolled`], calling `embed(canvas, id, area)` at
+    /// each [`DisplayItem::Embed`], with the clips, offsets and layers in
+    /// effect there; `area` is in canvas coordinates. The callback may draw
+    /// another display list into the canvas.
+    pub fn draw_scrolled_with(
+        &mut self,
+        list: &DisplayList,
+        fonts: &FontContext,
+        dx: f32,
+        dy: f32,
+        scroll_y: f32,
+        embed: &mut dyn FnMut(&mut Canvas, usize, RectF),
+    ) {
         let depth = self.clip_stack.len();
+        let layer_depth = self.layers.len();
         let mut fixed = 0u32;
         let mut offsets: Vec<(f32, f32)> = Vec::new();
         let (mut ox, mut oy) = (0.0, 0.0);
@@ -890,10 +916,21 @@ impl Canvas {
                     let outer = std::mem::take(&mut self.clip_stack);
                     self.push_layer(LayerKind::Transform(t, outer));
                 }
+                DisplayItem::Embed { id, rect } => {
+                    let (ex, ey) = (dx + ox, oy + if fixed > 0 { dy } else { dy - scroll_y });
+                    let area = RectF::new(rect.x + ex, rect.y + ey, rect.w, rect.h);
+                    if !self.layers.is_empty() {
+                        let k = self.scale;
+                        self.mark_dirty(RectF::new(area.x * k, area.y * k, area.w * k, area.h * k));
+                    }
+                    embed(self, *id, area);
+                }
                 _ => self.draw_item(item, fonts, dx + ox, oy + if fixed > 0 { dy } else { dy - scroll_y }),
             }
         }
-        while !self.layers.is_empty() {
+        // Only the layers this list pushed: an embedded list is drawn
+        // inside its embedder's.
+        while self.layers.len() > layer_depth {
             self.pop_layer();
         }
         self.clip_stack.truncate(depth);
@@ -1200,7 +1237,8 @@ impl Canvas {
             | DisplayItem::PushMask(_)
             | DisplayItem::PopMask
             | DisplayItem::PushTransform(_)
-            | DisplayItem::PopTransform => {}
+            | DisplayItem::PopTransform
+            | DisplayItem::Embed { .. } => {}
         }
     }
 

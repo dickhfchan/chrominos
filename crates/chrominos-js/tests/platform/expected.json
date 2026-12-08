@@ -280,6 +280,10 @@
   "xy,xy",
   "p,q,r false undefined",
   "2,1,5,[object ReadableStream]",
-  "stop"
+  "stop",
+  "gzip:hello hello hello hello compression streams|deflate:hello hello hello hello compression streams|deflate-raw:hello hello hello hello compression streams",
+  "31,139,8,true",
+  "throws TypeError",
+  "TypeError"
  ]
 }

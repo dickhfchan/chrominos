@@ -35,6 +35,7 @@ pub mod engine;
 mod host;
 mod layout;
 mod canvas;
+mod compression;
 mod crypto;
 mod mail;
 mod net;
@@ -761,6 +762,10 @@ const NET_POLL: Duration = Duration::from_millis(16);
 /// waiting for this one task (Baidu's search post-processes its result
 /// HTML with regular expressions, which QuickJS takes seconds over).
 const INPUT_SCRIPT_BUDGET: Duration = Duration::from_secs(5);
+/// How long one live task runs due timers before returning to the
+/// embedder, which then paints and handles input before polling again
+/// (Chrome runs one task at a time and renders between them).
+const LIVE_TIMER_SLICE: Duration = Duration::from_millis(50);
 
 impl Runner {
     /// Switches to the wall clock for timers (after load).
@@ -1151,7 +1156,12 @@ impl Runner {
     }
 
     fn run_timers_until(&mut self, limit: f64) {
+        let started = Instant::now();
         while self.report.timers_run < self.opts.max_timer_runs && !self.out_of_time() {
+            // Live: due timers left now still are on the next poll.
+            if self.live_clock.is_some() && started.elapsed() >= LIVE_TIMER_SLICE {
+                return;
+            }
             // Messages from workers and other contexts are tasks too; one
             // that arrived while waiting is handled (and may start another
             // exchange) before virtual time moves on.
@@ -1299,6 +1309,18 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(3));
         assert!(r.errors[0].contains("interrupted"), "{:?}", r.errors);
         assert!(doc.text_content(doc.body().unwrap()).ends_with("after"));
+        // A host call past the deadline throws, uncatchably: the page's
+        // `catch` never runs and the next script still does.
+        let mut doc = chrominos_html::parse_with_scripting(
+            "<body><script>for (;;) { try { document.title = 'x'; } catch (e) { window.caught = true; } }</script>\
+             <script>document.body.append(String(window.caught))</script>",
+            true,
+        );
+        let t = Instant::now();
+        let r = run_scripts(&mut doc, None, &opts);
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(r.errors[0].contains("interrupted"), "{:?}", r.errors);
+        assert!(doc.text_content(doc.body().unwrap()).ends_with("undefined"), "{:?}", r.errors);
         // Zero-delay timer loops stop at the run cap or the virtual clock.
         let mut doc = chrominos_html::parse_with_scripting("<body><script>(function f(){ setTimeout(f, 0) })()</script>", true);
         let r = run_scripts(&mut doc, None, &ScriptOptions::default());
@@ -1568,6 +1590,29 @@ mod tests {
         let (report, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         (doc, session.expect("a page with scripts keeps a session"))
+    }
+
+    #[test]
+    fn a_live_poll_returns_while_timers_stay_busy() {
+        // Each timer computes for a while and schedules the next: one poll
+        // runs them for about LIVE_TIMER_SLICE, not the whole page budget,
+        // so the window can paint and take input in between.
+        let (mut doc, s) = session(
+            "<button id=b>go</button><p id=out></p><script>
+               let n = 0;
+               const spin = () => { let x = 0; for (let i = 0; i < 300000; i++) x += i; document.getElementById('out').textContent = ++n; setTimeout(spin, 0); };
+               document.getElementById('b').onclick = () => setTimeout(spin, 0);
+             </script>",
+        );
+        let b = by_id(&doc, "b");
+        s.dispatch(&mut doc, UserInput::Click { target: b, x: 5.0, y: 5.0 });
+        for _ in 0..3 {
+            let t = Instant::now();
+            s.poll(&mut doc);
+            assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        }
+        let n: u32 = doc.text_content(by_id(&doc, "out")).parse().unwrap();
+        assert!(n >= 3, "{n}");
     }
 
     fn by_id(doc: &Document, id: &str) -> NodeId {

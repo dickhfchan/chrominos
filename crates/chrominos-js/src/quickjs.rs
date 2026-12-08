@@ -77,7 +77,7 @@ impl ScriptEngine for QuickJs {
     fn install_host(&mut self, host: HostFn) {
         let host = Rc::new(RefCell::new(host));
         self.context.with(|ctx| {
-            if let Err(e) = install(&ctx, host) {
+            if let Err(e) = install(&ctx, host, Rc::clone(&self.deadline)) {
                 eprintln!("[js] cannot install the host function: {e}");
             }
         });
@@ -123,8 +123,18 @@ impl ScriptEngine for QuickJs {
 }
 
 /// Defines `__host(op, ...args)` on the global object.
-fn install<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<HostFn>>) -> rquickjs::Result<()> {
+///
+/// A call made after the running script's deadline throws an
+/// `InternalError`, which this QuickJS makes uncatchable, like its own
+/// interrupt. QuickJS polls its interrupt handler only every 10 000
+/// interpreter steps, so a loop whose every step forces a layout (tens of
+/// milliseconds) would otherwise run for minutes past its budget, with the
+/// window waiting on it (Google's sign-in, after "Next").
+fn install<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<HostFn>>, deadline: Rc<Cell<Instant>>) -> rquickjs::Result<()> {
     let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, op: String, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+        if Instant::now() > deadline.get() {
+            return Err(rquickjs::Exception::throw_internal(&ctx, "interrupted: script deadline passed"));
+        }
         let args: Vec<HostValue> = args.0.iter().map(to_host).collect();
         // Host ops never call back into JavaScript, so this borrow cannot
         // be re-entered.

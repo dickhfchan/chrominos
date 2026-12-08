@@ -485,6 +485,10 @@ pub struct ComputedStyle {
     pub author_background: bool,
     /// Whether an author rule set any border or border-radius longhand.
     pub author_border: bool,
+    /// Whether the box is a flex or grid item (its parent's `display` is
+    /// flex or grid and it is not absolutely positioned): `z-index` then
+    /// applies even when it is `static` (CSS Flexbox 1 §4.3, Grid 2 §9.5).
+    pub flex_or_grid_item: bool,
     /// `transform` (empty = `none`).
     pub transform: Arc<[TransformOp]>,
     /// `transform-origin` (x, y), relative to the border box.
@@ -602,6 +606,7 @@ impl ComputedStyle {
             resizable: false,
             author_background: false,
             author_border: false,
+            flex_or_grid_item: false,
             transform: Arc::from(Vec::new()),
             transform_origin: (LengthPercentage::Percent(50.0), LengthPercentage::Percent(50.0)),
             border_radius: [(LengthPercentage::ZERO, LengthPercentage::ZERO); 4],
@@ -662,11 +667,20 @@ impl ComputedStyle {
         self.overflow_x.is_scrollable() || self.overflow_y.is_scrollable()
     }
 
+    /// `z-index` where it applies: on positioned boxes and on flex and
+    /// grid items (CSS 2 §9.9.1, Flexbox 1 §4.3, Grid 2 §9.5); `None`
+    /// for `auto` and where it does not apply.
+    #[must_use]
+    pub fn used_z_index(&self) -> Option<i32> {
+        if self.is_positioned() || self.flex_or_grid_item { self.z_index } else { None }
+    }
+
     /// Whether the box forms a stacking context (CSS 2 Appendix E with
-    /// CSS Color 4 §3.2): positioned with a `z-index`, or `opacity` < 1.
+    /// CSS Color 4 §3.2): a `z-index` that applies, `opacity` < 1, a
+    /// transform or a mask.
     #[must_use]
     pub fn creates_stacking_context(&self) -> bool {
-        (self.is_positioned() && self.z_index.is_some()) || self.opacity < 1.0 || self.has_transform() || self.mask.any()
+        self.used_z_index().is_some() || self.opacity < 1.0 || self.has_transform() || self.mask.any()
     }
 
     /// Whether `transform` is not `none` (the box then forms a stacking

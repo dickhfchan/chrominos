@@ -47,6 +47,12 @@
   "[object HTMLOptionElement],[object HTMLHeadingElement],[object HTMLTableCellElement],[object HTMLLabelElement],[object HTMLTitleElement]",
   "select-multiple,Lab,Lab,textarea",
   "false,true,false",
-  "undefined,false,true,false,true,true,true,true,html,true,[object HTMLAllCollection],,"
+  "undefined,false,true,false,true,true,true,true,html,true,[object HTMLAllCollection],,",
+  "true,2,2,allow-scripts  allow-forms,true,true,false,true,true,true,TypeError,false",
+  "2,true,true,true,true,true,true,false,true,true,false,true",
+  "valid/true/ | valueMissing/true/Please fill out this field. | valid/true/ | typeMismatch/true/Please include an '@' in the email address. 'abc' is missing an '@'. | valid/true/ | typeMismatch/true/Please enter a part followed by '@'. '@b' is incomplete. | typeMismatch/true/Please enter a part following '@'. 'a@' is incomplete. | typeMismatch/true/Please enter a URL. | valid/true/ | valid/true/ | patternMismatch/true/Please match the requested format. | rangeUnderflow/true/Value must be greater than or equal to 2. | rangeOverflow/true/Value must be less than or equal to 5. | valid/true/ | valid/true/ | valid/true/",
+  "throws SyntaxError",
+  "customError/true/nope false,false,false,3,true,true,[object ValidityState],boolean,true,true,3",
+  "1,1"
  ]
 }

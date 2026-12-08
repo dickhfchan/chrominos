@@ -486,6 +486,7 @@ impl Host {
             "netReady" => self.net.ready(args),
             "framed" => HostValue::Bool(self.framed),
             op if op.starts_with("crypto") => crate::crypto::call(op, args),
+            "compress" | "decompress" => crate::compression::call(op, args),
             "parentOrigin" => self.parent_origin.clone().map_or(HostValue::Null, HostValue::String),
             "windowName" => HostValue::String(self.window_name.clone()),
             // ---- workers and transferred ports (see crate::mail) ----

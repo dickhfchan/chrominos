@@ -117,8 +117,9 @@ pub fn paint_document(
 }
 
 /// Whether a box is painted from its stacking context's layer list rather
-/// than in normal-flow order.
-fn is_layer(b: &BoxFragment) -> bool {
+/// than in normal-flow order (hit testing uses the same split).
+#[must_use]
+pub fn is_layer(b: &BoxFragment) -> bool {
     // Non-positioned stacking contexts (`opacity` < 1) paint with the
     // `z-index: 0` layers (CSS Color 4 §3.2).
     b.style.is_positioned() || b.style.creates_stacking_context()
@@ -282,8 +283,8 @@ impl Painter<'_> {
         let mut layers = Vec::new();
         collect_layers(f, &[], &mut layers);
         // Stable: equal z-index keeps tree order; `auto` sorts as 0.
-        layers.sort_by_key(|l| l.b.style.z_index.unwrap_or(0));
-        let split = layers.partition_point(|l| l.b.style.z_index.unwrap_or(0) < 0);
+        layers.sort_by_key(|l| l.b.style.used_z_index().unwrap_or(0));
+        let split = layers.partition_point(|l| l.b.style.used_z_index().unwrap_or(0) < 0);
         self.paint_own_background(f);
         for l in &layers[..split] {
             self.paint_layer_clipped(f, l);
@@ -464,6 +465,12 @@ impl Painter<'_> {
     /// box (`object-fit: fill`).
     fn paint_replaced(&mut self, f: &BoxFragment) {
         let (Some(r), Some(node)) = (f.replaced_content, f.node) else { return };
+        if !self.images.contains_key(&node) {
+            // Content the embedder draws (a frame), here in paint order so
+            // boxes stacked above it cover it.
+            self.dl.push(DisplayItem::Embed { id: node.index(), rect: RectF::new(r.x, r.y, r.width, r.height) });
+            return;
+        }
         if let Some(bitmap) = self.images.get(&node)
             && r.width > 0.0
             && r.height > 0.0

@@ -330,23 +330,14 @@ impl Page {
         });
     }
 
-    /// Paints the loaded frames into their content boxes, in paint order.
-    pub(crate) fn paint_frames(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
-        for node in self.frames_in_paint_order() {
-            let Some(frame) = self.frames.get(&node) else { continue };
-            let FrameState::Ready(page) = &frame.state else { continue };
-            let Some(r) = self.frame_rect(node) else { continue };
-            // `visibility: hidden` (inherited from a hidden container, as
-            // reCAPTCHA's challenge frame is until it has a challenge).
-            if self.layout.root.as_ref().and_then(|root| find_fragment(root, node)).is_some_and(|f| f.style.visibility != chrominos_css::properties::Visibility::Visible) {
-                continue;
-            }
-            let (x, y) = (origin_x + r.x, origin_y + r.y - scroll_y);
-            canvas.push_clip(RectF::new(x, y, r.w, r.h));
-            canvas.fill_rect(RectF::new(x, y, r.w, r.h), chrominos_gfx::Color::WHITE);
-            page.paint_into(canvas, x, y, 0.0);
-            canvas.pop_clip();
-        }
+    /// Paints the loaded frame whose `<iframe>` has node index `id` into
+    /// `area` (its content box, in canvas coordinates), clipped to it.
+    pub(crate) fn paint_frame(&self, canvas: &mut Canvas, id: usize, area: RectF) {
+        let Some((_, frame)) = self.frames.iter().find(|(n, _)| n.index() == id) else { return };
+        let FrameState::Ready(page) = &frame.state else { return };
+        canvas.push_clip(area);
+        page.paint_into(canvas, area.x, area.y, 0.0);
+        canvas.pop_clip();
     }
 
     /// Delivers `postMessage` calls between this page and its frames

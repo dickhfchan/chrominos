@@ -817,7 +817,11 @@ pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox]) -> (f32
             chunk += p.trailing;
         }
     }
-    (min.max(0.0), max.max(min))
+    // Blink measures inline content in LayoutUnits (1/64 px), rounding
+    // text widths up (`LayoutUnit::FromFloatCeil`).
+    let unit = |v: f32| (v * 64.0).ceil() / 64.0;
+    let min = unit(min.max(0.0));
+    (min, unit(max).max(min))
 }
 
 #[cfg(test)]

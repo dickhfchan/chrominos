@@ -30,6 +30,11 @@ fn geometry_matches_chrome() {
 }
 
 #[test]
+fn grid_layout_matches_chrome() {
+    check("grid", include_str!("grid/cases.js"), include_str!("grid/expected.json"));
+}
+
+#[test]
 fn computed_style_matches_chrome() {
     check("computed", include_str!("computed/cases.js"), include_str!("computed/expected.json"));
 }

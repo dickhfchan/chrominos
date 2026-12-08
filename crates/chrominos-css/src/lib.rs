@@ -22,6 +22,8 @@
 
 pub mod background;
 pub mod calc;
+pub mod container;
+pub mod grid;
 mod color_names;
 pub mod custom;
 pub mod font_face;
@@ -34,7 +36,8 @@ pub mod values;
 
 pub use font_face::{FontFaceRule, FontFaceSource};
 pub use media::{MediaEnvironment, MediaQueryList};
+pub use container::{ContainerCondition, ContainerSize};
 pub use parser::{CssRule, StyleRule, Stylesheet, parse_declaration_list};
 pub use properties::{Declaration, DeclaredValue, PropertyId, PropertyValue, Side};
-pub use selectors::{Element, Selector, Specificity};
+pub use selectors::{BucketKey, Element, Selector, Specificity};
 pub use values::{Color, Length, LengthPercentage, LengthPercentageAuto, Rgba};

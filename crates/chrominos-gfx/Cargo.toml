@@ -12,4 +12,5 @@ workspace = true
 [dependencies]
 chrominos-text.workspace = true
 tiny-skia.workspace = true
+resvg.workspace = true
 image.workspace = true

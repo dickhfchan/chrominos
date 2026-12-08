@@ -20,6 +20,8 @@ param, rp, script, style, template, title {
   display: none;
 }
 
+slot { display: contents; }
+
 body { margin: 8px; }
 
 p { margin-top: 1em; margin-bottom: 1em; }
@@ -202,3 +204,8 @@ button:disabled, input[type="button" i]:disabled, input[type="submit" i]:disable
   background-color: rgba(239, 239, 239, 0.3);
   border-color: rgba(118, 118, 118, 0.3);
 }
+
+/* Popovers (HTML §15.3.2, Chromium's html.css): hidden until shown. The
+   shown popover's top-layer placement (fixed, centred, fit-content) is not
+   modelled yet. */
+[popover]:not(:popover-open):not(dialog[open]) { display: none; }

@@ -2,8 +2,8 @@
 //! §3): `background-image`, `background-clip`, `background-origin` and the
 //! layers of the `background` shorthand.
 //!
-//! Only gradients are rendered as images; a `url()` layer parses (so the
-//! declaration is not dropped) and paints nothing yet.
+//! The same layer syntax serves `mask-*` (CSS Masking 1 §7), whose
+//! `mask`/`-webkit-mask` shorthand also takes mode and compositing keywords.
 
 use crate::properties::angle;
 use crate::tokenizer::Token;
@@ -14,7 +14,9 @@ use crate::values::{Color, LengthPercentage, Parser, parse_color, parse_length_p
 pub enum BgImage {
     /// `none`.
     None,
-    /// `url()`, `image-set()` and other images: not rendered yet.
+    /// `url()` (or an `image-set()`'s first URL), as written.
+    Url(String),
+    /// `cross-fade()`, `element()`, conic gradients: not rendered yet.
     Unsupported,
     /// A gradient.
     Gradient(Gradient),
@@ -90,7 +92,42 @@ pub enum BgBox {
     ContentBox,
 }
 
-/// One layer of the `background` shorthand.
+/// `background-size` (CSS Backgrounds 3 §3.9).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BgSize {
+    /// `cover`.
+    Cover,
+    /// `contain`.
+    Contain,
+    /// Width and height; `None` is `auto`.
+    Explicit(Option<LengthPercentage>, Option<LengthPercentage>),
+}
+
+/// One axis of `background-position`: an offset from the start edge, or
+/// from the end edge (`right 10px`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BgEdge {
+    /// Measured from the right/bottom edge.
+    pub from_end: bool,
+    /// The offset; a percentage aligns that point of the image with the
+    /// same point of the area (§3.6).
+    pub offset: LengthPercentage,
+}
+
+impl BgEdge {
+    fn percent(p: f32) -> Self {
+        Self { from_end: false, offset: LengthPercentage::Percent(p) }
+    }
+}
+
+/// `background-position`: horizontal then vertical.
+pub type BgPosition = (BgEdge, BgEdge);
+
+/// `background-repeat`: whether the image tiles horizontally and
+/// vertically (`space` and `round` tile like `repeat`).
+pub type BgRepeat = (bool, bool);
+
+/// One layer of the `background` or `mask` shorthand.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     /// The image.
@@ -99,6 +136,147 @@ pub struct Layer {
     pub origin: BgBox,
     /// `background-clip`.
     pub clip: BgBox,
+    /// `background-position`.
+    pub position: BgPosition,
+    /// `background-size`.
+    pub size: BgSize,
+    /// `background-repeat`.
+    pub repeat: BgRepeat,
+}
+
+/// The initial `background-position` (`0% 0%`).
+#[must_use]
+pub fn initial_position() -> BgPosition {
+    (BgEdge::percent(0.0), BgEdge::percent(0.0))
+}
+
+/// `background-size`: a comma-separated list.
+pub fn sizes(p: &mut Parser<'_>) -> Option<Vec<BgSize>> {
+    comma_list(p, size)
+}
+
+/// `background-position`: a comma-separated list.
+pub fn positions(p: &mut Parser<'_>) -> Option<Vec<BgPosition>> {
+    comma_list(p, bg_position)
+}
+
+/// `background-repeat`: a comma-separated list.
+pub fn repeats(p: &mut Parser<'_>) -> Option<Vec<BgRepeat>> {
+    comma_list(p, repeat)
+}
+
+fn size(p: &mut Parser<'_>) -> Option<BgSize> {
+    if p.keyword("cover") {
+        return Some(BgSize::Cover);
+    }
+    if p.keyword("contain") {
+        return Some(BgSize::Contain);
+    }
+    let one = |p: &mut Parser<'_>| if p.keyword("auto") { Some(None) } else { parse_length_percentage(p).map(Some) };
+    let w = one(p)?;
+    let h = p.try_parse(one).unwrap_or(None);
+    Some(BgSize::Explicit(w, h))
+}
+
+fn repeat(p: &mut Parser<'_>) -> Option<BgRepeat> {
+    let tiles = |k: &str| match k {
+        "repeat" | "space" | "round" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    let first = p.ident()?;
+    match first.as_str() {
+        "repeat-x" => return Some((true, false)),
+        "repeat-y" => return Some((false, true)),
+        _ => {}
+    }
+    let x = tiles(&first)?;
+    let y = p.try_parse(|p| tiles(&p.ident()?)).unwrap_or(x);
+    Some((x, y))
+}
+
+/// `<bg-position>` (CSS Backgrounds 3 §3.6): one to four values.
+fn bg_position(p: &mut Parser<'_>) -> Option<BgPosition> {
+    #[derive(Clone)]
+    enum V {
+        Kw(&'static str),
+        Lp(LengthPercentage),
+    }
+    let item = |p: &mut Parser<'_>| -> Option<V> {
+        if let Some(lp) = p.try_parse(parse_length_percentage) {
+            return Some(V::Lp(lp));
+        }
+        p.try_parse(|p| {
+            Some(V::Kw(match p.ident()?.as_str() {
+                "left" => "left",
+                "right" => "right",
+                "top" => "top",
+                "bottom" => "bottom",
+                "center" => "center",
+                _ => return None,
+            }))
+        })
+    };
+    let mut vals = Vec::new();
+    while vals.len() < 4 {
+        match p.try_parse(item) {
+            Some(v) => vals.push(v),
+            None => break,
+        }
+    }
+    let kw = |k: &str| match k {
+        "left" | "top" => BgEdge::percent(0.0),
+        "right" | "bottom" => BgEdge::percent(100.0),
+        _ => BgEdge::percent(50.0),
+    };
+    let vertical = |v: &V| matches!(v, V::Kw("top" | "bottom"));
+    let horizontal = |v: &V| matches!(v, V::Kw("left" | "right"));
+    let edge = |v: &V| match v {
+        V::Kw(k) => kw(k),
+        V::Lp(l) => BgEdge { from_end: false, offset: l.clone() },
+    };
+    match vals.as_slice() {
+        [] => None,
+        [a] if vertical(a) => Some((BgEdge::percent(50.0), edge(a))),
+        [a] => Some((edge(a), BgEdge::percent(50.0))),
+        [a, b] if vertical(a) || horizontal(b) => {
+            if matches!(a, V::Lp(_)) || matches!(b, V::Lp(_)) {
+                return None; // `top 10px` is not a valid two-value form
+            }
+            Some((edge(b), edge(a)))
+        }
+        [a, b] => Some((edge(a), edge(b))),
+        // Three or four values: keywords, each optionally followed by an
+        // offset from that edge.
+        _ => {
+            let mut x = None;
+            let mut y = None;
+            let mut i = 0;
+            while i < vals.len() {
+                let V::Kw(k) = vals[i] else { return None };
+                let offset = match vals.get(i + 1) {
+                    Some(V::Lp(l)) => {
+                        i += 1;
+                        Some(l.clone())
+                    }
+                    _ => None,
+                };
+                let e = match (k, offset) {
+                    (_, None) => kw(k),
+                    ("center", Some(_)) => return None,
+                    ("right" | "bottom", Some(o)) => BgEdge { from_end: true, offset: o },
+                    (_, Some(o)) => BgEdge { from_end: false, offset: o },
+                };
+                let slot = if matches!(k, "top" | "bottom") || (k == "center" && x.is_none() && i > 0) { &mut y } else if x.is_none() { &mut x } else { &mut y };
+                if slot.is_some() {
+                    return None;
+                }
+                *slot = Some(e);
+                i += 1;
+            }
+            Some((x.unwrap_or(BgEdge::percent(50.0)), y.unwrap_or(BgEdge::percent(50.0))))
+        }
+    }
 }
 
 /// `background-image`: a comma-separated list of images.
@@ -113,10 +291,21 @@ pub fn boxes(p: &mut Parser<'_>) -> Option<Vec<BgBox>> {
 
 /// The `background` shorthand: its layers and the final layer's colour.
 pub fn shorthand(p: &mut Parser<'_>) -> Option<(Vec<Layer>, Option<Color>)> {
+    layers(p, false)
+}
+
+/// The `mask`/`-webkit-mask` shorthand's layers (CSS Masking 1 §7.10).
+/// The boxes default to `border-box`; mode and compositing keywords are
+/// accepted and not used.
+pub fn mask_shorthand(p: &mut Parser<'_>) -> Option<Vec<Layer>> {
+    layers(p, true).map(|(l, _)| l)
+}
+
+fn layers(p: &mut Parser<'_>, mask: bool) -> Option<(Vec<Layer>, Option<Color>)> {
     let mut layers = Vec::new();
     let mut color = None;
     loop {
-        let (mut img, mut boxes_seen) = (None, Vec::new());
+        let (mut img, mut boxes_seen, mut pos, mut sz, mut rep) = (None, Vec::new(), None, None, None);
         while let Some(t) = p.peek() {
             if matches!(t, Token::Comma) {
                 break;
@@ -125,20 +314,54 @@ pub fn shorthand(p: &mut Parser<'_>) -> Option<(Vec<Layer>, Option<Color>)> {
                 && let Some(i) = p.try_parse(image)
             {
                 img = Some(i);
+            } else if pos.is_none()
+                && let Some(ps) = p.try_parse(bg_position)
+            {
+                pos = Some(ps);
+                // `position / size`.
+                if matches!(p.peek(), Some(Token::Delim('/'))) {
+                    p.next();
+                    sz = Some(size(p)?);
+                }
+            } else if rep.is_none()
+                && let Some(r) = p.try_parse(repeat)
+            {
+                rep = Some(r);
             } else if let Some(b) = p.try_parse(bg_box) {
                 boxes_seen.push(b);
-            } else if color.is_none()
+            } else if p.try_parse(|p| matches!(p.ident()?.as_str(), "scroll" | "fixed" | "local").then_some(())).is_some() {
+                // `background-attachment`: not supported.
+            } else if mask
+                && p.try_parse(|p| {
+                    matches!(
+                        p.ident()?.as_str(),
+                        "no-clip" | "alpha" | "luminance" | "match-source" | "add" | "subtract" | "intersect" | "exclude"
+                    )
+                    .then_some(())
+                })
+                .is_some()
+            {
+            } else if !mask
+                && color.is_none()
                 && let Some(c) = p.try_parse(parse_color)
             {
                 color = Some(c);
-            } else if let Some(Token::Function(_)) = p.next() {
-                p.function_args(); // positions, sizes, repeat: not used yet
+            } else {
+                return None;
             }
         }
         // One box sets both; two are origin then clip (§3.10).
-        let origin = boxes_seen.first().copied().unwrap_or(BgBox::PaddingBox);
+        let default_origin = if mask { BgBox::BorderBox } else { BgBox::PaddingBox };
+        let origin = boxes_seen.first().copied().unwrap_or(default_origin);
         let clip = boxes_seen.get(1).or(boxes_seen.first()).copied().unwrap_or(BgBox::BorderBox);
-        layers.push(Layer { image: img.unwrap_or(BgImage::None), origin, clip });
+        layers.push(Layer {
+            image: img.unwrap_or(BgImage::None),
+            origin,
+            clip,
+            position: pos.unwrap_or_else(initial_position),
+            size: sz.unwrap_or(BgSize::Explicit(None, None)),
+            repeat: rep.unwrap_or((true, true)),
+        });
         if !matches!(p.next(), Some(Token::Comma)) {
             break;
         }
@@ -176,7 +399,20 @@ fn image(p: &mut Parser<'_>) -> Option<BgImage> {
                 "repeating-linear-gradient" => linear(&mut a, true),
                 "radial-gradient" => radial(&mut a, false),
                 "repeating-radial-gradient" => radial(&mut a, true),
-                "url" | "image-set" | "image" | "cross-fade" | "element" | "conic-gradient" | "repeating-conic-gradient" => {
+                "url" => {
+                    return match a.next() {
+                        Some(Token::String(s) | Token::Ident(s)) => Some(BgImage::Url(s.clone())),
+                        _ => Some(BgImage::None),
+                    };
+                }
+                // The first candidate: its resolution is not considered.
+                "image-set" => {
+                    return image(&mut a).or_else(|| match a.next() {
+                        Some(Token::String(s)) => Some(BgImage::Url(s.clone())),
+                        _ => None,
+                    });
+                }
+                "image" | "cross-fade" | "element" | "conic-gradient" | "repeating-conic-gradient" => {
                     return Some(BgImage::Unsupported);
                 }
                 _ => return None,
@@ -341,7 +577,7 @@ mod tests {
         let imgs = parse("linear-gradient(to bottom right, red, blue), radial-gradient(circle at top, white, transparent 70%), url(a.png)", images).unwrap();
         assert!(matches!(&imgs[0], BgImage::Gradient(g) if g.kind == GradientKind::Linear(LinearDirection::To(1, 1))));
         assert!(matches!(&imgs[1], BgImage::Gradient(Gradient { kind: GradientKind::Radial { circle: true, .. }, .. })));
-        assert_eq!(imgs[2], BgImage::Unsupported);
+        assert_eq!(imgs[2], BgImage::Url("a.png".into()));
         assert!(parse("linear-gradient(red)", images).is_some(), "one stop is a solid colour");
         assert!(parse("linear-gradient(10px, red, blue)", images).is_none());
     }
@@ -355,8 +591,35 @@ mod tests {
         assert_eq!(layers[1].clip, BgBox::BorderBox);
         assert_eq!(color, None);
         let (layers, color) = parse("url(a.png) #fff no-repeat center / cover padding-box content-box", shorthand).unwrap();
-        assert_eq!(layers[0].image, BgImage::Unsupported);
+        assert_eq!(layers[0].image, BgImage::Url("a.png".into()));
         assert_eq!((layers[0].origin, layers[0].clip), (BgBox::PaddingBox, BgBox::ContentBox));
+        assert_eq!(layers[0].size, BgSize::Cover);
+        assert_eq!(layers[0].repeat, (false, false));
+        assert_eq!(layers[0].position, (BgEdge::percent(50.0), BgEdge::percent(50.0)));
         assert_eq!(color, Some(Color::Rgba(Rgba::WHITE)));
+        assert!(parse("url(a.png) fixed", shorthand).is_some(), "attachment is accepted");
+        assert!(parse("url(a.png) bogus", shorthand).is_none());
+    }
+
+    #[test]
+    fn mask_shorthand_as_youtube_writes_it() {
+        let layers = parse("url(https://example.test/i.svg) no-repeat center / cover", mask_shorthand).unwrap();
+        assert_eq!(layers[0].image, BgImage::Url("https://example.test/i.svg".into()));
+        assert_eq!((layers[0].size.clone(), layers[0].repeat), (BgSize::Cover, (false, false)));
+        assert_eq!(layers[0].origin, BgBox::BorderBox, "mask-origin defaults to border-box");
+        assert!(parse("linear-gradient(black, transparent) alpha intersect", mask_shorthand).is_some());
+    }
+
+    #[test]
+    fn positions_sizes_and_repeats() {
+        let p = |s| parse(s, positions).unwrap()[0].clone();
+        assert_eq!(p("top"), (BgEdge::percent(50.0), BgEdge::percent(0.0)));
+        assert_eq!(p("bottom left"), (BgEdge::percent(0.0), BgEdge::percent(100.0)));
+        assert_eq!(p("10px 25%"), (BgEdge { from_end: false, offset: LengthPercentage::Length(crate::values::Length::Px(10.0)) }, BgEdge::percent(25.0)));
+        let (x, y) = p("right 10px top 5px");
+        assert!(x.from_end && !y.from_end);
+        assert!(parse("top 10px", positions).is_none());
+        assert_eq!(parse("auto 50%, contain", sizes).unwrap(), vec![BgSize::Explicit(None, Some(LengthPercentage::Percent(50.0))), BgSize::Contain]);
+        assert_eq!(parse("repeat-x, no-repeat repeat, space", repeats).unwrap(), vec![(true, false), (false, true), (true, true)]);
     }
 }

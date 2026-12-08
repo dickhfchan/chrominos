@@ -17,6 +17,11 @@ use chrominos_css::values::Length;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
+/// A computed grid track list (CSS Grid 1 §7.2).
+pub type GridTrackList = chrominos_css::grid::TrackList<LengthPercentage>;
+/// A computed track sizing function.
+pub type GridTrackSize = chrominos_css::grid::TrackSize<LengthPercentage>;
+
 /// A computed `<length-percentage>`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LengthPercentage {
@@ -203,6 +208,72 @@ pub struct ComputedGradient {
     pub repeating: bool,
 }
 
+/// A computed `<image>`: a gradient, or a URL (resolved against the
+/// stylesheet's URL when the sheet was loaded; relative URLs left are
+/// relative to the document).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComputedImage {
+    /// A gradient.
+    Gradient(ComputedGradient),
+    /// `url()`.
+    Url(Arc<str>),
+}
+
+/// A computed `background-size`/`mask-size` (CSS Backgrounds 3 §3.9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BgSize {
+    /// `cover`.
+    Cover,
+    /// `contain`.
+    Contain,
+    /// Width and height; `None` is `auto`.
+    Explicit(Option<LengthPercentage>, Option<LengthPercentage>),
+}
+
+/// The layers of `background-*` or `mask-*` beyond images and boxes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageLayers {
+    /// Images, topmost first (`None`: no image, or one not rendered).
+    pub image: Arc<[Option<ComputedImage>]>,
+    /// Sizes, repeated to match the images.
+    pub size: Arc<[BgSize]>,
+    /// Positions: offsets whose percentages are of the area minus the
+    /// image (§3.6).
+    pub position: Arc<[(LengthPercentage, LengthPercentage)]>,
+    /// Whether each layer tiles horizontally and vertically.
+    pub repeat: Arc<[(bool, bool)]>,
+}
+
+impl Default for ImageLayers {
+    fn default() -> Self {
+        Self {
+            image: Arc::from([]),
+            size: Arc::from([BgSize::Explicit(None, None)]),
+            position: Arc::from([(LengthPercentage::Percent(0.0), LengthPercentage::Percent(0.0))]),
+            repeat: Arc::from([(true, true)]),
+        }
+    }
+}
+
+impl ImageLayers {
+    /// Layer `i`'s size, position and repeat (lists cycle, §2.2).
+    #[must_use]
+    pub fn layer(&self, i: usize) -> (BgSize, (LengthPercentage, LengthPercentage), (bool, bool)) {
+        let pick = |n: usize| if n == 0 { 0 } else { i % n };
+        (
+            self.size.get(pick(self.size.len())).copied().unwrap_or(BgSize::Explicit(None, None)),
+            self.position.get(pick(self.position.len())).copied().unwrap_or((LengthPercentage::Percent(0.0), LengthPercentage::Percent(0.0))),
+            self.repeat.get(pick(self.repeat.len())).copied().unwrap_or((true, true)),
+        )
+    }
+
+    /// Whether any layer has an image.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.image.iter().any(Option::is_some)
+    }
+}
+
 /// The geometry of a [`ComputedGradient`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum GradientShape {
@@ -285,7 +356,12 @@ pub struct ComputedStyle {
     pub background_color: Rgba,
     /// `background-image` layers, topmost first (`None`: no image, or one
     /// that is not rendered yet).
-    pub background_image: Arc<[Option<ComputedGradient>]>,
+    pub background_image: Arc<[Option<ComputedImage>]>,
+    /// `background-size`, `-position` and `-repeat` (its `image` is
+    /// unused: see `background_image`).
+    pub background_layers: ImageLayers,
+    /// `mask-image`, `-size`, `-position` and `-repeat` (CSS Masking 1 §7).
+    pub mask: ImageLayers,
     /// `background-clip`, per layer (repeated to match the images).
     pub background_clip: Arc<[BgBox]>,
     /// `background-origin`, per layer.
@@ -350,6 +426,25 @@ pub struct ComputedStyle {
     pub align_items: ItemAlignment,
     /// `align-self`
     pub align_self: ItemAlignment,
+    /// `justify-items` (`Normal` initially; `legacy` computes to it).
+    pub justify_items: ItemAlignment,
+    /// `justify-self`.
+    pub justify_self: ItemAlignment,
+    /// `grid-template-columns` / `grid-template-rows`.
+    pub grid_template_columns: Arc<GridTrackList>,
+    /// `grid-template-rows`.
+    pub grid_template_rows: Arc<GridTrackList>,
+    /// `grid-template-areas`.
+    pub grid_template_areas: Option<Arc<chrominos_css::grid::GridAreas>>,
+    /// `grid-auto-columns`.
+    pub grid_auto_columns: Arc<[GridTrackSize]>,
+    /// `grid-auto-rows`.
+    pub grid_auto_rows: Arc<[GridTrackSize]>,
+    /// `grid-auto-flow`.
+    pub grid_auto_flow: chrominos_css::grid::AutoFlow,
+    /// `grid-row-start`, `grid-column-start`, `grid-row-end`,
+    /// `grid-column-end` (the `grid-area` order).
+    pub grid_placement: Arc<[chrominos_css::grid::GridLine; 4]>,
     /// `row-gap`
     pub row_gap: LengthPercentage,
     /// `column-gap`
@@ -365,6 +460,21 @@ pub struct ComputedStyle {
     pub overflow_y: Overflow,
     /// `opacity`, in [0, 1].
     pub opacity: f32,
+    /// `clip`: `rect()` offsets from the border box's top-left corner (top,
+    /// right, bottom, left; `None` = that border edge), or `None` for
+    /// `auto`. Only absolutely positioned boxes are clipped.
+    pub clip: Option<[Option<f32>; 4]>,
+    /// `fill` (inherited; `currentcolor` kept, resolved at use).
+    pub fill: chrominos_css::properties::SvgPaint,
+    /// `stroke` (inherited).
+    pub stroke: chrominos_css::properties::SvgPaint,
+    /// `stroke-width` (inherited; percentages of the viewport diagonal are
+    /// not resolved, they apply to SVG user space).
+    pub stroke_width: LengthPercentage,
+    /// `container-type`.
+    pub container_type: chrominos_css::properties::ContainerType,
+    /// `container-name` (empty for `none`).
+    pub container_name: Arc<[String]>,
     /// `appearance`.
     pub appearance: Appearance,
     /// Whether `resize` is not `none` (a scroll container then shows a
@@ -434,6 +544,8 @@ impl ComputedStyle {
             background_image: Arc::from([]),
             background_clip: Arc::from([BgBox::BorderBox]),
             background_origin: Arc::from([BgBox::PaddingBox]),
+            background_layers: ImageLayers::default(),
+            mask: ImageLayers::default(),
             margin: [LengthPercentageAuto::Px(0.0); 4],
             padding: [LengthPercentage::ZERO; 4],
             border_width: [0.0; 4],
@@ -464,6 +576,15 @@ impl ComputedStyle {
             align_content: ContentAlignment::Normal,
             align_items: ItemAlignment::Normal,
             align_self: ItemAlignment::Auto,
+            justify_items: ItemAlignment::Normal,
+            justify_self: ItemAlignment::Auto,
+            grid_template_columns: Arc::new(GridTrackList::default()),
+            grid_template_rows: Arc::new(GridTrackList::default()),
+            grid_template_areas: None,
+            grid_auto_columns: Arc::from([GridTrackSize::auto()]),
+            grid_auto_rows: Arc::from([GridTrackSize::auto()]),
+            grid_auto_flow: chrominos_css::grid::AutoFlow::default(),
+            grid_placement: Arc::new(Default::default()),
             row_gap: LengthPercentage::ZERO,
             column_gap: LengthPercentage::ZERO,
             border_spacing: (0.0, 0.0),
@@ -471,6 +592,12 @@ impl ComputedStyle {
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             opacity: 1.0,
+            clip: None,
+            fill: chrominos_css::properties::SvgPaint::Color(chrominos_css::Color::Rgba(chrominos_css::Rgba { r: 0, g: 0, b: 0, a: 255 })),
+            stroke: chrominos_css::properties::SvgPaint::None,
+            stroke_width: LengthPercentage::Px(1.0),
+            container_type: chrominos_css::properties::ContainerType::Normal,
+            container_name: Arc::from([]),
             appearance: Appearance::None,
             resizable: false,
             author_background: false,
@@ -505,6 +632,9 @@ impl ComputedStyle {
             border_collapse: self.border_collapse,
             applied_text_decorations: self.applied_text_decorations,
             text_decoration_color: self.text_decoration_color,
+            fill: self.fill.clone(),
+            stroke: self.stroke.clone(),
+            stroke_width: self.stroke_width,
             ..Self::initial()
         }
     }
@@ -536,7 +666,7 @@ impl ComputedStyle {
     /// CSS Color 4 §3.2): positioned with a `z-index`, or `opacity` < 1.
     #[must_use]
     pub fn creates_stacking_context(&self) -> bool {
-        (self.is_positioned() && self.z_index.is_some()) || self.opacity < 1.0 || self.has_transform()
+        (self.is_positioned() && self.z_index.is_some()) || self.opacity < 1.0 || self.has_transform() || self.mask.any()
     }
 
     /// Whether `transform` is not `none` (the box then forms a stacking
@@ -556,6 +686,12 @@ impl ComputedStyle {
     #[must_use]
     pub fn is_flex_container(&self) -> bool {
         matches!(self.display, Display::Flex | Display::InlineFlex)
+    }
+
+    /// Whether the box is a grid container (CSS Grid 1 §5).
+    #[must_use]
+    pub fn is_grid_container(&self) -> bool {
+        matches!(self.display, Display::Grid | Display::InlineGrid)
     }
 
     /// Whether the box floats.

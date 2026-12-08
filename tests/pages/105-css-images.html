@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.4">
+<title>CSS url() images: backgrounds and masks</title>
+<style>
+  body { margin: 8px; font: 14px sans-serif; }
+  .row { display: flex; gap: 12px; margin-bottom: 12px; align-items: flex-start; }
+  .b { width: 120px; height: 90px; border: 2px solid #5f6368; }
+  /* Sizing, positioning and tiling (CSS Backgrounds 3 §3.4-3.9). */
+  .tile { background: #fff url(assets/quad-80x60.png); }
+  .norep { background: #fef7e0 url(assets/quad-80x60.png) no-repeat 10px 15px; }
+  .cover { background: url(assets/quad-80x60.png) center / cover no-repeat; }
+  .contain { background: #e6f4ea url(assets/quad-80x60.png) center / contain no-repeat; }
+  .repx { background-image: url(assets/solid-40x40.png); background-repeat: repeat-x; background-position: right 5px bottom 5px; background-color: #fce8e6; }
+  .size { background: url(assets/quad-80x60.png) 0 0 / 40px auto; }
+  .round { border-radius: 16px; background: url(assets/quad-80x60.png) center / cover; }
+  .svgbg { background: url(assets/disc-24.svg) no-repeat center / 48px 48px #e8f0fe; }
+  /* Masks (CSS Masking 1 §7), written as YouTube writes its icons. */
+  .icon { width: 24px; height: 24px; }
+  .icon div { width: 100%; height: 100%; display: block; background-color: currentcolor;
+    -webkit-mask: url(assets/disc-24.svg) no-repeat center / cover; mask: url(assets/disc-24.svg) no-repeat center / cover; }
+  .big { width: 96px; height: 96px; color: #1a73e8; }
+  .fade { width: 200px; height: 60px; background: #188038; -webkit-mask-image: linear-gradient(to right, black, transparent); mask-image: linear-gradient(to right, black, transparent); }
+  .tiled-mask { width: 120px; height: 48px; background: #a142f4; mask: url(assets/disc-24.svg) 0 0 / 24px 24px repeat; }
+  .missing { width: 40px; height: 40px; background: red; mask-image: url(assets/does-not-exist.svg); }
+</style>
+</head>
+<body>
+<div class="row">
+  <div class="b tile"></div><div class="b norep"></div><div class="b cover"></div><div class="b contain"></div>
+</div>
+<div class="row">
+  <div class="b repx"></div><div class="b size"></div><div class="b round"></div><div class="b svgbg"></div>
+</div>
+<div class="row">
+  <div class="icon"><div></div></div>
+  <div class="icon" style="color:#c5221f"><div></div></div>
+  <div class="icon big"><div></div></div>
+  <div class="fade"></div>
+  <div class="tiled-mask"></div>
+  <div class="missing"></div>
+</div>
+</body>
+</html>

@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.4">
+<title>Shadow DOM and custom elements</title>
+<style>
+  body { margin: 8px; font: 16px sans-serif; }
+  .card { display: block; margin-bottom: 10px; }
+  .card b { color: #c5221f; } /* does not reach into the shadow tree */
+  x-badge { color: #188038; }
+</style>
+</head>
+<body>
+<!-- Declarative shadow DOM: scoped styles, :host, named and default slots. -->
+<div class="card">
+  <template shadowrootmode="open">
+    <style>
+      :host { display: block; border: 3px solid #1a73e8; padding: 8px; background: #e8f0fe; width: 300px; }
+      h2 { margin: 0 0 6px; font-size: 18px; color: #174ea6; }
+      b { color: #e8710a; }
+      ::slotted(p) { margin: 4px 0; padding-left: 10px; border-left: 4px solid #9334e6; }
+      ::slotted(.note) { font-style: italic; }
+    </style>
+    <h2><slot name="title">Untitled</slot></h2>
+    <b>shadow bold</b>
+    <slot></slot>
+    <footer><slot name="footer"><span style="color:#5f6368">fallback footer</span></slot></footer>
+  </template>
+  <span slot="title">Declarative card</span>
+  <p>First slotted paragraph</p>
+  <p class="note">Second, a note</p>
+</div>
+
+<!-- A custom element that builds its shadow tree in its constructor and
+     reflects an observed attribute. -->
+<x-badge label="defined later" id="badge"></x-badge>
+<x-meter value="30"></x-meter>
+<x-meter value="75"></x-meter>
+
+<script>
+  class Badge extends HTMLElement {
+    static get observedAttributes() { return ['label']; }
+    constructor() {
+      super();
+      const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = '<style>:host { display: inline-block; padding: 4px 10px; border-radius: 12px; background: #fce8e6; margin: 4px 0 10px; } span { font-weight: bold; }</style><span></span>';
+    }
+    attributeChangedCallback(name, old, value) { this.shadowRoot.querySelector('span').textContent = value; }
+  }
+  class Meter extends HTMLElement {
+    connectedCallback() {
+      if (this.shadowRoot) return;
+      const r = this.attachShadow({ mode: 'closed' });
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(':host { display: block; width: 300px; height: 14px; background: #dadce0; margin: 6px 0; } div { height: 100%; background: #34a853; }');
+      r.adoptedStyleSheets = [sheet];
+      r.innerHTML = '<div></div>';
+      r.firstChild.style.width = this.getAttribute('value') + '%';
+    }
+  }
+  customElements.define('x-badge', Badge);
+  customElements.define('x-meter', Meter);
+  document.getElementById('badge').setAttribute('label', 'custom badge');
+</script>
+</body>
+</html>

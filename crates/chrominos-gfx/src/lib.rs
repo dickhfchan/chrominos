@@ -191,6 +191,24 @@ pub enum DisplayItem {
         /// The decoded image.
         bitmap: std::sync::Arc<Bitmap>,
     },
+    /// Tile a bitmap over `area` (CSS Backgrounds 3 §3): one tile is drawn
+    /// at `tile` and repeated along the axes `repeat` says.
+    ImageTiles {
+        /// The painting area: nothing is drawn outside it.
+        area: RectF,
+        /// One tile's position and size.
+        tile: RectF,
+        /// Whether the tile repeats horizontally and vertically.
+        repeat: (bool, bool),
+        /// The decoded image.
+        bitmap: std::sync::Arc<Bitmap>,
+    },
+    /// Until the matching `PopMask`, drawing is multiplied by the alpha of
+    /// these mask layers, added together (CSS Masking 1 §7); nothing shows
+    /// outside them.
+    PushMask(std::sync::Arc<[MaskLayer]>),
+    /// End of masked content.
+    PopMask,
     /// Until the matching `PopFixed`, items do not scroll
     /// (`position: fixed` content): see [`Canvas::draw_scrolled`].
     PushFixed,
@@ -366,13 +384,97 @@ impl RRect {
 /// a rounded shape when this entry is one.
 #[derive(Clone)]
 struct ClipEntry {
+    /// Unique per push: the stack is last-in first-out, so the top
+    /// entry's id names the whole stack (for the cached mask).
+    id: u64,
     rect: RectF,
+    /// The rounded rectangle `shape` outlines (device px), when it is one.
+    round: Option<RRect>,
     shape: Option<tiny_skia::Path>,
 }
 
 /// What a pushed offscreen layer is composited with.
+/// The cached clip mask, when [`Canvas::prepare_mask`] said one is needed.
+fn cached_mask(cache: &Option<(u64, tiny_skia::Mask)>, needed: bool) -> Option<&tiny_skia::Mask> {
+    cache.as_ref().filter(|_| needed).map(|(_, m)| m)
+}
+
+fn path_bounds(p: &tiny_skia::Path) -> RectF {
+    let b = p.bounds();
+    RectF::new(b.x(), b.y(), b.width(), b.height())
+}
+
+/// `r` rounded out to whole pixels and clamped to a `w`×`h` pixmap.
+fn pixel_bounds(r: RectF, w: f32, h: f32) -> RectF {
+    let (x0, y0) = (r.x.floor().max(0.0), r.y.floor().max(0.0));
+    let (x1, y1) = ((r.x + r.w).ceil().min(w), (r.y + r.h).ceil().min(h));
+    RectF::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// The paint `draw_pixmap` composites a layer with.
+fn layer_paint(layer: &tiny_skia::Pixmap, opacity: f32, quality: tiny_skia::FilterQuality) -> tiny_skia::Paint<'_> {
+    tiny_skia::Paint {
+        shader: tiny_skia::Pattern::new(layer.as_ref(), tiny_skia::SpreadMode::Pad, quality, opacity, tiny_skia::Transform::identity()),
+        anti_alias: false,
+        ..tiny_skia::Paint::default()
+    }
+}
+
+/// One layer of a [`DisplayItem::PushMask`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskLayer {
+    /// The mask painting area.
+    pub area: RectF,
+    /// The image.
+    pub source: MaskSource,
+}
+
+/// What a [`MaskLayer`] draws.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MaskSource {
+    /// A bitmap tiled like [`DisplayItem::ImageTiles`].
+    Image {
+        /// One tile's position and size.
+        tile: RectF,
+        /// Whether it repeats horizontally and vertically.
+        repeat: (bool, bool),
+        /// The decoded image.
+        bitmap: std::sync::Arc<Bitmap>,
+    },
+    /// A gradient filling the area.
+    Gradient(Gradient),
+}
+
+/// Fills `area` of `target` (device px) with `bitmap` tiled from `tile`;
+/// a non-repeating axis covers only the tile's extent.
+fn fill_tiles(target: &mut tiny_skia::PixmapMut<'_>, area: RectF, tile: RectF, repeat: (bool, bool), bitmap: &Bitmap, mask: Option<&tiny_skia::Mask>) {
+    #[allow(clippy::cast_precision_loss)]
+    let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
+    if tile.w <= 0.0 || tile.h <= 0.0 || bw == 0.0 || bh == 0.0 {
+        return;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (area.x, area.y, area.x + area.w, area.y + area.h);
+    if !repeat.0 {
+        (x0, x1) = (x0.max(tile.x), x1.min(tile.x + tile.w));
+    }
+    if !repeat.1 {
+        (y0, y1) = (y0.max(tile.y), y1.min(tile.y + tile.h));
+    }
+    let Some(r) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) else { return };
+    let (sx, sy) = (tile.w / bw, tile.h / bh);
+    let unscaled = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4;
+    let quality = if unscaled { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
+    let spread = if repeat.0 || repeat.1 { tiny_skia::SpreadMode::Repeat } else { tiny_skia::SpreadMode::Pad };
+    let pattern = tiny_skia::Pattern::new(bitmap.pixmap.as_ref(), spread, quality, 1.0, tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, tile.x, tile.y));
+    let paint = tiny_skia::Paint { shader: pattern, anti_alias: false, ..tiny_skia::Paint::default() };
+    target.fill_rect(r, &paint, tiny_skia::Transform::identity(), mask);
+}
+
 enum LayerKind {
     Opacity(f32),
+    /// The mask's alpha over a device rectangle at `(x, y)`; `None` when
+    /// it covers nothing.
+    Mask(Option<(tiny_skia::Pixmap, usize, usize)>),
     /// Device-space matrix, and the clip stack outside the layer.
     Transform(tiny_skia::Transform, Vec<ClipEntry>),
 }
@@ -459,7 +561,17 @@ pub struct Canvas {
     clip_stack: Vec<ClipEntry>,
     /// Pixmaps under the current offscreen layers, with how each layer is
     /// composited onto them.
-    layers: Vec<(tiny_skia::Pixmap, LayerKind)>,
+    layers: Vec<(tiny_skia::Pixmap, LayerKind, Option<RectF>)>,
+    /// What the current layer's drawing may have touched (device px):
+    /// only this much of it is composited and cleared.
+    dirty: Option<RectF>,
+    /// Cleared, canvas-sized pixmaps for reuse as layers.
+    pool: Vec<tiny_skia::Pixmap>,
+    /// The clip mask for the stack whose top entry has this id.
+    mask_cache: Option<(u64, tiny_skia::Mask)>,
+    /// The cached mask's non-zero pixel rows and columns, `(x0, y0, x1, y1)`.
+    mask_region: (usize, usize, usize, usize),
+    next_clip_id: u64,
     /// Device scale factor: CSS px → device px (2.0 on Retina displays).
     scale: f32,
 }
@@ -504,7 +616,7 @@ impl Canvas {
     /// Fails if either dimension is zero.
     pub fn new(width: u32, height: u32) -> Result<Self, GfxError> {
         let pixmap = tiny_skia::Pixmap::new(width, height).ok_or(GfxError::InvalidSize)?;
-        Ok(Self { pixmap, clip_stack: Vec::new(), layers: Vec::new(), scale: 1.0 })
+        Ok(Self { pixmap, clip_stack: Vec::new(), layers: Vec::new(), dirty: None, pool: Vec::new(), mask_cache: None, mask_region: (0, 0, 0, 0), next_clip_id: 0, scale: 1.0 })
     }
 
     /// Sets the device scale factor used by [`Canvas::draw_display_list`].
@@ -570,26 +682,121 @@ impl Canvas {
         }
     }
 
-    fn clip_mask(&self) -> Option<tiny_skia::Mask> {
-        let clip = self.clip_stack.last()?.rect;
-        let mut mask = tiny_skia::Mask::new(self.width(), self.height())?;
-        let path = tiny_skia::PathBuilder::from_rect(tiny_skia::Rect::from_xywh(clip.x, clip.y, clip.w.max(0.01), clip.h.max(0.01))?);
-        mask.fill_path(&path, tiny_skia::FillRule::Winding, false, tiny_skia::Transform::identity());
-        for shape in self.clip_stack.iter().filter_map(|c| c.shape.as_ref()) {
-            mask.intersect_path(shape, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+    /// Makes the cached mask match the clip stack, unless drawing within
+    /// `bounds` (device px) needs none: a rectangular clip that contains
+    /// it. Read the mask with [`cached_mask`] afterwards.
+    fn prepare_mask(&mut self, bounds: Option<RectF>) -> bool {
+        let Some(top) = self.clip_stack.last() else { return false };
+        // Away from its corners a rounded clip covers fully, like a
+        // rectangle.
+        let inside_corners = |b: RectF| {
+            self.clip_stack.iter().filter(|c| c.shape.is_some()).all(|c| {
+                c.round.is_some_and(|rr| {
+                    let b = RectF::new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0);
+                    let r = rr.rect;
+                    let [tl, tr, br, bl] = rr.radii;
+                    let corners = [
+                        RectF::new(r.x, r.y, tl.0, tl.1),
+                        RectF::new(r.x + r.w - tr.0, r.y, tr.0, tr.1),
+                        RectF::new(r.x + r.w - br.0, r.y + r.h - br.1, br.0, br.1),
+                        RectF::new(r.x, r.y + r.h - bl.1, bl.0, bl.1),
+                    ];
+                    b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h && corners.iter().all(|k| k.intersect(&b).is_empty())
+                })
+            })
+        };
+        // The pixmap's edges clip anyway.
+        #[allow(clippy::cast_precision_loss)]
+        let bounds = bounds.map(|b| {
+            let b = RectF::new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0).intersect(&RectF::new(0.0, 0.0, self.width() as f32, self.height() as f32));
+            RectF::new(b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0)
+        });
+        if let Some(b) = bounds
+            && inside_corners(b)
+        {
+            let c = top.rect;
+            // Pixel-aligned containment, so the non-anti-aliased mask
+            // would have covered every pixel the drawing touches.
+            let (cx0, cy0, cx1, cy1) = (c.x.ceil(), c.y.ceil(), (c.x + c.w).floor(), (c.y + c.h).floor());
+            if b.x - 1.0 >= cx0 && b.y - 1.0 >= cy0 && b.x + b.w + 1.0 <= cx1 && b.y + b.h + 1.0 <= cy1 {
+                return false;
+            }
         }
-        Some(mask)
+        let id = top.id;
+        if self.mask_cache.as_ref().is_none_or(|(c, _)| *c != id) {
+            self.build_mask(id);
+        }
+        self.mask_cache.is_some()
+    }
+
+    /// Builds the clip stack's mask into the cached one: the clip
+    /// rectangle (pixels whose centres it contains) times each rounded
+    /// shape's anti-aliased coverage. Only the clip rectangle's pixels
+    /// are computed and only the previous mask's are cleared: a mask the
+    /// size of the canvas for every clip made scrolling slow.
+    fn build_mask(&mut self, id: u64) {
+        let (w, h) = (self.width() as usize, self.height() as usize);
+        let mut mask = match self.mask_cache.take() {
+            Some((_, mut m)) => {
+                let (x0, y0, x1, y1) = self.mask_region;
+                for y in y0..y1 {
+                    m.data_mut()[y * w + x0..y * w + x1].fill(0);
+                }
+                m
+            }
+            None => match tiny_skia::Mask::new(self.width(), self.height()) {
+                Some(m) => m,
+                None => return,
+            },
+        };
+        self.mask_region = (0, 0, 0, 0);
+        let Some(clip) = self.clip_stack.last().map(|c| c.rect) else { return };
+        // Non-anti-aliased rectangle: pixel centres inside it.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+        let span = |a: f32, len: f32, max: usize| {
+            let lo = (a - 0.5).ceil().max(0.0) as usize;
+            let hi = ((a + len - 0.5).ceil().max(0.0) as usize).min(max);
+            (lo.min(hi), hi)
+        };
+        let (x0, x1) = span(clip.x, clip.w, w);
+        let (y0, y1) = span(clip.y, clip.h, h);
+        let (rw, rh) = (x1 - x0, y1 - y0);
+        if rw > 0 && rh > 0 {
+            let mut acc = vec![255u8; rw * rh];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let shift = tiny_skia::Transform::from_translate(-(x0 as f32), -(y0 as f32));
+            for shape in self.clip_stack.iter().filter_map(|c| c.shape.as_ref()) {
+                #[allow(clippy::cast_possible_truncation)]
+                let Some(mut sub) = tiny_skia::Mask::new(rw as u32, rh as u32) else { continue };
+                sub.fill_path(shape, tiny_skia::FillRule::Winding, true, shift);
+                for (a, &b) in acc.iter_mut().zip(sub.data()) {
+                    // tiny-skia's `premultiply_u8`, as `Mask::intersect_path`.
+                    let prod = u32::from(*a) * u32::from(b) + 128;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        *a = ((prod + (prod >> 8)) >> 8) as u8;
+                    }
+                }
+            }
+            let data = mask.data_mut();
+            for (row, y) in (y0..y1).enumerate() {
+                data[y * w + x0..y * w + x1].copy_from_slice(&acc[row * rw..(row + 1) * rw]);
+            }
+            self.mask_region = (x0, y0, x1, y1);
+        }
+        self.mask_cache = Some((id, mask));
     }
 
     /// Pushes a clip entry intersected with the current one.
     fn push_clip_entry(&mut self, rect: RectF, shape: Option<tiny_skia::Path>) {
         let r = rect.intersect(&self.clip());
-        self.clip_stack.push(ClipEntry { rect: r, shape });
+        self.next_clip_id += 1;
+        self.clip_stack.push(ClipEntry { id: self.next_clip_id, rect: r, shape, round: None });
     }
 
     /// Fills `path`, additionally limited to the polygon `wedge`.
     fn fill_path_in(&mut self, path: &tiny_skia::Path, rule: tiny_skia::FillRule, color: Color, wedge: Option<&tiny_skia::Path>) {
-        let mut mask = self.clip_mask();
+        let mut mask = if self.prepare_mask(None) { self.mask_cache.as_ref().map(|(_, m)| m.clone()) } else { None };
         if let Some(w) = wedge {
             let m = mask.get_or_insert_with(|| {
                 let mut m = tiny_skia::Mask::new(self.width(), self.height()).expect("canvas has a non-zero size");
@@ -609,21 +816,22 @@ impl Canvas {
             }
             return;
         };
-        let mask = self.clip_mask();
+        let use_mask = self.prepare_mask(Some(path_bounds(path)));
         let paint = tiny_skia::Paint { shader, anti_alias: true, ..Default::default() };
-        self.pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), mask.as_ref());
+        self.pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
     }
 
     fn fill_path(&mut self, path: &tiny_skia::Path, color: Color) {
-        let mask = self.clip_mask();
-        self.pixmap.fill_path(path, &Self::paint(color), tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), mask.as_ref());
+        let use_mask = self.prepare_mask(Some(path_bounds(path)));
+        self.pixmap.fill_path(path, &Self::paint(color), tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
     }
 
     fn stroke_path(&mut self, path: &tiny_skia::Path, width: f32, color: Color) {
-        let mask = self.clip_mask();
+        let b = path_bounds(path);
+        let use_mask = self.prepare_mask(Some(RectF::new(b.x - width, b.y - width, b.w + 2.0 * width, b.h + 2.0 * width)));
         let stroke =
             tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
-        self.pixmap.stroke_path(path, &Self::paint(color), &stroke, tiny_skia::Transform::identity(), mask.as_ref());
+        self.pixmap.stroke_path(path, &Self::paint(color), &stroke, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
     }
 
     /// Executes a display list, translated by `(dx, dy)` (e.g. minus the
@@ -667,7 +875,12 @@ impl Canvas {
                     oy += sy;
                 }
                 DisplayItem::PushOpacity(alpha) => self.push_layer(LayerKind::Opacity(*alpha)),
-                DisplayItem::PopOpacity | DisplayItem::PopTransform => self.pop_layer(),
+                DisplayItem::PopOpacity | DisplayItem::PopTransform | DisplayItem::PopMask => self.pop_layer(),
+                DisplayItem::PushMask(layers) => {
+                    let (ex, ey) = (dx + ox, oy + if fixed > 0 { dy } else { dy - scroll_y });
+                    let mask = self.render_mask(layers, ex, ey);
+                    self.push_layer(LayerKind::Mask(mask));
+                }
                 DisplayItem::PushTransform(m) => {
                     // Content is drawn untransformed at device position
                     // k·(p + d); composite it with k·(M·(q/k − d) + d).
@@ -686,30 +899,187 @@ impl Canvas {
         self.clip_stack.truncate(depth);
     }
 
+    /// Draws mask layers (document coordinates, drawn at offset
+    /// `(dx, dy)`) into a pixmap covering their device bounds within the
+    /// canvas.
+    fn render_mask(&self, layers: &[MaskLayer], dx: f32, dy: f32) -> Option<(tiny_skia::Pixmap, usize, usize)> {
+        let k = self.scale;
+        let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
+        let mut bounds: Option<RectF> = None;
+        for l in layers {
+            let a = off(&l.area);
+            bounds = Some(match bounds {
+                None => a,
+                Some(b) => {
+                    let (x0, y0) = (b.x.min(a.x), b.y.min(a.y));
+                    RectF::new(x0, y0, (b.x + b.w).max(a.x + a.w) - x0, (b.y + b.h).max(a.y + a.h) - y0)
+                }
+            });
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let b = pixel_bounds(bounds?, self.pixmap.width() as f32, self.pixmap.height() as f32);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut pixmap = tiny_skia::Pixmap::new(b.w as u32, b.h as u32)?;
+        let shift = |r: RectF| RectF::new(r.x - b.x, r.y - b.y, r.w, r.h);
+        for l in layers {
+            let area = shift(off(&l.area));
+            match &l.source {
+                MaskSource::Image { tile, repeat, bitmap } => fill_tiles(&mut pixmap.as_mut(), area, shift(off(tile)), *repeat, bitmap, None),
+                MaskSource::Gradient(g) => {
+                    if let (Some(shader), Some(r)) = (gradient_shader(g, dx - b.x / k, dy - b.y / k, k), tiny_skia::Rect::from_xywh(area.x, area.y, area.w, area.h)) {
+                        let paint = tiny_skia::Paint { shader, anti_alias: false, ..tiny_skia::Paint::default() };
+                        pixmap.fill_rect(r, &paint, tiny_skia::Transform::identity(), None);
+                    }
+                }
+            }
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some((pixmap, b.x as usize, b.y as usize))
+    }
+
     /// Starts an offscreen layer: drawing continues into a transparent
     /// pixmap.
     fn push_layer(&mut self, kind: LayerKind) {
-        let Some(layer) = tiny_skia::Pixmap::new(self.pixmap.width(), self.pixmap.height()) else { return };
+        let Some(layer) = self.pool.pop().or_else(|| tiny_skia::Pixmap::new(self.pixmap.width(), self.pixmap.height())) else { return };
         let below = std::mem::replace(&mut self.pixmap, layer);
-        self.layers.push((below, kind));
+        self.layers.push((below, kind, self.dirty.take()));
     }
 
     /// Composites the current layer onto the pixmap below it.
     fn pop_layer(&mut self) {
-        let Some((below, kind)) = self.layers.pop() else { return };
-        let layer = std::mem::replace(&mut self.pixmap, below);
+        let Some((below, kind, outer_dirty)) = self.layers.pop() else { return };
+        let mut layer = std::mem::replace(&mut self.pixmap, below);
+        let drawn = std::mem::replace(&mut self.dirty, outer_dirty);
+        // Composite only the part of the layer that was drawn on: the
+        // same pattern fill `draw_pixmap` does over the whole layer.
+        #[allow(clippy::cast_precision_loss)]
+        let region = drawn.map(|d| pixel_bounds(d, layer.width() as f32, layer.height() as f32)).filter(|r| !r.is_empty());
         match kind {
+            LayerKind::Mask(mask) => {
+                if let Some(r) = region {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let (x0, y0, x1, y1) = (r.x as usize, r.y as usize, (r.x + r.w) as usize, (r.y + r.h) as usize);
+                    let w = layer.width() as usize;
+                    let data = layer.data_mut();
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let a = mask.as_ref().map_or(0, |(m, mx, my)| {
+                                if x < *mx || y < *my || x - mx >= m.width() as usize || y - my >= m.height() as usize {
+                                    return 0;
+                                }
+                                m.data()[((y - my) * m.width() as usize + (x - mx)) * 4 + 3]
+                            });
+                            let px = &mut data[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                            if a == 0 {
+                                px.fill(0);
+                            } else if a < 255 {
+                                for c in px.iter_mut() {
+                                    *c = ((u16::from(*c) * u16::from(a) + 127) / 255) as u8;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h) {
+                        let paint = layer_paint(&layer, 1.0, tiny_skia::FilterQuality::Nearest);
+                        self.pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+                        self.mark_dirty(r);
+                    }
+                }
+            }
             LayerKind::Opacity(alpha) => {
-                let paint = tiny_skia::PixmapPaint { opacity: alpha, ..tiny_skia::PixmapPaint::default() };
-                self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &paint, tiny_skia::Transform::identity(), None);
+                if let Some(r) = region
+                    && let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h)
+                {
+                    let paint = layer_paint(&layer, alpha, tiny_skia::FilterQuality::Nearest);
+                    self.pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+                    self.mark_dirty(r);
+                }
             }
             LayerKind::Transform(t, outer) => {
                 self.clip_stack = outer;
-                let mask = self.clip_mask();
-                let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
-                self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &paint, t, mask.as_ref());
+                if let Some(r) = region
+                    && let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h)
+                {
+                    let corners = [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)].map(|(x, y)| {
+                        let mut p = [tiny_skia::Point::from_xy(x, y)];
+                        t.map_points(&mut p);
+                        (p[0].x, p[0].y)
+                    });
+                    let (x0, x1) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
+                    let (y0, y1) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.1), b.max(c.1)));
+                    let target = RectF::new(x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0);
+                    let use_mask = self.prepare_mask(Some(target));
+                    let paint = layer_paint(&layer, 1.0, tiny_skia::FilterQuality::Bilinear);
+                    self.pixmap.fill_rect(rect, &paint, t, cached_mask(&self.mask_cache, use_mask));
+                    self.mark_dirty(target);
+                }
             }
         }
+        // Back to the pool, cleared where it was drawn on.
+        if let Some(r) = region {
+            let w = layer.width() as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (x0, y0, x1, y1) = (r.x as usize, r.y as usize, (r.x + r.w) as usize, (r.y + r.h) as usize);
+            let data = layer.data_mut();
+            for y in y0..y1 {
+                data[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
+            }
+        }
+        self.pool.push(layer);
+    }
+
+    /// Records that drawing may have touched device rectangle `r`, within
+    /// the clip.
+    fn mark_dirty(&mut self, r: RectF) {
+        let r = r.intersect(&self.clip());
+        if r.is_empty() {
+            return;
+        }
+        self.dirty = Some(match self.dirty {
+            None => r,
+            Some(d) => {
+                let (x0, y0) = (d.x.min(r.x), d.y.min(r.y));
+                RectF::new(x0, y0, (d.x + d.w).max(r.x + r.w) - x0, (d.y + d.h).max(r.y + r.h) - y0)
+            }
+        });
+    }
+
+    /// A conservative device-space bound of what `item` draws, for layer
+    /// dirty tracking; `None` for items that draw nothing.
+    fn item_bounds(item: &DisplayItem, dx: f32, dy: f32, k: f32) -> Option<RectF> {
+        let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
+        let points = |pts: &[(f32, f32)], pad: f32| {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y) in pts {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+            (x0 <= x1).then(|| off(&RectF::new(x0 - pad, y0 - pad, x1 - x0 + 2.0 * pad, y1 - y0 + 2.0 * pad)))
+        };
+        let r = match item {
+            DisplayItem::FillRect { rect, .. } | DisplayItem::FillRoundedRect { rect, .. } | DisplayItem::Image { rect, .. } => off(rect),
+            DisplayItem::ImageTiles { area, .. } => off(area),
+            DisplayItem::StrokeRoundedRect { rect, width, .. } => off(&RectF::new(rect.x - width, rect.y - width, rect.w + 2.0 * width, rect.h + 2.0 * width)),
+            DisplayItem::FillCircle { cx, cy, r, .. } => off(&RectF::new(cx - r, cy - r, 2.0 * r, 2.0 * r)),
+            DisplayItem::FillPolygon { points: p, .. } => points(p, 0.0)?,
+            DisplayItem::StrokePolyline { points: p, width, .. } => points(p, *width)?,
+            // Generous: glyphs reach about an em above the baseline and
+            // past their origin.
+            DisplayItem::Glyphs { glyphs, size, .. } => {
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for g in glyphs {
+                    (x0, y0, x1, y1) = (x0.min(g.x), y0.min(g.y), x1.max(g.x), y1.max(g.y));
+                }
+                if x0 > x1 {
+                    return None;
+                }
+                off(&RectF::new(x0 - size, y0 - 2.0 * size, x1 - x0 + 4.0 * size, y1 - y0 + 3.0 * size))
+            }
+            DisplayItem::FillRRect { rrect, .. } | DisplayItem::FillGradient { rrect, .. } => rrect.to_device(dx, dy, k).rect,
+            DisplayItem::FillRing { outer, .. } => outer.to_device(dx, dy, k).rect,
+            _ => return None,
+        };
+        // Anti-aliasing reaches a pixel past the geometry.
+        Some(RectF::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0))
     }
 
     /// Intersects the clip with `rect` (CSS px) until [`Canvas::pop_clip`].
@@ -731,6 +1101,11 @@ impl Canvas {
 
     fn draw_item(&mut self, item: &DisplayItem, fonts: &FontContext, dx: f32, dy: f32) {
         let k = self.scale;
+        if !self.layers.is_empty()
+            && let Some(b) = Self::item_bounds(item, dx, dy, k)
+        {
+            self.mark_dirty(b);
+        }
         let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
         let pt = |x: f32, y: f32| ((x + dx) * k, (y + dy) * k);
         match item {
@@ -773,7 +1148,11 @@ impl Canvas {
             DisplayItem::PushClipRRect(rr) => {
                 let d = rr.to_device(dx, dy, k);
                 let shape = if d.is_rect() { None } else { d.path() };
+                let rounded = shape.is_some();
                 self.push_clip_entry(d.rect, shape);
+                if rounded && let Some(top) = self.clip_stack.last_mut() {
+                    top.round = Some(d);
+                }
             }
             DisplayItem::FillRRect { rrect, color } => {
                 if let Some(p) = rrect.to_device(dx, dy, k).path() {
@@ -806,6 +1185,11 @@ impl Canvas {
                 self.clip_stack.pop();
             }
             DisplayItem::Image { rect, bitmap } => self.draw_bitmap(off(rect), bitmap),
+            DisplayItem::ImageTiles { area, tile, repeat, bitmap } => {
+                let area = off(area);
+                let use_mask = self.prepare_mask(Some(area));
+                fill_tiles(&mut self.pixmap.as_mut(), area, off(tile), *repeat, bitmap, cached_mask(&self.mask_cache, use_mask));
+            }
             DisplayItem::PushFixed
             | DisplayItem::PopFixed
             | DisplayItem::PushOffset { .. }
@@ -813,6 +1197,8 @@ impl Canvas {
             | DisplayItem::PushSticky(_)
             | DisplayItem::PushOpacity(_)
             | DisplayItem::PopOpacity
+            | DisplayItem::PushMask(_)
+            | DisplayItem::PopMask
             | DisplayItem::PushTransform(_)
             | DisplayItem::PopTransform => {}
         }
@@ -837,9 +1223,9 @@ impl Canvas {
             tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, dst.x, dst.y),
         );
         let paint = tiny_skia::Paint { shader: pattern, anti_alias: false, ..tiny_skia::Paint::default() };
-        let mask = self.clip_mask();
+        let use_mask = self.prepare_mask(Some(dst));
         if let Some(r) = tiny_skia::Rect::from_xywh(dst.x, dst.y, dst.w, dst.h) {
-            self.pixmap.fill_rect(r, &paint, tiny_skia::Transform::identity(), mask.as_ref());
+            self.pixmap.fill_rect(r, &paint, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
         }
     }
 
@@ -890,6 +1276,8 @@ impl PartialEq for Bitmap {
     }
 }
 
+impl Eq for Bitmap {}
+
 impl Bitmap {
     /// Decodes an encoded image, sniffing the format from its bytes.
     ///
@@ -897,6 +1285,18 @@ impl Bitmap {
     /// Fails for unsupported formats, corrupt data, or zero-sized images.
     pub fn decode(bytes: &[u8]) -> Result<Self, GfxError> {
         let img = image::load_from_memory(bytes).map_err(|e| GfxError::Png(e.to_string()))?;
+        Self::from_rgba(img.width(), img.height(), img.into_rgba8().into_raw())
+    }
+
+    /// Decodes an icon (ICO, PNG, …) no larger than `size`×`size`: an
+    /// ICO's largest image, filtered down when bigger, so a 16 px tab icon
+    /// does not alias.
+    ///
+    /// # Errors
+    /// As [`Bitmap::decode`].
+    pub fn decode_icon(bytes: &[u8], size: u32) -> Result<Self, GfxError> {
+        let img = image::load_from_memory(bytes).map_err(|e| GfxError::Png(e.to_string()))?;
+        let img = if img.width() > size || img.height() > size { img.resize(size, size, image::imageops::FilterType::Triangle) } else { img };
         Self::from_rgba(img.width(), img.height(), img.into_rgba8().into_raw())
     }
 
@@ -926,6 +1326,36 @@ impl Bitmap {
         let size = tiny_skia::IntSize::from_wh(width, height).ok_or(GfxError::InvalidSize)?;
         let pixmap = tiny_skia::Pixmap::from_vec(rgba, size).ok_or(GfxError::InvalidSize)?;
         Ok(Self { pixmap })
+    }
+
+    /// Renders an SVG document (SVG 1.1/2 as `resvg` supports it, without
+    /// text) at `width`×`height` pixels: its `width`/`height`/`viewBox` are
+    /// mapped onto that size as the outer `<svg>` element's viewport is.
+    ///
+    /// # Errors
+    /// The document doesn't parse, or the size is zero.
+    pub fn from_svg(svg: &str, width: u32, height: u32) -> Result<Self, GfxError> {
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).map_err(|_| GfxError::InvalidSize)?;
+        let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(GfxError::InvalidSize)?;
+        let size = tree.size();
+        #[allow(clippy::cast_precision_loss)]
+        let scale = tiny_skia::Transform::from_scale(width as f32 / size.width(), height as f32 / size.height());
+        resvg::render(&tree, scale, &mut pixmap.as_mut());
+        Ok(Self { pixmap })
+    }
+
+    /// Rasterizes an SVG image file `oversample` times its intrinsic size
+    /// (at most 1024 px a side), for drawing scaled; returns the bitmap and
+    /// the intrinsic size in CSS px.
+    pub fn from_svg_intrinsic(svg: &[u8], oversample: f32) -> Result<(Self, f32, f32), GfxError> {
+        let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).map_err(|_| GfxError::InvalidSize)?;
+        let size = tree.size();
+        let (w, h) = (size.width(), size.height());
+        let k = oversample.min(1024.0 / w.max(h).max(1.0));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut pixmap = tiny_skia::Pixmap::new((w * k).ceil().max(1.0) as u32, (h * k).ceil().max(1.0) as u32).ok_or(GfxError::InvalidSize)?;
+        resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
+        Ok((Self { pixmap }, w, h))
     }
 
     /// Natural width in pixels.
@@ -1068,8 +1498,79 @@ fn gradient_shader(g: &Gradient, dx: f32, dy: f32, k: f32) -> Option<tiny_skia::
 }
 
 #[cfg(test)]
+mod svg_tests {
+    use super::Bitmap;
+
+    #[test]
+    fn svg_renders_through_resvg() {
+        let b = Bitmap::from_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960" width="24" height="24"><path fill="rgb(255,0,0)" d="M0 -960h960v960H0z"/></svg>"#, 48, 48).unwrap();
+        assert_eq!((b.width(), b.height()), (48, 48));
+        let px = b.pixmap.pixel(24, 24).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue(), px.alpha()), (255, 0, 0, 255));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_decode_and_shrink() {
+        // A 64×64 PNG becomes at most 32×32; a small one keeps its size.
+        let encode = |n: u32| {
+            let img = image::RgbaImage::from_pixel(n, n, image::Rgba([255, 0, 0, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let b = Bitmap::decode_icon(&encode(64), 32).unwrap();
+        assert_eq!((b.width(), b.height()), (32, 32));
+        let b = Bitmap::decode_icon(&encode(16), 32).unwrap();
+        assert_eq!((b.width(), b.height()), (16, 16));
+        let mut ico = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(48, 48, image::Rgba([0, 0, 255, 255])).write_to(&mut ico, image::ImageFormat::Ico).unwrap();
+        assert_eq!(Bitmap::decode_icon(ico.get_ref(), 32).unwrap().width(), 32);
+    }
+
+    #[test]
+    fn layers_are_bounded_and_reused_cleanly() {
+        // Two opacity groups in a row share one pooled layer: the second
+        // must not show the first's pixels, and each composites only
+        // where it drew (SRS NFR-PERF-8).
+        let mut c = Canvas::new(40, 20).unwrap();
+        c.set_scale(2.0);
+        c.clear(Color::WHITE);
+        let mut dl = DisplayList::default();
+        dl.push(DisplayItem::PushOpacity(0.5));
+        dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 5.0, 5.0), color: Color::rgb(0, 0, 0) });
+        dl.push(DisplayItem::PopOpacity);
+        dl.push(DisplayItem::PushOpacity(1.0));
+        dl.push(DisplayItem::FillRect { rect: RectF::new(10.0, 0.0, 5.0, 5.0), color: Color::rgb(255, 0, 0) });
+        dl.push(DisplayItem::PopOpacity);
+        c.draw_display_list(&dl, FontContext::global(), 0.0, 0.0);
+        let img = Image::from_canvas(&c);
+        assert_eq!(img.pixel(4, 4), [128, 128, 128, 255], "first group at half opacity, once");
+        assert_eq!(img.pixel(24, 4), [255, 0, 0, 255]);
+        assert_eq!(img.pixel(30, 15), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn rounded_clip_cuts_corners_without_full_masks() {
+        let mut c = Canvas::new(40, 40).unwrap();
+        c.clear(Color::WHITE);
+        let mut dl = DisplayList::default();
+        dl.push(DisplayItem::PushClipRRect(RRect::new(RectF::new(0.0, 0.0, 40.0, 40.0), [(10.0, 10.0); 4])));
+        // Away from the corners: drawn as is.
+        dl.push(DisplayItem::FillRoundedRect { rect: RectF::new(12.0, 12.0, 16.0, 16.0), radius: 0.0, color: Color::rgb(0, 0, 255) });
+        // Over a corner: cut by it.
+        dl.push(DisplayItem::FillRoundedRect { rect: RectF::new(0.0, 0.0, 8.0, 8.0), radius: 0.0, color: Color::rgb(255, 0, 0) });
+        dl.push(DisplayItem::PopClip);
+        c.draw_display_list(&dl, FontContext::global(), 0.0, 0.0);
+        let img = Image::from_canvas(&c);
+        assert_eq!(img.pixel(20, 20), [0, 0, 255, 255]);
+        assert_eq!(img.pixel(0, 0), [255, 255, 255, 255], "outside the rounded corner");
+        assert_eq!(img.pixel(6, 6), [255, 0, 0, 255]);
+    }
 
     #[test]
     fn fill_rect_and_clip() {

@@ -24,9 +24,12 @@ pub fn compose(browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale
     if let Some(tab) = browser.tabs.get(browser.active)
         && let Some(page) = &tab.page
     {
-        // Clip page content to the viewport area below the chrome.
+        // Clip page content to the viewport area below the chrome; the
+        // page draws `zoom` times larger.
         canvas.push_clip(RectF::new(0.0, top, width, height - top));
-        page.paint_into(&mut canvas, 0.0, top, tab.scroll_y);
+        canvas.set_scale(scale * browser.zoom);
+        page.paint_into(&mut canvas, 0.0, top / browser.zoom, tab.scroll_y);
+        canvas.set_scale(scale);
         canvas.pop_clip();
     }
     canvas.draw_display_list(&ui.paint(width, fonts), fonts, 0.0, 0.0);

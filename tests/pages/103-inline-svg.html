@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.02">
+<title>Inline SVG</title>
+<style>
+  body { margin: 8px; }
+  .row { margin-bottom: 8px; }
+  .icon { fill: currentColor; color: #1a73e8; }
+  .big { width: 64px; height: 64px; }
+  svg { vertical-align: top; }
+  .css-fill path { fill: #c5221f; }
+  .boxed { border: 2px solid #888; padding: 4px; background: #f1f3f4; }
+</style>
+</head>
+<body>
+<!-- Google's icon pattern: a 960-unit viewBox at 24px, coloured by currentColor. -->
+<div class="row">
+  <svg class="icon" focusable="false" viewBox="0 -960 960 960" width="24" height="24"><path d="M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 170q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z"/></svg>
+  <svg class="icon big" viewBox="0 0 24 24"><path d="M12 2l3 7h7l-5.5 4.5 2 7L12 16l-6.5 4.5 2-7L2 9h7z"/></svg>
+  <svg class="css-fill" viewBox="0 0 24 24" width="48" height="48"><path d="M3 3h18v18H3z" fill="green"/></svg>
+  <svg viewBox="0 0 24 24" width="48" height="48"><path d="M3 3h18v18H3z" fill="#fbbc04"/></svg>
+  <span style="color:#188038"><svg width="40" height="40" viewBox="0 0 10 10" fill="currentColor"><circle cx="5" cy="5" r="4"/></svg></span>
+</div>
+<!-- Aspect ratio, CSS sizes, borders and padding. -->
+<div class="row">
+  <svg class="boxed" viewBox="0 0 20 10" width="100" style="fill:#9334e6"><rect width="20" height="10"/></svg>
+  <svg viewBox="0 0 10 10" style="width:100px;height:50px;background:#eee"><rect width="10" height="10" fill="#e8710a"/></svg>
+  <svg viewBox="0 0 10 10" preserveAspectRatio="none" style="width:100px;height:50px;background:#eee"><rect width="10" height="10" fill="#e8710a"/></svg>
+  <svg width="60" height="40"><rect x="5" y="5" width="50" height="30" fill="none" stroke="#202124" stroke-width="3"/></svg>
+</div>
+<!-- Gradients, groups, transforms, opacity, sprites. -->
+<div class="row">
+  <svg width="80" height="40"><defs><linearGradient id="lg"><stop offset="0" stop-color="#4285f4"/><stop offset="1" stop-color="#34a853"/></linearGradient></defs><rect width="80" height="40" fill="url(#lg)"/></svg>
+  <svg width="60" height="60"><g fill="#ea4335" transform="translate(30 30) rotate(45)"><rect x="-15" y="-15" width="30" height="30"/></g></svg>
+  <svg width="60" height="60"><circle cx="30" cy="30" r="25" fill="#4285f4" opacity="0.5"/><circle cx="40" cy="30" r="20" fill="#34a853" fill-opacity="0.5"/></svg>
+  <svg width="40" height="40" class="icon"><use href="#sprite-star"/></svg>
+  <svg width="40" height="40" style="color:#d93025" class="icon"><use xlink:href="#sprite-star"/></svg>
+</div>
+<svg style="display:none"><symbol id="sprite-star" viewBox="0 0 24 24"><path d="M12 2l3 7h7l-5.5 4.5 2 7L12 16l-6.5 4.5 2-7L2 9h7z"/></symbol></svg>
+<!-- Inline in text, and HTML after self-closing SVG children. The text
+     is transparent: text rasterisation differs slightly on its own. -->
+<p style="color:transparent">Before <svg width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#202124"/></svg> after <b>bold</b></p>
+</body>
+</html>

@@ -1,15 +1,17 @@
-//! Background image layers: gradients (CSS Images 3 §3) painted into their
-//! `background-clip` area, positioned by `background-origin` (CSS
-//! Backgrounds 3 §3.7, §3.10).
+//! Background image layers painted into their `background-clip` area,
+//! positioned by `background-origin` (CSS Backgrounds 3 §3.7, §3.10):
+//! `url()` images sized, positioned and tiled (§3.4–3.9), and gradients
+//! (CSS Images 3 §3). The same geometry places `mask-*` layers (CSS
+//! Masking 1 §7).
 //!
-//! Simplifications: `background-size`/`-position`/`-repeat` are ignored, so
-//! a gradient covers its positioning area and its edge colours extend over
-//! the rest of the clip area (Chrome would tile it there, which only
-//! differs when the clip box is larger than the origin box).
+//! Simplifications: a gradient covers its positioning area whatever its
+//! size, position and repeat, and its edge colours extend over the rest of
+//! the clip area; `space` and `round` tile like `repeat`.
 
-use chrominos_gfx::{Color, DisplayItem, DisplayList, Gradient, GradientShape as GfxShape, RRect, RectF};
+use crate::CssImages;
+use chrominos_gfx::{Color, DisplayItem, DisplayList, Gradient, GradientShape as GfxShape, MaskLayer, MaskSource, RRect, RectF};
 use chrominos_layout::BoxFragment;
-use chrominos_style::{BgBox, ComputedGradient, GradientShape, LinearDirection, RadialExtent};
+use chrominos_style::{BgBox, BgSize, ComputedGradient, ComputedImage, GradientShape, ImageLayers, LengthPercentage, LinearDirection, RadialExtent};
 
 /// The rectangle of `which` box of `f`, and its rounded shape when `outer`
 /// (the border box's rounded rectangle) is given.
@@ -26,21 +28,92 @@ pub(crate) fn box_shape(f: &BoxFragment, which: BgBox, outer: Option<RRect>) -> 
     base.inset(inset)
 }
 
-/// Paints `f`'s gradient layers, bottom layer first.
-pub(crate) fn paint_layers(dl: &mut DisplayList, f: &BoxFragment, outer: Option<RRect>) {
+/// Paints `f`'s image layers, bottom layer first.
+pub(crate) fn paint_layers(dl: &mut DisplayList, f: &BoxFragment, outer: Option<RRect>, images: &CssImages) {
     let s = &f.style;
     let pick = |v: &[BgBox], i: usize, d: BgBox| if v.is_empty() { d } else { v[i % v.len()] };
     for (i, layer) in s.background_image.iter().enumerate().rev() {
-        let Some(g) = layer else { continue };
+        let Some(img) = layer else { continue };
         let clip = box_shape(f, pick(&s.background_clip, i, BgBox::BorderBox), outer);
         let area = box_shape(f, pick(&s.background_origin, i, BgBox::PaddingBox), outer).rect;
         if clip.rect.w <= 0.0 || clip.rect.h <= 0.0 {
             continue;
         }
-        if let Some(gradient) = layout_gradient(g, area) {
-            dl.push(DisplayItem::FillGradient { rrect: clip, gradient });
+        match img {
+            ComputedImage::Gradient(g) => {
+                if let Some(gradient) = layout_gradient(g, area) {
+                    dl.push(DisplayItem::FillGradient { rrect: clip, gradient });
+                }
+            }
+            ComputedImage::Url(u) => {
+                let Some(image) = images.get(u) else { continue };
+                let (size, pos, repeat) = s.background_layers.layer(i);
+                let tile = tile_rect(size, pos, area, (image.width, image.height));
+                let rounded = clip.radii.iter().any(|&(x, y)| x > 0.0 || y > 0.0);
+                if rounded {
+                    dl.push(DisplayItem::PushClipRRect(clip));
+                }
+                dl.push(DisplayItem::ImageTiles { area: clip.rect, tile, repeat, bitmap: std::sync::Arc::clone(&image.bitmap) });
+                if rounded {
+                    dl.push(DisplayItem::PopClip);
+                }
+            }
         }
     }
+}
+
+/// The mask layers of `f` (CSS Masking 1 §7), positioned in its border
+/// box: `None` when it has no mask; an empty list when its images have not
+/// loaded (an unloaded mask image is transparent, so nothing shows).
+pub(crate) fn mask_layers(f: &BoxFragment, images: &CssImages) -> Option<Vec<MaskLayer>> {
+    let m: &ImageLayers = &f.style.mask;
+    if !m.any() {
+        return None;
+    }
+    let bb = f.border_box;
+    let area = RectF::new(bb.x, bb.y, bb.width, bb.height);
+    let mut out = Vec::new();
+    for (i, layer) in m.image.iter().enumerate() {
+        match layer {
+            None => {}
+            Some(ComputedImage::Gradient(g)) => {
+                if let Some(g) = layout_gradient(g, area) {
+                    out.push(MaskLayer { area, source: MaskSource::Gradient(g) });
+                }
+            }
+            Some(ComputedImage::Url(u)) => {
+                let Some(image) = images.get(u) else { continue };
+                let (size, pos, repeat) = m.layer(i);
+                let tile = tile_rect(size, pos, area, (image.width, image.height));
+                out.push(MaskLayer { area, source: MaskSource::Image { tile, repeat, bitmap: std::sync::Arc::clone(&image.bitmap) } });
+            }
+        }
+    }
+    Some(out)
+}
+
+/// One tile of an image in positioning area `area` (CSS Backgrounds 3
+/// §3.9 sizing, §3.6 positioning). An image without an intrinsic size
+/// (`0×0`) is sized as the area.
+pub(crate) fn tile_rect(size: BgSize, pos: (LengthPercentage, LengthPercentage), area: RectF, intrinsic: (f32, f32)) -> RectF {
+    let (iw, ih) = if intrinsic.0 > 0.0 && intrinsic.1 > 0.0 { intrinsic } else { (area.w, area.h) };
+    let ratio = if ih > 0.0 { iw / ih } else { 1.0 };
+    let (w, h) = match size {
+        BgSize::Cover | BgSize::Contain => {
+            let (sx, sy) = (area.w / iw.max(1e-6), area.h / ih.max(1e-6));
+            let k = if matches!(size, BgSize::Cover) { sx.max(sy) } else { sx.min(sy) };
+            (iw * k, ih * k)
+        }
+        BgSize::Explicit(w, h) => match (w.map(|l| l.resolve(area.w)), h.map(|l| l.resolve(area.h))) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w / ratio),
+            (None, Some(h)) => (h * ratio, h),
+            (None, None) => (iw, ih),
+        },
+    };
+    let x = area.x + pos.0.resolve(area.w - w);
+    let y = area.y + pos.1.resolve(area.h - h);
+    RectF::new(x, y, w.max(0.0), h.max(0.0))
 }
 
 /// Places a gradient in its positioning area.

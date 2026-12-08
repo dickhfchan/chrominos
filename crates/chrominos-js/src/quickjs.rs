@@ -131,7 +131,26 @@ fn install<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<HostFn>>) -> rquickjs::Result<(
         let result = (host.borrow_mut())(&op, &args);
         from_host(&ctx, &result)
     })?;
-    ctx.globals().set("__host", f)
+    ctx.globals().set("__host", f)?;
+    let dda = Function::new(ctx.clone(), |ctx: Ctx<'js>, v: Value<'js>| mark_html_dda(&ctx, &v))?;
+    ctx.globals().set("__markHTMLDDA", dda)
+}
+
+/// Gives an object the [[IsHTMLDDA]] internal slot (ECMA-262 Annex B.3.6),
+/// which `document.all` has in browsers: `typeof` says "undefined", it
+/// converts to `false` and `== null` holds, yet it is not `undefined`.
+/// QuickJS supports the slot, but rquickjs has no safe wrapper for it.
+///
+/// The workspace's only `unsafe` code (ADR-0020).
+#[allow(unsafe_code)]
+fn mark_html_dda<'js>(ctx: &Ctx<'js>, v: &Value<'js>) {
+    if v.is_object() {
+        // SAFETY: `ctx` is the live context `v` belongs to (rquickjs ties
+        // both to the `'js` lifetime), and `v` is an object, as
+        // `JS_SetIsHTMLDDA` requires. The call only sets a flag on the
+        // object; it neither takes nor releases a reference.
+        unsafe { rquickjs::qjs::JS_SetIsHTMLDDA(ctx.as_raw().as_ptr(), v.as_raw()) };
+    }
 }
 
 fn to_host(v: &Value<'_>) -> HostValue {

@@ -151,13 +151,15 @@ impl ScriptReport {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let slow: Vec<String> = self.slowest.iter().take(3).map(|(n, d)| format!("{} {:.0} ms", short_name(n), ms(*d))).collect();
         format!(
-            "{} scripts, {} timers, {} errors; fetch {:.0} ms, eval {:.0} ms, events+timers {:.0} ms; slowest: {}",
+            "{} scripts, {} timers, {} errors; fetch {:.0} ms, eval {:.0} ms, events+timers {:.0} ms; layouts for script {} ({:.0} ms); slowest: {}",
             self.scripts_run,
             self.timers_run,
             self.errors.len(),
             ms(self.fetch_time),
             ms(self.eval_time),
             ms(self.event_time),
+            host::SCRIPT_LAYOUTS.load(std::sync::atomic::Ordering::Relaxed),
+            Duration::from_micros(host::SCRIPT_LAYOUT_MICROS.load(std::sync::atomic::Ordering::Relaxed)).as_secs_f64() * 1000.0,
             slow.join(", ")
         )
     }
@@ -797,6 +799,8 @@ impl Runner {
         }
         // Each input gets a fresh budget, like a task in its own right.
         self.report = ScriptReport::default();
+        host::SCRIPT_LAYOUTS.store(0, std::sync::atomic::Ordering::Relaxed);
+        host::SCRIPT_LAYOUT_MICROS.store(0, std::sync::atomic::Ordering::Relaxed);
         self.opts.script_budget = self.opts.script_budget.max(INPUT_SCRIPT_BUDGET);
         let allowed = input.is_none_or(|i| self.dispatch_input(i));
         self.pump_workers();
@@ -983,13 +987,17 @@ impl Runner {
                 let t = Instant::now();
                 let w0 = self.net_wait.get();
                 let r = self.engine.eval(&text, &name, deadline);
-                self.host.borrow_mut().current_script = None;
                 self.report.scripts_run += 1;
                 if let Err(e) = r {
                     let line = syntax_error_line(&e.0, &text);
                     self.error(e.0 + &line);
                 }
+                // HTML §8.1.4.4 "clean up after running script": the
+                // microtask checkpoint runs before "execute the script
+                // element" restores `currentScript`, so promise jobs the
+                // script queued still see it (Next.js reads it there).
                 self.jobs();
+                self.host.borrow_mut().current_script = None;
                 let took = t.elapsed().saturating_sub(self.net_wait.get() - w0);
                 self.report.eval_time += took;
                 let slowest = &mut self.report.slowest;

@@ -6,6 +6,7 @@
 //!
 //! [CSS Syntax Level 3 §5]: https://www.w3.org/TR/css-syntax-3/#parsing
 
+use crate::container::ContainerCondition;
 use crate::media::MediaQueryList;
 use crate::properties::{Declaration, parse_declaration};
 use crate::selectors::{Selector, parse_selector_list};
@@ -57,6 +58,9 @@ pub struct StyleRule {
     pub declarations: Vec<Declaration>,
     /// The cascade layer the rule is in (full dotted name), if any.
     pub layer: Option<Arc<str>>,
+    /// The `@container` conditions the rule is nested in, outermost first;
+    /// all must hold (CSS Conditional 5 §6).
+    pub containers: Arc<[Arc<ContainerCondition>]>,
 }
 
 impl Stylesheet {
@@ -64,7 +68,7 @@ impl Stylesheet {
     #[must_use]
     pub fn parse(css: &str) -> Self {
         let tokens = tokenize(css);
-        let mut p = RuleParser { t: &tokens, pos: 0, layer: None };
+        let mut p = RuleParser { t: &tokens, pos: 0, layer: None, containers: Arc::from([]) };
         Self { rules: p.rule_list(true) }
     }
 
@@ -137,6 +141,8 @@ struct RuleParser<'a> {
     pos: usize,
     /// The enclosing cascade layer.
     layer: Option<Arc<str>>,
+    /// The enclosing `@container` conditions.
+    containers: Arc<[Arc<ContainerCondition>]>,
 }
 
 impl<'a> RuleParser<'a> {
@@ -212,13 +218,13 @@ impl<'a> RuleParser<'a> {
                     let body = self.block();
                     return match name {
                         "media" => {
-                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone() };
+                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
                             Some(CssRule::Media { query: MediaQueryList::parse(prelude), rules: inner.rule_list(false) })
                         }
                         "supports" => {
                             // Optimistically assume support; we parse
                             // unsupported values out anyway.
-                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone() };
+                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
                             Some(CssRule::Media { query: MediaQueryList::all(), rules: inner.rule_list(false) })
                         }
                         // `@layer name { … }` (CSS Cascade 5 §6.4.2): the
@@ -234,10 +240,18 @@ impl<'a> RuleParser<'a> {
                                 [one] => self.sublayer(one),
                                 _ => return None, // a block takes at most one name
                             };
-                            let mut inner = RuleParser { t: body, pos: 0, layer: Some(Arc::clone(&full)) };
+                            let mut inner = RuleParser { t: body, pos: 0, layer: Some(Arc::clone(&full)), containers: Arc::clone(&self.containers) };
                             let mut rules = vec![CssRule::LayerOrder(vec![full])];
                             rules.extend(inner.rule_list(false));
                             Some(CssRule::Media { query: MediaQueryList::all(), rules })
+                        }
+                        // `@container [name] <condition> { … }`: the rules
+                        // carry the condition; the cascade checks it.
+                        "container" => {
+                            let cond = Arc::new(ContainerCondition::parse(prelude)?);
+                            let containers: Arc<[Arc<ContainerCondition>]> = self.containers.iter().cloned().chain(std::iter::once(cond)).collect();
+                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers };
+                            Some(CssRule::Media { query: MediaQueryList::all(), rules: inner.rule_list(false) })
                         }
                         "font-face" => crate::font_face::parse_font_face(body).map(CssRule::FontFace),
                         _ => None, // @keyframes, @page …
@@ -257,7 +271,7 @@ impl<'a> RuleParser<'a> {
                 self.pos += 1;
                 let body = self.block();
                 let selectors = parse_selector_list(trim_ws(prelude))?;
-                return Some(CssRule::Style(StyleRule { selectors, declarations: declarations(body), layer: self.layer.clone() }));
+                return Some(CssRule::Style(StyleRule { selectors, declarations: declarations(body), layer: self.layer.clone(), containers: Arc::clone(&self.containers) }));
             }
             self.pos += 1;
         }

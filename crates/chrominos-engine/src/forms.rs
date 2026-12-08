@@ -340,7 +340,12 @@ impl Page {
     /// Returns [`PageAction::Repaint`] if the page changed, or the
     /// navigation script asked for.
     pub fn poll_scripts(&mut self) -> PageAction {
-        let frames_changed = self.poll_frames();
+        let mut frames_changed = self.poll_frames();
+        // CSS images that finished loading.
+        if self.images.take_css() {
+            self.repaint();
+            frames_changed = true;
+        }
         let due = self.script_wake.is_some_and(|t| t <= std::time::Instant::now())
             || self.script.as_ref().is_some_and(chrominos_js::ScriptSession::has_mail);
         if self.script.is_none() || !due {

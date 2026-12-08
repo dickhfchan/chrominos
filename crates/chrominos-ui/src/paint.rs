@@ -22,6 +22,9 @@ impl BrowserUi {
         self.paint_tab_strip(&mut dl, &l, &t, fonts);
         self.paint_toolbar(&mut dl, &l, &t);
         self.paint_omnibox(&mut dl, &l, &t, fonts);
+        if self.menu_open {
+            self.paint_menu(&mut dl, &l, &t, fonts);
+        }
         dl
     }
 
@@ -53,6 +56,8 @@ impl BrowserUi {
             let icon = RectF::new(r.x + m::TAB_PADDING, cy - 8.0, 16.0, 16.0);
             if tab.loading {
                 icons::spinner(dl, icon, t.accent);
+            } else if let Some(bitmap) = &tab.favicon {
+                dl.push(DisplayItem::Image { rect: icon, bitmap: std::sync::Arc::clone(bitmap) });
             } else {
                 icons::globe(dl, icon, t.icon);
             }
@@ -162,14 +167,14 @@ fn paint_active_tab_shape(dl: &mut DisplayList, r: RectF, t: &Theme) {
     }
 }
 
-fn ui_font(fonts: &FontContext, size: f32) -> Font {
+pub(crate) fn ui_font(fonts: &FontContext, size: f32) -> Font {
     Font { face: fonts.select(&[FamilyName::SystemUi, FamilyName::SansSerif], 400, false), size }
 }
 
 /// Shapes and appends single-line text vertically centred on `cy`, elided
 /// to `max_w` with an ellipsis. Returns the pen x after the text.
 #[allow(clippy::too_many_arguments)]
-fn push_text(dl: &mut DisplayList, fonts: &FontContext, font: Font, text: &str, x: f32, cy: f32, max_w: f32, color: Color) -> f32 {
+pub(crate) fn push_text(dl: &mut DisplayList, fonts: &FontContext, font: Font, text: &str, x: f32, cy: f32, max_w: f32, color: Color) -> f32 {
     if text.is_empty() || max_w <= 0.0 {
         return x;
     }

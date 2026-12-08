@@ -36,6 +36,11 @@ pub fn set_interactive_loads(on: bool) {
     INTERACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether pages are shown in a window, where loads must not block.
+pub(crate) fn interactive_loads() -> bool {
+    INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Runs `doc`'s scripts, printing console output and uncaught errors to
 /// stderr (prefixed `[js]`). The returned session keeps the page's script
 /// context alive for user input (SRS FR-JS-9).

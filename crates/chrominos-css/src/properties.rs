@@ -43,6 +43,20 @@ pub enum PropertyId {
     BackgroundClip,
     /// `background-origin` (§3.10).
     BackgroundOrigin,
+    /// `background-size` (§3.9).
+    BackgroundSize,
+    /// `background-position` (§3.6).
+    BackgroundPosition,
+    /// `background-repeat` (§3.4).
+    BackgroundRepeat,
+    /// `mask-image` (CSS Masking 1 §7.1).
+    MaskImage,
+    /// `mask-size` (§7.6).
+    MaskSize,
+    /// `mask-position` (§7.5).
+    MaskPosition,
+    /// `mask-repeat` (§7.4).
+    MaskRepeat,
     Margin(Side),
     Padding(Side),
     BorderWidth(Side),
@@ -99,6 +113,43 @@ pub enum PropertyId {
     OverflowX,
     OverflowY,
     Opacity,
+    /// `grid-template-columns` (CSS Grid 1 §7.2).
+    GridTemplateColumns,
+    /// `grid-template-rows`.
+    GridTemplateRows,
+    /// `grid-template-areas` (§7.3).
+    GridTemplateAreas,
+    /// `grid-auto-columns` (§7.6).
+    GridAutoColumns,
+    /// `grid-auto-rows`.
+    GridAutoRows,
+    /// `grid-auto-flow` (§7.7).
+    GridAutoFlow,
+    /// `grid-row-start` (§8.3).
+    GridRowStart,
+    /// `grid-row-end`.
+    GridRowEnd,
+    /// `grid-column-start`.
+    GridColumnStart,
+    /// `grid-column-end`.
+    GridColumnEnd,
+    /// `justify-items` (CSS Box Alignment 3 §6.1).
+    JustifyItems,
+    /// `justify-self`.
+    JustifySelf,
+    /// `fill` (SVG 2 §13.2).
+    Fill,
+    /// `stroke`.
+    Stroke,
+    /// `stroke-width`.
+    StrokeWidth,
+    /// `container-type` (CSS Conditional 5 §6.1).
+    ContainerType,
+    /// `container-name`.
+    ContainerName,
+    /// `clip` (CSS 2 §11.1.2, deprecated but used to hide content
+    /// visually: `rect(1px, 1px, 1px, 1px)`).
+    Clip,
     Transform,
     TransformOrigin,
     Appearance,
@@ -134,9 +185,23 @@ impl PropertyId {
                 | PropertyId::BorderSpacingX
                 | PropertyId::BorderSpacingY
                 | PropertyId::BorderCollapse
+                | PropertyId::Fill
+                | PropertyId::Stroke
+                | PropertyId::StrokeWidth
                 | PropertyId::Custom(_)
         )
     }
+}
+
+/// An SVG `<paint>` (SVG 2 §13.2): `fill` and `stroke`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SvgPaint {
+    /// `none`.
+    None,
+    /// A colour (`currentcolor` resolves against the element's `color`).
+    Color(Color),
+    /// `url(#id)`: a gradient or pattern, with the fallback colour.
+    Url(String, Option<Color>),
 }
 
 /// `content`.
@@ -483,6 +548,208 @@ pub enum Appearance {
     None,
 }
 
+/// `container-type` (CSS Conditional 5 §6.1): which of its content-box
+/// dimensions a query container offers to `@container` queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContainerType {
+    /// Not a size query container.
+    #[default]
+    Normal,
+    /// Its width (inline size) can be queried.
+    InlineSize,
+    /// Its width and height can be queried.
+    Size,
+}
+
+/// `justify-items`/`justify-self`: the item alignments plus `left`,
+/// `right` and `legacy` (as `normal`).
+fn justify_alignment(p: &mut Parser<'_>) -> Option<ItemAlignment> {
+    if let Some(a) = p.try_parse(|p| {
+        let mut kw = p.ident()?;
+        if kw == "legacy" {
+            p.try_parse(|p| p.ident().filter(|k| matches!(k.as_str(), "left" | "right" | "center")));
+            return Some(ItemAlignment::Normal);
+        }
+        if kw == "safe" || kw == "unsafe" {
+            kw = p.ident()?;
+        }
+        match kw.as_str() {
+            "left" => Some(ItemAlignment::FlexStart),
+            "right" => Some(ItemAlignment::FlexEnd),
+            _ => None,
+        }
+    }) {
+        return Some(a);
+    }
+    item_alignment(p)
+}
+
+/// Up to `max` `<grid-line>`s separated by `/`.
+fn grid_lines(p: &mut Parser<'_>, max: usize) -> Option<Vec<crate::grid::GridLine>> {
+    let mut v = vec![crate::grid::parse_grid_line(p)?];
+    while v.len() < max && matches!(p.peek(), Some(Token::Delim('/'))) {
+        p.next();
+        v.push(crate::grid::parse_grid_line(p)?);
+    }
+    Some(v)
+}
+
+/// The omitted value of a grid placement shorthand: the given line if it
+/// is a lone name, else `auto` (§8.4).
+fn ident_or_auto(l: &crate::grid::GridLine) -> crate::grid::GridLine {
+    match l {
+        crate::grid::GridLine::Ident(_) => l.clone(),
+        _ => crate::grid::GridLine::Auto,
+    }
+}
+
+fn slash(p: &mut Parser<'_>) -> bool {
+    p.try_parse(|p| matches!(p.next()?, Token::Delim('/')).then_some(())).is_some()
+}
+
+/// `grid-template` (CSS Grid 1 §7.4): `none`, `<rows> / <columns>`, or
+/// rows of area strings with optional sizes and line names, then
+/// `/ <columns>`.
+fn grid_template(p: &mut Parser<'_>) -> Parsed {
+    use PropertyId as P;
+    use PropertyValue as V;
+    use crate::grid::{TrackList, TrackSize, parse_track_list};
+    let out = |rows, cols, areas| Some(vec![(P::GridTemplateRows, V::TrackList(rows)), (P::GridTemplateColumns, V::TrackList(cols)), (P::GridTemplateAreas, V::GridAreas(areas))]);
+    if p.keyword("none") {
+        return out(TrackList::default(), TrackList::default(), None);
+    }
+    if let Some(r) = p.try_parse(|p| {
+        let rows = parse_track_list(p)?;
+        if !slash(p) {
+            return None;
+        }
+        let cols = parse_track_list(p)?;
+        Some((rows, cols))
+    }) {
+        return out(r.0, r.1, None);
+    }
+    // The areas form.
+    let mut strings = Vec::new();
+    let mut rows = TrackList { tracks: Vec::new(), line_names: vec![Vec::new()], auto_repeat: None };
+    loop {
+        let names = p.try_parse(|p| {
+            if !matches!(p.peek()?, Token::LeftBracket) {
+                return None;
+            }
+            let mut v = Vec::new();
+            p.next();
+            loop {
+                match p.next()? {
+                    Token::RightBracket => return Some(v),
+                    Token::Ident(n) => v.push(n.clone()),
+                    _ => return None,
+                }
+            }
+        });
+        if let Some(n) = names {
+            rows.line_names.last_mut()?.extend(n);
+            continue;
+        }
+        let Some(Token::String(s)) = p.peek() else { break };
+        strings.push(s.clone());
+        p.next();
+        let size = p.try_parse(|p| crate::grid::parse_track_sizes(p).filter(|v| v.len() == 1)).and_then(|mut v| v.pop());
+        rows.tracks.push(size.unwrap_or_else(TrackSize::auto));
+        rows.line_names.push(Vec::new());
+    }
+    if strings.is_empty() {
+        return None;
+    }
+    let areas = crate::grid::parse_areas(&strings)?;
+    let cols = if slash(p) { parse_track_list(p).filter(|c| c.auto_repeat.is_none())? } else { TrackList::default() };
+    out(rows, cols, Some(areas))
+}
+
+/// `grid` (CSS Grid 1 §7.8): a `grid-template`, or the auto-flow forms;
+/// it resets the implicit grid properties.
+fn grid_shorthand(p: &mut Parser<'_>) -> Parsed {
+    use PropertyId as P;
+    use PropertyValue as V;
+    use crate::grid::{AutoFlow, TrackList, TrackSize, parse_track_list, parse_track_sizes};
+    let auto_flow = |p: &mut Parser<'_>, column: bool| -> Option<AutoFlow> {
+        let (mut seen, mut dense) = (false, false);
+        while let Some(k) = p.try_parse(|p| p.ident().filter(|k| k == "auto-flow" || k == "dense")) {
+            if k == "dense" { dense = true } else { seen = true }
+        }
+        seen.then_some(AutoFlow { column, dense })
+    };
+    let all = |rows: TrackList<LengthPercentage>, cols, areas, auto_rows, auto_cols, flow| {
+        Some(vec![
+            (P::GridTemplateRows, V::TrackList(rows)),
+            (P::GridTemplateColumns, V::TrackList(cols)),
+            (P::GridTemplateAreas, V::GridAreas(areas)),
+            (P::GridAutoRows, V::TrackSizes(auto_rows)),
+            (P::GridAutoColumns, V::TrackSizes(auto_cols)),
+            (P::GridAutoFlow, V::AutoFlow(flow)),
+        ])
+    };
+    // `auto-flow [dense] [<auto-rows>] / <columns>`.
+    if let Some((flow, auto_rows, cols)) = p.try_parse(|p| {
+        let flow = auto_flow(p, false)?;
+        let auto_rows = p.try_parse(parse_track_sizes).unwrap_or_else(|| vec![TrackSize::auto()]);
+        if !slash(p) {
+            return None;
+        }
+        Some((flow, auto_rows, parse_track_list(p)?))
+    }) {
+        return all(TrackList::default(), cols, None, auto_rows, vec![TrackSize::auto()], flow);
+    }
+    // `<rows> / auto-flow [dense] [<auto-columns>]`.
+    if let Some((rows, flow, auto_cols)) = p.try_parse(|p| {
+        let rows = parse_track_list(p)?;
+        if !slash(p) {
+            return None;
+        }
+        let flow = auto_flow(p, true)?;
+        let auto_cols = p.try_parse(parse_track_sizes).unwrap_or_else(|| vec![TrackSize::auto()]);
+        Some((rows, flow, auto_cols))
+    }) {
+        return all(rows, TrackList::default(), None, vec![TrackSize::auto()], auto_cols, flow);
+    }
+    let mut t = grid_template(p)?;
+    t.extend([
+        (P::GridAutoRows, V::TrackSizes(vec![TrackSize::auto()])),
+        (P::GridAutoColumns, V::TrackSizes(vec![TrackSize::auto()])),
+        (P::GridAutoFlow, V::AutoFlow(AutoFlow::default())),
+    ]);
+    Some(t)
+}
+
+fn container_type(kw: &str) -> Option<ContainerType> {
+    Some(match kw.to_ascii_lowercase().as_str() {
+        "normal" => ContainerType::Normal,
+        "inline-size" => ContainerType::InlineSize,
+        "size" => ContainerType::Size,
+        _ => return None,
+    })
+}
+
+/// `none` or one or more container names (CSS-wide and reserved words are
+/// not names).
+fn container_names(p: &mut Parser<'_>) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    loop {
+        p.skip_ws();
+        let Some(Token::Ident(id)) = p.peek() else { break };
+        let id = id.clone();
+        if names.is_empty() && id.eq_ignore_ascii_case("none") {
+            p.next();
+            return Some(names);
+        }
+        if matches!(id.to_ascii_lowercase().as_str(), "and" | "or" | "not" | "default" | "initial" | "inherit" | "unset") {
+            return None;
+        }
+        p.next();
+        names.push(id);
+    }
+    (!names.is_empty()).then_some(names)
+}
+
 fn overflow_keyword(kw: &str) -> Option<Overflow> {
     Some(match kw {
         "visible" => Overflow::Visible,
@@ -622,6 +889,12 @@ pub enum PropertyValue {
     BackgroundImages(Vec<crate::background::BgImage>),
     /// `background-clip` / `background-origin` per layer.
     BackgroundBoxes(Vec<crate::background::BgBox>),
+    /// `background-size` / `mask-size` per layer.
+    BackgroundSizes(Vec<crate::background::BgSize>),
+    /// `background-position` / `mask-position` per layer.
+    BackgroundPositions(Vec<crate::background::BgPosition>),
+    /// `background-repeat` / `mask-repeat` per layer.
+    BackgroundRepeats(Vec<crate::background::BgRepeat>),
     BoxSizing(BoxSizing),
     Float(Float),
     Clear(Clear),
@@ -630,6 +903,19 @@ pub enum PropertyValue {
     Position(Position),
     /// `z-index`: `None` = `auto`.
     ZIndex(Option<i32>),
+    /// `clip`: `None` for `auto`, else `rect()`'s top, right, bottom and
+    /// left (`None` = `auto`).
+    ClipRect(Option<[Option<Length>; 4]>),
+    ContainerType(ContainerType),
+    SvgPaint(SvgPaint),
+    TrackList(crate::grid::TrackList<LengthPercentage>),
+    TrackSizes(Vec<crate::grid::TrackSize<LengthPercentage>>),
+    /// `grid-template-areas`: `None` for `none`.
+    GridAreas(Option<crate::grid::GridAreas>),
+    AutoFlow(crate::grid::AutoFlow),
+    GridLine(crate::grid::GridLine),
+    /// `container-name`: empty for `none`.
+    ContainerName(Vec<String>),
     /// `flex-direction`.
     FlexDirection(FlexDirection),
     /// `flex-wrap`.
@@ -839,7 +1125,16 @@ fn longhands_of(name: &str) -> Vec<PropertyId> {
             v
         }
         "font" => vec![PropertyId::FontStyle, PropertyId::FontWeight, PropertyId::FontSize, PropertyId::LineHeight, PropertyId::FontFamily],
-        "background" => vec![PropertyId::BackgroundColor, PropertyId::BackgroundImage, PropertyId::BackgroundClip, PropertyId::BackgroundOrigin],
+        "background" => vec![
+            PropertyId::BackgroundColor,
+            PropertyId::BackgroundImage,
+            PropertyId::BackgroundClip,
+            PropertyId::BackgroundOrigin,
+            PropertyId::BackgroundSize,
+            PropertyId::BackgroundPosition,
+            PropertyId::BackgroundRepeat,
+        ],
+        "mask" | "-webkit-mask" => vec![PropertyId::MaskImage, PropertyId::MaskSize, PropertyId::MaskPosition, PropertyId::MaskRepeat],
         "list-style" => vec![PropertyId::ListStyleType],
         "text-decoration" => vec![PropertyId::TextDecorationLine],
         "inset" => sides(PropertyId::Inset),
@@ -848,6 +1143,22 @@ fn longhands_of(name: &str) -> Vec<PropertyId> {
         "gap" | "grid-gap" => vec![PropertyId::RowGap, PropertyId::ColumnGap],
         "border-spacing" => vec![PropertyId::BorderSpacingX, PropertyId::BorderSpacingY],
         "overflow" => vec![PropertyId::OverflowX, PropertyId::OverflowY],
+        "container" => vec![PropertyId::ContainerName, PropertyId::ContainerType],
+        "grid-row" => vec![PropertyId::GridRowStart, PropertyId::GridRowEnd],
+        "grid-column" => vec![PropertyId::GridColumnStart, PropertyId::GridColumnEnd],
+        "grid-area" => vec![PropertyId::GridRowStart, PropertyId::GridColumnStart, PropertyId::GridRowEnd, PropertyId::GridColumnEnd],
+        "grid-template" => vec![PropertyId::GridTemplateRows, PropertyId::GridTemplateColumns, PropertyId::GridTemplateAreas],
+        "grid" => vec![
+            PropertyId::GridTemplateRows,
+            PropertyId::GridTemplateColumns,
+            PropertyId::GridTemplateAreas,
+            PropertyId::GridAutoRows,
+            PropertyId::GridAutoColumns,
+            PropertyId::GridAutoFlow,
+        ],
+        "place-items" => vec![PropertyId::AlignItems, PropertyId::JustifyItems],
+        "place-self" => vec![PropertyId::AlignSelf, PropertyId::JustifySelf],
+        "place-content" => vec![PropertyId::AlignContent, PropertyId::JustifyContent],
         "border-radius" | "-webkit-border-radius" => (0..4).map(PropertyId::BorderRadius).collect(),
         other => {
             if let Some(side) = side_of_border_shorthand(other) {
@@ -900,6 +1211,13 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "background-image" => P::BackgroundImage,
         "background-clip" | "-webkit-background-clip" => P::BackgroundClip,
         "background-origin" => P::BackgroundOrigin,
+        "background-size" | "-webkit-background-size" => P::BackgroundSize,
+        "background-position" => P::BackgroundPosition,
+        "background-repeat" => P::BackgroundRepeat,
+        "mask-image" | "-webkit-mask-image" => P::MaskImage,
+        "mask-size" | "-webkit-mask-size" => P::MaskSize,
+        "mask-position" | "-webkit-mask-position" => P::MaskPosition,
+        "mask-repeat" | "-webkit-mask-repeat" => P::MaskRepeat,
         "width" => P::Width,
         "height" => P::Height,
         "min-width" => P::MinWidth,
@@ -946,6 +1264,24 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "overflow-x" => P::OverflowX,
         "overflow-y" => P::OverflowY,
         "opacity" => P::Opacity,
+        "clip" => P::Clip,
+        "grid-template-columns" => P::GridTemplateColumns,
+        "grid-template-rows" => P::GridTemplateRows,
+        "grid-template-areas" => P::GridTemplateAreas,
+        "grid-auto-columns" => P::GridAutoColumns,
+        "grid-auto-rows" => P::GridAutoRows,
+        "grid-auto-flow" => P::GridAutoFlow,
+        "grid-row-start" => P::GridRowStart,
+        "grid-row-end" => P::GridRowEnd,
+        "grid-column-start" => P::GridColumnStart,
+        "grid-column-end" => P::GridColumnEnd,
+        "justify-items" => P::JustifyItems,
+        "justify-self" => P::JustifySelf,
+        "fill" => P::Fill,
+        "stroke" => P::Stroke,
+        "stroke-width" => P::StrokeWidth,
+        "container-type" => P::ContainerType,
+        "container-name" => P::ContainerName,
         "transform" | "-webkit-transform" => P::Transform,
         "transform-origin" | "-webkit-transform-origin" => P::TransformOrigin,
         "appearance" | "-webkit-appearance" | "-moz-appearance" => P::Appearance,
@@ -982,6 +1318,7 @@ fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
             Some(out)
         }
         "background" => background(p),
+        "mask" | "-webkit-mask" => mask_shorthand(p),
         "inset" => four_sides(p, P::Inset, |p| parse_length_percentage_auto(p).map(V::LengthPercentageAuto)),
         "font" => font_shorthand(p),
         "flex" => flex_shorthand(p),
@@ -1024,6 +1361,58 @@ fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
             let h = len(p)?;
             let v = if p.is_exhausted() { h.clone() } else { len(p)? };
             Some(vec![(P::BorderSpacingX, h), (P::BorderSpacingY, v)])
+        }
+        "grid-row" | "grid-column" => {
+            let lines = grid_lines(p, 2)?;
+            let start = lines[0].clone();
+            let end = lines.get(1).cloned().unwrap_or_else(|| ident_or_auto(&start));
+            let (s, e) = if name == "grid-row" { (P::GridRowStart, P::GridRowEnd) } else { (P::GridColumnStart, P::GridColumnEnd) };
+            Some(vec![(s, V::GridLine(start)), (e, V::GridLine(end))])
+        }
+        "grid-area" => {
+            let l = grid_lines(p, 4)?;
+            let row_start = l[0].clone();
+            let col_start = l.get(1).cloned().unwrap_or_else(|| ident_or_auto(&row_start));
+            let row_end = l.get(2).cloned().unwrap_or_else(|| ident_or_auto(&row_start));
+            let col_end = l.get(3).cloned().unwrap_or_else(|| ident_or_auto(&col_start));
+            Some(vec![
+                (P::GridRowStart, V::GridLine(row_start)),
+                (P::GridColumnStart, V::GridLine(col_start)),
+                (P::GridRowEnd, V::GridLine(row_end)),
+                (P::GridColumnEnd, V::GridLine(col_end)),
+            ])
+        }
+        "grid-template" => grid_template(p),
+        "grid" => grid_shorthand(p),
+        "place-items" | "place-self" => {
+            let align = item_alignment(p)?;
+            let justify = if p.is_exhausted() { align } else { justify_alignment(p)? };
+            if name == "place-items" {
+                if align == ItemAlignment::Auto || justify == ItemAlignment::Auto {
+                    return None;
+                }
+                Some(vec![(P::AlignItems, V::ItemAlignment(align)), (P::JustifyItems, V::ItemAlignment(justify))])
+            } else {
+                Some(vec![(P::AlignSelf, V::ItemAlignment(align)), (P::JustifySelf, V::ItemAlignment(justify))])
+            }
+        }
+        "place-content" => {
+            let align = content_alignment(p)?;
+            let justify = if p.is_exhausted() { align } else { content_alignment(p)? };
+            Some(vec![(P::AlignContent, V::ContentAlignment(align)), (P::JustifyContent, V::ContentAlignment(justify))])
+        }
+        // `container: <name> [ / <type> ]` (CSS Conditional 5 §6.3).
+        "container" => {
+            let names = container_names(p)?;
+            p.skip_ws();
+            let ty = if matches!(p.peek(), Some(Token::Delim('/'))) {
+                p.next();
+                p.skip_ws();
+                container_type(&p.ident()?)?
+            } else {
+                ContainerType::Normal
+            };
+            Some(vec![(P::ContainerName, V::ContainerName(names)), (P::ContainerType, V::ContainerType(ty))])
         }
         "gap" | "grid-gap" => {
             let row = gap_value(p)?;
@@ -1173,6 +1562,79 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             "collapse" => BorderCollapse::Collapse,
             _ => return None,
         }),
+        P::GridTemplateColumns | P::GridTemplateRows => V::TrackList(crate::grid::parse_track_list(p)?),
+        P::GridAutoColumns | P::GridAutoRows => V::TrackSizes(crate::grid::parse_track_sizes(p)?),
+        P::GridTemplateAreas => {
+            if p.keyword("none") {
+                V::GridAreas(None)
+            } else {
+                let mut rows = Vec::new();
+                while let Some(Token::String(s)) = p.peek() {
+                    rows.push(s.clone());
+                    p.next();
+                }
+                V::GridAreas(Some(crate::grid::parse_areas(&rows)?))
+            }
+        }
+        P::GridAutoFlow => V::AutoFlow(crate::grid::parse_auto_flow(p)?),
+        P::GridRowStart | P::GridRowEnd | P::GridColumnStart | P::GridColumnEnd => V::GridLine(crate::grid::parse_grid_line(p)?),
+        P::JustifyItems | P::JustifySelf => {
+            let a = justify_alignment(p)?;
+            if a == ItemAlignment::Auto && id == P::JustifyItems {
+                return None;
+            }
+            V::ItemAlignment(a)
+        }
+        P::Fill | P::Stroke => V::SvgPaint(if p.keyword("none") {
+            SvgPaint::None
+        } else if matches!(p.peek(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("url")) {
+            p.next();
+            // `url("#id")` or unquoted `url(#id)` (a hash token).
+            let url = match Parser::new(p.function_args()).next()? {
+                Token::String(s) => s.clone(),
+                Token::Hash { value, .. } => format!("#{value}"),
+                _ => return None,
+            };
+            SvgPaint::Url(url, if p.keyword("none") { None } else { p.try_parse(parse_color) })
+        } else {
+            SvgPaint::Color(parse_color(p)?)
+        }),
+        P::StrokeWidth => V::LengthPercentage(non_negative_lp(p).or_else(|| {
+            // A bare number is user units (px).
+            p.try_parse(|p| match p.next()? {
+                Token::Number { value, .. } if *value >= 0.0 => Some(LengthPercentage::Length(Length::Px(*value))),
+                _ => None,
+            })
+        })?),
+        P::ContainerType => V::ContainerType(container_type(&p.ident()?)?),
+        P::ContainerName => V::ContainerName(container_names(p)?),
+        P::Clip => {
+            if p.keyword("auto") {
+                V::ClipRect(None)
+            } else {
+                let Token::Function(name) = p.next()? else { return None };
+                if !name.eq_ignore_ascii_case("rect") {
+                    return None;
+                }
+                // `rect(t, r, b, l)`, or space-separated (CSS 2 allows both).
+                let mut args = crate::values::Parser::new(p.function_args());
+                let mut sides: [Option<Length>; 4] = [None, None, None, None];
+                for (i, side) in sides.iter_mut().enumerate() {
+                    if i > 0 {
+                        args.skip_ws();
+                        if matches!(args.peek(), Some(Token::Comma)) {
+                            args.next();
+                        }
+                    }
+                    args.skip_ws();
+                    *side = if args.keyword("auto") { None } else { Some(crate::values::parse_length(&mut args)?) };
+                }
+                if !args.is_exhausted() {
+                    return None;
+                }
+                V::ClipRect(Some(sides))
+            }
+        }
         P::ZIndex => {
             if p.keyword("auto") {
                 V::ZIndex(None)
@@ -1256,7 +1718,10 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             "collapse" => Visibility::Collapse,
             _ => return None,
         }),
-        P::BackgroundImage => V::BackgroundImages(crate::background::images(p)?),
+        P::BackgroundImage | P::MaskImage => V::BackgroundImages(crate::background::images(p)?),
+        P::BackgroundSize | P::MaskSize => V::BackgroundSizes(crate::background::sizes(p)?),
+        P::BackgroundPosition | P::MaskPosition => V::BackgroundPositions(crate::background::positions(p)?),
+        P::BackgroundRepeat | P::MaskRepeat => V::BackgroundRepeats(crate::background::repeats(p)?),
         P::BackgroundClip | P::BackgroundOrigin => V::BackgroundBoxes(crate::background::boxes(p)?),
         P::PointerEvents => V::PointerEvents(match p.ident()?.as_str() {
             "none" => PointerEvents::None,
@@ -1607,9 +2072,8 @@ fn border_side(p: &mut Parser<'_>, side: Side) -> Parsed {
     ])
 }
 
-/// `background`: only the colour layer is applied; images/positions are
-/// skipped so that e.g. `background: url(x.png) #fff no-repeat` still sets
-/// the colour.
+/// `background`: colour and, per layer, image, boxes, position, size and
+/// repeat (`background-attachment` is accepted and ignored).
 fn background(p: &mut Parser<'_>) -> Parsed {
     use crate::background::BgBox;
     let (layers, color) = crate::background::shorthand(p)?;
@@ -1618,6 +2082,20 @@ fn background(p: &mut Parser<'_>) -> Parsed {
         (PropertyId::BackgroundImage, PropertyValue::BackgroundImages(layers.iter().map(|l| l.image.clone()).collect())),
         (PropertyId::BackgroundClip, PropertyValue::BackgroundBoxes(layers.iter().map(|l| l.clip).collect::<Vec<BgBox>>())),
         (PropertyId::BackgroundOrigin, PropertyValue::BackgroundBoxes(layers.iter().map(|l| l.origin).collect())),
+        (PropertyId::BackgroundSize, PropertyValue::BackgroundSizes(layers.iter().map(|l| l.size.clone()).collect())),
+        (PropertyId::BackgroundPosition, PropertyValue::BackgroundPositions(layers.iter().map(|l| l.position.clone()).collect())),
+        (PropertyId::BackgroundRepeat, PropertyValue::BackgroundRepeats(layers.iter().map(|l| l.repeat).collect())),
+    ])
+}
+
+/// `mask` / `-webkit-mask`: image, position, size and repeat per layer.
+fn mask_shorthand(p: &mut Parser<'_>) -> Parsed {
+    let layers = crate::background::mask_shorthand(p)?;
+    Some(vec![
+        (PropertyId::MaskImage, PropertyValue::BackgroundImages(layers.iter().map(|l| l.image.clone()).collect())),
+        (PropertyId::MaskSize, PropertyValue::BackgroundSizes(layers.iter().map(|l| l.size.clone()).collect())),
+        (PropertyId::MaskPosition, PropertyValue::BackgroundPositions(layers.iter().map(|l| l.position.clone()).collect())),
+        (PropertyId::MaskRepeat, PropertyValue::BackgroundRepeats(layers.iter().map(|l| l.repeat).collect())),
     ])
 }
 

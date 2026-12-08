@@ -36,6 +36,8 @@ pub(crate) struct Inputs {
     parser_sheets: Vec<Url>,
     /// After the load: nothing is waited for.
     live: bool,
+    /// Query containers' sizes from the last script layout (`@container`).
+    container_sizes: HashMap<NodeId, (f32, f32)>,
 }
 
 /// The page's end of its scripts' layout.
@@ -54,6 +56,7 @@ impl Shared {
             sheets: HashMap::new(),
             parser_sheets,
             live: false,
+            container_sizes: HashMap::new(),
         })))
     }
 
@@ -97,14 +100,15 @@ impl chrominos_js::LayoutProvider for Shared {
         let sheets = gather_stylesheets(doc, i.base.as_ref(), &mut i.sheets);
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (i.viewport.width as f32, i.viewport.height as f32);
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h }, scripting: true, undisplayed: true };
-        let styles = chrominos_style::compute_styles(doc, &ctx);
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h }, scripting: true, undisplayed: true, container_sizes: None };
         // Images scripts decoded size their boxes too.
         let mut images = i.images.clone();
         #[allow(clippy::cast_precision_loss)]
         images.extend(doc.images.iter().map(|(&n, px)| (n, (px.width as f32, px.height as f32))));
         let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(&i.web_fonts), viewport_width: w, viewport_height: h, images: &images };
-        let result = chrominos_layout::layout_document(doc, &styles, &lctx);
+        let mut sizes = std::mem::take(&mut i.container_sizes);
+        let (styles, result, _) = crate::style_and_layout(doc, &ctx, &lctx, &mut sizes);
+        i.container_sizes = sizes;
         // Offsets script set this task, on scroll containers, within range.
         let mut offsets = i.scroll_offsets.clone();
         if let Some(root) = &result.root {

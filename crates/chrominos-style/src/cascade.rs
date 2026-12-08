@@ -49,6 +49,8 @@ pub struct StyleMap {
     /// [`StyleContext::undisplayed`] asks (`getComputedStyle` reads them;
     /// they generate no boxes, so layout never sees them).
     undisplayed: HashMap<NodeId, Arc<ComputedStyle>>,
+    /// Whether any applicable rule is inside `@container`.
+    container_queries: bool,
 }
 
 /// A `::before` or `::after` pseudo-element that generates a box (its
@@ -62,6 +64,13 @@ pub struct Generated {
 }
 
 impl StyleMap {
+    /// Whether the styles depend on `@container` queries, so they must be
+    /// recomputed once layout has sized the query containers.
+    #[must_use]
+    pub fn container_queries(&self) -> bool {
+        self.container_queries
+    }
+
     /// The computed style of an element, displayed or not: elements in
     /// `display: none` subtrees only when the map was computed with
     /// [`StyleContext::undisplayed`].
@@ -108,6 +117,11 @@ pub struct StyleContext<'a> {
     /// Whether to style elements in `display: none` subtrees too, for
     /// [`StyleMap::computed`] (CSSOM's `getComputedStyle`).
     pub undisplayed: bool,
+    /// The content-box sizes of query containers from the last layout, for
+    /// `@container` rules (CSS Conditional 5 §6). Without a size a
+    /// container's queries are unknown (false); the engine lays out and
+    /// restyles until the sizes settle ([`StyleMap::container_queries`]).
+    pub container_sizes: Option<&'a HashMap<NodeId, (f32, f32)>>,
 }
 
 /// A matched declaration with its sort key.
@@ -121,6 +135,10 @@ struct Matched<'a> {
     layer: u32,
     specificity: Specificity,
     order: usize,
+    /// From the element's own tree rather than a shadow tree's `:host` or
+    /// `::slotted()` rules (CSS Cascade 5 §6.1 "context"): the outer
+    /// context wins for normal declarations, the inner for important ones.
+    outer: bool,
 }
 
 /// The layer rank of rules outside any cascade layer: above every layer.
@@ -133,7 +151,7 @@ impl Matched<'_> {
     /// Cascade sort key (CSS Cascade 5 §6.1): precedence band (origin and
     /// importance), element-attached styles, layer (reversed for
     /// `!important`), specificity, order.
-    fn key(&self) -> (u8, bool, u32, Specificity, usize) {
+    fn key(&self) -> (u8, bool, bool, u32, Specificity, usize) {
         let band = match (self.origin, self.decl.important) {
             (Origin::UserAgent, false) => 0,
             (Origin::Author, false) => 1,
@@ -141,7 +159,7 @@ impl Matched<'_> {
             (Origin::UserAgent, true) => 3,
         };
         let layer = if self.decl.important { u32::MAX - self.layer } else { self.layer };
-        (band, self.inline, layer, self.specificity, self.order)
+        (band, self.outer != self.decl.important, self.inline, layer, self.specificity, self.order)
     }
 }
 
@@ -199,38 +217,98 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
             rules.push((Origin::UserAgent, r, UNLAYERED));
         }
     }
-    let ranks = layer_ranks(ctx.author_sheets.iter().flat_map(|s| s.layer_names(&media)));
-    for sheet in ctx.author_sheets {
-        for r in sheet.style_rules(&media) {
-            let layer = r.layer.as_ref().and_then(|l| ranks.get(l).copied()).unwrap_or(UNLAYERED);
-            rules.push((Origin::Author, r, layer));
+    let ua_rules = rules.len();
+    // The document's author sheets, then sheets it adopted.
+    let adopted_doc: Vec<Arc<Stylesheet>> = doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
+    let doc_sheets: Vec<&Stylesheet> = ctx.author_sheets.iter().chain(adopted_doc.iter().map(|s| &**s)).collect();
+    push_author_rules(&mut rules, &doc_sheets, &media);
+    let mut scopes = vec![Scope::new(rules)];
+    // Each shadow tree's `<style>`s and adopted sheets apply only inside
+    // it (CSS Scoping 1 §3.1); trees with the same sheets share a scope.
+    let shadow_sheets: Vec<(NodeId, Vec<Arc<Stylesheet>>)> = if doc.has_shadow_trees() { shadow_tree_sheets(doc) } else { Vec::new() };
+    let mut scope_of: HashMap<NodeId, usize> = HashMap::new();
+    scope_of.insert(doc.root(), 0);
+    {
+        let mut by_sheets: HashMap<Vec<usize>, usize> = HashMap::new();
+        for (root, sheets) in &shadow_sheets {
+            let key: Vec<usize> = sheets.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+            let i = *by_sheets.entry(key).or_insert_with(|| {
+                let mut r = scopes[0].rules[..ua_rules].to_vec();
+                let refs: Vec<&Stylesheet> = sheets.iter().map(|s| &**s).collect();
+                push_author_rules(&mut r, &refs, &media);
+                scopes.push(Scope::new(r));
+                scopes.len() - 1
+            });
+            scope_of.insert(*root, i);
         }
     }
+    let scope_for = |tree: NodeId| scope_of.get(&tree).copied().unwrap_or(0);
 
-    let mut map = StyleMap { styles: vec![None; doc.len()], placeholders: HashMap::new(), generated: HashMap::new(), undisplayed: HashMap::new() };
+    let any_container_rule = scopes.iter().any(|s| s.rules.iter().any(|(_, r, _)| !r.containers.is_empty()));
+    let mut candidates: Vec<u32> = Vec::new();
+    let mut map = StyleMap { styles: vec![None; doc.len()], placeholders: HashMap::new(), generated: HashMap::new(), undisplayed: HashMap::new(), container_queries: any_container_rule };
     let Some(root) = doc.document_element() else { return map };
+    let shadows = doc.has_shadow_trees();
+    // Which tree a shadow tree's host is in, recorded on the way down.
+    let mut host_tree: HashMap<NodeId, NodeId> = HashMap::new();
     let mut root_font_size = DEFAULT_FONT_SIZE;
-    // Iterative DFS carrying the parent style.
-    // The flag marks elements inside a `display: none` subtree.
-    let mut stack: Vec<(NodeId, Option<Arc<ComputedStyle>>, bool)> = vec![(root, None, false)];
-    while let Some((node, parent_style, undisplayed)) = stack.pop() {
+    // Iterative DFS over the flat tree carrying the parent style, the
+    // root of the node's tree (the document or a shadow root), and the
+    // slot it is assigned to. The flag marks elements inside a
+    // `display: none` subtree.
+    struct Item {
+        node: NodeId,
+        parent: Option<Arc<ComputedStyle>>,
+        undisplayed: bool,
+        tree: NodeId,
+        slot: Option<NodeId>,
+    }
+    let mut stack: Vec<Item> = vec![Item { node: root, parent: None, undisplayed: false, tree: doc.root(), slot: None }];
+    while let Some(Item { node, parent: parent_style, undisplayed, tree, slot }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
         let dom_el = DomElement::new(doc, node);
+        let scope = &scopes[scope_for(tree)];
+        let own_shadow = if shadows { doc.shadow_root(node) } else { None };
+        // The rules that reach an element (for a pseudo-element): its own
+        // tree's, its shadow tree's `:host` rules, and the `::slotted()`
+        // rules of the tree its slot is in.
+        let collect = |pseudo: Option<PseudoElement>, candidates: &mut Vec<u32>, holds: &dyn Fn(&chrominos_css::StyleRule) -> bool| {
+            let mut matched = Vec::new();
+            let matched_ref = &mut matched;
+            scope.index.candidates(el, candidates);
+            collect_matches(&scope.rules, candidates, &scope.index.offsets, dom_el, pseudo, true, None, matched_ref, holds);
+            if let Some(r) = own_shadow {
+                let inner = &scopes[scope_for(r)];
+                inner.index.candidates(el, candidates);
+                candidates.retain(|&i| inner.rules[i as usize].0 == Origin::Author);
+                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::featureless_host(doc, node), pseudo, false, None, matched_ref, holds);
+            }
+            if pseudo.is_none()
+                && let Some(s) = slot
+                && let Some(slot_el) = doc.node(s).as_element()
+                && let Some(slot_tree) = doc.containing_shadow_root(s)
+            {
+                let inner = &scopes[scope_for(slot_tree)];
+                inner.index.candidates(slot_el, candidates);
+                candidates.retain(|&i| inner.rules[i as usize].0 == Origin::Author);
+                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::new(doc, s), Some(PseudoElement::Slotted), false, Some(dom_el), matched_ref, holds);
+            }
+            matched
+        };
 
-        let mut matched: Vec<Matched<'_>> = Vec::new();
-        let mut order = 0usize;
-        collect_matches(&rules, dom_el, None, &mut matched, &mut order);
+        let mut matched = collect(None, &mut candidates, &|r| containers_hold(r, doc, node, false, &map, ctx, root_font_size));
+        let mut order = scopes.iter().map(|s| s.index.total).max().unwrap_or(0);
         // Presentational hints (`<img width=…>`): author origin, below every
         // author rule (HTML §15.3.1, Blink's
         // `CollectStyleForPresentationAttribute`).
         let hints = presentational_hints(el);
         for decl in &hints {
-            matched.push(Matched { decl, origin: Origin::Author, inline: false, layer: HINTS_LAYER, specificity: Specificity(0, 0, 0), order: 0 });
+            matched.push(Matched { decl, origin: Origin::Author, inline: false, layer: HINTS_LAYER, specificity: Specificity(0, 0, 0), order: 0, outer: true });
         }
         // The style attribute: author origin, beats any selector.
         let inline: Vec<Declaration> = el.attr("style").map(chrominos_css::parse_declaration_list).unwrap_or_default();
         for decl in &inline {
-            matched.push(Matched { decl, origin: Origin::Author, inline: true, layer: UNLAYERED, specificity: Specificity(0, 0, 0), order });
+            matched.push(Matched { decl, origin: Origin::Author, inline: true, layer: UNLAYERED, specificity: Specificity(0, 0, 0), order, outer: true });
             order += 1;
         }
         matched.sort_by_key(Matched::key);
@@ -257,23 +335,40 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
             // The root element is always blockified (CSS Display 3 §2.7).
             style.display = blockify(style.display);
         }
+        // The flat-tree children, with their tree and slot.
+        let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool| {
+            let push = |stack: &mut Vec<Item>, kids: Vec<NodeId>, tree: NodeId, slot: Option<NodeId>| {
+                for child in kids.into_iter().rev() {
+                    stack.push(Item { node: child, parent: Some(Arc::clone(style)), undisplayed, tree, slot });
+                }
+            };
+            if let Some(r) = own_shadow {
+                host_tree.insert(r, tree);
+                push(stack, doc.children(r).collect(), r, None);
+            } else if shadows && el.local_name == "slot" && tree != doc.root() && host_tree.contains_key(&tree) {
+                let assigned = doc.assigned_nodes(node);
+                if assigned.is_empty() {
+                    push(stack, doc.children(node).collect(), tree, None);
+                } else {
+                    push(stack, assigned, host_tree[&tree], Some(node));
+                }
+            } else {
+                push(stack, doc.children(node).collect(), tree, None);
+            }
+        };
         if undisplayed || style.display == Display::None {
             // No styles in the map for the subtree: it generates no boxes.
             if ctx.undisplayed {
                 let style = Arc::new(style);
                 map.undisplayed.insert(node, Arc::clone(&style));
-                for child in doc.children(node).collect::<Vec<_>>().into_iter().rev() {
-                    stack.push((child, Some(Arc::clone(&style)), true));
-                }
+                children(&mut stack, &mut host_tree, &style, true);
             }
             continue;
         }
         let style = Arc::new(style);
         map.styles[node.index()] = Some(Arc::clone(&style));
         if matches!(el.local_name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some_and(|p| !p.is_empty()) {
-            let mut matched = Vec::new();
-            let mut order = 0;
-            collect_matches(&rules, dom_el, Some(PseudoElement::Placeholder), &mut matched, &mut order);
+            let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
             matched.sort_by_key(Matched::key);
             let winners: HashMap<PropertyId, &DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
             let ph = compute(&winners, Some(&style), root_font_size, &env);
@@ -283,9 +378,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         // children (replaced elements and void controls do not get them).
         if !matches!(el.local_name.as_str(), "img" | "input" | "textarea" | "select" | "br" | "hr" | "video" | "audio" | "iframe" | "canvas" | "object" | "embed") {
             for (after, pseudo) in [(false, PseudoElement::Before), (true, PseudoElement::After)] {
-                let mut matched = Vec::new();
-                let mut order = 0;
-                collect_matches(&rules, dom_el, Some(pseudo), &mut matched, &mut order);
+                let mut matched = collect(Some(pseudo), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
                 if matched.is_empty() {
                     continue;
                 }
@@ -299,12 +392,73 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
                 map.generated.insert((node, after), Generated { style: Arc::new(ps), text });
             }
         }
-        let children: Vec<NodeId> = doc.children(node).collect();
-        for child in children.into_iter().rev() {
-            stack.push((child, Some(Arc::clone(&style)), false));
-        }
+        children(&mut stack, &mut host_tree, &style, false);
     }
     map
+}
+
+/// Appends the author rules of `sheets` (in order) with their layer ranks.
+fn push_author_rules<'a>(rules: &mut Vec<(Origin, &'a chrominos_css::StyleRule, u32)>, sheets: &[&'a Stylesheet], media: &'a dyn Fn(&MediaQueryList) -> bool) {
+    let ranks = layer_ranks(sheets.iter().flat_map(|s| s.layer_names(media)));
+    for sheet in sheets {
+        for r in sheet.style_rules(media) {
+            let layer = r.layer.as_ref().and_then(|l| ranks.get(l).copied()).unwrap_or(UNLAYERED);
+            rules.push((Origin::Author, r, layer));
+        }
+    }
+}
+
+/// One tree's rules (the user agent's and its author rules), indexed.
+struct Scope<'a> {
+    rules: Vec<(Origin, &'a chrominos_css::StyleRule, u32)>,
+    index: RuleIndex,
+}
+
+impl<'a> Scope<'a> {
+    fn new(rules: Vec<(Origin, &'a chrominos_css::StyleRule, u32)>) -> Self {
+        let index = RuleIndex::new(&rules);
+        Self { rules, index }
+    }
+}
+
+/// Parses stylesheet text, remembering recent results: shadow trees
+/// stamped from one component repeat the same `<style>`.
+fn parsed_sheet(text: &str) -> Arc<Stylesheet> {
+    thread_local! {
+        static SHEETS: std::cell::RefCell<HashMap<String, Arc<Stylesheet>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(s) = SHEETS.with_borrow(|m| m.get(text).cloned()) {
+        return s;
+    }
+    let sheet = Arc::new(Stylesheet::parse(text));
+    SHEETS.with_borrow_mut(|m| {
+        if m.len() > 512 {
+            m.clear();
+        }
+        m.insert(text.to_owned(), Arc::clone(&sheet));
+    });
+    sheet
+}
+
+/// Every shadow root's stylesheets: its `<style>` elements in tree order
+/// (not those of nested shadow trees), then its adopted sheets.
+/// `<link rel=stylesheet>` in shadow trees is not loaded yet.
+fn shadow_tree_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
+    let roots: Vec<NodeId> = doc.shadow_including_descendants(doc.root()).into_iter().filter(|&n| doc.shadow_host(n).is_some()).collect();
+    roots
+        .into_iter()
+        .map(|r| {
+            let mut sheets: Vec<Arc<Stylesheet>> = doc
+                .descendants(r)
+                .filter(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "style"))
+                .map(|n| parsed_sheet(&doc.text_content(n)))
+                .collect();
+            if let Some(texts) = doc.adopted_sheets.get(&r) {
+                sheets.extend(texts.iter().map(|t| parsed_sheet(t)));
+            }
+            (r, sheets)
+        })
+        .collect()
 }
 
 /// Evaluates `content` for a `::before`/`::after` (CSS Generated Content 3
@@ -329,25 +483,128 @@ fn generated_text(content: &chrominos_css::properties::Content, el: &chrominos_d
 
 /// Appends the declarations of every rule whose selectors match `el` (for
 /// the given pseudo-element), with the most specific matching selector.
+/// The applicable rules filed by [`chrominos_css::BucketKey`], so each
+/// element is matched only against rules it could match (Blink's
+/// `RuleSet`).
+struct RuleIndex {
+    ids: HashMap<String, Vec<u32>>,
+    classes: HashMap<String, Vec<u32>>,
+    types: HashMap<String, Vec<u32>>,
+    universal: Vec<u32>,
+    /// Each rule's first declaration's position in cascade order.
+    offsets: Vec<usize>,
+    /// Declarations in all rules.
+    total: usize,
+}
+
+impl RuleIndex {
+    fn new(rules: &[(Origin, &chrominos_css::StyleRule, u32)]) -> Self {
+        use chrominos_css::BucketKey;
+        let mut ix = Self { ids: HashMap::new(), classes: HashMap::new(), types: HashMap::new(), universal: Vec::new(), offsets: Vec::with_capacity(rules.len()), total: 0 };
+        for (i, (_, rule, _)) in rules.iter().enumerate() {
+            ix.offsets.push(ix.total);
+            ix.total += rule.declarations.len();
+            #[allow(clippy::cast_possible_truncation)]
+            let i = i as u32;
+            for sel in &rule.selectors {
+                let bucket = match sel.bucket_key() {
+                    BucketKey::Id(k) => ix.ids.entry(k.to_ascii_lowercase()).or_default(),
+                    BucketKey::Class(k) => ix.classes.entry(k.to_ascii_lowercase()).or_default(),
+                    BucketKey::Type(k) => ix.types.entry(k.to_ascii_lowercase()).or_default(),
+                    BucketKey::Universal => &mut ix.universal,
+                };
+                if bucket.last() != Some(&i) {
+                    bucket.push(i);
+                }
+            }
+        }
+        ix
+    }
+
+    /// The rules `el` could match, in cascade order, into `out`.
+    fn candidates(&self, el: &chrominos_dom::ElementData, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend_from_slice(&self.universal);
+        if let Some(v) = self.types.get(&el.local_name.to_ascii_lowercase()) {
+            out.extend_from_slice(v);
+        }
+        if let Some(v) = el.attr("id").and_then(|id| self.ids.get(&id.to_ascii_lowercase())) {
+            out.extend_from_slice(v);
+        }
+        if let Some(classes) = el.attr("class") {
+            for c in classes.split_ascii_whitespace() {
+                if let Some(v) = self.classes.get(&c.to_ascii_lowercase()) {
+                    out.extend_from_slice(v);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_matches<'a>(
     rules: &[(Origin, &'a chrominos_css::StyleRule, u32)],
+    candidates: &[u32],
+    offsets: &[usize],
     el: DomElement<'_>,
     pseudo: Option<PseudoElement>,
+    outer: bool,
+    slotted: Option<DomElement<'_>>,
     matched: &mut Vec<Matched<'a>>,
-    order: &mut usize,
+    containers_hold: &dyn Fn(&chrominos_css::StyleRule) -> bool,
 ) {
-    for (origin, rule, layer) in rules {
-        let best =
-            rule.selectors.iter().filter(|s| s.pseudo_element == pseudo && s.matches(el)).map(chrominos_css::Selector::specificity).max();
+    for &i in candidates {
+        let (origin, rule, layer) = &rules[i as usize];
+        let mut order = offsets[i as usize];
+        let order = &mut order;
+        let best = rule
+            .selectors
+            .iter()
+            .filter(|s| s.pseudo_element == pseudo && slotted.is_none_or(|e| s.slotted_matches(e)) && s.matches(el))
+            .map(chrominos_css::Selector::specificity)
+            .max()
+            .filter(|_| rule.containers.is_empty() || containers_hold(rule));
         if let Some(specificity) = best {
             for decl in &rule.declarations {
-                matched.push(Matched { decl, origin: *origin, inline: false, layer: *layer, specificity, order: *order });
+                matched.push(Matched { decl, origin: *origin, inline: false, layer: *layer, specificity, order: *order, outer });
                 *order += 1;
             }
-        } else {
-            *order += rule.declarations.len();
         }
     }
+}
+
+/// Whether every `@container` condition around `rule` holds for `node`
+/// (CSS Conditional 5 §6.2): each is asked of the nearest ancestor (or
+/// the element itself, for its pseudo-elements) that is a query container
+/// able to answer it, with that name if the query names one, sized by the
+/// last layout.
+fn containers_hold(rule: &chrominos_css::StyleRule, doc: &Document, node: NodeId, include_self: bool, map: &StyleMap, ctx: &StyleContext<'_>, root_font_size: f32) -> bool {
+    use chrominos_css::properties::ContainerType;
+    let Some(sizes) = ctx.container_sizes else { return false };
+    rule.containers.iter().all(|cond| {
+        let mut at = if include_self { Some(node) } else { doc.node(node).parent() };
+        while let Some(a) = at {
+            if let Some(s) = map.computed(a)
+                && s.container_type != ContainerType::Normal
+                && (s.container_type == ContainerType::Size || !cond.needs_height())
+                && cond.name.as_ref().is_none_or(|n| s.container_name.iter().any(|m| m == n))
+            {
+                let Some(&(w, h)) = sizes.get(&a) else { return false };
+                let size = chrominos_css::ContainerSize {
+                    width: Some(w),
+                    height: (s.container_type == ContainerType::Size).then_some(h),
+                    font_size: s.font_size,
+                    root_font_size,
+                    viewport: (ctx.viewport.width, ctx.viewport.height),
+                };
+                return cond.matches(&size);
+            }
+            at = doc.node(a).parent();
+        }
+        false
+    })
 }
 
 fn blockify(d: Display) -> Display {
@@ -389,6 +646,44 @@ impl Ctx<'_> {
             Length::Vmin(v) => v * self.env.width.min(self.env.height) / 100.0,
             Length::Vmax(v) => v * self.env.width.max(self.env.height) / 100.0,
         }
+    }
+
+    /// An `<image>` with colours and lengths resolved; `None` for `none`
+    /// and images not rendered.
+    fn image(&self, img: &chrominos_css::background::BgImage, fs: f32, current: Rgba) -> Option<crate::computed::ComputedImage> {
+        use chrominos_css::background::BgImage;
+        match img {
+            BgImage::Url(u) if !u.is_empty() => Some(crate::computed::ComputedImage::Url(Arc::from(u.as_str()))),
+            BgImage::Gradient(_) => self.gradient(img, fs, current).map(crate::computed::ComputedImage::Gradient),
+            _ => None,
+        }
+    }
+
+    fn bg_size(&self, s: &chrominos_css::background::BgSize, fs: f32) -> crate::computed::BgSize {
+        use chrominos_css::background::BgSize as S;
+        match s {
+            S::Cover => crate::computed::BgSize::Cover,
+            S::Contain => crate::computed::BgSize::Contain,
+            S::Explicit(w, h) => crate::computed::BgSize::Explicit(w.as_ref().map(|l| self.lp(l, fs)), h.as_ref().map(|l| self.lp(l, fs))),
+        }
+    }
+
+    /// A position edge as an offset from the start: `right 10px` is
+    /// `calc(100% - 10px)`.
+    fn bg_position(&self, p: &chrominos_css::background::BgPosition, fs: f32) -> (LengthPercentage, LengthPercentage) {
+        let edge = |e: &chrominos_css::background::BgEdge| {
+            let v = self.lp(&e.offset, fs);
+            if !e.from_end {
+                return v;
+            }
+            match v {
+                LengthPercentage::Px(px) => LengthPercentage::Calc { px: -px, percent: 100.0 },
+                LengthPercentage::Percent(p) => LengthPercentage::Percent(100.0 - p),
+                LengthPercentage::Calc { px, percent } => LengthPercentage::Calc { px: -px, percent: 100.0 - percent },
+                LengthPercentage::Expr(_) => LengthPercentage::Percent(100.0),
+            }
+        };
+        (edge(&p.0), edge(&p.1))
     }
 
     /// A background image with colours (`currentcolor` → `current`) and
@@ -560,8 +855,9 @@ fn compute(
         style.overflow_x = fix(style.overflow_x);
         style.overflow_y = fix(style.overflow_y);
     }
-    // Flex items are blockified and do not float (CSS Flexbox §4).
-    if parent.is_some_and(ComputedStyle::is_flex_container) && style.display != Display::Contents {
+    // Flex and grid items are blockified and do not float (CSS Flexbox §4,
+    // CSS Grid 1 §6.1).
+    if parent.is_some_and(|p| p.is_flex_container() || p.is_grid_container()) && style.display != Display::Contents {
         style.float = chrominos_css::properties::Float::None;
         style.display = blockify(style.display);
     }
@@ -659,6 +955,13 @@ impl CustomResolver<'_> {
     }
 }
 
+/// SVG elements that take presentation attributes (the DOM has no
+/// namespaces; the parser keeps SVG names' case, SVG 2 §6.6).
+const SVG_ELEMENTS: &[&str] = &[
+    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "use", "symbol", "defs", "text", "tspan", "textPath",
+    "clipPath", "mask", "marker", "pattern", "linearGradient", "radialGradient", "stop", "image", "switch", "a",
+];
+
 /// Declarations implied by presentational attributes.
 fn presentational_hints(el: &chrominos_dom::ElementData) -> Vec<Declaration> {
     let mut css = String::new();
@@ -666,6 +969,23 @@ fn presentational_hints(el: &chrominos_dom::ElementData) -> Vec<Declaration> {
         for prop in ["width", "height"] {
             if let Some(v) = el.attr(prop).and_then(parse_dimension_value) {
                 css.push_str(&format!("{prop}:{v};"));
+            }
+        }
+    }
+    // SVG presentation attributes (SVG 2 §6.6) map to their properties;
+    // the outer `<svg>`'s `width`/`height` size its box (SVG 2 §8.1).
+    if SVG_ELEMENTS.contains(&el.local_name.as_str()) {
+        for prop in ["fill", "stroke", "stroke-width"] {
+            if let Some(v) = el.attr(prop) {
+                css.push_str(&format!("{prop}:{};", v.replace([';', '{', '}'], "")));
+            }
+        }
+        if el.local_name == "svg" {
+            for prop in ["width", "height"] {
+                if let Some(v) = el.attr(prop).map(str::trim).filter(|v| !v.is_empty()) {
+                    let v = if v.bytes().all(|b| b.is_ascii_digit() || b == b'.') { format!("{v}px") } else { v.replace([';', '{', '}'], "") };
+                    css.push_str(&format!("{prop}:{v};"));
+                }
             }
         }
     }
@@ -732,8 +1052,15 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::Color, V::Color(c)) => style.color = resolve_color(*c, ctx.parent.color),
         (P::BackgroundColor, V::Color(c)) => style.background_color = resolve_color(*c, style.color),
         (P::BackgroundImage, V::BackgroundImages(imgs)) => {
-            style.background_image = imgs.iter().map(|i| ctx.gradient(i, fs, style.color)).collect();
+            style.background_image = imgs.iter().map(|i| ctx.image(i, fs, style.color)).collect();
         }
+        (P::MaskImage, V::BackgroundImages(imgs)) => style.mask.image = imgs.iter().map(|i| ctx.image(i, fs, style.color)).collect(),
+        (P::BackgroundSize, V::BackgroundSizes(v)) => style.background_layers.size = v.iter().map(|s| ctx.bg_size(s, fs)).collect(),
+        (P::MaskSize, V::BackgroundSizes(v)) => style.mask.size = v.iter().map(|s| ctx.bg_size(s, fs)).collect(),
+        (P::BackgroundPosition, V::BackgroundPositions(v)) => style.background_layers.position = v.iter().map(|s| ctx.bg_position(s, fs)).collect(),
+        (P::MaskPosition, V::BackgroundPositions(v)) => style.mask.position = v.iter().map(|s| ctx.bg_position(s, fs)).collect(),
+        (P::BackgroundRepeat, V::BackgroundRepeats(v)) => style.background_layers.repeat = Arc::from(v.as_slice()),
+        (P::MaskRepeat, V::BackgroundRepeats(v)) => style.mask.repeat = Arc::from(v.as_slice()),
         (P::BackgroundClip, V::BackgroundBoxes(b)) => style.background_clip = Arc::from(b.as_slice()),
         (P::BackgroundOrigin, V::BackgroundBoxes(b)) => style.background_origin = Arc::from(b.as_slice()),
         (P::BorderColor(s), V::Color(c)) => style.border_color[s as usize] = resolve_color(*c, style.color),
@@ -804,6 +1131,31 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::Position, V::Position(pos)) => style.position = *pos,
         (P::Inset(s), V::LengthPercentageAuto(l)) => style.inset[s as usize] = ctx.lpa(l, fs),
         (P::ZIndex, V::ZIndex(z)) => style.z_index = *z,
+        (P::Fill, V::SvgPaint(v)) => style.fill = v.clone(),
+        (P::Stroke, V::SvgPaint(v)) => style.stroke = v.clone(),
+        (P::StrokeWidth, V::LengthPercentage(l)) => style.stroke_width = ctx.lp(l, fs),
+        (P::ContainerType, V::ContainerType(t)) => style.container_type = *t,
+        (P::JustifyItems, V::ItemAlignment(a)) => style.justify_items = *a,
+        (P::JustifySelf, V::ItemAlignment(a)) => style.justify_self = *a,
+        (P::GridTemplateColumns, V::TrackList(l)) => style.grid_template_columns = Arc::new(l.map(&|l| ctx.lp(l, fs))),
+        (P::GridTemplateRows, V::TrackList(l)) => style.grid_template_rows = Arc::new(l.map(&|l| ctx.lp(l, fs))),
+        (P::GridTemplateAreas, V::GridAreas(a)) => style.grid_template_areas = a.clone().map(Arc::new),
+        (P::GridAutoColumns, V::TrackSizes(v)) => style.grid_auto_columns = v.iter().map(|t| t.map(&|l| ctx.lp(l, fs))).collect(),
+        (P::GridAutoRows, V::TrackSizes(v)) => style.grid_auto_rows = v.iter().map(|t| t.map(&|l| ctx.lp(l, fs))).collect(),
+        (P::GridAutoFlow, V::AutoFlow(f)) => style.grid_auto_flow = *f,
+        (P::GridRowStart | P::GridColumnStart | P::GridRowEnd | P::GridColumnEnd, V::GridLine(l)) => {
+            let i = match id {
+                P::GridRowStart => 0,
+                P::GridColumnStart => 1,
+                P::GridRowEnd => 2,
+                _ => 3,
+            };
+            if style.grid_placement[i] != *l {
+                Arc::make_mut(&mut style.grid_placement)[i] = l.clone();
+            }
+        }
+        (P::ContainerName, V::ContainerName(n)) => style.container_name = n.iter().cloned().collect(),
+        (P::Clip, V::ClipRect(r)) => style.clip = r.as_ref().map(|r| r.clone().map(|l| l.map(|l| ctx.length(&l, fs)))),
         (P::FlexDirection, V::FlexDirection(d)) => style.flex_direction = *d,
         (P::FlexWrap, V::FlexWrap(w)) => style.flex_wrap = *w,
         (P::FlexGrow, V::Number(n)) => style.flex_grow = *n,
@@ -855,6 +1207,13 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::BackgroundImage => style.background_image = Arc::clone(&from.background_image),
         P::BackgroundClip => style.background_clip = Arc::clone(&from.background_clip),
         P::BackgroundOrigin => style.background_origin = Arc::clone(&from.background_origin),
+        P::BackgroundSize => style.background_layers.size = Arc::clone(&from.background_layers.size),
+        P::BackgroundPosition => style.background_layers.position = Arc::clone(&from.background_layers.position),
+        P::BackgroundRepeat => style.background_layers.repeat = Arc::clone(&from.background_layers.repeat),
+        P::MaskImage => style.mask.image = Arc::clone(&from.mask.image),
+        P::MaskSize => style.mask.size = Arc::clone(&from.mask.size),
+        P::MaskPosition => style.mask.position = Arc::clone(&from.mask.position),
+        P::MaskRepeat => style.mask.repeat = Arc::clone(&from.mask.repeat),
         P::Margin(s) => style.margin[s as usize] = from.margin[s as usize],
         P::Padding(s) => style.padding[s as usize] = from.padding[s as usize],
         P::BorderWidth(s) => style.border_width[s as usize] = from.border_width[s as usize],
@@ -890,6 +1249,31 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::Position => style.position = from.position,
         P::Inset(s) => style.inset[s as usize] = from.inset[s as usize],
         P::ZIndex => style.z_index = from.z_index,
+        P::Clip => style.clip = from.clip,
+        P::Fill => style.fill = from.fill.clone(),
+        P::Stroke => style.stroke = from.stroke.clone(),
+        P::StrokeWidth => style.stroke_width = from.stroke_width,
+        P::ContainerType => style.container_type = from.container_type,
+        P::JustifyItems => style.justify_items = from.justify_items,
+        P::JustifySelf => style.justify_self = from.justify_self,
+        P::GridTemplateColumns => style.grid_template_columns = Arc::clone(&from.grid_template_columns),
+        P::GridTemplateRows => style.grid_template_rows = Arc::clone(&from.grid_template_rows),
+        P::GridTemplateAreas => style.grid_template_areas = from.grid_template_areas.clone(),
+        P::GridAutoColumns => style.grid_auto_columns = Arc::clone(&from.grid_auto_columns),
+        P::GridAutoRows => style.grid_auto_rows = Arc::clone(&from.grid_auto_rows),
+        P::GridAutoFlow => style.grid_auto_flow = from.grid_auto_flow,
+        P::GridRowStart | P::GridColumnStart | P::GridRowEnd | P::GridColumnEnd => {
+            let i = match id {
+                P::GridRowStart => 0,
+                P::GridColumnStart => 1,
+                P::GridRowEnd => 2,
+                _ => 3,
+            };
+            if style.grid_placement[i] != from.grid_placement[i] {
+                Arc::make_mut(&mut style.grid_placement)[i] = from.grid_placement[i].clone();
+            }
+        }
+        P::ContainerName => style.container_name = Arc::clone(&from.container_name),
         P::FlexDirection => style.flex_direction = from.flex_direction,
         P::FlexWrap => style.flex_wrap = from.flex_wrap,
         P::FlexGrow => style.flex_grow = from.flex_grow,
@@ -925,7 +1309,7 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Stylesheet::parse(css)];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -1202,7 +1586,7 @@ mod tests {
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
         let sheets = [Stylesheet::parse("noscript { display: block !important }")];
         for (scripting, shown) in [(false, true), (true, false)] {
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting, undisplayed: false };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting, undisplayed: false, container_sizes: None };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
         }
     }
@@ -1217,7 +1601,7 @@ mod tests {
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
         )];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");

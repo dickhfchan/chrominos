@@ -76,6 +76,8 @@ For each page the harness:
 | 081-form-controls-styled | 0.75% (text anti-aliasing) | 1% |
 | 090-js-dom | 0.00% (DOM built and mutated by script, events, virtual-time timers, hidden `<noscript>`) | 0.02% |
 | 095-canvas | 0.37% (Canvas 2D: text and curve anti-aliasing; fills, gradients, patterns, composites, images and pixels match) | 0.6% |
+| 104-shadow-dom | 0.32% (declarative shadow roots, scoped styles, slots, custom elements; text anti-aliasing) | 0.4% |
+| 105-css-images | 0.30% (`url()` backgrounds sized, positioned and tiled; image, gradient and tiled masks; scaled SVGs are resampled, Chrome redraws them) | 0.4% |
 
 The remaining text mismatch is glyph-edge anti-aliasing: CoreText versus
 tiny-skia (ADR-0002). Line positions, line breaks and ink bounding boxes match
@@ -149,6 +151,15 @@ Two switches help locate a site's script problems:
   `JSON.stringify(…)` to capture the post-script DOM, then re-render it with
   `CHROMINOS_JS=0` to bisect a CSS problem without the network.
 
+* ⌘S in the shell saves the page as it is now (after its scripts) to
+  `<host>-<time>/page.html`, logging `[shell] saved page to …`. Scripts,
+  `<noscript>` and frames are left out, linked stylesheets are inlined
+  and images and `url(…)` resources are copied from the HTTP cache (or
+  dropped): nothing is fetched to save it or to render it. Use it for a
+  layout bug on a page that needs a login or a challenge: render the file
+  with `chrominos-compare pages --dir <dir>` (Chrome renders the same file)
+  and bisect its CSS offline.
+
 * `CHROMINOS_API_LOG=1` logs each member a page looks up that Chrominos
   does not have, once per script context, as `[js] console.info: missing
   API window.X` (globals), `dom.X` (any element, the document or another
@@ -194,13 +205,18 @@ records `"throws <ErrorName>"`. A case may return a promise: the oracle records
 its settled value (a rejection as `"rejects <ErrorName>"`), and the Rust side
 runs such a suite in a live session with `common::check_async`, so cases can
 use Web Crypto or ask a worker (`inWorker(src)` in `platform/cases.js`).
-Suites: `intl`, `canvas`, `cssom` (FR-CSSOM-1), `media` (FR-MEDIA-1) and
+Suites: `intl`, `canvas`, `cssom` (FR-CSSOM-1), `media` (FR-MEDIA-1), `traversal`
+(FR-JS-16: node constants, `compareDocumentPosition`, `TreeWalker`,
+`NodeIterator`, `importNode`/`adoptNode`, observer interfaces; 33 cases),
+`components` (FR-JS-17: custom elements and reactions, shadow roots, slots,
+event retargeting, templates, constructed stylesheets, `createHTMLDocument`,
+which members a plain element has, popovers, `document.all`; 47 cases; how shadow trees are styled is in the engine's `computed` suite) and
 `platform` (FR-JS-14: event and worker-global layout, handler attributes,
 Web Crypto, `DOMRect`, document collections, interface tags, body bytes,
 `TextDecoder`, `FormData`, and the members `CHROMINOS_API_LOG` showed Google's
 pages looking for: `window.chrome`, `Navigator`, permissions, battery,
 storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
-`tabIndex`, `Screen`; 266 cases). Event order across tasks is checked by unit tests whose expected
+`tabIndex`, `Screen`, WHATWG Streams; 280 cases). Event order across tasks is checked by unit tests whose expected
 strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 
@@ -209,6 +225,12 @@ font serialisation, invalid values being ignored, exceptions, transforms,
 `ImageData`, hit testing, and single-pixel reads after fills, composites,
 clips, gradients, patterns, `drawImage` and `putImageData` (premultiplication
 rounding included). Rendering as a whole is compared by `tests/pages/095-canvas.html`.
+
+Inline SVG is compared by `tests/pages/103-inline-svg.html` (Google-style
+`currentColor` icons, CSS and attribute fills, `viewBox` scaling and
+`preserveAspectRatio`, strokes, gradients, transforms, opacity, `<use>` of
+a hidden sprite); its one text line is transparent, since text
+rasterisation differs slightly from Chrome's on its own.
 
 `geometry` (FR-JS-5, ADR-0016, 74 cases) needs layout, so it lives in
 `crates/chrominos-engine/tests/geometry/`: `tests/geometry.rs` loads the
@@ -229,6 +251,16 @@ flex values, transforms, liveness, read-only errors, and elements under
 `display: none` or not in the document. Keep fixture heights explicit
 where a percentage resolves against them: a height that comes from text
 depends on font metrics, which the suite does not test.
+
+`grid` (FR-LAYOUT-12, 50 cases, `tests/grid/`, same runner) builds one grid
+per case and reports each item's border box relative to the grid's content
+box to 0.1 px: track sizing (fixed, `fr`, `minmax`, intrinsic,
+`fit-content`, spanning items, `auto-fill`/`auto-fit`), placement (lines,
+negative lines, spans, names, areas, column and dense flow), item and
+content alignment, and the `grid` shorthand. Items have explicit sizes
+except where the case is about text. The comparison page `102-grid` checks
+the same features by pixels; its text is transparent, so text rendering
+over colour (a separate difference) doesn't mask layout errors.
 
 #### `intl`
 
@@ -263,10 +295,15 @@ All are off by default and write to stderr (or files) only:
 |---|---|
 | `CHROMINOS_JS_LOG=0` | silences the `[js]` console log (on by default in the shell) |
 | `CHROMINOS_JS_STACK=1` | full stacks in script errors |
+| `CHROMINOS_SAVE_DIR=<dir>` | where ⌘S (Save page) writes; default `~/Downloads/chrominos/` |
+| `CHROMINOS_SAVE_ON_LOAD=1` | saves every page the active tab finishes loading, as ⌘S does |
 | `CHROMINOS_API_LOG=1` | `[js]` lines naming each member a page looks up that Chrominos lacks (window, DOM objects, `navigator`, `screen`), once per context |
 | `CHROMINOS_NET_LOG=1` | one `[net]` line per request: start time, duration, source (cache, disk, preload), size |
 | `CHROMINOS_MSG_LOG=1` | `[msg]` lines for cross-context messaging: workers, `MessagePort`s, `postMessage` between frames (delivered or dropped and why), frames loading or skipped, each press in a page with frames (the element hit and every frame's box and visibility, bottom to top), each page load's phases (`load phase: scripts done / subresources done / page ready after N ms`) and `tab N finished loading`; `[msg]` and `[js]` lines carry a wall-clock `ss.mmm` stamp and `[js]` lines name their script context (`ctx N`), so delays between contexts can be measured |
 | `CHROMINOS_FRAME_DUMP=<dir>` | a click in a frame writes the frame's DOM to `<dir>/frame-<node>.txt`; a page with frames rewrites its own DOM to `<dir>/frame-parent.txt` after each script change |
+| `CHROMINOS_RECORD=1` | writes every HTTP response the browser receives to the record directory, whatever its caching headers say (SRS FR-NET-14) |
+| `CHROMINOS_OFFLINE=1` | sends nothing: requests are answered from the record directory, else from the disk cache even if expired, else fail as network errors. Use it to replay a session recorded in the window (for sites that must not be fetched by script, such as Google's) as often as needed |
+| `CHROMINOS_RECORD_DIR=<dir>` | the record directory; default `record/` in the disk cache directory |
 
 ## 5. Probes (calibration methods)
 

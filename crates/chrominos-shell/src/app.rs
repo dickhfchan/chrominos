@@ -11,7 +11,7 @@ use crate::browser::{self, Browser, LoadRequest};
 use crate::frame;
 use chrominos_engine::{EditKey, Page, PageAction, Viewport};
 use chrominos_net::Url;
-use chrominos_ui::{BrowserUi, UiAction};
+use chrominos_ui::{BrowserUi, MenuCommand, UiAction};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use winit::application::ApplicationHandler;
@@ -36,6 +36,15 @@ pub enum UserEvent {
         req: LoadRequest,
         /// The page before its scripts, images and web fonts finish.
         page: Box<Page>,
+    },
+    /// A tab's icon was fetched and decoded.
+    Favicon {
+        /// The tab.
+        tab_id: u64,
+        /// The navigation whose page named the icon.
+        nav_id: u64,
+        /// The icon, at 32×32 or its own size.
+        icon: std::sync::Arc<chrominos_gfx::Bitmap>,
     },
     /// Mail arrived for a page's or frame's scripts (from a worker or
     /// another frame): the event loop wakes so `about_to_wait` polls it.
@@ -117,8 +126,9 @@ impl App {
 
     fn update_viewport(&mut self) {
         let (w, h) = self.css_size();
+        let z = self.browser.zoom;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let vp = Viewport::new(w.max(1.0) as u32, (h - BrowserUi::top_height()).max(1.0) as u32);
+        let vp = Viewport::new((w / z).max(1.0) as u32, ((h - BrowserUi::top_height()) / z).max(1.0) as u32);
         self.browser.set_viewport(vp);
     }
 
@@ -136,6 +146,26 @@ impl App {
             })
             .expect("failed to spawn loader thread");
         self.refresh();
+    }
+
+    /// Fetches and decodes the loaded page's icon off the UI thread
+    /// (through the HTTP cache, like any subresource). A missing or
+    /// undecodable icon leaves the globe.
+    fn fetch_favicon(&self, tab_id: u64, nav_id: u64) {
+        let Some(tab) = self.browser.tabs.iter().find(|t| t.id == tab_id) else { return };
+        let Some(url) = tab.page.as_ref().and_then(Page::favicon_url) else { return };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Ok(res) = chrominos_net::fetch(&url) else { return };
+            if !(200..300).contains(&res.status) {
+                return;
+            }
+            let svg = res.mime_type == "image/svg+xml" || res.body.trim_ascii_start().starts_with(b"<");
+            let icon = if svg { chrominos_gfx::Bitmap::from_svg(&res.text(), 32, 32) } else { chrominos_gfx::Bitmap::decode_icon(&res.body, 32) };
+            if let Ok(icon) = icon {
+                let _ = proxy.send_event(UserEvent::Favicon { tab_id, nav_id, icon: std::sync::Arc::new(icon) });
+            }
+        });
     }
 
     /// Starts the timer for the loaded page's declarative refresh, if any.
@@ -199,8 +229,22 @@ impl App {
                 }
                 None
             }
+            UiAction::Menu => {
+                self.ui.menu_open = !self.ui.menu_open;
+                None
+            }
+            UiAction::Command(c) => {
+                self.ui.menu_open = false;
+                match self.menu_command(c, event_loop) {
+                    Some(r) => Some(r),
+                    None => {
+                        self.refresh();
+                        return;
+                    }
+                }
+            }
             // Not implemented yet: these controls are drawn for UI parity.
-            UiAction::TabSearch | UiAction::Bookmark | UiAction::Profile | UiAction::Menu => None,
+            UiAction::TabSearch | UiAction::Bookmark | UiAction::Profile => None,
             UiAction::NewTab => {
                 let url = Url::parse(browser::NEW_TAB_URL).expect("valid built-in URL");
                 let req = self.browser.new_tab(url);
@@ -216,6 +260,62 @@ impl App {
             Some(r) => self.start(r),
             None => self.refresh(),
         }
+    }
+
+    /// Runs an app-menu command; a navigation it starts is returned.
+    fn menu_command(&mut self, c: MenuCommand, event_loop: &ActiveEventLoop) -> Option<LoadRequest> {
+        match c {
+            MenuCommand::NewTab => {
+                self.ui_action(UiAction::NewTab, event_loop);
+                None
+            }
+            MenuCommand::NewWindow => {
+                // One window per process: a new window is a new process.
+                match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[shell] opening a new window failed: {e}"),
+                }
+                None
+            }
+            MenuCommand::ZoomIn | MenuCommand::ZoomOut | MenuCommand::ZoomReset => {
+                self.set_zoom(match c {
+                    MenuCommand::ZoomIn => 1,
+                    MenuCommand::ZoomOut => -1,
+                    _ => 0,
+                });
+                None
+            }
+            MenuCommand::FullScreen => {
+                if let Some(s) = &self.state {
+                    let full = s.window.fullscreen().is_some();
+                    s.window.set_fullscreen((!full).then_some(winit::window::Fullscreen::Borderless(None)));
+                }
+                None
+            }
+            MenuCommand::SavePage => {
+                self.save_page();
+                None
+            }
+            MenuCommand::Reload => self.browser.reload(),
+            MenuCommand::CloseTab => {
+                let active = self.browser.active;
+                self.ui_action(UiAction::CloseTab(active), event_loop);
+                None
+            }
+            MenuCommand::Exit => {
+                event_loop.exit();
+                None
+            }
+        }
+    }
+
+    /// Zooms the page in (`1`), out (`-1`) or back to 100% (`0`), keeping
+    /// the same part of the document at the top.
+    fn set_zoom(&mut self, steps: i32) {
+        self.browser.step_zoom(steps);
+        self.update_viewport();
+        self.browser.scroll_by(0.0);
+        self.refresh();
     }
 
     /// The active tab's page, if loaded.
@@ -246,6 +346,9 @@ impl App {
             self.ui_action(action, event_loop);
             return;
         }
+        if self.ui.menu_open {
+            return; // inside the menu, off any command
+        }
         if y < chrominos_ui::metrics::TAB_STRIP_HEIGHT {
             // Empty tab-strip space acts as the title bar.
             if let Some(s) = &self.state {
@@ -256,7 +359,7 @@ impl App {
         self.ui.omnibox.focused = false;
         let top = BrowserUi::top_height();
         if y >= top {
-            let doc_y = y - top + self.browser.active_tab().scroll_y;
+            let (x, doc_y) = self.to_page(x, y);
             // The page handles the click: its scripts, then form controls
             // and links.
             // The press reaches the page's scripts now; the release (in
@@ -278,7 +381,15 @@ impl App {
         #[allow(clippy::cast_possible_truncation)]
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
         let top = BrowserUi::top_height();
-        (x, y - top + self.browser.active_tab().scroll_y, y >= top)
+        let (px, py) = self.to_page(x, y);
+        (px, py, y >= top)
+    }
+
+    /// A window point (CSS px) in the active page's document coordinates,
+    /// undoing the zoom.
+    fn to_page(&self, x: f32, y: f32) -> (f32, f32) {
+        let z = self.browser.zoom;
+        (x / z, (y - BrowserUi::top_height()) / z + self.browser.active_tab().scroll_y)
     }
 
     /// The primary button came up: the page gets the release if it got
@@ -326,8 +437,10 @@ impl App {
         let hovered = self.ui.hit_test(w, x, y);
         let top = BrowserUi::top_height();
         let tab = self.browser.active_tab();
-        let over_link = y >= top && tab.page.as_ref().and_then(|p| p.link_at(x, y - top + tab.scroll_y)).is_some();
-        let over_field = y >= top && tab.page.as_ref().is_some_and(|p| p.is_text_control_at(x, y - top + tab.scroll_y));
+        let (px, py) = self.to_page(x, y);
+        let in_page = y >= top && !self.ui.menu_open;
+        let over_link = in_page && tab.page.as_ref().and_then(|p| p.link_at(px, py)).is_some();
+        let over_field = in_page && tab.page.as_ref().is_some_and(|p| p.is_text_control_at(px, py));
         if let Some(s) = &self.state {
             s.window.set_cursor(match hovered {
                 Some(UiAction::FocusOmnibox) => CursorIcon::Text,
@@ -341,6 +454,26 @@ impl App {
             if let Some(s) = &self.state {
                 s.window.request_redraw();
             }
+        }
+    }
+
+    /// ⌘S: writes the page as it is now (after its scripts) with the
+    /// resources the cache holds, for offline debugging (TESTING §4), to
+    /// `$CHROMINOS_SAVE_DIR` or `~/Downloads/chrominos/<host>-<time>/`.
+    fn save_page(&self) {
+        let Some(page) = self.browser.active_tab().page.as_ref() else {
+            eprintln!("[shell] nothing to save: the tab has no page yet");
+            return;
+        };
+        let host = page.url().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| "page".to_owned());
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let dir = std::env::var_os("CHROMINOS_SAVE_DIR").map_or_else(
+            || std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads").join("chrominos"),
+            std::path::PathBuf::from,
+        );
+        match chrominos_engine::save::save_page(page, &dir.join(format!("{host}-{secs}"))) {
+            Ok(path) => eprintln!("[shell] saved page to {}", path.display()),
+            Err(e) => eprintln!("[shell] saving the page failed: {e}"),
         }
     }
 
@@ -372,6 +505,18 @@ impl App {
                         event_loop.exit();
                         return;
                     }
+                    "s" => {
+                        self.save_page();
+                        return;
+                    }
+                    "=" | "+" | "-" | "0" => {
+                        self.set_zoom(match c.as_str() {
+                            "-" => -1,
+                            "0" => 0,
+                            _ => 1,
+                        });
+                        return;
+                    }
                     "a" if self.ui.omnibox.focused => {
                         self.ui.omnibox.select_all = true;
                         None
@@ -387,6 +532,11 @@ impl App {
             return;
         }
 
+        if self.ui.menu_open && event.logical_key == Key::Named(NamedKey::Escape) {
+            self.ui.menu_open = false;
+            self.refresh();
+            return;
+        }
         if self.ui.omnibox.focused {
             match &event.logical_key {
                 Key::Named(NamedKey::Enter) => {
@@ -555,8 +705,18 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.browser.complete(req.tab_id, req.nav_id, *result, &req.url) {
                     self.update_viewport();
                     self.schedule_meta_refresh(req.tab_id, req.nav_id);
+                    self.fetch_favicon(req.tab_id, req.nav_id);
+                    // CHROMINOS_SAVE_ON_LOAD=1: save each page once loaded (TESTING §4).
+                    if std::env::var_os("CHROMINOS_SAVE_ON_LOAD").is_some_and(|v| v != "0") && self.browser.active_tab().id == req.tab_id {
+                        self.save_page();
+                    }
                 }
                 self.refresh();
+            }
+            UserEvent::Favicon { tab_id, nav_id, icon } => {
+                if self.browser.set_favicon(tab_id, nav_id, icon) {
+                    self.refresh();
+                }
             }
             UserEvent::Refresh { tab_id, nav_id, url } => {
                 if let Some(req) = self.browser.follow_refresh(tab_id, nav_id, url) {
@@ -604,9 +764,11 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 let k = f64::from(self.scale());
                 #[allow(clippy::cast_possible_truncation)]
-                let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32 - BrowserUi::top_height());
-                if y >= 0.0 {
-                    self.browser.wheel(x, y, dx, dy);
+                let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
+                if y >= BrowserUi::top_height() && !self.ui.menu_open {
+                    let z = self.browser.zoom;
+                    let (px, py) = self.to_page(x, y);
+                    self.browser.wheel(px, py - self.browser.active_tab().scroll_y, dx / z, dy / z);
                 }
                 self.refresh();
             }

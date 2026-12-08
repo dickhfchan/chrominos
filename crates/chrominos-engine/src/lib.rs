@@ -49,6 +49,8 @@ mod frames;
 mod pointer;
 mod script_layout;
 mod computed_style;
+mod svg;
+pub mod save;
 
 /// Viewport size in CSS px (= device px; DSF 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +107,8 @@ pub struct Page {
     /// Parsed stylesheets by source (linked by URL, inline by a hash of
     /// their text), for restyling after scripts change the document.
     sheet_memo: HashMap<SheetKey, Vec<Stylesheet>>,
+    /// Query containers' content-box sizes from the last layout (`@container`).
+    container_sizes: HashMap<NodeId, (f32, f32)>,
     /// A navigation the page's scripts asked for during the load.
     load_navigation: Option<Url>,
     /// Browsing contexts of the document's `<iframe>`s.
@@ -311,6 +315,7 @@ impl Page {
             pressed: None,
             outbox: Vec::new(),
             sheet_memo: HashMap::new(),
+            container_sizes: HashMap::new(),
             // Timers set during load may be pending: look soon.
             script_wake: script.as_ref().map(|_| Instant::now()),
             script,
@@ -321,19 +326,15 @@ impl Page {
     pub fn update_rendering(&mut self) {
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (self.viewport.width as f32, self.viewport.height as f32);
-        let t = Instant::now();
         let ctx = StyleContext {
             author_sheets: &self.stylesheets,
             viewport: MediaEnvironment { width: w, height: h },
             scripting: script::enabled(),
             undisplayed: false,
+            container_sizes: None,
         };
-        self.styles = chrominos_style::compute_styles(&self.document, &ctx);
-        self.timings.style = t.elapsed();
         // Images scripts loaded since the last layout size their boxes.
         self.images.sync_canvases(&self.document);
-
-        let t = Instant::now();
         let lctx = LayoutContext {
             fonts: FontContext::global(),
             web_fonts: Some(self.web_fonts.as_ref()),
@@ -341,8 +342,11 @@ impl Page {
             viewport_height: h,
             images: &self.images.sizes,
         };
-        self.layout = chrominos_layout::layout_document(&self.document, &self.styles, &lctx);
-        self.timings.layout = t.elapsed();
+        let (styles, layout, timings) = style_and_layout(&self.document, &ctx, &lctx, &mut self.container_sizes);
+        (self.styles, self.layout) = (styles, layout);
+        (self.timings.style, self.timings.layout) = timings;
+        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref());
+        self.images.request_css(self.layout.root.as_ref(), self.url.as_ref(), !script::interactive_loads());
 
         // Keep scroll offsets within the new scroll ranges.
         let mut offsets = std::mem::take(&mut self.scroll_offsets);
@@ -362,11 +366,11 @@ impl Page {
     fn repaint(&mut self) {
         let t = Instant::now();
         self.images.sync_canvases(&self.document);
-        self.display_list = chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.scroll_offsets);
+        self.display_list = chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets);
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.
             self.display_list =
-                chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.scroll_offsets);
+                chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets);
             self.paint_caret();
         }
         self.timings.paint = t.elapsed();
@@ -415,11 +419,13 @@ impl Page {
         true
     }
 
-    /// Whether the viewport scrolls (`overflow: hidden` on the root or
-    /// `<body>` stops it).
+    /// Whether the user can scroll the viewport: the overflow propagated
+    /// to it (CSS Overflow 3 §3.3) is not `hidden` or `clip`. `auto` and
+    /// `scroll` scroll as `visible` does (Baidu sets `html { overflow-y:
+    /// auto }` with `body { overflow: hidden }`).
     #[must_use]
     pub fn viewport_scrolls(&self) -> bool {
-        !self.layout.viewport_overflow_y.clips()
+        !matches!(self.layout.viewport_overflow_y, chrominos_style::Overflow::Hidden | chrominos_style::Overflow::Clip)
     }
 
     /// Changes the viewport and re-renders if it differs.
@@ -512,6 +518,46 @@ impl Page {
         c.clear(chrominos_gfx::Color::WHITE);
         self.paint_into(&mut c, 0.0, 0.0, scroll_y);
         Ok(c)
+    }
+
+    /// The page's icon for its tab (HTML §4.6.7.8): among `<link
+    /// rel=icon>` elements, a scalable one (`sizes=any`, SVG), then the
+    /// one whose size is nearest 32 px (16 px at 2×), then the first;
+    /// with none, `/favicon.ico` on the page's HTTP(S) origin, as browsers
+    /// do.
+    #[must_use]
+    pub fn favicon_url(&self) -> Option<Url> {
+        let doc = &self.document;
+        let base = self.url.as_ref();
+        let mut best: Option<(u32, Url)> = None;
+        for n in doc.descendants(doc.root()) {
+            let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "link") else { continue };
+            if !el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("icon"))) {
+                continue;
+            }
+            let Some(url) = el.attr("href").filter(|h| !h.trim().is_empty()).and_then(|h| resolve(base, h)) else { continue };
+            let sizes = el.attr("sizes").unwrap_or_default().to_ascii_lowercase();
+            let svg = el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image/svg+xml")) || url.path().ends_with(".svg");
+            // Lower is better.
+            let score = if sizes.split_ascii_whitespace().any(|s| s == "any") || svg {
+                0
+            } else {
+                sizes
+                    .split_ascii_whitespace()
+                    .filter_map(|s| s.split_once('x').and_then(|(w, _)| w.parse::<u32>().ok()))
+                    .map(|w| 1 + w.abs_diff(32))
+                    .min()
+                    .unwrap_or(500)
+            };
+            if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                best = Some((score, url));
+            }
+        }
+        if let Some((_, url)) = best {
+            return Some(url);
+        }
+        let page = self.url.as_ref().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+        page.join("/favicon.ico").ok()
     }
 
     /// The page's declarative refresh, from the first valid
@@ -608,6 +654,70 @@ pub(crate) fn find_fragment(f: &BoxFragment, node: NodeId) -> Option<&BoxFragmen
 }
 
 /// The padding box of a fragment (the scrollport of a scroll container).
+/// Styles and lays out `doc`. With `@container` rules (CSS Conditional 5
+/// §6) the query containers' sizes come from layout, so the document is
+/// restyled with the sizes the last layout gave and laid out again, until
+/// they settle (at most three passes). `sizes` holds the sizes the last
+/// call ended with and is updated: starting from them, a page whose
+/// containers did not change size takes one pass. Returns the styles, the
+/// layout and the time spent in each.
+pub(crate) fn style_and_layout(
+    doc: &Document,
+    ctx: &StyleContext<'_>,
+    lctx: &LayoutContext<'_>,
+    sizes: &mut HashMap<NodeId, (f32, f32)>,
+) -> (chrominos_style::StyleMap, chrominos_layout::LayoutResult, (std::time::Duration, std::time::Duration)) {
+    let (mut style_time, mut layout_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut pass = 0;
+    loop {
+        let t = Instant::now();
+        let pass_ctx = StyleContext {
+            author_sheets: ctx.author_sheets,
+            viewport: ctx.viewport,
+            scripting: ctx.scripting,
+            undisplayed: ctx.undisplayed,
+            container_sizes: Some(sizes),
+        };
+        let styles = chrominos_style::compute_styles(doc, &pass_ctx);
+        style_time += t.elapsed();
+        let t = Instant::now();
+        let layout = chrominos_layout::layout_document(doc, &styles, lctx);
+        layout_time += t.elapsed();
+        pass += 1;
+        if !styles.container_queries() {
+            return (styles, layout, (style_time, layout_time));
+        }
+        let mut next = HashMap::new();
+        if let Some(root) = &layout.root {
+            container_sizes(root, lctx.viewport_width, &mut next);
+        }
+        let settled = next == *sizes;
+        *sizes = next;
+        if settled || pass == 3 {
+            return (styles, layout, (style_time, layout_time));
+        }
+    }
+}
+
+/// The content-box sizes of the query containers in a fragment tree
+/// (`cb_width` is the containing block's width, for percentage padding).
+fn container_sizes(f: &BoxFragment, cb_width: f32, out: &mut HashMap<NodeId, (f32, f32)>) {
+    let s = &f.style;
+    let pb = padding_box(f);
+    let pad = s.padding.map(|p| p.resolve(cb_width));
+    let content = ((pb.width - pad[1] - pad[3]).max(0.0), (pb.height - pad[0] - pad[2]).max(0.0));
+    if s.container_type != chrominos_css::properties::ContainerType::Normal
+        && let Some(n) = f.node
+    {
+        out.entry(n).or_insert(content);
+    }
+    for c in &f.children {
+        if let chrominos_layout::Fragment::Box(b) = c {
+            container_sizes(b, content.0, out);
+        }
+    }
+}
+
 pub(crate) fn padding_box(f: &BoxFragment) -> chrominos_layout::Rect {
     let (s, b) = (&f.style, f.border_box);
     let w = |i: usize| s.border_width[i].round();
@@ -681,6 +791,12 @@ fn scroll_containers_at(f: &BoxFragment, x: f32, y: f32, offsets: &HashMap<NodeI
 /// Hit testing that honours clipping and scroll offsets.
 pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, offsets: &HashMap<NodeId, (f32, f32)>) -> Option<NodeId> {
     let (mut cx, mut cy) = (x, y);
+    // `clip` hides the box and everything in it outside its rectangle.
+    if let Some(r) = chrominos_paint::css_clip(f)
+        && !(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    {
+        return None;
+    }
     if f.style.clips_overflow() {
         let inside = padding_box(f).contains(x, y);
         if inside && let Some((sx, sy)) = f.node.and_then(|n| offsets.get(&n)) {
@@ -891,9 +1007,143 @@ struct Images {
     canvas_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
     /// The script-decoded pixels each scripted `<img>` bitmap was made from.
     script_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
+    /// The SVG document and pixel size each inline `<svg>` bitmap was
+    /// rendered from.
+    svg_sources: HashMap<NodeId, (String, u32, u32)>,
+    /// Decoded `url()` images of computed styles (SRS FR-PAINT-15).
+    css: chrominos_paint::CssImages,
+    /// URLs already requested (failures included).
+    css_requested: std::collections::HashSet<Arc<str>>,
+    /// Images decoded by loader threads, not yet in `css`.
+    css_inbox: CssInbox,
+}
+
+/// Where loader threads leave decoded CSS images (`None`: failed).
+type CssInbox = Arc<std::sync::Mutex<Vec<(Arc<str>, Option<chrominos_paint::CssImage>)>>>;
+
+/// Fetches and decodes one CSS image: a raster format, or an SVG drawn at
+/// three times its intrinsic size.
+fn load_css_image(url: &Url) -> Option<chrominos_paint::CssImage> {
+    let res = chrominos_net::fetch(url).ok()?;
+    let head = res.body.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
+    let svg = res.mime_type.contains("svg") || head.starts_with(b"<svg") || head.starts_with(b"<?xml") || head.starts_with(b"<!--");
+    if svg {
+        let (b, w, h) = Bitmap::from_svg_intrinsic(&res.body, 3.0).ok()?;
+        return Some(chrominos_paint::CssImage { bitmap: Arc::new(b), width: w, height: h });
+    }
+    let b = Bitmap::decode(&res.body).ok()?;
+    #[allow(clippy::cast_precision_loss)]
+    let (w, h) = (b.width() as f32, b.height() as f32);
+    Some(chrominos_paint::CssImage { bitmap: Arc::new(b), width: w, height: h })
 }
 
 impl Images {
+    /// Starts loading the `url()` images the laid-out boxes use that were
+    /// not requested yet, resolving relative ones against `base`. With
+    /// `wait`, returns once they are decoded; otherwise they arrive through
+    /// [`Images::take_css`].
+    fn request_css(&mut self, root: Option<&BoxFragment>, base: Option<&Url>, wait: bool) {
+        fn walk(f: &BoxFragment, out: &mut Vec<Arc<str>>) {
+            for img in f.style.background_image.iter().chain(f.style.mask.image.iter()).flatten() {
+                if let chrominos_style::ComputedImage::Url(u) = img {
+                    out.push(Arc::clone(u));
+                }
+            }
+            for c in &f.children {
+                if let chrominos_layout::Fragment::Box(b) = c {
+                    walk(b, out);
+                }
+            }
+        }
+        let mut wanted = Vec::new();
+        if let Some(r) = root {
+            walk(r, &mut wanted);
+        }
+        wanted.retain(|u| self.css_requested.insert(Arc::clone(u)));
+        if wanted.is_empty() {
+            return;
+        }
+        let handles: Vec<_> = wanted
+            .into_iter()
+            .map(|key| {
+                let url = match base {
+                    Some(b) => b.join(&key).ok(),
+                    None => Url::parse(&key).ok(),
+                };
+                let inbox = Arc::clone(&self.css_inbox);
+                std::thread::spawn(move || {
+                    let img = url.as_ref().and_then(load_css_image);
+                    inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, img));
+                })
+            })
+            .collect();
+        if wait {
+            for h in handles {
+                let _ = h.join();
+            }
+            self.take_css();
+        }
+    }
+
+    /// Moves decoded CSS images into place; `true` if any arrived.
+    fn take_css(&mut self) -> bool {
+        let arrived = std::mem::take(&mut *self.css_inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut any = false;
+        for (k, img) in arrived {
+            if let Some(img) = img {
+                self.css.insert(k, img);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Renders each outer `<svg>` in the layout at its content box's size
+    /// (FR-LAYOUT-15); unchanged ones keep their bitmap.
+    fn sync_svgs(&mut self, doc: &Document, styles: &chrominos_style::StyleMap, root: Option<&BoxFragment>) {
+        fn walk<'f>(f: &'f BoxFragment, doc: &Document, out: &mut Vec<&'f BoxFragment>) {
+            if let (Some(n), Some(_)) = (f.node, f.replaced_content)
+                && doc.node(n).as_element().is_some_and(|e| e.local_name == "svg")
+            {
+                out.push(f);
+            }
+            for c in &f.children {
+                if let chrominos_layout::Fragment::Box(b) = c {
+                    walk(b, doc, out);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        if let Some(r) = root {
+            walk(r, doc, &mut found);
+        }
+        let live: std::collections::HashSet<NodeId> = found.iter().filter_map(|f| f.node).collect();
+        self.svg_sources.retain(|n, _| live.contains(n));
+        for f in found {
+            let (Some(node), Some(r)) = (f.node, f.replaced_content) else { continue };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (w, h) = (r.width.ceil().max(0.0) as u32, r.height.ceil().max(0.0) as u32);
+            if w == 0 || h == 0 {
+                self.bitmaps.remove(&node);
+                continue;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let src = svg::serialize(doc, styles, node, w as f32, h as f32);
+            if self.svg_sources.get(&node).is_some_and(|(s, ow, oh)| *s == src && *ow == w && *oh == h) {
+                continue;
+            }
+            match Bitmap::from_svg(&src, w, h) {
+                Ok(b) => {
+                    self.bitmaps.insert(node, Arc::new(b));
+                }
+                Err(_) => {
+                    self.bitmaps.remove(&node);
+                }
+            }
+            self.svg_sources.insert(node, (src, w, h));
+        }
+    }
+
     /// Brings the bitmaps of `<canvas>` elements up to date with what
     /// script drew (FR-CANVAS-1): a canvas is painted like an image.
     fn sync_canvases(&mut self, doc: &Document) {
@@ -942,7 +1192,8 @@ impl Images {
 /// `ImageLoader` + `ImageResource`). Failures leave the element broken.
 fn load_images(doc: &Document, base: Option<&Url>) -> Images {
     let requests: Vec<(NodeId, Url)> = doc
-        .descendants(doc.root())
+        .shadow_including_descendants(doc.root())
+        .into_iter()
         .filter_map(|n| {
             let el = doc.node(n).as_element()?;
             (el.local_name == "img").then_some(())?;
@@ -982,6 +1233,7 @@ fn load_images(doc: &Document, base: Option<&Url>) -> Images {
 
 fn push_with_imports(out: &mut Vec<Stylesheet>, mut sheet: Stylesheet, base: Option<&Url>, depth: u8) {
     fonts::absolutize_font_urls(&mut sheet, base);
+    fonts::absolutize_image_urls(&mut sheet, base);
     if depth < 4 {
         for rule in &sheet.rules {
             if let CssRule::Import { url, .. } = rule
@@ -1330,12 +1582,34 @@ mod tests {
         assert_eq!(img.pixel(65, 55), [255, 255, 255, 255], "positioned clipping ancestor: clipped");
     }
 
+    // FR-UI-11
+    #[test]
+    fn favicon_is_the_best_link_or_favicon_ico() {
+        let at = |html: &str, url: &str| {
+            let p = Page::from_html(html, Some(Url::parse(url).unwrap()), Viewport { width: 100, height: 100 });
+            p.favicon_url().map(|u| u.to_string())
+        };
+        let base = "https://example.test/a/page.html";
+        assert_eq!(at("<p>x", base).as_deref(), Some("https://example.test/favicon.ico"));
+        assert_eq!(at("<p>x", "file:///tmp/x.html"), None);
+        assert_eq!(at("<link rel='shortcut icon' href='i.png'>", base).as_deref(), Some("https://example.test/a/i.png"));
+        let several = "<link rel=icon href=/big.png sizes=192x192><link rel=icon href=/s.png sizes=32x32><link rel=apple-touch-icon href=/t.png>";
+        assert_eq!(at(several, base).as_deref(), Some("https://example.test/s.png"));
+        let svg = "<link rel=icon href=/s.png sizes=32x32><link rel=icon href=/v.svg type=image/svg+xml>";
+        assert_eq!(at(svg, base).as_deref(), Some("https://example.test/v.svg"));
+    }
+
     // FR-PAINT-9
     #[test]
     fn body_overflow_propagates_to_viewport() {
         let p = page("<!doctype html><body style='overflow:hidden;height:3000px'><div style='width:2000px;height:20px'></div>");
         assert!(!p.viewport_scrolls());
         let p = page("<!doctype html><body style='height:3000px'>");
+        assert!(p.viewport_scrolls());
+        // The root's own `auto` wins over the body's `hidden` and scrolls.
+        let p = page("<!doctype html><html style='overflow-y:auto;overflow-x:hidden'><body style='overflow:hidden;height:3000px'>");
+        assert!(p.viewport_scrolls());
+        let p = page("<!doctype html><html style='overflow:scroll'><body style='height:3000px'>");
         assert!(p.viewport_scrolls());
     }
 

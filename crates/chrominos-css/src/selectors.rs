@@ -90,6 +90,32 @@ pub trait Element: Copy {
         };
         empty_value && self.attr("placeholder").is_some_and(|p| !p.is_empty())
     }
+    /// Whether this is a shadow host seen from inside its shadow tree
+    /// (CSS Scoping 1 §3.1.1): it is featureless, matching only `:host`,
+    /// `:host()` and `:host-context()` (and `*`).
+    fn is_featureless(&self) -> bool {
+        false
+    }
+    /// The same element in its own tree (not featureless), for the
+    /// arguments of `:host()` and `:host-context()`.
+    #[must_use]
+    fn in_own_tree(&self) -> Self {
+        *self
+    }
+    /// The parent in the shadow-including tree (a shadow root's host),
+    /// for `:host-context()`.
+    fn composed_parent_element(&self) -> Option<Self> {
+        self.parent_element()
+    }
+    /// `:defined` (HTML §4.16.3): not a custom element name, or one that
+    /// `customElements.define` registered.
+    fn is_defined(&self) -> bool {
+        true
+    }
+    /// `:popover-open` (HTML §6.12): a popover that is showing.
+    fn is_popover_open(&self) -> bool {
+        false
+    }
 }
 
 /// Selector specificity `(ids, classes, types)`, compared lexicographically.
@@ -168,6 +194,14 @@ pub enum PseudoClass {
     Enabled,
     /// `:placeholder-shown`
     PlaceholderShown,
+    /// `:host` / `:host(compound)` (CSS Scoping 1 §3.2.1)
+    Host(Option<Vec<Selector>>),
+    /// `:host-context(compound)`
+    HostContext(Vec<Selector>),
+    /// `:defined`
+    Defined,
+    /// `:popover-open`
+    PopoverOpen,
     /// A user-action or form state that is never true on a static page.
     Never,
 }
@@ -209,6 +243,8 @@ pub enum PseudoElement {
     Marker,
     /// `::placeholder` (also `::-webkit-input-placeholder`)
     Placeholder,
+    /// `::slotted(compound)`; the argument is [`Selector::slotted`].
+    Slotted,
     /// Anything else (`::placeholder`, `::selection`, …).
     Other,
 }
@@ -221,9 +257,43 @@ pub struct Selector {
     parts: Vec<(Combinator, Vec<SimpleSelector>)>,
     /// Pseudo-element on the subject, if any.
     pub pseudo_element: Option<PseudoElement>,
+    /// The argument of `::slotted()`: what the slotted element must match.
+    slotted: Vec<Selector>,
+}
+
+/// Where a selector's rule is filed for fast lookup: the subject
+/// compound's id, else a class, else its type (all lower-cased), else
+/// nowhere in particular (Blink's `RuleSet` buckets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BucketKey<'a> {
+    /// `#id` on the subject.
+    Id(&'a str),
+    /// `.class` on the subject.
+    Class(&'a str),
+    /// A type selector on the subject.
+    Type(&'a str),
+    /// Anything else: tested against every element.
+    Universal,
 }
 
 impl Selector {
+    /// The bucket this selector's rule goes in; an element can only match
+    /// it if it has that id, class or type.
+    #[must_use]
+    pub fn bucket_key(&self) -> BucketKey<'_> {
+        let Some((_, subject)) = self.parts.first() else { return BucketKey::Universal };
+        let mut key = BucketKey::Universal;
+        for s in subject {
+            match s {
+                SimpleSelector::Id(id) => return BucketKey::Id(id),
+                SimpleSelector::Class(c) if !matches!(key, BucketKey::Class(_)) => key = BucketKey::Class(c),
+                SimpleSelector::Type(t) if key == BucketKey::Universal => key = BucketKey::Type(t),
+                _ => {}
+            }
+        }
+        key
+    }
+
     /// Specificity per [Selectors 4 §17].
     ///
     /// [Selectors 4 §17]: https://www.w3.org/TR/selectors-4/#specificity-rules
@@ -233,12 +303,19 @@ impl Selector {
         if self.pseudo_element.is_some() {
             s.2 += 1;
         }
-        s
+        // `::slotted(x)` adds the specificity of its argument.
+        s + self.slotted.iter().map(Selector::specificity).max().unwrap_or_default()
     }
 
     /// Whether `el` matches this selector (ignoring any pseudo-element).
     pub fn matches<E: Element>(&self, el: E) -> bool {
         match_from(&self.parts, 0, el)
+    }
+
+    /// For a `::slotted()` selector: whether `el`, an element assigned to
+    /// a slot this selector matched, matches its argument.
+    pub fn slotted_matches<E: Element>(&self, el: E) -> bool {
+        self.slotted.iter().any(|s| s.matches(el))
     }
 }
 
@@ -252,6 +329,7 @@ fn simple_specificity(s: &SimpleSelector) -> Specificity {
         SimpleSelector::PseudoClass(pc) => match pc {
             PseudoClass::Not(l) | PseudoClass::Is(l) => max_of(l),
             PseudoClass::Where(_) => Specificity(0, 0, 0),
+            PseudoClass::Host(Some(l)) | PseudoClass::HostContext(l) => Specificity(0, 1, 0) + max_of(l),
             _ => Specificity(0, 1, 0),
         },
     }
@@ -300,6 +378,26 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
 }
 
 fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
+    if el.is_featureless() {
+        return match s {
+            SimpleSelector::Universal => true,
+            SimpleSelector::PseudoClass(PseudoClass::Host(None)) => true,
+            SimpleSelector::PseudoClass(PseudoClass::Host(Some(l))) => l.iter().any(|s| s.matches(el.in_own_tree())),
+            SimpleSelector::PseudoClass(PseudoClass::HostContext(l)) => {
+                let mut cur = Some(el.in_own_tree());
+                while let Some(e) = cur {
+                    if l.iter().any(|s| s.matches(e)) {
+                        return true;
+                    }
+                    cur = e.composed_parent_element();
+                }
+                false
+            }
+            SimpleSelector::PseudoClass(PseudoClass::Is(l) | PseudoClass::Where(l)) => l.iter().any(|s| s.matches(el)),
+            SimpleSelector::PseudoClass(PseudoClass::Not(l)) => !l.iter().any(|s| s.matches(el)),
+            _ => false,
+        };
+    }
     match s {
         SimpleSelector::Universal => true,
         SimpleSelector::Type(t) => el.local_name() == t,
@@ -371,7 +469,9 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
             }
             PseudoClass::Not(list) => !list.iter().any(|s| s.matches(el)),
             PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| s.matches(el)),
-            PseudoClass::Never => false,
+            PseudoClass::Never | PseudoClass::Host(_) | PseudoClass::HostContext(_) => false,
+            PseudoClass::Defined => el.is_defined(),
+            PseudoClass::PopoverOpen => el.is_popover_open(),
         },
     }
 }
@@ -413,7 +513,7 @@ fn split_commas(tokens: &[Token]) -> Vec<&[Token]> {
 }
 
 fn parse_selector(tokens: &[Token]) -> Option<Selector> {
-    let mut p = SelParser { t: tokens, pos: 0 };
+    let mut p = SelParser { t: tokens, pos: 0, slotted: None };
     p.skip_ws();
     // Built left-to-right, reversed at the end.
     let mut ltr: Vec<(Combinator, Vec<SimpleSelector>)> = Vec::new();
@@ -476,12 +576,14 @@ fn parse_selector(tokens: &[Token]) -> Option<Selector> {
             (c, compound)
         })
         .collect::<Vec<_>>();
-    Some(Selector { parts, pseudo_element })
+    Some(Selector { parts, pseudo_element, slotted: p.slotted.take().unwrap_or_default() })
 }
 
 struct SelParser<'a> {
     t: &'a [Token],
     pos: usize,
+    /// The argument of a `::slotted()` just parsed.
+    slotted: Option<Vec<Selector>>,
 }
 
 impl<'a> SelParser<'a> {
@@ -579,9 +681,14 @@ impl<'a> SelParser<'a> {
                     _ => PseudoElement::Other,
                 })
             }
-            Token::Function(_) => {
+            Token::Function(f) => {
+                let slotted = f.eq_ignore_ascii_case("slotted");
                 self.pos += 1;
-                self.function_args();
+                let args = self.function_args();
+                if slotted {
+                    self.slotted = Some(parse_selector_list(args)?);
+                    return Some(PseudoElement::Slotted);
+                }
                 Some(PseudoElement::Other)
             }
             _ => None,
@@ -613,13 +720,16 @@ impl<'a> SelParser<'a> {
                     | "invalid" | "autofill" | "-webkit-autofill" | "default" | "required" | "read-only" | "fullscreen" | "modal"
                     | "open" => PseudoClass::Never,
                     // `:host` matches only a shadow host, from inside its
-                    // shadow tree: never in a document stylesheet. It must
-                    // still parse, or `:root, :host { … }` (Tailwind 4's
-                    // theme) is dropped as a whole.
-                    "host" | "popover-open" | "user-invalid" | "user-valid" | "out-of-range" | "playing" | "paused"
+                    // shadow tree: never in a document stylesheet (so
+                    // `:root, :host { … }`, Tailwind 4's theme, still
+                    // applies to the root).
+                    "host" => PseudoClass::Host(None),
+                    "defined" => PseudoClass::Defined,
+                    "popover-open" => PseudoClass::PopoverOpen,
+                    "user-invalid" | "user-valid" | "out-of-range" | "playing" | "paused"
                     | "picture-in-picture" | "-webkit-full-screen" => PseudoClass::Never,
                     "in-range" => PseudoClass::Is(Vec::new()).negate(),
-                    "read-write" | "optional" | "valid" | "scope" | "defined" => {
+                    "read-write" | "optional" | "valid" | "scope" => {
                         // Approximations that hold for typical static content.
                         PseudoClass::Is(Vec::new()).negate()
                     }
@@ -643,7 +753,9 @@ impl<'a> SelParser<'a> {
                         let (a, b) = parse_an_plus_b(args)?;
                         PseudoClass::NthLastChild(a, b)
                     }
-                    "has" | "lang" | "dir" | "host" | "nth-of-type" | "nth-last-of-type" => PseudoClass::Never,
+                    "host" => PseudoClass::Host(Some(parse_selector_list(args)?)),
+                    "host-context" => PseudoClass::HostContext(parse_selector_list(args)?),
+                    "has" | "lang" | "dir" | "nth-of-type" | "nth-last-of-type" => PseudoClass::Never,
                     _ => return None,
                 };
                 Some(Ok(pc))
@@ -714,6 +826,7 @@ impl PseudoClass {
         PseudoClass::Not(vec![Selector {
             parts: vec![(Combinator::Descendant, vec![SimpleSelector::PseudoClass(self)])],
             pseudo_element: None,
+            slotted: Vec::new(),
         }])
     }
 }

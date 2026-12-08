@@ -50,6 +50,20 @@ use chrominos_style::{Position, TransformOp};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A decoded CSS image (`url()` in `background-image`, `mask-image`).
+#[derive(Clone, Debug)]
+pub struct CssImage {
+    /// The pixels (an SVG is rasterized larger than its intrinsic size).
+    pub bitmap: Arc<Bitmap>,
+    /// Intrinsic width in CSS px (`0` when it has none).
+    pub width: f32,
+    /// Intrinsic height in CSS px.
+    pub height: f32,
+}
+
+/// Decoded CSS images by URL, as written in the computed style.
+pub type CssImages = HashMap<Arc<str>, CssImage>;
+
 fn color(c: Rgba) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a)
 }
@@ -62,6 +76,7 @@ pub fn paint_document(
     layout: &LayoutResult,
     body: Option<NodeId>,
     images: &HashMap<NodeId, Arc<Bitmap>>,
+    css_images: &CssImages,
     scroll: &HashMap<NodeId, (f32, f32)>,
 ) -> DisplayList {
     let mut dl = DisplayList::default();
@@ -89,7 +104,7 @@ pub fn paint_document(
         dl.push(DisplayItem::FillRect { rect: doc_rect, color: color(canvas_bg) });
     }
 
-    let mut painter = Painter { dl, skip_background, images, scroll, transform_depth: 0 };
+    let mut painter = Painter { dl, skip_background, images, css_images, scroll, transform_depth: 0 };
     let translucent = root.style.opacity < 1.0;
     if translucent {
         painter.dl.push(DisplayItem::PushOpacity(root.style.opacity));
@@ -206,6 +221,19 @@ fn content_box(f: &BoxFragment) -> RectF {
     RectF::new(bb.x + l, bb.y + t, (bb.width - l - r).max(0.0), (bb.height - t - b).max(0.0))
 }
 
+/// The `clip` rectangle of an absolutely positioned box (CSS 2 §11.1.2):
+/// offsets from its border box's top-left corner, `auto` sides at the
+/// border edges. It clips the box and everything inside it.
+pub fn css_clip(f: &BoxFragment) -> Option<RectF> {
+    let c = f.style.clip?;
+    if !matches!(f.style.position, Position::Absolute | Position::Fixed) {
+        return None;
+    }
+    let bb = f.border_box;
+    let (top, right, bottom, left) = (c[0].unwrap_or(0.0), c[1].unwrap_or(bb.width), c[2].unwrap_or(bb.height), c[3].unwrap_or(0.0));
+    Some(RectF::new(bb.x + left, bb.y + top, (right - left).max(0.0), (bottom - top).max(0.0)))
+}
+
 /// Positioned descendants belonging to the stacking context of `f`, in tree
 /// order.
 fn collect_layers<'f>(f: &'f BoxFragment, chain: &[ClipEntry<'f>], out: &mut Vec<Layer<'f>>) {
@@ -230,7 +258,7 @@ fn collect_layers<'f>(f: &'f BoxFragment, chain: &[ClipEntry<'f>], out: &mut Vec
                 }
             }
         }
-        if b.style.clips_overflow() {
+        if b.style.clips_overflow() || css_clip(b).is_some() {
             inner.push((b, is_layer(b)));
         }
         collect_layers(b, &inner, out);
@@ -241,6 +269,7 @@ struct Painter<'i> {
     dl: DisplayList,
     skip_background: Option<NodeId>,
     images: &'i HashMap<NodeId, Arc<Bitmap>>,
+    css_images: &'i CssImages,
     scroll: &'i HashMap<NodeId, (f32, f32)>,
     /// Transformed stacking contexts being painted (fixed boxes inside one
     /// are positioned against it and scroll with it).
@@ -312,12 +341,18 @@ impl Painter<'_> {
         }
     }
 
-    /// Clips to `f`'s padding box (on the axes that clip) and applies its
-    /// scroll offset, if `f` clips overflow. Returns what was pushed.
-    fn enter_contents(&mut self, f: &BoxFragment) -> (bool, bool) {
+    /// Clips to `f`'s `clip` rectangle and to its padding box (on the axes
+    /// that clip) and applies its scroll offset, if `f` clips overflow.
+    /// Returns the clips pushed and whether an offset was.
+    fn enter_contents(&mut self, f: &BoxFragment) -> (u8, bool) {
         let s = &f.style;
+        let css = css_clip(f);
+        if let Some(r) = css {
+            self.dl.push(DisplayItem::PushClip(r));
+        }
+        let css = u8::from(css.is_some());
         if !s.clips_overflow() {
-            return (false, false);
+            return (css, false);
         }
         let bb = &f.border_box;
         let w = |i: usize| s.border_width[i].round();
@@ -336,14 +371,14 @@ impl Painter<'_> {
         if let Some((sx, sy)) = offset {
             self.dl.push(DisplayItem::PushOffset { dx: -sx, dy: -sy });
         }
-        (true, offset.is_some())
+        (css + 1, offset.is_some())
     }
 
-    fn leave_contents(&mut self, (clip, offset): (bool, bool)) {
+    fn leave_contents(&mut self, (clips, offset): (u8, bool)) {
         if offset {
             self.dl.push(DisplayItem::PopOffset);
         }
-        if clip {
+        for _ in 0..clips {
             self.dl.push(DisplayItem::PopClip);
         }
     }
@@ -378,10 +413,25 @@ impl Painter<'_> {
         if translucent {
             self.dl.push(DisplayItem::PushOpacity(f.style.opacity));
         }
+        let mask = background::mask_layers(f, self.css_images);
+        if let Some(layers) = &mask {
+            self.dl.push(DisplayItem::PushMask(Arc::from(layers.as_slice())));
+        }
+        // `clip` covers the box's own background and border too.
+        let clip = css_clip(f);
+        if let Some(r) = clip {
+            self.dl.push(DisplayItem::PushClip(r));
+        }
         if f.style.creates_stacking_context() {
             self.paint_stacking_context(f);
         } else {
             self.paint_atomically(f);
+        }
+        if clip.is_some() {
+            self.dl.push(DisplayItem::PopClip);
+        }
+        if mask.is_some() {
+            self.dl.push(DisplayItem::PopMask);
         }
         if translucent {
             self.dl.push(DisplayItem::PopOpacity);
@@ -426,7 +476,11 @@ impl Painter<'_> {
             if let Some(c) = clip {
                 self.dl.push(DisplayItem::PushClipRRect(c));
             }
-            self.dl.push(DisplayItem::Image { rect: RectF::new(r.x, r.y, r.width, r.height), bitmap: Arc::clone(bitmap) });
+            // Blink draws replaced content into the pixel-snapped content
+            // box (`PhysicalRect::PixelSnappedIntRect`).
+            let (x0, y0) = (r.x.round(), r.y.round());
+            let (x1, y1) = ((r.x + r.width).round(), (r.y + r.height).round());
+            self.dl.push(DisplayItem::Image { rect: RectF::new(x0, y0, x1 - x0, y1 - y0), bitmap: Arc::clone(bitmap) });
             if clip.is_some() {
                 self.dl.push(DisplayItem::PopClip);
             }
@@ -509,7 +563,7 @@ impl Painter<'_> {
             }
         }
         if !skip_bg {
-            background::paint_layers(&mut self.dl, f, rounded);
+            background::paint_layers(&mut self.dl, f, rounded, self.css_images);
         }
         let (first, last) = match f.kind {
             BoxKind::InlineBox { first, last } => (first, last),

@@ -37,6 +37,7 @@ pub mod box_tree;
 mod control;
 mod flex;
 mod float;
+mod grid;
 pub mod fragment;
 mod inline;
 mod positioned;
@@ -71,6 +72,32 @@ impl LayoutContext<'_> {
     /// The primary font for a style.
     #[must_use]
     pub fn font_for(&self, style: &ComputedStyle) -> Font {
+        // Inherited styles share one family list, and layout asks for
+        // every word: remember the face per list (the entry holds the
+        // `Arc`, so its address is not reused while cached).
+        type Key = (usize, usize, u16, bool, u64);
+        type Faces = std::collections::HashMap<Key, (std::sync::Arc<[FontFamily]>, chrominos_text::FaceId)>;
+        thread_local! {
+            static FACES: std::cell::RefCell<Faces> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let italic = style.font_style != FontStyle::Normal;
+        let web = self.web_fonts.filter(|w| !w.is_empty()).map_or(0, WebFonts::id);
+        let key: Key = (std::ptr::from_ref(self.fonts) as usize, std::sync::Arc::as_ptr(&style.font_family).cast::<()>() as usize, style.font_weight, italic, web);
+        if let Some(face) = FACES.with_borrow(|m| m.get(&key).map(|e| e.1)) {
+            return Font { face, size: style.font_size };
+        }
+        let font = self.select_font(style, italic);
+        FACES.with_borrow_mut(|m| {
+            if m.len() > 4096 {
+                m.clear();
+            }
+            m.insert(key, (std::sync::Arc::clone(&style.font_family), font.face));
+        });
+        font
+    }
+
+    fn select_font(&self, style: &ComputedStyle, italic: bool) -> Font {
         let families: Vec<FamilyName> = style
             .font_family
             .iter()
@@ -84,7 +111,7 @@ impl LayoutContext<'_> {
                 FontFamily::SystemUi => FamilyName::SystemUi,
             })
             .collect();
-        let face = self.fonts.select_with(&families, style.font_weight, style.font_style != FontStyle::Normal, self.web_fonts);
+        let face = self.fonts.select_with(&families, style.font_weight, italic, self.web_fonts);
         Font { face, size: style.font_size }
     }
 }

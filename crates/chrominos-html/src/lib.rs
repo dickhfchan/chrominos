@@ -35,3 +35,10 @@ pub fn parse(src: &str) -> Document {
 pub fn parse_with_scripting(src: &str, scripting: bool) -> Document {
     TreeBuilder::new().with_scripting(scripting).parse(src)
 }
+
+/// Parses markup for `innerHTML` and friends: a document whose `<body>`
+/// holds the nodes, with declarative shadow roots left as templates.
+#[must_use]
+pub fn parse_fragment_document(markup: &str) -> Document {
+    TreeBuilder::new().with_scripting(true).for_fragment().parse(&format!("<body>{markup}"))
+}

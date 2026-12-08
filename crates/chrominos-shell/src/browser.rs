@@ -91,6 +91,10 @@ pub struct Tab {
     pending_nav: u64,
     /// Whether `page` is the preview of the navigation in flight.
     previewing: bool,
+    /// The current page's icon, once fetched.
+    pub favicon: Option<std::sync::Arc<chrominos_gfx::Bitmap>>,
+    /// The navigation whose page `favicon` belongs to.
+    favicon_nav: u64,
 }
 
 impl Tab {
@@ -144,16 +148,23 @@ pub struct Browser {
     pub tabs: Vec<Tab>,
     /// Active tab index.
     pub active: usize,
-    /// Content viewport size.
+    /// Content viewport size (CSS px: the window's content area divided
+    /// by `zoom`).
     pub viewport: Viewport,
+    /// Page zoom: CSS px are drawn this many window px (Chrome's zoom
+    /// levels, `zoom::ZOOM_LEVELS`).
+    pub zoom: f32,
     next_id: u64,
 }
+
+/// Chrome's zoom levels (`kPresetZoomFactors`).
+pub const ZOOM_LEVELS: [f32; 17] = [0.25, 0.333, 0.5, 0.667, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
 
 impl Browser {
     /// Creates a browser with no tabs; call [`Browser::new_tab`].
     #[must_use]
     pub fn new(viewport: Viewport) -> Self {
-        Self { tabs: Vec::new(), active: 0, viewport, next_id: 1 }
+        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, next_id: 1 }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -174,7 +185,7 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, previewing: false });
+        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, previewing: false, favicon: None, favicon_nav: 0 });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
     }
@@ -322,6 +333,29 @@ impl Browser {
             final_url.clone_into(entry);
         }
         tab.page = Some(page);
+        if tab.favicon_nav != nav_id {
+            tab.favicon = None;
+        }
+        true
+    }
+
+    /// The next zoom level in or out (`steps` = 1 or -1), or 100%.
+    pub fn step_zoom(&mut self, steps: i32) {
+        self.zoom = if steps == 0 {
+            1.0
+        } else {
+            let i = ZOOM_LEVELS.iter().position(|&z| (z - self.zoom).abs() < 0.01).unwrap_or(7);
+            #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+            let j = (i as i32 + steps).clamp(0, ZOOM_LEVELS.len() as i32 - 1) as usize;
+            ZOOM_LEVELS[j]
+        };
+    }
+
+    /// Sets a tab's icon, if `nav_id` is still the navigation it shows.
+    pub fn set_favicon(&mut self, tab_id: u64, nav_id: u64, icon: std::sync::Arc<chrominos_gfx::Bitmap>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id && t.pending_nav == nav_id && !t.loading) else { return false };
+        tab.favicon = Some(icon);
+        tab.favicon_nav = nav_id;
         true
     }
 
@@ -378,9 +412,13 @@ impl Browser {
         ui.tabs = self
             .tabs
             .iter()
-            .map(|t| TabModel { title: t.title(), url: t.url().map(Url::to_string).unwrap_or_default(), loading: t.loading })
+            .map(|t| TabModel { title: t.title(), url: t.url().map(Url::to_string).unwrap_or_default(), loading: t.loading, favicon: t.favicon.clone() })
             .collect();
         ui.active = self.active;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            ui.zoom_percent = (self.zoom * 100.0).round() as u32;
+        }
         let tab = self.active_tab();
         ui.can_go_back = tab.can_go_back();
         ui.can_go_forward = tab.can_go_forward();
@@ -405,6 +443,22 @@ mod tests {
     fn load_now(b: &mut Browser, req: &LoadRequest) {
         let page = Page::from_html("<title>T</title>x", Some(req.url.clone()), req.viewport);
         assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
+    }
+
+    #[test]
+    fn zoom_steps_through_chrome_levels() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        b.step_zoom(1);
+        assert!((b.zoom - 1.1).abs() < 1e-6);
+        b.step_zoom(-1);
+        b.step_zoom(-1);
+        assert!((b.zoom - 0.9).abs() < 1e-6);
+        for _ in 0..30 {
+            b.step_zoom(1);
+        }
+        assert!((b.zoom - 5.0).abs() < 1e-6, "clamped at 500%");
+        b.step_zoom(0);
+        assert!((b.zoom - 1.0).abs() < 1e-6);
     }
 
     #[test]

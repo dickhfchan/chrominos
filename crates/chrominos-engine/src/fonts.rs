@@ -35,6 +35,38 @@ pub(crate) fn absolutize_font_urls(sheet: &mut Stylesheet, base: Option<&Url>) {
     walk(&mut sheet.rules, base);
 }
 
+/// Rewrites `url()` images in a stylesheet's declarations
+/// (`background-image`, `mask-image` and their shorthands) to absolute
+/// URLs, like [`absolutize_font_urls`].
+pub(crate) fn absolutize_image_urls(sheet: &mut Stylesheet, base: Option<&Url>) {
+    use chrominos_css::background::BgImage;
+    use chrominos_css::properties::{DeclaredValue, PropertyValue};
+    fn walk(rules: &mut [CssRule], base: &Url) {
+        for rule in rules {
+            match rule {
+                CssRule::Style(s) => {
+                    for d in &mut s.declarations {
+                        if let DeclaredValue::Value(PropertyValue::BackgroundImages(imgs)) = &mut d.value {
+                            for img in imgs {
+                                if let BgImage::Url(u) = img
+                                    && let Ok(abs) = base.join(u)
+                                {
+                                    *u = abs.into();
+                                }
+                            }
+                        }
+                    }
+                }
+                CssRule::Media { rules, .. } => walk(rules, base),
+                _ => {}
+            }
+        }
+    }
+    if let Some(base) = base {
+        walk(&mut sheet.rules, base);
+    }
+}
+
 /// Whether a source is worth downloading: a supported `format()` hint, or
 /// no hint and a URL that does not name a format we cannot decode.
 fn worth_fetching(url: &str, format: Option<&str>) -> bool {

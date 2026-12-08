@@ -170,13 +170,22 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
         let natural: ImageSizes = std::iter::once((node, canvas_size(el))).collect();
         return vec![image_box(el, style, node, &natural)];
     }
+    if el.local_name == "svg" {
+        // An outer `<svg>` is a replaced box (SVG 2 §8.1); the engine
+        // renders its subtree into the content box.
+        let natural: ImageSizes = std::iter::once((node, svg_size(el))).collect();
+        return vec![image_box(el, style, node, &natural)];
+    }
     if let Some(b) = control::build(doc, styles, node, el, style) {
         return vec![b];
     }
 
     let mut children: Vec<LayoutBox> = generated_box(styles, node, false).into_iter().collect();
     let mut list_ordinal = el.attr("start").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(1);
-    for child in doc.children(node) {
+    // The flat tree (CSS Scoping 1 §2.2): a host's shadow tree, a slot's
+    // assigned nodes.
+    let kids: Vec<NodeId> = if doc.has_shadow_trees() { doc.flat_children(node) } else { doc.children(node).collect() };
+    for child in kids {
         match &doc.node(child).data {
             NodeData::Text(t) => children.push(LayoutBox {
                 kind: LayoutBoxKind::Text(apply_text_transform(t, style.text_transform)),
@@ -321,7 +330,7 @@ fn is_collapsible_whitespace_only(b: &LayoutBox) -> bool {
 /// Completes `b`'s children for its formatting context.
 fn fixup_children(b: &mut LayoutBox) {
     match b.style.display {
-        _ if b.style.is_flex_container() => fixup_flex_children(b),
+        _ if b.style.is_flex_container() || b.style.is_grid_container() => fixup_flex_children(b),
         Display::Table | Display::InlineTable => fixup_table_children(b),
         Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => fixup_row_group_children(b),
         Display::TableRow => fixup_row_children(b),
@@ -637,6 +646,28 @@ fn roman(n: i64) -> String {
         }
     }
     out
+}
+
+/// An outer `<svg>`'s natural size: its `width`/`height` attributes in
+/// user units or px, a missing one from the `viewBox` aspect ratio, and
+/// HTML's default object size, 300×150, otherwise. With only a `viewBox`
+/// it has a ratio and no size: `(-ratio, 1)` (see `replaced::used_size`).
+#[must_use]
+pub fn svg_size(el: &chrominos_dom::ElementData) -> (f32, f32) {
+    let len = |name: &str| el.attr(name).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(|v| *v >= 0.0);
+    let ratio = el.attr("viewBox").and_then(|v| {
+        let n: Vec<f32> = v.split([' ', ',']).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+        (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| n[2] / n[3])
+    });
+    match (len("width"), len("height"), ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (Some(w), None, None) => (w, 150.0),
+        (None, Some(h), None) => (300.0, h),
+        (None, None, Some(r)) => (-r, 1.0),
+        (None, None, None) => (300.0, 150.0),
+    }
 }
 
 /// A `<canvas>` element's bitmap size: its `width`/`height` attributes

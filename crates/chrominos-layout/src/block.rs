@@ -19,6 +19,7 @@ use crate::LayoutContext;
 use crate::box_tree::{LayoutBox, LayoutBoxKind, Marker};
 use crate::control;
 use crate::flex;
+use crate::grid;
 use crate::float::{ExclusionSpace, FloatSide};
 use crate::fragment::{BoxFragment, BoxKind, Fragment, MarkerFragment, Rect, TextFragment};
 use crate::inline;
@@ -355,6 +356,17 @@ pub(crate) fn layout_block<'b>(
         first_baseline = fo.first_baseline;
         last_baseline = fo.first_baseline;
         cursor = y + fo.content_height;
+    } else if s.is_grid_container() {
+        let y = cursor + child_strut.resolve();
+        child_strut = MarginStrut::default();
+        border_y.get_or_insert(y);
+        let gi = grid::GridInput { x: content_x, y, width: h.content_width, height: specified_h, min_height: min_h, max_height: max_h };
+        let go = grid::layout(ctx, b, &gi);
+        children.extend(go.fragments);
+        oof.extend(go.oof);
+        first_baseline = go.first_baseline;
+        last_baseline = go.first_baseline;
+        cursor = y + go.content_height;
     } else if b.has_inline_children() {
         let y = cursor + child_strut.resolve();
         let il = inline::layout(ctx, &b.children, s, h.content_width, specified_h, (content_x, y), space);
@@ -674,6 +686,9 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
 pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
     if b.style.is_flex_container() {
         return flex::intrinsic(ctx, b);
+    }
+    if b.style.is_grid_container() {
+        return grid::intrinsic(ctx, b);
     }
     if matches!(b.style.display, Display::Table | Display::InlineTable) {
         return table::intrinsic(ctx, b);

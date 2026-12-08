@@ -189,6 +189,14 @@ pub struct CanvasPixels {
     pub rgba: std::sync::Arc<Vec<u8>>,
 }
 
+/// Local name of the element nodes that stand for document fragments.
+pub const FRAGMENT: &str = "#document-fragment";
+/// Local name of the element nodes that stand for shadow roots.
+pub const SHADOW_ROOT: &str = "#shadow-root";
+/// Local name of the element nodes that stand for documents scripts
+/// create (`document.implementation.createHTMLDocument`).
+pub const INERT_DOCUMENT: &str = "#document";
+
 /// An HTML document: the arena that owns every node.
 #[derive(Clone)]
 pub struct Document {
@@ -197,6 +205,23 @@ pub struct Document {
     pub quirks_mode: bool,
     /// Bitmaps of `<canvas>` elements that script has drawn on, by element.
     pub canvases: std::collections::HashMap<NodeId, CanvasPixels>,
+    /// Shadow roots by host (DOM §4.2.2.4): a root is an element named
+    /// [`SHADOW_ROOT`] with no parent, holding the shadow tree.
+    shadow_roots: std::collections::HashMap<NodeId, NodeId>,
+    /// Hosts by shadow root.
+    shadow_hosts: std::collections::HashMap<NodeId, NodeId>,
+    /// `<template>` contents (HTML §4.12.3): a [`FRAGMENT`] per template,
+    /// outside the tree, so its nodes neither render nor match.
+    template_contents: std::collections::HashMap<NodeId, NodeId>,
+    /// Names `customElements.define` registered: `:defined` matches
+    /// elements with these names (and every non-custom element).
+    pub defined_custom_elements: std::collections::HashSet<String>,
+    /// Elements whose popover is showing (`showPopover()`): `:popover-open`
+    /// matches them (HTML §6.12).
+    pub open_popovers: std::collections::HashSet<NodeId>,
+    /// Constructed stylesheets' text adopted by a document (the root
+    /// node) or shadow root (`adoptedStyleSheets`), in order.
+    pub adopted_sheets: std::collections::HashMap<NodeId, Vec<String>>,
     /// Decoded images of `<img>` elements that scripts loaded after the
     /// page's own image loading (premultiplied RGBA), for the engine to
     /// paint.
@@ -218,7 +243,176 @@ impl Document {
             quirks_mode: false,
             canvases: std::collections::HashMap::new(),
             images: std::collections::HashMap::new(),
+            shadow_roots: std::collections::HashMap::new(),
+            shadow_hosts: std::collections::HashMap::new(),
+            template_contents: std::collections::HashMap::new(),
+            defined_custom_elements: std::collections::HashSet::new(),
+            open_popovers: std::collections::HashSet::new(),
+            adopted_sheets: std::collections::HashMap::new(),
         }
+    }
+
+    // ---- shadow trees, slots and templates -------------------------------
+
+    /// Attaches a shadow root to `host` (or returns the one it has), with
+    /// `mode` (`open`/`closed`) recorded as its `mode` attribute.
+    pub fn attach_shadow(&mut self, host: NodeId, mode: &str) -> NodeId {
+        if let Some(&r) = self.shadow_roots.get(&host) {
+            return r;
+        }
+        let r = self.create_element(SHADOW_ROOT, vec![Attribute::new("mode", mode)]);
+        self.shadow_roots.insert(host, r);
+        self.shadow_hosts.insert(r, host);
+        r
+    }
+
+    /// `host`'s shadow root.
+    #[must_use]
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.shadow_roots.get(&host).copied()
+    }
+
+    /// A shadow root's host.
+    #[must_use]
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        self.shadow_hosts.get(&root).copied()
+    }
+
+    /// Whether any element has a shadow root.
+    #[must_use]
+    pub fn has_shadow_trees(&self) -> bool {
+        !self.shadow_roots.is_empty()
+    }
+
+    /// The root of `node`'s tree: the document, a shadow root, a fragment
+    /// or a detached node.
+    #[must_use]
+    pub fn tree_root(&self, node: NodeId) -> NodeId {
+        let mut n = node;
+        while let Some(p) = self.node(n).parent {
+            n = p;
+        }
+        n
+    }
+
+    /// The shadow root whose tree contains `node`, if any.
+    #[must_use]
+    pub fn containing_shadow_root(&self, node: NodeId) -> Option<NodeId> {
+        let r = self.tree_root(node);
+        self.shadow_hosts.contains_key(&r).then_some(r)
+    }
+
+    /// The parent in the shadow-including tree: a shadow root's parent is
+    /// its host.
+    #[must_use]
+    pub fn composed_parent(&self, node: NodeId) -> Option<NodeId> {
+        self.node(node).parent.or_else(|| self.shadow_host(node))
+    }
+
+    /// Whether `node` is in the document, crossing shadow roots to their
+    /// hosts.
+    #[must_use]
+    pub fn is_connected(&self, node: NodeId) -> bool {
+        let mut n = node;
+        loop {
+            let r = self.tree_root(n);
+            if r == self.root() {
+                return true;
+            }
+            match self.shadow_host(r) {
+                Some(h) => n = h,
+                None => return false,
+            }
+        }
+    }
+
+    /// The `<template>`'s content fragment, created on first use.
+    pub fn template_content(&mut self, template: NodeId) -> NodeId {
+        if let Some(&f) = self.template_contents.get(&template) {
+            return f;
+        }
+        let f = self.create_element(FRAGMENT, Vec::new());
+        self.template_contents.insert(template, f);
+        f
+    }
+
+    /// The `<template>`'s content fragment, if it has one.
+    #[must_use]
+    pub fn template_content_of(&self, template: NodeId) -> Option<NodeId> {
+        self.template_contents.get(&template).copied()
+    }
+
+    /// The slot name a node asks for (`slot` attribute; `""` for the
+    /// default slot), or `None` when it is not slottable.
+    fn slot_name_of(&self, node: NodeId) -> Option<&str> {
+        match &self.node(node).data {
+            NodeData::Element(e) => Some(e.attr("slot").unwrap_or("")),
+            NodeData::Text(_) => Some(""),
+            _ => None,
+        }
+    }
+
+    /// The slot `node` (a child of a shadow host) is assigned to: the
+    /// first `<slot>` in tree order of the host's shadow tree with its
+    /// name (DOM §4.2.2.3 "find a slot", named assignment).
+    #[must_use]
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let host = self.node(node).parent?;
+        let root = self.shadow_root(host)?;
+        let want = self.slot_name_of(node)?;
+        self.descendants(root).find(|&n| self.node(n).as_element().is_some_and(|e| e.local_name == "slot" && e.attr("name").unwrap_or("") == want))
+    }
+
+    /// A `<slot>`'s assigned nodes, in tree order (DOM §4.2.2.3 "find
+    /// slottables"); empty for a slot outside a shadow tree.
+    #[must_use]
+    pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        let Some(root) = self.containing_shadow_root(slot) else { return Vec::new() };
+        let Some(host) = self.shadow_host(root) else { return Vec::new() };
+        let name = self.node(slot).as_element().and_then(|e| e.attr("name")).unwrap_or("");
+        // Only the first slot with this name receives.
+        let first = self.descendants(root).find(|&n| self.node(n).as_element().is_some_and(|e| e.local_name == "slot" && e.attr("name").unwrap_or("") == name));
+        if first != Some(slot) {
+            return Vec::new();
+        }
+        self.children(host).filter(|&c| self.slot_name_of(c) == Some(name)).collect()
+    }
+
+    /// Children in the flat tree (CSS Scoping 1 §2.2), what renders: a
+    /// shadow host's shadow tree replaces its children, and a `<slot>`
+    /// shows its assigned nodes, else its own children (fallback).
+    #[must_use]
+    pub fn flat_children(&self, node: NodeId) -> Vec<NodeId> {
+        if let Some(r) = self.shadow_root(node) {
+            return self.children(r).collect();
+        }
+        if !self.shadow_roots.is_empty()
+            && self.node(node).as_element().is_some_and(|e| e.local_name == "slot")
+            && self.containing_shadow_root(node).is_some()
+        {
+            let assigned = self.assigned_nodes(node);
+            if !assigned.is_empty() {
+                return assigned;
+            }
+        }
+        self.children(node).collect()
+    }
+
+    /// `node` and every descendant, entering shadow trees after their
+    /// host (shadow-including tree order, DOM §4.2.2.4).
+    #[must_use]
+    pub fn shadow_including_descendants(&self, node: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            let mut kids: Vec<NodeId> = self.children(n).collect();
+            if let Some(r) = self.shadow_root(n) {
+                kids.insert(0, r);
+            }
+            stack.extend(kids.into_iter().rev());
+        }
+        out
     }
 
     /// The document node.
@@ -274,6 +468,12 @@ impl Document {
     /// Creates a detached element.
     pub fn create_element(&mut self, local_name: &str, attributes: Vec<Attribute>) -> NodeId {
         self.alloc(NodeData::Element(ElementData { local_name: local_name.to_ascii_lowercase(), attributes }))
+    }
+
+    /// Creates a detached element whose name keeps its case: SVG's
+    /// `clipPath`, `linearGradient` (HTML elements are lower-cased).
+    pub fn create_foreign_element(&mut self, local_name: &str, attributes: Vec<Attribute>) -> NodeId {
+        self.alloc(NodeData::Element(ElementData { local_name: local_name.to_owned(), attributes }))
     }
 
     /// Creates a detached text node.

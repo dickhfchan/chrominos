@@ -13,12 +13,14 @@
 //! `scripts/compare-ui.sh`.
 
 mod icons;
+mod menu;
 pub mod metrics;
 mod paint;
 pub mod theme;
 pub mod url_display;
 
 use chrominos_gfx::RectF;
+pub use menu::{MenuCommand, MenuLayout};
 use metrics as m;
 
 /// One tab's model.
@@ -30,6 +32,8 @@ pub struct TabModel {
     pub url: String,
     /// Whether a navigation is in progress.
     pub loading: bool,
+    /// The page's icon, once fetched (a globe until then).
+    pub favicon: Option<std::sync::Arc<chrominos_gfx::Bitmap>>,
 }
 
 /// The omnibox (location bar) edit state.
@@ -87,8 +91,10 @@ pub enum UiAction {
     Bookmark,
     /// The profile (avatar) button.
     Profile,
-    /// The app menu (⋮).
+    /// The app menu (⋮): opens or closes it.
     Menu,
+    /// A command chosen in the app menu.
+    Command(MenuCommand),
 }
 
 /// The complete browser chrome state.
@@ -106,17 +112,23 @@ pub struct BrowserUi {
     pub can_go_forward: bool,
     /// Element under the mouse, for hover highlights.
     pub hovered: Option<UiAction>,
+    /// Whether the app menu is open.
+    pub menu_open: bool,
+    /// The page zoom shown in the menu, in percent.
+    pub zoom_percent: u32,
 }
 
 impl Default for BrowserUi {
     fn default() -> Self {
         Self {
-            tabs: vec![TabModel { title: "New Tab".into(), url: String::new(), loading: false }],
+            tabs: vec![TabModel { title: "New Tab".into(), url: String::new(), loading: false, favicon: None }],
             active: 0,
             omnibox: Omnibox::default(),
             can_go_back: false,
             can_go_forward: false,
             hovered: None,
+            menu_open: false,
+            zoom_percent: 100,
         }
     }
 }
@@ -219,6 +231,9 @@ impl BrowserUi {
     /// Hit-tests a click at `(x, y)` in window coordinates.
     #[must_use]
     pub fn hit_test(&self, width: f32, x: f32, y: f32) -> Option<UiAction> {
+        if self.menu_open {
+            return self.menu_hit_test(width, x, y);
+        }
         let l = self.layout(width);
         if let Some(i) = l.tab_close.iter().position(|r| r.contains(x, y)) {
             return Some(UiAction::CloseTab(i));
@@ -248,6 +263,25 @@ mod tests {
     use chrominos_text::FontContext;
 
     #[test]
+    fn menu_opens_under_its_button_and_hit_tests() {
+        let mut ui = BrowserUi::default();
+        assert_eq!(ui.hit_test(1000.0, 990.0, 300.0), None, "closed: the page area is not the menu's");
+        ui.menu_open = true;
+        let l = ui.layout(1000.0);
+        let m = ui.menu_layout(&l);
+        assert!(m.panel.x + m.panel.w <= l.menu.x + l.menu.w + 0.5 && m.panel.y > l.menu.y);
+        for (r, c) in &m.targets {
+            assert_eq!(ui.hit_test(1000.0, r.x + r.w / 2.0, r.y + r.h / 2.0), Some(UiAction::Command(*c)));
+        }
+        assert_eq!(ui.hit_test(1000.0, 10.0, 400.0), Some(UiAction::Menu), "a click outside closes it");
+        assert_eq!(ui.hit_test(1000.0, m.panel.x + 2.0, m.panel.y + 2.0), None, "the panel's padding does nothing");
+        let commands: Vec<_> = m.targets.iter().map(|(_, c)| *c).collect();
+        for c in [MenuCommand::NewTab, MenuCommand::NewWindow, MenuCommand::ZoomIn, MenuCommand::ZoomOut, MenuCommand::FullScreen, MenuCommand::Exit] {
+            assert!(commands.contains(&c), "{c:?}");
+        }
+    }
+
+    #[test]
     fn layout_is_ordered_and_fits() {
         let ui = BrowserUi::default();
         let l = ui.layout(1024.0);
@@ -274,7 +308,7 @@ mod tests {
     #[test]
     fn hit_testing() {
         let mut ui = BrowserUi::default();
-        ui.tabs.push(TabModel { title: "Two".into(), url: String::new(), loading: false });
+        ui.tabs.push(TabModel { title: "Two".into(), url: String::new(), loading: false, favicon: None });
         let l = ui.layout(1024.0);
         let c = |r: RectF| (r.x + r.w / 2.0, r.y + r.h / 2.0);
         for (r, a) in [

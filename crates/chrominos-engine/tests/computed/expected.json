@@ -43,8 +43,14 @@
   "0.25|hidden|4|hidden|hidden|left|none",
   "1|visible|auto|visible|none|none",
   "matrix(2, 0, 0, 2, 10, 5)",
+  "auto|rect(1px, auto, 40px, 3px)",
   "60px,100px",
   "none,block",
-  "||"
+  "||",
+  "7px|3px|11px|rgb(0, 128, 0)|700|rgb(0, 128, 0)|underline|italic|contents|true|8",
+  "9px|4px|0px",
+  "rgb(1, 2, 3)|rgb(4, 5, 6)",
+  "none|inline-block",
+  "block,none,false,true,none"
  ]
 }

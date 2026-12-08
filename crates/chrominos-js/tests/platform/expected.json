@@ -266,6 +266,20 @@
   "number,number,number,number,number,number,object,boolean",
   "0,0,false,0",
   "function true 0",
-  "function true"
+  "function true",
+  "true {\"done\":false,\"value\":\"a\"} {\"done\":false,\"value\":\"b\"} {\"done\":true}",
+  "1,2,3 pulls=4",
+  "TypeError:boom",
+  "TypeError,false,function",
+  "AB!",
+  "1,2,closed",
+  "hello",
+  "ok",
+  "true,3,true",
+  "hi|€",
+  "xy,xy",
+  "p,q,r false undefined",
+  "2,1,5,[object ReadableStream]",
+  "stop"
  ]
 }

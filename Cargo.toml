@@ -15,7 +15,8 @@ rust-version = "1.88"
 
 [workspace.lints.rust]
 missing_docs = "warn"
-unsafe_code = "forbid"
+# `deny`, not `forbid`: ADR-0020 allows one audited exception.
+unsafe_code = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
@@ -46,7 +47,8 @@ rustybuzz = "0.20"
 serde_json = "1"
 softbuffer = "0.4"
 tiny-skia = "0.12"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+resvg = { version = "0.50", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 ttf-parser = "0.25"
 unicode-linebreak = "0.1"
 ureq = "3.5"

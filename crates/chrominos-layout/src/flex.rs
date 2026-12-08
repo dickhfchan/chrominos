@@ -513,12 +513,12 @@ fn resolve_flexible_lengths(items: &mut [Item<'_>], avail: f32, gap: f32, row: b
 /// Leading offset and extra spacing, or stretching, for a content
 /// distribution value (CSS Box Alignment §5.1) with `free` space over `n`
 /// subjects.
-enum Distribution {
+pub(crate) enum Distribution {
     Offsets(f32, f32),
     Stretch,
 }
 
-fn distribute(a: ContentAlignment, free: f32, n: usize, normal_is_stretch: bool) -> Distribution {
+pub(crate) fn distribute(a: ContentAlignment, free: f32, n: usize, normal_is_stretch: bool) -> Distribution {
     let n = n.max(1) as f32;
     match a {
         ContentAlignment::Normal if normal_is_stretch => Distribution::Stretch,

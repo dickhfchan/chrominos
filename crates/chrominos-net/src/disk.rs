@@ -36,6 +36,24 @@ pub fn enable_disk_cache(dir: &Path) {
     std::thread::spawn(move || trim(&dir, MAX_BYTES));
 }
 
+/// The disk cache's directory, once enabled.
+pub(crate) fn dir() -> Option<&'static Path> {
+    DIR.get().map(PathBuf::as_path)
+}
+
+/// The stored response for `url` even if it has expired (offline replay).
+pub(crate) fn load_any(url: &str) -> Option<Resource> {
+    let data = std::fs::read(file_for(url)?).ok()?;
+    let split = data.windows(2).position(|w| w == b"\n\n")?;
+    let header = std::str::from_utf8(&data[..split]).ok()?;
+    let mut lines = header.lines();
+    let (tag, key, final_url, mime, status) = (lines.next()?, lines.next()?, lines.next()?, lines.next()?, lines.next()?);
+    if tag != TAG || key != url {
+        return None;
+    }
+    Some(Resource { url: Url::parse(final_url).ok()?, mime_type: mime.to_owned(), body: data[split + 2..].to_vec(), status: status.parse().ok()? })
+}
+
 fn file_for(url: &str) -> Option<PathBuf> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in url.bytes() {

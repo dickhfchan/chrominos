@@ -18,6 +18,7 @@
 //!     viewport: MediaEnvironment { width: 800.0, height: 600.0 },
 //!     scripting: false,
 //!     undisplayed: false,
+//!     container_sizes: None,
 //! };
 //! let styles = compute_styles(&doc, &ctx);
 //! assert_eq!(styles.get(html).unwrap().color, chrominos_css::Rgba::rgb(255, 0, 0));
@@ -29,7 +30,7 @@ mod dom_adapter;
 
 pub use cascade::{Generated, StyleContext, StyleMap, compute_styles, user_agent_stylesheet};
 pub use computed::{
-    Appearance, BgBox, CalcExpr, ComputedGradient, ComputedStyle, GradientShape, LinearDirection, RadialExtent, ContentAlignment, FlexDirection, FlexWrap, ItemAlignment, LengthPercentage, LengthPercentageAuto,
+    Appearance, BgBox, BgSize, CalcExpr, ComputedGradient, ComputedImage, ImageLayers, ComputedStyle, GridTrackList, GridTrackSize, GradientShape, LinearDirection, RadialExtent, ContentAlignment, FlexDirection, FlexWrap, ItemAlignment, LengthPercentage, LengthPercentageAuto,
     LineHeight, Overflow, OverflowWrap, Position, TransformOp, VerticalAlign,
 };
 pub use dom_adapter::DomElement;

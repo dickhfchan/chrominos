@@ -17,8 +17,14 @@
 //!
 //! Not yet implemented (tracked in `docs/requirements/SRS.md`, FR-HTML-*):
 //! the adoption agency algorithm for mis-nested formatting elements, foster
-//! parenting inside tables, `<template>`, foreign content (SVG/MathML) and
-//! `document.write`.
+//! parenting inside tables, `<template>`, MathML and `document.write`.
+//!
+//! SVG foreign content (§13.2.6.5) is a subset: inside `<svg>`, tag and
+//! attribute names get the spec's case adjustments (`viewBox`,
+//! `clipPath`), self-closing tags close, end tags close the matching SVG
+//! element, and the spec's breakout HTML tags leave the SVG subtree.
+//! `<foreignObject>` content is HTML again. The DOM has no namespaces: an
+//! element is SVG when its nearest `svg`/`foreignObject` ancestor is `svg`.
 //!
 //! [tree construction]: https://html.spec.whatwg.org/multipage/parsing.html#tree-construction
 
@@ -102,6 +108,8 @@ pub struct TreeBuilder {
     phase: Phase,
     saw_doctype: bool,
     scripting: bool,
+    /// Fragment parsing: no declarative shadow roots.
+    fragment: bool,
 }
 
 impl Default for TreeBuilder {
@@ -123,7 +131,16 @@ impl TreeBuilder {
             phase: Phase::BeforeHtml,
             saw_doctype: false,
             scripting: false,
+            fragment: false,
         }
+    }
+
+    /// Parses as for `innerHTML` (the fragment case): declarative shadow
+    /// roots stay plain `<template>`s.
+    #[must_use]
+    pub fn for_fragment(mut self) -> Self {
+        self.fragment = true;
+        self
     }
 
     /// Sets the scripting flag (HTML §13.2.3.5): on when the document will
@@ -148,6 +165,19 @@ impl TreeBuilder {
         self.ensure_body();
         self.doc.quirks_mode = !self.saw_doctype;
         self.doc
+    }
+
+    /// Whether the current node is SVG: its nearest `svg` or
+    /// `foreignObject` ancestor-or-self is an `svg`.
+    fn in_svg(&self) -> bool {
+        for &id in self.open.iter().rev() {
+            match self.local_name(id) {
+                "svg" => return true,
+                "foreignObject" => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn current(&self) -> NodeId {
@@ -208,8 +238,49 @@ impl TreeBuilder {
         }
     }
 
+    /// Where children of `parent` go: a `<template>`'s go into its content
+    /// (HTML §13.2.6.1, "appropriate place for inserting a node").
+    fn place(&mut self, parent: NodeId) -> NodeId {
+        if self.doc.node(parent).as_element().is_some_and(|e| e.local_name == "template") {
+            self.doc.template_content(parent)
+        } else {
+            parent
+        }
+    }
+
+    /// HTML §13.2.6.4.4 (`</template>` with `shadowrootmode`): the
+    /// template's contents become a shadow root of its parent, and the
+    /// template goes away. Ignored when parsing a fragment, or when the
+    /// parent already has a shadow root.
+    fn declarative_shadow_root(&mut self, t: NodeId) {
+        if self.fragment {
+            return;
+        }
+        let Some(mode) = self.doc.node(t).as_element().and_then(|e| e.attr("shadowrootmode")).map(str::to_ascii_lowercase) else { return };
+        if mode != "open" && mode != "closed" {
+            return;
+        }
+        let Some(host) = self.doc.parent_element(t) else { return };
+        if self.doc.shadow_root(host).is_some() || self.local_name(host) == "template" {
+            return;
+        }
+        let root = self.doc.attach_shadow(host, &mode);
+        let content = self.doc.template_content(t);
+        for c in self.doc.children(content).collect::<Vec<_>>() {
+            self.doc.append_child(root, c);
+        }
+        self.doc.detach(t);
+    }
+
+    /// Whether a `<template>` is open: its contents parse as in body,
+    /// wherever it is (the "in template" insertion mode, simplified).
+    fn in_template(&self) -> bool {
+        self.open.iter().any(|&n| self.doc.node(n).as_element().is_some_and(|e| e.local_name == "template"))
+    }
+
     fn insert_element(&mut self, parent: NodeId, name: &str, attrs: Vec<Attribute>, push: bool) -> NodeId {
         let el = self.doc.create_element(name, attrs);
+        let parent = self.place(parent);
         self.doc.append_child(parent, el);
         if push && !VOID_ELEMENTS.contains(&name) {
             self.open.push(el);
@@ -272,11 +343,53 @@ impl TreeBuilder {
             Token::Comment(text) => {
                 let parent = if self.html.is_none() { self.doc.root() } else { self.current() };
                 let c = self.doc.create_comment(&text);
+                let parent = self.place(parent);
                 self.doc.append_child(parent, c);
             }
             Token::Text(text) => self.text(&text),
-            Token::StartTag { name, attributes, .. } => self.start_tag(&name, attributes),
-            Token::EndTag { name } => self.end_tag(&name),
+            Token::StartTag { name, attributes, self_closing } => {
+                if self.in_svg() {
+                    if !breaks_out_of_svg(&name, &attributes) {
+                        let parent = self.current();
+                        let el = self.doc.create_foreign_element(svg_tag_name(&name), svg_attributes(attributes));
+                        let parent = self.place(parent);
+                        self.doc.append_child(parent, el);
+                        if !self_closing {
+                            self.open.push(el);
+                        }
+                        return;
+                    }
+                    // Pop back out to the HTML element around the SVG.
+                    while self.in_svg() {
+                        self.open.pop();
+                    }
+                    self.start_tag(&name, attributes);
+                } else if name == "svg" {
+                    self.start_tag("svg", svg_attributes(attributes));
+                    if self_closing && self.local_name(self.current()) == "svg" {
+                        self.open.pop();
+                    }
+                } else {
+                    self.start_tag(&name, attributes);
+                }
+            }
+            Token::EndTag { name } => {
+                if self.in_svg() {
+                    // Close the nearest open element of that name inside the
+                    // SVG subtree (names compare case-insensitively).
+                    for i in (0..self.open.len()).rev() {
+                        let n = self.local_name(self.open[i]).to_owned();
+                        if n.eq_ignore_ascii_case(&name) {
+                            self.open.truncate(i);
+                            return;
+                        }
+                        if n == "svg" {
+                            break;
+                        }
+                    }
+                }
+                self.end_tag(&name);
+            }
         }
     }
 
@@ -284,8 +397,9 @@ impl TreeBuilder {
         if text.is_empty() {
             return;
         }
-        if self.phase != Phase::InBody && self.current_is_head_raw_text() {
+        if (self.phase != Phase::InBody && self.current_is_head_raw_text()) || self.in_template() {
             let cur = self.current();
+            let cur = self.place(cur);
             self.doc.append_text(cur, text);
             return;
         }
@@ -302,6 +416,7 @@ impl TreeBuilder {
             return;
         }
         let cur = self.current();
+        let cur = self.place(cur);
         self.doc.append_text(cur, text);
     }
 
@@ -315,6 +430,10 @@ impl TreeBuilder {
     }
 
     fn start_tag(&mut self, name: &str, attrs: Vec<Attribute>) {
+        let templated = self.in_template();
+        if templated && matches!(name, "html" | "head" | "body") {
+            return; // ignored inside a template
+        }
         match name {
             "html" => {
                 let html = self.ensure_html();
@@ -347,7 +466,7 @@ impl TreeBuilder {
             _ => {}
         }
 
-        if self.phase != Phase::InBody && HEAD_ELEMENTS.contains(&name) {
+        if self.phase != Phase::InBody && !templated && HEAD_ELEMENTS.contains(&name) {
             let head = self.ensure_head();
             if self.phase == Phase::AfterHead || !self.open.contains(&head) {
                 // Re-open head temporarily, as the spec does for "after head".
@@ -365,7 +484,7 @@ impl TreeBuilder {
             return;
         }
 
-        if self.phase != Phase::InBody {
+        if self.phase != Phase::InBody && !templated {
             self.ensure_body();
         }
 
@@ -444,6 +563,14 @@ impl TreeBuilder {
     }
 
     fn end_tag(&mut self, name: &str) {
+        if name == "template"
+            && let Some(i) = self.open.iter().rposition(|&n| self.local_name(n) == "template")
+        {
+            let t = self.open[i];
+            self.open.truncate(i);
+            self.declarative_shadow_root(t);
+            return;
+        }
         match name {
             "head" => {
                 if let Some(head) = self.head
@@ -488,6 +615,89 @@ impl TreeBuilder {
             self.pop_to(i);
         }
     }
+}
+
+/// HTML §13.2.6.5: start tags that end foreign content.
+fn breaks_out_of_svg(name: &str, attrs: &[Attribute]) -> bool {
+    matches!(
+        name,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    ) || (name == "font" && attrs.iter().any(|a| matches!(a.name.as_str(), "color" | "face" | "size")))
+}
+
+/// HTML §13.2.6.5: SVG element names with capitals.
+const SVG_TAGS: &[&str] = &[
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform", "clipPath", "feBlend", "feColorMatrix",
+    "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow",
+    "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset",
+    "fePointLight", "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence", "foreignObject", "glyphRef", "linearGradient",
+    "radialGradient", "textPath",
+];
+
+/// HTML §13.2.6.1 "adjust SVG attributes".
+const SVG_ATTRIBUTES: &[&str] = &[
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits", "diffuseConstant", "edgeMode", "filterUnits",
+    "glyphRef", "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength", "keyPoints", "keySplines", "keyTimes", "lengthAdjust",
+    "limitingConeAngle", "markerHeight", "markerUnits", "markerWidth", "maskContentUnits", "maskUnits", "numOctaves", "pathLength",
+    "patternContentUnits", "patternTransform", "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio",
+    "primitiveUnits", "refX", "refY", "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant",
+    "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles", "surfaceScale", "systemLanguage", "tableValues",
+    "targetX", "targetY", "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector", "zoomAndPan",
+];
+
+fn svg_tag_name(name: &str) -> &str {
+    SVG_TAGS.iter().find(|t| t.eq_ignore_ascii_case(name)).copied().unwrap_or(name)
+}
+
+fn svg_attributes(mut attrs: Vec<Attribute>) -> Vec<Attribute> {
+    for a in &mut attrs {
+        if let Some(fixed) = SVG_ATTRIBUTES.iter().find(|t| t.eq_ignore_ascii_case(&a.name)) {
+            a.name = (*fixed).to_owned();
+        }
+    }
+    attrs
 }
 
 /// The spec's "special" category (subset): elements that stop implied-end-tag
@@ -640,6 +850,46 @@ mod tests {
         assert!(t.contains("|     <noscript>\n|       \"<meta http-equiv=refresh content=0>\"\n|     <title>"), "{t}");
         assert!(t.contains("|     <noscript>\n|       \"<p>off</p>\"\n|     <p>"), "{t}");
         assert!(doc.descendants(doc.root()).all(|n| doc.node(n).as_element().is_none_or(|e| e.local_name != "meta")));
+    }
+
+    #[test]
+    fn declarative_shadow_roots_attach_to_the_parent() {
+        let doc = crate::parse("<div id=h><template shadowrootmode=open><p>in</p><slot></slot></template><b>light</b></div><div id=k><template shadowrootmode=bogus><i>t</i></template></div>");
+        let find = |id: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.id() == Some(id))).unwrap();
+        let h = find("h");
+        let r = doc.shadow_root(h).expect("shadow root");
+        assert_eq!(doc.children(r).count(), 2);
+        assert_eq!(doc.children(h).count(), 1, "the template is gone; <b> stays");
+        assert!(doc.shadow_root(find("k")).is_none(), "an unknown mode leaves a template");
+        let frag = crate::parse_fragment_document("<div><template shadowrootmode=open><p>x</p></template></div>");
+        assert!(!frag.has_shadow_trees(), "fragments keep templates");
+    }
+
+    #[test]
+    fn template_children_go_into_its_content() {
+        let doc = crate::parse("<head><template id=h><style>p{}</style><b>x</b></template></head><body><template id=t><tr><td>c</td></tr><p>y</p></template><i>z</i>");
+        let find = |id: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.id() == Some(id))).unwrap();
+        for id in ["h", "t"] {
+            let t = find(id);
+            assert_eq!(doc.children(t).count(), 0, "{id}: no children in the tree");
+            let c = doc.template_content_of(t).expect("content");
+            assert!(doc.children(c).count() >= 2, "{id}: {}", doc.debug_tree(c));
+        }
+        assert!(doc.find_element("style").is_none(), "the template's <style> is not in the document");
+        assert_eq!(doc.node(doc.body().unwrap()).as_element().unwrap().local_name, "body");
+        assert!(doc.find_element("i").is_some());
+    }
+
+    #[test]
+    fn svg_is_foreign_content() {
+        let d = tree("<div><svg viewbox='0 0 2 2'><path d='M0 0'/><clippath id=c><rect/></clippath><g></g></svg><p>after</p></div>");
+        let want = "|       <svg>\n|         viewBox=\"0 0 2 2\"\n|         <path>\n|           d=\"M0 0\"\n|         <clipPath>\n|           id=\"c\"\n|           <rect>\n|         <g>\n|       <p>";
+        assert!(d.contains(want), "{d}");
+        // An HTML tag breaks out of the SVG subtree.
+        let d = tree("<svg><g><div>x</div></g></svg>");
+        assert!(d.contains("|     <svg>\n|       <g>\n|     <div>"), "{d}");
+        let d = tree("<svg><foreignObject><div>x</div></foreignObject></svg>");
+        assert!(d.contains("|       <foreignObject>\n|         <div>"), "{d}");
     }
 
     #[test]

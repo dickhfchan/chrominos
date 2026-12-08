@@ -145,6 +145,13 @@ pub(crate) fn peek(url: &str) -> Option<Resource> {
     Some(res)
 }
 
+/// The response for `url` if the cache still holds one, without using it
+/// up (a single-use preload stays) or fetching.
+pub(crate) fn look(url: &str) -> Option<Resource> {
+    let st = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.entries.get(url).filter(|e| e.expires > Instant::now()).map(|e| e.res.clone())
+}
+
 /// Freshness lifetime of a response (RFC 9111 §4.2.1–4.2.2), zero when it
 /// must not be reused. `header` looks up a lower-cased response header.
 pub(crate) fn freshness(status: u16, header: &dyn Fn(&str) -> Option<String>) -> Duration {

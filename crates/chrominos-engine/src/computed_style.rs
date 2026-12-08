@@ -243,6 +243,10 @@ impl Resolver<'_> {
         put("bottom", inset(2));
         put("box-sizing", kebab(s.box_sizing));
         put("clear", kebab(s.clear));
+        put("clip", match s.clip {
+            None => "auto".to_owned(),
+            Some(c) => format!("rect({})", c.iter().map(|v| v.map_or_else(|| "auto".to_owned(), px)).collect::<Vec<_>>().join(", ")),
+        });
         put("color", color(s.color));
         put("display", kebab(s.display));
         put("flex-basis", lpa(&s.flex_basis));

@@ -7,7 +7,8 @@ use chrominos_css::properties::BoxSizing;
 use chrominos_style::{ComputedStyle, LengthPercentageAuto};
 
 /// The used content-box size of a replaced box with natural size `natural`,
-/// in a containing block of `cb_width` × `cb_height` (`None` = indefinite:
+/// or, when `natural.0` is negative, no natural size but the aspect ratio
+/// `-natural.0 / natural.1` (an `<svg>` with only a `viewBox`), in a containing block of `cb_width` × `cb_height` (`None` = indefinite:
 /// percentages behave as `auto`, as for intrinsic sizing).
 pub(crate) fn used_size(style: &ComputedStyle, natural: (f32, f32), cb_width: Option<f32>, cb_height: Option<f32>) -> (f32, f32) {
     let basis = cb_width.unwrap_or(0.0);
@@ -28,7 +29,16 @@ pub(crate) fn used_size(style: &ComputedStyle, natural: (f32, f32), cb_width: Op
     let clamp_w = |v: f32| v.min(max_w).max(min_w);
     let clamp_h = |v: f32| v.min(max_h).max(min_h);
 
-    let (nw, nh) = natural;
+    let (mut nw, mut nh) = natural;
+    if nw < 0.0 && nh > 0.0 {
+        // No natural size: `auto` fills the containing block's width
+        // (CSS 2 §10.3.2, as Blink sizes an outer `<svg>`), or is 300px
+        // when that is unknown; the height follows the ratio.
+        let r = -nw / nh;
+        let margins = style.margin[1].resolve(basis).unwrap_or(0.0) + style.margin[3].resolve(basis).unwrap_or(0.0);
+        nw = cb_width.map_or(300.0, |cb| (cb - margins - bp_h).max(0.0));
+        nh = nw / r;
+    }
     let ratio = (nw > 0.0 && nh > 0.0).then(|| nw / nh);
     match (w, h) {
         (Some(w), Some(h)) => (clamp_w(w), clamp_h(h)),
@@ -85,6 +95,12 @@ mod tests {
         let s = style(|s| s.width = LengthPercentageAuto::Percent(50.0));
         assert_eq!(used_size(&s, (200.0, 100.0), Some(300.0), None), (150.0, 75.0));
         assert_eq!(used_size(&s, (200.0, 100.0), None, None), (200.0, 100.0), "indefinite % → auto");
+        // Ratio only: fill the containing block.
+        let s = style(|_| {});
+        assert_eq!(used_size(&s, (-2.0, 1.0), Some(300.0), None), (300.0, 150.0));
+        assert_eq!(used_size(&s, (-1.0, 1.0), None, None), (300.0, 300.0));
+        let s = style(|s| s.height = LengthPercentageAuto::Px(30.0));
+        assert_eq!(used_size(&s, (-2.0, 1.0), Some(800.0), None), (60.0, 30.0));
     }
 
     #[test]

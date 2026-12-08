@@ -10,6 +10,7 @@ mod cache;
 pub mod cookies;
 mod disk;
 mod limiter;
+mod replay;
 
 pub use disk::enable_disk_cache;
 pub use limiter::Priority;
@@ -71,7 +72,7 @@ impl fmt::Display for NetError {
 impl std::error::Error for NetError {}
 
 /// Guesses a MIME type from a file extension.
-fn mime_from_path(path: &str) -> &'static str {
+pub(crate) fn mime_from_path(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "html" | "htm" | "xhtml" => "text/html",
@@ -84,6 +85,13 @@ fn mime_from_path(path: &str) -> &'static str {
         "txt" | "md" | "rs" | "toml" => "text/plain",
         _ => "application/octet-stream",
     }
+}
+
+/// What the memory or disk cache holds for `url`, without using it up or
+/// touching the network (for saving a page as it was loaded).
+#[must_use]
+pub fn stored(url: &Url) -> Option<Resource> {
+    cache::look(url.as_str()).or_else(|| disk::load(url.as_str()).map(|(r, _)| r))
 }
 
 /// Fetches `url`.
@@ -352,7 +360,11 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
         (b.as_bytes().to_vec(), h)
     });
     let method = if post.is_some() { "POST" } else { "GET" };
+    if replay::offline() {
+        return replay::replay(method, url, post.map(str::as_bytes)).map(|r| (r.into_resource(url), Duration::ZERO));
+    }
     let (final_url, mut resp) = send_following(method, url, body, &headers_for, true)?;
+    let all_headers: Vec<(String, String)> = resp.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned()))).collect();
     let mime_type = resp
         .headers()
         .get("content-type")
@@ -366,7 +378,9 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     };
     let body = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| NetError::Http(e.to_string()))?;
     let status = resp.status().as_u16();
-    Ok((Resource { url: final_url, mime_type, body, status }, fresh))
+    let rec = replay::Recorded { url: final_url, status, headers: all_headers, body };
+    replay::record(method, url, post.map(str::as_bytes), &rec);
+    Ok((Resource { url: rec.url, mime_type, body: rec.body, status }, fresh))
 }
 
 /// A request body and the headers that describe it (dropped with it when
@@ -566,11 +580,18 @@ fn request_once(req: &Request) -> Result<Response, NetError> {
         }
         h
     };
+    let reason = |s: u16| ureq::http::StatusCode::from_u16(s).ok().and_then(|c| c.canonical_reason()).unwrap_or("").to_owned();
+    if replay::offline() {
+        let r = replay::replay(&req.method, &req.url, req.body.as_deref())?;
+        return Ok(Response { status_text: reason(r.status), url: r.url, status: r.status, headers: r.headers, body: r.body });
+    }
     let (url, mut resp) = send_following(&req.method, &req.url, body, &headers_for, req.credentials)?;
     let status = resp.status();
     let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned()))).collect();
     let body = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| NetError::Http(e.to_string()))?;
-    Ok(Response { url, status: status.as_u16(), status_text: status.canonical_reason().unwrap_or("").to_owned(), headers, body })
+    let rec = replay::Recorded { url, status: status.as_u16(), headers, body };
+    replay::record(&req.method, &req.url, req.body.as_deref(), &rec);
+    Ok(Response { url: rec.url, status: rec.status, status_text: reason(rec.status), headers: rec.headers, body: rec.body })
 }
 
 fn fetch_data_url(url: &Url) -> Result<Resource, NetError> {

@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.02">
+<title>Grid layout</title>
+<style>
+  body { margin: 8px; font: 12px sans-serif; }
+  .g { display: grid; background: #eee; margin-bottom: 8px; }
+  /* Text sizes the intrinsic tracks but is not drawn: dark text over
+     colour is a separate rendering difference (anti-aliasing). */
+  .g > div, .ig > div { background: #69c; border: 1px solid #036; min-height: 0; color: transparent; }
+  .g > div:nth-child(2n) { background: #9c6; }
+  /* Fixed, fr and minmax tracks; gaps. */
+  #a { grid-template-columns: 100px 1fr 2fr minmax(50px, 80px); gap: 4px 6px; width: 500px; }
+  #a > div { height: 20px; }
+  /* Explicit lines, negative lines, spans, auto-placement around them. */
+  #b { grid-template-columns: repeat(6, 50px); grid-auto-rows: 18px; gap: 2px; }
+  #b .x { grid-column: 2 / -2; }
+  #b .y { grid-column: span 2; grid-row: span 2; }
+  #b .z { grid-column: 6; grid-row: 1 / 3; }
+  /* Areas and named lines. */
+  #c { grid-template: "h h h" 20px "n m m" 40px "n f f" auto / 80px [main-start] 1fr 120px; width: 400px; }
+  #c .h { grid-area: h; } #c .n { grid-area: n; } #c .m { grid-area: m; } #c .f { grid-area: f; height: 12px; }
+  /* Intrinsic tracks sized by text; auto rows by content. */
+  #d { grid-template-columns: auto max-content min-content 1fr; width: 500px; }
+  /* Alignment: items and content. */
+  #e { grid-template-columns: repeat(3, 60px); grid-template-rows: 50px 50px; justify-content: space-between; align-content: end; height: 140px; width: 300px;
+       justify-items: center; align-items: center; }
+  #e > div { width: 30px; height: 20px; }
+  #e .s { justify-self: stretch; width: auto; align-self: start; }
+  #e .end { justify-self: end; align-self: end; }
+  #e .m { margin: auto 0 0 auto; }
+  /* Column flow and dense packing. */
+  #f { grid-template-rows: repeat(3, 16px); grid-auto-flow: column; grid-auto-columns: 40px; gap: 2px; }
+  #h { grid-template-columns: repeat(4, 40px); grid-auto-flow: row dense; grid-auto-rows: 16px; gap: 2px; }
+  #h .w { grid-column: span 3; }
+  /* auto-fill. */
+  #i { grid-template-columns: repeat(auto-fill, minmax(70px, 1fr)); width: 330px; gap: 5px; grid-auto-rows: 14px; }
+  /* A Google-like page grid. */
+  #j { grid-template-columns: minmax(84px, 1fr) repeat(13, 36px) minmax(0, 1fr); column-gap: 0; width: 760px; }
+  #j .main { grid-column: 2 / -2; height: 20px; }
+  #j .side { grid-column: span 2 / -1; height: 10px; }
+  /* inline-grid shrinks to its tracks. */
+  .ig { display: inline-grid; grid-template-columns: 30px auto; background: #fc9; vertical-align: top; }
+</style>
+</head>
+<body>
+<div class="g" id="a"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div></div>
+<div class="g" id="b"><div class="x">x</div><div>a</div><div class="y">y</div><div class="z">z</div><div>b</div><div>c</div><div>d</div></div>
+<div class="g" id="c"><div class="h">h</div><div class="n">n</div><div class="m">m</div><div class="f">f</div></div>
+<div class="g" id="d"><div>auto track</div><div>max content text</div><div>min content text</div><div>fr</div><div>longer text that wraps in auto</div></div>
+<div class="g" id="e"><div></div><div class="s">s</div><div class="end"></div><div class="m"></div><div></div><div></div></div>
+<div class="g" id="f"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div><div>7</div></div>
+<div class="g" id="h"><div class="w">w</div><div class="w">w</div><div>a</div><div>b</div><div>c</div></div>
+<div class="g" id="i"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div></div>
+<div class="g" id="j"><div class="main">main</div><div class="side">s</div></div>
+<span class="ig"><div>a</div><div>inline grid</div><div>b</div></span>
+</body>
+</html>

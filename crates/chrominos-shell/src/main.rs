@@ -66,6 +66,9 @@ enum Cmd {
         /// Device scale factor.
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
+        /// Show the app menu open.
+        #[arg(long)]
+        menu: bool,
     },
     /// Print the DOM tree and the laid-out fragment tree.
     Dump {
@@ -97,7 +100,7 @@ fn main() -> ExitCode {
             urls.and_then(|u| app::run(u).map_err(|e| e.to_string()))
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings }) => render(&url, &output, width, height, full_page, timings),
-        Some(Cmd::ScreenshotUi { url, output, width, height, scale }) => screenshot_ui(&url, &output, width, height, scale),
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu }) => screenshot_ui(&url, &output, width, height, scale, menu),
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
     match result {
@@ -140,7 +143,7 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     Ok(())
 }
 
-fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32) -> Result<(), String> {
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, menu: bool) -> Result<(), String> {
     let url = parse_url(url)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let top = chrominos_ui::BrowserUi::top_height() as u32;
@@ -148,7 +151,7 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
     let req = b.new_tab(url.clone());
     let result = browser::execute(&req);
     b.complete(req.tab_id, req.nav_id, result, &req.url);
-    let mut ui = chrominos_ui::BrowserUi::default();
+    let mut ui = chrominos_ui::BrowserUi { menu_open: menu, ..chrominos_ui::BrowserUi::default() };
     b.sync_ui(&mut ui);
     #[allow(clippy::cast_precision_loss)]
     let canvas = frame::compose(&b, &ui, width as f32, height as f32, scale).map_err(|e| e.to_string())?;

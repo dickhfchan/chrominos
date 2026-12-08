@@ -14,8 +14,14 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use url::Url;
 
+/// Layouts scripts caused (a read after a change) and their time, since
+/// the last page's scripts started: for the `[js]` summary (diagnostics
+/// only; frames' scripts add to the same counters).
+pub(crate) static SCRIPT_LAYOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SCRIPT_LAYOUT_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Local name of the element that stands in for a `DocumentFragment`.
-pub(crate) const FRAGMENT: &str = "#document-fragment";
+pub(crate) use chrominos_dom::FRAGMENT;
 
 /// State shared by the host function and the script runner.
 pub(crate) struct Host {
@@ -99,7 +105,11 @@ impl Host {
             && let Some(provider) = self.layout.clone()
         {
             self.canvas.flush(&mut self.doc);
+            let t = std::time::Instant::now();
             self.laid_out = Some(provider.0.layout(&self.doc, &self.scrolls));
+            SCRIPT_LAYOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[allow(clippy::cast_possible_truncation)]
+            SCRIPT_LAYOUT_MICROS.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -168,7 +178,7 @@ impl Host {
     }
 
     fn is_connected(&self, n: NodeId) -> bool {
-        self.doc.is_inclusive_ancestor(self.doc.root(), n)
+        self.doc.is_connected(n)
     }
 
     /// Runs one op.
@@ -179,7 +189,7 @@ impl Host {
         let id = |n: NodeId| HostValue::Number(n.index() as f64);
         let opt = |n: Option<NodeId>| n.map_or(HostValue::Null, id);
         let ids = |v: Vec<NodeId>| HostValue::Array(v.into_iter().map(id).collect());
-        if matches!(op, "insert" | "remove" | "setAttr" | "removeAttr" | "setTextContent" | "setInnerHTML" | "touch" | "imgTake" | "imgBytes" | "imgDrop") {
+        if matches!(op, "insert" | "remove" | "setAttr" | "removeAttr" | "setTextContent" | "setInnerHTML" | "touch" | "imgTake" | "imgBytes" | "imgDrop" | "attachShadow" | "ceDefined" | "adoptSheets" | "popover") {
             self.dirty |= !op.starts_with("img");
             self.laid_out = None;
         }
@@ -204,7 +214,8 @@ impl Host {
                 HostValue::Bool(self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n))))
             }
             "type" => match self.node(arg(0)).map(|n| &self.doc.node(n).data) {
-                Some(NodeData::Element(e)) if e.local_name == FRAGMENT => HostValue::Number(11.0),
+                Some(NodeData::Element(e)) if e.local_name == FRAGMENT || e.local_name == chrominos_dom::SHADOW_ROOT => HostValue::Number(11.0),
+                Some(NodeData::Element(e)) if e.local_name == chrominos_dom::INERT_DOCUMENT => HostValue::Number(9.0),
                 Some(NodeData::Element(_)) => HostValue::Number(1.0),
                 Some(NodeData::Text(_)) => HostValue::Number(3.0),
                 Some(NodeData::Comment(_)) => HostValue::Number(8.0),
@@ -227,6 +238,89 @@ impl Host {
                 id(self.doc.create_element(&name, Vec::new()))
             }
             "fragment" => id(self.doc.create_element(FRAGMENT, Vec::new())),
+            // ---- shadow trees, slots, templates, custom elements ----
+            "attachShadow" => self.node(arg(0)).map_or(HostValue::Null, |n| {
+                let mode = if s(1) == "closed" { "closed" } else { "open" };
+                id(self.doc.attach_shadow(n, mode))
+            }),
+            "hasShadows" => HostValue::Bool(self.doc.has_shadow_trees()),
+            "shadowRoot" => opt(self.node(arg(0)).and_then(|n| self.doc.shadow_root(n))),
+            "shadowHost" => opt(self.node(arg(0)).and_then(|n| self.doc.shadow_host(n))),
+            "templateContent" => self.node(arg(0)).map_or(HostValue::Null, |n| id(self.doc.template_content(n))),
+            "assignedNodes" => self.node(arg(0)).map_or(HostValue::Null, |n| ids(self.doc.assigned_nodes(n))),
+            "assignedSlot" => opt(self.node(arg(0)).and_then(|n| self.doc.assigned_slot(n))),
+            // ceWalk(node): elements in node's shadow-including inclusive
+            // subtree that could be custom (a `-` in the name, or `is`).
+            "ceWalk" => self.node(arg(0)).map_or(HostValue::Null, |n| {
+                ids(self
+                    .doc
+                    .shadow_including_descendants(n)
+                    .into_iter()
+                    .filter(|&d| self.doc.node(d).as_element().is_some_and(|e| (e.local_name.contains('-') && !e.local_name.starts_with('#')) || e.attr("is").is_some()))
+                    .collect())
+            }),
+            // ceCandidates(localName, is|null): the document's elements a new
+            // definition upgrades, in shadow-including tree order.
+            "ceCandidates" => {
+                let (ln, is) = (s(0), match arg(1) {
+                    Some(HostValue::String(v)) => Some(v.clone()),
+                    _ => None,
+                });
+                let root = self.doc.root();
+                ids(self
+                    .doc
+                    .shadow_including_descendants(root)
+                    .into_iter()
+                    .filter(|&d| {
+                        self.doc.node(d).as_element().is_some_and(|e| e.local_name == ln && is.as_deref().is_none_or(|i| e.attr("is") == Some(i)))
+                    })
+                    .collect())
+            }
+            // popover(el, open): records whether `el`'s popover shows.
+            "popover" => {
+                if let Some(n) = self.node(arg(0)) {
+                    if matches!(arg(1), Some(HostValue::Bool(true))) {
+                        self.doc.open_popovers.insert(n);
+                    } else {
+                        self.doc.open_popovers.remove(&n);
+                    }
+                }
+                HostValue::Undefined
+            }
+            "ceDefined" => {
+                self.doc.defined_custom_elements.insert(s(0));
+                HostValue::Undefined
+            }
+            // adoptSheets(scope|null, [cssText…]): a shadow root's or (null)
+            // the document's adopted constructed stylesheets.
+            "adoptSheets" => {
+                let scope = self.node(arg(0)).unwrap_or_else(|| self.doc.root());
+                let texts = match arg(1) {
+                    Some(HostValue::Array(a)) => a.iter().map(|v| v.as_str().into_owned()).collect(),
+                    _ => Vec::new(),
+                };
+                self.doc.adopted_sheets.insert(scope, texts);
+                HostValue::Undefined
+            }
+            // createDocument(title|null): an inert HTML document of its own,
+            // `<html><head><title>…</title></head><body></body></html>`.
+            "createDocument" => {
+                let d = self.doc.create_element(chrominos_dom::INERT_DOCUMENT, Vec::new());
+                let dt = self.doc.create_doctype("html");
+                self.doc.append_child(d, dt);
+                let html = self.doc.create_element("html", Vec::new());
+                self.doc.append_child(d, html);
+                let head = self.doc.create_element("head", Vec::new());
+                self.doc.append_child(html, head);
+                if let Some(HostValue::String(t)) = arg(0) {
+                    let title = self.doc.create_element("title", Vec::new());
+                    self.doc.append_child(head, title);
+                    self.doc.append_text(title, t);
+                }
+                let body = self.doc.create_element("body", Vec::new());
+                self.doc.append_child(html, body);
+                id(d)
+            }
             "text" => id(self.doc.create_text(&s(0))),
             "comment" => id(self.doc.create_comment(&s(0))),
             "insert" => {
@@ -309,6 +403,7 @@ impl Host {
             }
             "innerHTML" => self.node(arg(0)).map_or(HostValue::Null, |n| {
                 let mut out = String::new();
+                let n = self.doc.template_content_of(n).unwrap_or(n);
                 for c in self.doc.children(n).collect::<Vec<_>>() {
                     serialize(&self.doc, c, &mut out);
                 }
@@ -323,6 +418,8 @@ impl Host {
                 if let Some(n) = self.node(arg(0))
                     && self.is_element(n)
                 {
+                    let is_template = self.doc.node(n).as_element().is_some_and(|e| e.local_name == "template");
+                    let n = if is_template { self.doc.template_content(n) } else { n };
                     self.remove_children(n);
                     for c in self.parse_fragment(&s(1)) {
                         self.doc.append_child(n, c);
@@ -658,7 +755,7 @@ impl Host {
     /// Parses `html` as body content and imports the nodes (detached) into
     /// the document. Scripts parsed this way never run (HTML §8.4).
     fn parse_fragment(&mut self, html: &str) -> Vec<NodeId> {
-        let src = chrominos_html::parse_with_scripting(&format!("<body>{html}"), true);
+        let src = chrominos_html::parse_fragment_document(html);
         let Some(body) = src.body() else { return Vec::new() };
         let roots: Vec<NodeId> = src.children(body).collect();
         roots
@@ -708,7 +805,7 @@ fn parse_selectors(src: &str) -> Option<Vec<Selector>> {
 /// Copies `node` (and its subtree) from `src` into `dst`, detached.
 fn import(src: &Document, node: NodeId, dst: &mut Document) -> NodeId {
     let copy = match &src.node(node).data {
-        NodeData::Element(e) => dst.create_element(&e.local_name, e.attributes.clone()),
+        NodeData::Element(e) => dst.create_foreign_element(&e.local_name, e.attributes.clone()),
         NodeData::Text(t) => dst.create_text(t),
         NodeData::Comment(t) => dst.create_comment(t),
         NodeData::Doctype { name } => dst.create_doctype(name),
@@ -718,12 +815,19 @@ fn import(src: &Document, node: NodeId, dst: &mut Document) -> NodeId {
         let cc = import(src, c, dst);
         dst.append_child(copy, cc);
     }
+    if let Some(content) = src.template_content_of(node) {
+        let into = dst.template_content(copy);
+        for c in src.children(content).collect::<Vec<_>>() {
+            let cc = import(src, c, dst);
+            dst.append_child(into, cc);
+        }
+    }
     copy
 }
 
 fn clone_node(doc: &mut Document, node: NodeId, deep: bool) -> NodeId {
     let copy = match doc.node(node).data.clone() {
-        NodeData::Element(e) => doc.create_element(&e.local_name, e.attributes),
+        NodeData::Element(e) => doc.create_foreign_element(&e.local_name, e.attributes),
         NodeData::Text(t) => doc.create_text(&t),
         NodeData::Comment(t) => doc.create_comment(&t),
         NodeData::Doctype { name } => doc.create_doctype(&name),
@@ -733,6 +837,15 @@ fn clone_node(doc: &mut Document, node: NodeId, deep: bool) -> NodeId {
         for c in doc.children(node).collect::<Vec<_>>() {
             let cc = clone_node(doc, c, true);
             doc.append_child(copy, cc);
+        }
+    }
+    // A deep clone of a template copies its contents (HTML §4.12.3
+    // cloning steps).
+    if let Some(content) = doc.template_content_of(node).filter(|_| deep) {
+        let into = doc.template_content(copy);
+        for c in doc.children(content).collect::<Vec<_>>() {
+            let cc = clone_node(doc, c, true);
+            doc.append_child(into, cc);
         }
     }
     copy
@@ -756,7 +869,9 @@ fn serialize(doc: &Document, n: NodeId, out: &mut String) {
                 return;
             }
             let raw = matches!(e.local_name.as_str(), "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript");
-            for c in doc.children(n).collect::<Vec<_>>() {
+            // A template serializes its contents (HTML §13.3).
+            let from = doc.template_content_of(n).unwrap_or(n);
+            for c in doc.children(from).collect::<Vec<_>>() {
                 match &doc.node(c).data {
                     NodeData::Text(t) if raw => out.push_str(t),
                     _ => serialize(doc, c, out),

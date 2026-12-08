@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.02">
+<title>Container queries</title>
+<style>
+  body { margin: 8px; font: 14px sans-serif; }
+  .c { container-type: inline-size; border: 2px solid #888; margin-bottom: 8px; padding: 4px; }
+  .named { container: card / inline-size; }
+  .both { container-type: size; height: 60px; }
+  .t { height: 16px; margin: 2px 0; background: #ccc; }
+  /* Plain and range syntax, against the content box (padding excluded). */
+  @container (min-width: 300px) { .a { background: #2a2; } }
+  @container (width < 300px) { .a { background: #c22; } }
+  @container (200px <= width <= 400px) { .b { background: #22c; width: 50%; } }
+  /* A name skips the nearer unnamed container. */
+  @container card (min-width: 500px) { .n { background: #a2a; } }
+  /* and / or / not. */
+  @container (min-width: 100px) and (max-width: 250px) { .and { background: #fa0; } }
+  @container (max-width: 50px) or (min-width: 600px) { .or { background: #0aa; } }
+  @container not (min-width: 400px) { .not { background: #555; } }
+  /* Height needs container-type: size; inline-size containers are skipped. */
+  @container (min-height: 50px) { .h { background: #f60; } }
+  /* em in the condition is the container's font size. */
+  @container (min-width: 20em) { .em { background: #06f; } }
+  /* Nested @container: both must hold. */
+  @container (min-width: 100px) { @container (max-width: 350px) { .nest { background: #9c3; } } }
+</style>
+</head>
+<body>
+<div class="c" style="width: 400px"><div class="t a"></div><div class="t b"></div><div class="t not"></div><div class="t em"></div></div>
+<div class="c" style="width: 250px; padding: 0 30px"><div class="t a"></div><div class="t b"></div><div class="t and"></div><div class="t nest"></div></div>
+<div class="c" style="width: 700px"><div class="t or"></div><div class="t not"></div><div class="t em" style="font-size: 40px"></div></div>
+<div class="named" style="width: 600px; border: 2px solid #888; padding: 4px">
+  <div class="c" style="width: 300px"><div class="t n"></div><div class="t a"></div></div>
+</div>
+<div class="c both" style="width: 300px"><div class="t h"></div></div>
+<div class="c" style="width: 300px; font-size: 30px"><div class="t em"></div><div class="t h"></div></div>
+<div style="width: 50%"><div class="c" style="width: 80%"><div class="t a"></div><div class="t b"></div></div></div>
+</body>
+</html>

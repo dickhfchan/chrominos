@@ -353,8 +353,9 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
 pub enum Navigation {
     /// `location.href = …`, `location.assign()`, a script-clicked link…
     Url(Url),
-    /// `form.submit()` / an accepted `form.requestSubmit()`.
-    SubmitForm(NodeId),
+    /// `form.submit()`, an accepted `form.requestSubmit()` or user
+    /// submission: the form and its submitter.
+    SubmitForm(NodeId, Option<NodeId>),
 }
 
 /// A key for [`UserInput::KeyDown`] / [`UserInput::KeyUp`].
@@ -442,6 +443,15 @@ pub enum UserInput {
         data: Option<String>,
         /// `InputEvent.inputType`, e.g. `insertText`.
         input_type: &'static str,
+    },
+    /// The user submitted `form` (a submit button's activation, or Enter
+    /// in a field): validation, then a cancelable `submit` event; an
+    /// uncanceled submission comes back as [`Navigation::SubmitForm`].
+    Submit {
+        /// The form.
+        form: NodeId,
+        /// The submit button, if any.
+        submitter: Option<NodeId>,
     },
     /// `change` on a control whose value was committed.
     Change {
@@ -928,6 +938,11 @@ impl Runner {
             UserInput::Focus { target } => ("focus", Some(*target), "{}".to_owned()),
             UserInput::FrameLoaded { target } => {
                 self.eval_hook(&format!("__scriptDone({}, true)", target.index()));
+                return true;
+            }
+            UserInput::Submit { form, submitter } => {
+                let sub = submitter.map_or_else(|| "null".to_owned(), |n| n.index().to_string());
+                self.eval_hook(&format!("__submit({}, {sub})", form.index()));
                 return true;
             }
             UserInput::Message { data, origin, source } => {
@@ -1664,7 +1679,7 @@ mod tests {
         let go = by_id(&doc, "go");
         let o = s.dispatch(&mut doc, UserInput::Click { target: go, x: 0.0, y: 0.0 });
         assert_eq!(o.focus, Some(Some(by_id(&doc, "q"))));
-        assert_eq!(o.navigation, Some(Navigation::SubmitForm(by_id(&doc, "f"))));
+        assert_eq!(o.navigation, Some(Navigation::SubmitForm(by_id(&doc, "f"), None)));
         assert!(!o.dom_changed);
     }
 

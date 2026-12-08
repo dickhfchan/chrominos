@@ -138,7 +138,7 @@ impl Page {
                 self.update_rendering();
                 PageAction::Repaint
             }
-            ControlType::Submit => self.submit(node, Some(node)).unwrap_or(PageAction::Repaint),
+            ControlType::Submit => self.user_submit(node, Some(node)).unwrap_or(PageAction::Repaint),
             ControlType::Other => {
                 self.repaint();
                 PageAction::Repaint
@@ -233,7 +233,7 @@ impl Page {
                 // Implicit submission (HTML §4.10.21.2): the form's first
                 // submit button is the submitter.
                 let submitter = self.form_of(node).and_then(|f| self.first_submit_button(f));
-                return self.submit(node, submitter).unwrap_or(PageAction::Ignored);
+                return self.user_submit(node, submitter).unwrap_or(PageAction::Ignored);
             }
             EditKey::Backspace | EditKey::Delete => {}
         }
@@ -400,7 +400,7 @@ impl Page {
         }
         let action = match outcome.navigation {
             Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
-            Some(Navigation::SubmitForm(form)) => Some(self.submit(form, None).unwrap_or(PageAction::Repaint)),
+            Some(Navigation::SubmitForm(form, submitter)) => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
             None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
         };
         ScriptResult { allowed: outcome.default_allowed, changed: outcome.dom_changed || scrolled, action: action.filter(|a| !matches!(a, PageAction::Repaint)) }
@@ -615,6 +615,18 @@ impl Page {
     /// entry list, encoded as `application/x-www-form-urlencoded` into the
     /// action URL's query (GET, also the default for unknown methods) or
     /// into a POST body. `method=dialog` does nothing without script.
+    /// A submission the user started (a submit button or Enter): with
+    /// scripts, they validate and see a cancelable `submit` event first, and
+    /// submit only if nothing canceled it (HTML §4.10.21.3 steps 6.2–6.3).
+    fn user_submit(&mut self, control: NodeId, submitter: Option<NodeId>) -> Option<PageAction> {
+        if self.script.is_none() {
+            return self.submit(control, submitter);
+        }
+        let form = self.form_of(control)?;
+        let r = self.script_input(UserInput::Submit { form, submitter });
+        Some(r.action.unwrap_or(PageAction::Repaint))
+    }
+
     pub(crate) fn submit(&mut self, control: NodeId, submitter: Option<NodeId>) -> Option<PageAction> {
         let form = self.form_of(control)?;
         let fel = self.element(form);

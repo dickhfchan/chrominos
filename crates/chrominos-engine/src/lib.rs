@@ -271,7 +271,7 @@ impl Page {
         page.load_navigation = match load_navigation {
             Some(chrominos_js::Navigation::Url(u)) => Some(u),
             // A form submitted by script during load: GET forms only.
-            Some(chrominos_js::Navigation::SubmitForm(form)) => match page.submit(form, None) {
+            Some(chrominos_js::Navigation::SubmitForm(form, submitter)) => match page.submit(form, submitter) {
                 Some(PageAction::Navigate(u)) => Some(u),
                 _ => None,
             },
@@ -2349,6 +2349,38 @@ mod tests {
         let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
         poll_until(&mut p, |p| !p.title().is_empty());
         assert_eq!(p.title(), "x f/worker");
+    }
+
+    #[test]
+    fn user_submissions_validate_and_fire_a_cancelable_submit_event() {
+        // A sign-in page that handles its form in a `submit` listener
+        // (preventDefault, then fetch): clicking Next or pressing Enter
+        // loaded the form's URL instead, without ever firing `submit`.
+        let mut p = Page::from_html(
+            "<!doctype html><form id=f action='/next'><input id=q name=q required>\
+             <button id=go name=b value=v>Next</button></form><script>\
+             const f = document.getElementById('f');\
+             f.addEventListener('invalid', () => { document.title += 'invalid;'; }, true);\
+             f.addEventListener('submit', (e) => { document.title += 'submit:' + (e.submitter ? e.submitter.id : null) + ';'; if (document.getElementById('q').value === 'js') e.preventDefault(); });\
+             </script>",
+            Some(Url::parse("https://example.com/").unwrap()),
+            Viewport::new(800, 600),
+        );
+        let (bx, by) = centre(&p, "go");
+        assert!(!matches!(p.click(bx, by), PageAction::Navigate(_)), "an empty required field blocks the submission");
+        assert_eq!(p.title(), "invalid;");
+        let (qx, qy) = centre(&p, "q");
+        p.click(qx, qy);
+        p.edit(EditKey::Text("js".into()));
+        assert!(!matches!(p.click(bx, by), PageAction::Navigate(_)), "a canceled submit event stops the navigation");
+        assert_eq!(p.title(), "invalid;submit:go;");
+        p.click(qx, qy);
+        assert!(!matches!(p.edit(EditKey::Enter), PageAction::Navigate(_)), "Enter fires submit too");
+        assert_eq!(p.title(), "invalid;submit:go;submit:go;", "implicit submission's submitter is the first submit button");
+        p.click(qx, qy);
+        p.edit(EditKey::Text("x".into()));
+        let PageAction::Navigate(url) = p.click(bx, by) else { panic!("an uncanceled submission navigates") };
+        assert_eq!(url.as_str(), "https://example.com/next?q=jsx&b=v", "with the submitter's name and value");
     }
 
     #[test]

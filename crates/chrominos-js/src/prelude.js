@@ -1940,17 +1940,20 @@
 
   // Form submission (HTML §4.10.21.3): the host builds the request from
   // the form's controls, as for a user submission.
+  // Submission from a submit button, implicit submission (Enter) or
+  // requestSubmit(): interactive validation first (HTML §4.10.21.3 step
+  // 6.2) unless the form or the submitter opts out, then a cancelable
+  // `submit` event; the host submits only if no handler canceled it.
+  function submitSteps(form, submitter) {
+    const skip = aHas(form, 'novalidate') || (submitter && aHas(submitter, 'formnovalidate'));
+    if (!skip && !formValidates(form)) return;
+    const e = new Event('submit', { bubbles: true, cancelable: true });
+    e.submitter = submitter || null;
+    if (form.dispatchEvent(e)) H('submitForm', form.__id, submitter ? submitter.__id : null);
+  }
   Object.assign(g.HTMLFormElement.prototype, {
-    submit() { H('submitForm', this.__id); },
-    requestSubmit(submitter) {
-      // Interactive validation first (HTML §4.10.21.3 step 6.2), unless the
-      // form or the submitter opts out.
-      const skip = aHas(this, 'novalidate') || (submitter && aHas(submitter, 'formnovalidate'));
-      if (!skip && !formValidates(this)) return;
-      const e = new Event('submit', { bubbles: true, cancelable: true });
-      e.submitter = submitter || null;
-      if (this.dispatchEvent(e)) H('submitForm', this.__id);
-    },
+    submit() { H('submitForm', this.__id, null); },
+    requestSubmit(submitter) { submitSteps(this, submitter); },
     reset() {},
   });
   Object.defineProperty(g.HTMLFormElement.prototype, 'elements', {
@@ -6257,6 +6260,8 @@
       p.__queue.push([m.data, m.ports]);
       p.__flush();
     },
+    // A user submission of form `id` (submitter `sub` or null).
+    __submit(id, sub) { submitSteps(wrap(id), sub === null ? null : wrap(sub)); },
     // Fires `load` / `error` on a script element after it ran or failed.
     __scriptDone(id, ok) { wrap(id).dispatchEvent(new Event(ok ? 'load' : 'error')); },
   };

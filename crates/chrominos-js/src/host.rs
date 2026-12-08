@@ -462,7 +462,7 @@ impl Host {
             }
             "submitForm" => {
                 if let Some(n) = self.node(arg(0)) {
-                    self.navigation = Some(crate::Navigation::SubmitForm(n));
+                    self.navigation = Some(crate::Navigation::SubmitForm(n, self.node(arg(1))));
                 }
                 HostValue::Undefined
             }

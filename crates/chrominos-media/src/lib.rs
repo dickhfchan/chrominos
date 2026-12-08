@@ -1,0 +1,831 @@
+//! # chrominos-media
+//!
+//! Media playback for `<video>` and `<audio>` (SRS FR-MEDIA-2, -3): MP4
+//! files with H.264 video, decoded by the platform decoder (VideoToolbox
+//! on macOS, ADR-0021) and shown at the playback clock's time, and AAC
+//! sound, decoded in Rust and played through the default output device
+//! in step with that clock.
+//!
+//! [`Media`] is one document's set of players, keyed by the media
+//! element's node index. The engine opens players for the elements it
+//! finds and paints their current frames; scripts (through the host) read
+//! their state, play, pause and seek them and set their volume. Each
+//! player decodes its picture on one thread, a few frames ahead of the
+//! clock, and its sound on another, half a second ahead.
+
+mod audio;
+mod demux;
+mod output;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
+
+use chrominos_gfx::Bitmap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use url::Url;
+
+/// Frames decoded ahead of the clock.
+const AHEAD: usize = 4;
+
+/// What script sees of a player (HTML §4.8.11).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    /// `readyState`: 0 nothing, 1 metadata, 2 the current frame, 4 enough
+    /// to play through (the whole file is here).
+    pub ready_state: u8,
+    /// `currentTime`, seconds.
+    pub time: f64,
+    /// `duration`, seconds (NaN before the metadata).
+    pub duration: f64,
+    /// `videoWidth`.
+    pub width: u32,
+    /// `videoHeight`.
+    pub height: u32,
+    /// `paused`.
+    pub paused: bool,
+    /// `ended`.
+    pub ended: bool,
+    /// `seeking`: the frame for a new position is not decoded yet.
+    pub seeking: bool,
+    /// Why the resource failed (fetch, format or decoder), if it did.
+    pub error: Option<String>,
+}
+
+/// What changed since [`Media::take_changes`] was last called.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// A player's shown frame changed: paint again.
+    pub repaint: bool,
+    /// A player's video size became known: lay out again.
+    pub relayout: bool,
+}
+
+#[derive(Default)]
+struct State {
+    /// The file has a video track (else it is sound only).
+    has_video: bool,
+    width: u32,
+    height: u32,
+    duration: Option<f64>,
+    error: Option<String>,
+    /// Decoded frames by presentation time (µs).
+    frames: BTreeMap<i64, Arc<Bitmap>>,
+    /// Every sample has been decoded.
+    eof: bool,
+    /// Every frame presented before this time (µs) has been decoded:
+    /// samples still to decode all present later. B-frames arrive out of
+    /// presentation order, so a decoded later frame does not mean the ones
+    /// before it are here.
+    complete_until: i64,
+    /// Playback requested (`paused` is false).
+    playing: bool,
+    /// Media time when the clock last started or stopped.
+    base: f64,
+    /// When the clock started, while it runs.
+    started: Option<Instant>,
+    looping: bool,
+    ended: bool,
+    /// Bumped on each seek; the decoder restarts from the sync sample
+    /// before `seek_to`.
+    seek_gen: u64,
+    seek_to: f64,
+    stop: bool,
+    /// `volume`, 0 to 1.
+    volume: f32,
+    /// `muted`: players start muted until script says otherwise.
+    muted: bool,
+}
+
+impl State {
+    /// Whether the frame for the current position is decoded.
+    fn ready(&self) -> bool {
+        self.duration.is_some() && (!self.has_video || (!self.frames.is_empty() && (self.eof || self.complete_until > micros(self.time()))))
+    }
+
+    /// The media time now, without side effects.
+    fn time(&self) -> f64 {
+        let t = self.base + self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        self.duration.map_or(t, |d| t.min(d))
+    }
+
+    /// Starts the clock once playback is wanted and the frame is here.
+    fn run_clock(&mut self) {
+        if self.playing && self.started.is_none() && self.ready() {
+            self.started = Some(Instant::now());
+        }
+    }
+
+    /// Applies the end of the media (stop, or loop), and stalls the clock
+    /// while the decoder is behind it (buffering: `paused` stays false).
+    fn check_end(&mut self) {
+        let Some(d) = self.duration else { return };
+        if self.started.is_some() && !self.ready() && self.time() < d {
+            self.base = self.time();
+            self.started = None;
+        }
+        self.run_clock();
+        if self.started.is_some() && self.time() >= d {
+            if self.looping && d > 0.0 {
+                self.seek(0.0);
+                self.started = Some(Instant::now());
+            } else {
+                self.base = d;
+                self.started = None;
+                self.playing = false;
+                self.ended = true;
+            }
+        }
+    }
+
+    fn seek(&mut self, t: f64) {
+        let t = self.duration.map_or(t, |d| t.clamp(0.0, d)).max(0.0);
+        self.base = t;
+        if self.started.is_some() {
+            self.started = Some(Instant::now());
+        }
+        self.ended = false;
+        self.seek_gen += 1;
+        self.seek_to = t;
+        // Until the decoder restarts there, no frame is known to be right.
+        self.frames.clear();
+        self.eof = false;
+        self.complete_until = i64::MIN;
+    }
+
+    /// The frame shown at the current time: the last one presented at or
+    /// before it (the first one before playback reaches it).
+    fn frame_key(&self) -> Option<i64> {
+        let t = micros(self.time()).min(self.complete_until.saturating_sub(1));
+        self.frames.range(..=t).next_back().or_else(|| self.frames.range(..self.complete_until).next()).map(|(k, _)| *k)
+    }
+
+    fn ready_state(&self) -> u8 {
+        if self.duration.is_none() {
+            0
+        } else if !self.has_video {
+            // Sound decodes far faster than it plays, from a file that is
+            // all here.
+            4
+        } else if self.frame_key().is_none() || self.seeking() {
+            1
+        } else if self.eof || self.frames.range(micros(self.time())..).count() >= 2 {
+            4
+        } else {
+            2
+        }
+    }
+
+    /// Whether the frame for the position is still being decoded.
+    fn seeking(&self) -> bool {
+        self.has_video && self.seek_gen > 0 && self.complete_until <= micros(self.seek_to)
+    }
+}
+
+fn micros(t: f64) -> i64 {
+    #[allow(clippy::cast_possible_truncation)]
+    let m = (t * 1_000_000.0).round() as i64;
+    m
+}
+
+struct Player {
+    url: Url,
+    shared: Arc<(Mutex<State>, Condvar)>,
+    /// The frame last reported painted, and whether the size was reported.
+    shown: Option<i64>,
+    sized: bool,
+}
+
+impl Player {
+    /// A player for `url`; `audible` lets it open the sound output.
+    fn open(url: Url, autoplay: bool, looping: bool, audible: bool) -> Self {
+        let state = State { playing: autoplay, looping, volume: 1.0, muted: true, ..State::default() };
+        let shared = Arc::new((Mutex::new(state), Condvar::new()));
+        let worker = Arc::clone(&shared);
+        let u = url.clone();
+        let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || decode_loop(&u, &worker, audible));
+        Self { url, shared, shown: None, sized: false }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wake(&self) {
+        self.shared.1.notify_all();
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.lock().stop = true;
+        self.wake();
+    }
+}
+
+/// Fetches and demuxes `url`, starts its sound (when `audible`), and
+/// decodes its picture, keeping [`AHEAD`] frames past the clock, until the
+/// player is dropped.
+fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) {
+    let (lock, cvar) = &**shared;
+    let fail = |msg: String| {
+        let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.error = Some(msg);
+        cvar.notify_all();
+    };
+    let bytes = match chrominos_net::fetch(url) {
+        Ok(r) if (200..300).contains(&r.status) || r.status == 0 => r.body,
+        Ok(r) => return fail(format!("HTTP {}", r.status)),
+        Err(e) => return fail(format!("network error: {e}")),
+    };
+    let video = match demux::Track::open(bytes.clone()) {
+        Ok(t) => t,
+        Err(e) => return fail(e),
+    };
+    // A damaged sound track leaves the picture playing.
+    let sound = match audio::AudioTrack::open(bytes) {
+        Ok(t) => t,
+        Err(e) if video.is_some() => {
+            eprintln!("[media] {url}: no sound: {e}");
+            None
+        }
+        Err(e) => return fail(e),
+    };
+    let sound_duration = sound.as_ref().map(|t| t.duration);
+    let Some(mut track) = video else {
+        let Some(sound) = sound else { return fail("no H.264 or AAC track".into()) };
+        {
+            let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.duration = Some(sound.duration);
+            s.run_clock();
+            cvar.notify_all();
+        }
+        if audible {
+            sound_loop(sound, shared, output::Output::open);
+        }
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    let mut decoder = match videotoolbox::Decoder::new(&track.sps, &track.pps, track.nal_length_size, track.timescale) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    #[cfg(not(target_os = "macos"))]
+    return fail("no H.264 decoder on this platform".into());
+    #[cfg(target_os = "macos")]
+    {
+        {
+            let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.has_video = true;
+            // The longer track sets the duration, as in Chrome.
+            (s.width, s.height, s.duration) = (track.width, track.height, Some(sound_duration.map_or(track.duration, |d| d.max(track.duration))));
+            cvar.notify_all();
+        }
+        if audible && let Some(sound) = sound {
+            let shared = Arc::clone(shared);
+            let _ = std::thread::Builder::new().name("media-sound".into()).spawn(move || sound_loop(sound, &shared, output::Output::open));
+        }
+        let mut generation = u64::MAX;
+        let mut next = 0usize;
+        loop {
+            let (index, data) = {
+                let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if s.stop {
+                        return;
+                    }
+                    // Before the seek check: reaching the end of a looping
+                    // video seeks back to the start.
+                    s.check_end();
+                    if s.seek_gen != generation {
+                        generation = s.seek_gen;
+                        next = track.sync_before(s.seek_to);
+                        s.frames.clear();
+                        s.eof = false;
+                        s.complete_until = i64::MIN;
+                    }
+                    let now = micros(s.time());
+                    // Drop frames before the one on screen.
+                    if let Some(shown) = s.frames.range(..=now).next_back().map(|(k, _)| *k) {
+                        s.frames.retain(|k, _| *k >= shown);
+                    }
+                    if !s.eof && next < track.samples.len() && s.frames.range(now..).count() < AHEAD {
+                        break;
+                    }
+                    s = cvar.wait_timeout(s, Duration::from_millis(15)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+                }
+                (next, track.data(next))
+            };
+            next += 1;
+            let sample = track.samples[index].clone();
+            let picture = data.and_then(|d| decoder.decode(&d, sample.dts, sample.pts, sample.duration).ok().flatten());
+            let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.seek_gen != generation {
+                continue; // a seek started meanwhile: this frame is stale
+            }
+            if let Some(p) = picture
+                && let Ok(b) = Bitmap::from_premultiplied(p.width, p.height, p.rgba)
+            {
+                let key = micros(track.seconds(p.pts));
+                s.frames.insert(key, Arc::new(b));
+            }
+            // B-frames reorder within a few pictures: the earliest of the
+            // next samples bounds what is still to come.
+            s.complete_until = track.samples[next.min(track.samples.len())..].iter().take(32).map(|x| micros(track.seconds(x.pts))).min().unwrap_or(i64::MAX);
+            if next >= track.samples.len() {
+                s.eof = true;
+            }
+            s.run_clock();
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Sound ahead of the clock, in seconds.
+const SOUND_AHEAD: f64 = 0.5;
+
+/// Decodes `track` into the sound output's queue, [`SOUND_AHEAD`] of the
+/// clock, and tells the queue the clock and volume, until the player is
+/// dropped. The output (from `open`) opens the first time there is
+/// something to hear.
+fn sound_loop(mut track: audio::AudioTrack, shared: &Arc<(Mutex<State>, Condvar)>, open: impl Fn() -> Result<output::Output, String>) {
+    let (lock, cvar) = &**shared;
+    let mut out: Option<(output::Output, audio::Resampler)> = None;
+    let mut failed = false;
+    let mut generation = u64::MAX;
+    let mut next = 0usize;
+    loop {
+        let (clock, gain, seek_gen, now) = {
+            let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.stop {
+                return;
+            }
+            s.check_end();
+            (s.started.map(|t| (s.base, t)), if s.muted { 0.0 } else { s.volume }, s.seek_gen, s.time())
+        };
+        if out.is_none() && !failed && clock.is_some() && gain > 0.0 {
+            match open() {
+                Ok(o) => {
+                    let r = audio::Resampler::new(track.rate, track.channels, o.rate, o.channels);
+                    out = Some((o, r));
+                    generation = u64::MAX; // start decoding at the clock
+                }
+                Err(e) => {
+                    eprintln!("[media] {e}");
+                    failed = true;
+                }
+            }
+        }
+        if let Some((o, resampler)) = &mut out {
+            let restart = seek_gen != generation;
+            {
+                let mut q = o.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (q.clock, q.gain) = (clock, gain);
+                if restart {
+                    q.clear();
+                }
+            }
+            if restart {
+                generation = seek_gen;
+                track.reset();
+                resampler.reset();
+                next = track.packet_before(now);
+            }
+            // Decode outside the queue's lock: the device reads it.
+            while next < track.len() && o.queue.lock().is_ok_and(|q| q.samples.is_empty() || q.end() < now + SOUND_AHEAD) {
+                let decoded = track.decode(next);
+                next += 1;
+                let Some((time, pcm)) = decoded else { continue };
+                let mut q = o.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if q.samples.is_empty() {
+                    q.start = time;
+                }
+                resampler.push(&pcm, &mut q.samples);
+            }
+        }
+        let s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(cvar.wait_timeout(s, Duration::from_millis(20)));
+    }
+}
+
+/// One document's media players, shared by the engine and its scripts.
+#[derive(Clone, Default)]
+pub struct Media {
+    inner: Arc<Mutex<Registry>>,
+}
+
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media").field("players", &self.registry().players.len()).finish()
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    players: HashMap<usize, Player>,
+    /// Players script opened, which [`Media::retain`] keeps.
+    pinned: std::collections::HashSet<usize>,
+    /// Opening a player waits for its first frame (page loads that end in
+    /// a screenshot), up to a limit.
+    blocking: bool,
+    /// Opens nothing (a load's preview paint).
+    inert: bool,
+}
+
+impl Media {
+    /// A new set. With `blocking`, [`Media::open`] waits until the first
+    /// frame is decoded or the resource fails, as a screenshot of a loaded
+    /// page should show it.
+    #[must_use]
+    pub fn new(blocking: bool) -> Self {
+        Self { inner: Arc::new(Mutex::new(Registry { players: HashMap::new(), pinned: std::collections::HashSet::new(), blocking, inert: false })) }
+    }
+
+    /// A set that opens no players: videos stay empty boxes. For the paint
+    /// shown while a page's scripts still run.
+    #[must_use]
+    pub fn inert() -> Self {
+        let m = Self::new(false);
+        m.registry().inert = true;
+        m
+    }
+
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes `key` play `url` (resource selection), keeping its player if
+    /// it already plays that URL. `autoplay` starts playback once enough is
+    /// decoded; `looping` restarts at the end. The first frame shows before
+    /// playback, as Chrome paints it once decoded. In a blocking set this
+    /// waits for that frame (also when script opened the player first).
+    pub fn open(&self, key: usize, url: &Url, autoplay: bool, looping: bool) {
+        let mut r = self.registry();
+        if r.inert {
+            return;
+        }
+        let shared = match r.players.get(&key) {
+            Some(p) if p.url == *url => {
+                p.lock().looping = looping;
+                Arc::clone(&p.shared)
+            }
+            _ => {
+                let player = Player::open(url.clone(), autoplay, looping, !r.blocking);
+                let shared = Arc::clone(&player.shared);
+                r.players.insert(key, player);
+                shared
+            }
+        };
+        let blocking = r.blocking;
+        drop(r);
+        if blocking {
+            let (lock, cvar) = &*shared;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !s.ready() && s.error.is_none() && Instant::now() < deadline {
+                s = cvar.wait_timeout(s, Duration::from_millis(20)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+        }
+    }
+
+    /// Drops the players of elements not in `keep`, except those script
+    /// opened ([`Media::pin`]).
+    pub fn retain(&self, keep: &std::collections::HashSet<usize>) {
+        let mut r = self.registry();
+        let pinned = std::mem::take(&mut r.pinned);
+        r.players.retain(|k, _| keep.contains(k) || pinned.contains(k));
+        r.pinned = pinned;
+    }
+
+    /// Keeps `key`'s player while the document lives, in or out of the
+    /// tree: script opened it.
+    pub fn pin(&self, key: usize) {
+        self.registry().pinned.insert(key);
+    }
+
+    /// Whether `key` has a player.
+    #[must_use]
+    pub fn has(&self, key: usize) -> bool {
+        self.registry().players.contains_key(&key)
+    }
+
+    fn with<T>(&self, key: usize, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let r = self.registry();
+        let p = r.players.get(&key)?;
+        let out = {
+            let mut s = p.lock();
+            s.check_end();
+            f(&mut s)
+        };
+        p.wake();
+        Some(out)
+    }
+
+    /// Starts (or resumes) playback; from the start if it had ended.
+    pub fn play(&self, key: usize) {
+        self.with(key, |s| {
+            if s.ended {
+                s.seek(0.0);
+            }
+            s.playing = true;
+            s.run_clock();
+        });
+    }
+
+    /// Pauses playback at the current time.
+    pub fn pause(&self, key: usize) {
+        self.with(key, |s| {
+            s.base = s.time();
+            s.started = None;
+            s.playing = false;
+        });
+    }
+
+    /// Moves the playback position to `t` seconds. A blocking set (page
+    /// loads that end in a screenshot) waits for the frame there.
+    pub fn seek(&self, key: usize, t: f64) {
+        let moved = self.with(key, |s| {
+            let moved = (t - s.time()).abs() > 1e-9;
+            s.seek(t);
+            moved
+        });
+        if moved == Some(true) && self.registry().blocking {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.status(key).is_some_and(|s| s.seeking && s.error.is_none()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Sets the volume (0 to 1) and whether the sound is muted.
+    pub fn set_volume(&self, key: usize, volume: f64, muted: bool) {
+        #[allow(clippy::cast_possible_truncation)]
+        let volume = volume.clamp(0.0, 1.0) as f32;
+        self.with(key, |s| (s.volume, s.muted) = (volume, muted));
+    }
+
+    /// Sets whether playback loops.
+    pub fn set_loop(&self, key: usize, looping: bool) {
+        self.with(key, |s| s.looping = looping);
+    }
+
+    /// The player's state, for script.
+    #[must_use]
+    pub fn status(&self, key: usize) -> Option<Status> {
+        self.with(key, |s| Status {
+            ready_state: s.ready_state(),
+            time: s.time(),
+            duration: s.duration.unwrap_or(f64::NAN),
+            width: s.width,
+            height: s.height,
+            paused: !s.playing,
+            ended: s.ended,
+            seeking: s.seeking(),
+            error: s.error.clone(),
+        })
+    }
+
+    /// The video's size in pixels, once known.
+    #[must_use]
+    pub fn size(&self, key: usize) -> Option<(u32, u32)> {
+        self.with(key, |s| s.duration.map(|_| (s.width, s.height))).flatten()
+    }
+
+    /// The frame to show now.
+    #[must_use]
+    pub fn frame(&self, key: usize) -> Option<Arc<Bitmap>> {
+        self.with(key, |s| s.frame_key().and_then(|k| s.frames.get(&k).cloned())).flatten()
+    }
+
+    /// What changed since the last call: a new frame to paint, a size to
+    /// lay out.
+    pub fn take_changes(&self) -> Changes {
+        let mut r = self.registry();
+        let mut c = Changes::default();
+        for p in r.players.values_mut() {
+            let (frame, sized) = {
+                let mut s = p.lock();
+                s.check_end();
+                (s.frame_key(), s.duration.is_some())
+            };
+            if frame != p.shown {
+                p.shown = frame;
+                c.repaint = true;
+            }
+            if sized && !p.sized {
+                p.sized = true;
+                c.relayout = true;
+            }
+        }
+        c
+    }
+
+    /// When the players next need the engine: soon while one plays or is
+    /// still loading. `None` when all are idle.
+    #[must_use]
+    pub fn next_wake(&self) -> Option<Instant> {
+        let r = self.registry();
+        let busy = r.players.values().any(|p| {
+            let s = p.lock();
+            s.started.is_some() || (s.error.is_none() && (!s.ready() || s.seeking()))
+        });
+        busy.then(|| Instant::now() + Duration::from_millis(16))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip() -> Url {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4");
+        Url::from_file_path(path.canonicalize().unwrap()).unwrap()
+    }
+
+    /// The frame number the test clip draws into its top band (8 blocks,
+    /// MSB first; white is a set bit).
+    fn frame_number(b: &Bitmap) -> u32 {
+        let (w, h) = (b.width() as usize, b.height() as usize);
+        let px = b.pixels();
+        (0..8).fold(0, |n, bit| {
+            let (x, y) = (bit * (w / 8) + w / 16, h / 8);
+            (n << 1) | u32::from(px[(y * w + x) * 4] > 128)
+        })
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn decodes_high_profile_b_frames_in_presentation_order_and_seeks() {
+        let m = Media::new(true);
+        m.open(1, &clip(), false, false);
+        let s = m.status(1).unwrap();
+        assert_eq!((s.width, s.height, s.paused, s.error.clone()), (320, 240, true, None));
+        assert!((s.duration - 2.0).abs() < 0.01, "60 frames at 30 fps: {}", s.duration);
+        assert_eq!(frame_number(&m.frame(1).unwrap()), 0, "the first frame shows before playback");
+        // Seeking lands on the frame presented at that time, whichever
+        // order the B-frames were decoded in.
+        for (t, n) in [(1.0, 30), (0.51, 15), (1.95, 58), (0.1, 3)] {
+            m.seek(1, t);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while m.status(1).unwrap().seeking && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(frame_number(&m.frame(1).unwrap()), n, "frame at {t}s");
+        }
+        // Playing runs the clock; the end stops it.
+        m.seek(1, 1.9);
+        m.play(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !m.status(1).unwrap().ended && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let s = m.status(1).unwrap();
+        assert!(s.ended && s.paused && (s.time - 2.0).abs() < 1e-9, "{s:?}");
+        assert_eq!(frame_number(&m.frame(1).unwrap()), 59);
+    }
+
+    fn asset(name: &str) -> Url {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets").join(name);
+        Url::from_file_path(path.canonicalize().unwrap()).unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn video_with_sound_and_sound_only_files_play() {
+        let m = Media::new(true);
+        m.open(1, &asset("frames-320x240-high-aac.mp4"), false, false);
+        m.open(2, &asset("tone-aac.m4a"), false, false);
+        let (v, a) = (m.status(1).unwrap(), m.status(2).unwrap());
+        assert_eq!((v.width, v.height, v.error.clone()), (320, 240, None));
+        assert!((v.duration - 2.0).abs() < 0.01, "{}", v.duration);
+        assert_eq!((a.width, a.height, a.ready_state, a.error.clone()), (0, 0, 4, None));
+        assert!((a.duration - 2.0).abs() < 1e-3, "{}", a.duration);
+        assert!(m.frame(2).is_none(), "no picture");
+        // The sound-only player runs the clock to its end.
+        m.seek(2, 1.8);
+        assert!(!m.status(2).unwrap().seeking, "nothing to decode before showing");
+        m.play(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !m.status(2).unwrap().ended && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let a = m.status(2).unwrap();
+        assert!(a.ended && a.paused && (a.time - 2.0).abs() < 1e-3, "{a:?}");
+    }
+
+    /// The sound heard follows the clock: the test tone is 440 Hz before
+    /// 1 s and 880 Hz after, so the pitch at each moment says which media
+    /// time is playing. The test plays the device's part itself.
+    #[test]
+    fn sound_follows_the_clock_through_seeks_and_pauses() {
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/tone-aac.m4a")).unwrap();
+        let track = audio::AudioTrack::open(bytes).unwrap().unwrap();
+        let state = State { duration: Some(track.duration), volume: 1.0, muted: false, ..State::default() };
+        let shared = Arc::new((Mutex::new(state), Condvar::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            sound_loop(track, &worker, move || {
+                let o = output::Output::detached(48000, 2);
+                let _ = tx.send(Arc::clone(&o.queue));
+                Ok(o)
+            });
+        });
+        let set = |f: &dyn Fn(&mut State)| {
+            f(&mut shared.0.lock().unwrap());
+            shared.1.notify_all();
+        };
+        // Play from 0.3 s.
+        set(&|s| {
+            s.seek(0.3);
+            s.playing = true;
+            s.run_clock();
+        });
+        let queue = rx.recv_timeout(Duration::from_secs(5)).expect("the output opens once there is sound to hear");
+        // 100 ms of what the device would play now, at 48 kHz stereo.
+        let listen = || {
+            std::thread::sleep(Duration::from_millis(150)); // let the decoder fill the queue
+            let mut buf = vec![0.0f32; 9600];
+            queue.lock().unwrap().fill(&mut buf, Instant::now());
+            let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+            let crossings = left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+            let peak = left.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            (crossings * 10, peak)
+        };
+        let (hz, peak) = listen();
+        assert!((hz as i64 - 440).abs() <= 20 && peak > 0.45, "at ~0.45 s: {hz} Hz, peak {peak}");
+        // Seek past 1 s: the next sound is the 880 Hz part.
+        set(&|s| s.seek(1.4));
+        let (hz, _) = listen();
+        assert!((hz as i64 - 880).abs() <= 20, "after seeking to 1.4 s: {hz} Hz");
+        // Seek back.
+        set(&|s| s.seek(0.2));
+        let (hz, _) = listen();
+        assert!((hz as i64 - 440).abs() <= 20, "after seeking back to 0.2 s: {hz} Hz");
+        // Paused: silence, and the sound waits where the clock stopped.
+        set(&|s| {
+            s.base = s.time();
+            s.started = None;
+            s.playing = false;
+        });
+        let (_, peak) = listen();
+        assert!(peak == 0.0, "paused: {peak}");
+        // Muted while playing: silence.
+        set(&|s| {
+            s.playing = true;
+            s.run_clock();
+            s.muted = true;
+        });
+        let (_, peak) = listen();
+        assert!(peak == 0.0, "muted: {peak}");
+        // Volume scales it.
+        set(&|s| (s.muted, s.volume) = (false, 0.5));
+        let (_, peak) = listen();
+        assert!((peak - 0.25).abs() < 0.03, "half volume: {peak}");
+        shared.0.lock().unwrap().stop = true;
+    }
+
+    /// Reaching the end of a looping video starts it again, every time.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn looping_videos_keep_playing() {
+        let m = Media::new(true);
+        m.open(1, &clip(), false, true);
+        m.seek(1, 1.7);
+        m.play(1);
+        // Three passes over the end of the 2 s clip, at 0.3 s from its end.
+        let mut last = 1.7;
+        let mut wraps = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wraps < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            let t = m.status(1).unwrap().time;
+            if t < last - 1.0 {
+                wraps += 1;
+                // Jump ahead to the end again, so the test stays short.
+                m.seek(1, 1.8);
+                last = 1.8;
+            } else {
+                last = t;
+            }
+        }
+        assert_eq!(wraps, 3, "the clock wrapped each time");
+        let s = m.status(1).unwrap();
+        assert!(!s.ended && !s.paused && s.error.is_none(), "{s:?}");
+        // The decoder is alive: a seek still decodes its frame.
+        m.seek(1, 1.0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while m.status(1).unwrap().seeking && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let n = frame_number(&m.frame(1).unwrap());
+        assert!((30..=33).contains(&n), "frame {n} near 1 s");
+    }
+
+    #[test]
+    fn a_missing_file_fails() {
+        let m = Media::new(true);
+        m.open(1, &Url::parse("file:///nonexistent/clip.mp4").unwrap(), false, false);
+        assert!(m.status(1).unwrap().error.is_some());
+    }
+}

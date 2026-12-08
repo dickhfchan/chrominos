@@ -1,0 +1,26 @@
+[package]
+name = "chrominos-media"
+description = "Media playback: MP4 demuxing, H.264 and AAC decoding, sound output and the playback clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-gfx.workspace = true
+chrominos-net.workspace = true
+url.workspace = true
+mp4.workspace = true
+symphonia-core.workspace = true
+symphonia-codec-aac.workspace = true
+cpal.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation.workspace = true
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+objc2-video-toolbox.workspace = true
+block2.workspace = true

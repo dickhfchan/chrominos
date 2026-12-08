@@ -15,6 +15,7 @@ chrominos-html.workspace = true
 chrominos-css.workspace = true
 chrominos-style.workspace = true
 chrominos-net.workspace = true
+chrominos-media.workspace = true
 rquickjs.workspace = true
 url.workspace = true
 getrandom.workspace = true

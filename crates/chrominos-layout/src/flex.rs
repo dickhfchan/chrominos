@@ -112,14 +112,67 @@ fn to_content(style: &ComputedStyle, v: f32, bp: f32) -> f32 {
 
 /// Lays out an item as an independent formatting context at the given
 /// content size, with its margin box at (`cb.x`, 0).
+/// A flex item's layout for given sizes, kept for the rest of the pass.
+#[derive(Clone)]
+struct CachedItem {
+    fragment: crate::fragment::BoxFragment,
+    end_strut: block::MarginStrut,
+    collapsed_through: bool,
+    first_baseline: Option<f32>,
+    last_baseline: Option<f32>,
+}
+
+/// The box (by address: the box tree does not change during a pass) and
+/// the sizes it was laid out with.
+type ItemKey = (usize, u32, u32, Option<u32>, u32, Option<u32>);
+
+thread_local! {
+    /// Flex items are laid out more than once (measured, laid out, then
+    /// stretched), and every nested flex container does the same, so
+    /// without remembering results the work grows with 3^depth (Facebook's
+    /// deeply nested flex boxes never finished). Chromium's LayoutNG keeps
+    /// the same kind of cache on each box.
+    static ITEMS: std::cell::RefCell<std::collections::HashMap<ItemKey, CachedItem>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forgets every remembered item layout: at the start and end of a layout
+/// pass, when box addresses may be reused.
+pub(crate) fn clear_cache() {
+    ITEMS.with(|c| c.borrow_mut().clear());
+}
+
 fn layout_item<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, cb: ContainingBlock, width: f32, height: Option<f32>) -> BlockOutput<'b> {
     // Replaced items keep their aspect ratio when only the width is known.
     let height = height.or_else(|| {
         let (nw, nh) = b.replaced?;
         (b.style.height.is_auto() && nw > 0.0).then(|| width * nh / nw)
     });
+    let key = (std::ptr::from_ref(b) as usize, cb.x.to_bits(), cb.width.to_bits(), cb.height.map(f32::to_bits), width.to_bits(), height.map(f32::to_bits));
+    if let Some(c) = ITEMS.with(|m| m.borrow().get(&key).cloned()) {
+        return BlockOutput {
+            fragment: c.fragment,
+            end_strut: c.end_strut,
+            collapsed_through: c.collapsed_through,
+            first_baseline: c.first_baseline,
+            last_baseline: c.last_baseline,
+            oof: Vec::new(),
+        };
+    }
     let input = BlockInput { cb, bfc_root: true, width_override: Some(width), height_override: height, ..BlockInput::default() };
-    block::layout_block(ctx, b, input, &mut ExclusionSpace::default())
+    let out = block::layout_block(ctx, b, input, &mut ExclusionSpace::default());
+    // Results that still carry absolutely positioned descendants (which
+    // borrow the box tree) are not kept.
+    if out.oof.is_empty() {
+        let c = CachedItem {
+            fragment: out.fragment.clone(),
+            end_strut: out.end_strut,
+            collapsed_through: out.collapsed_through,
+            first_baseline: out.first_baseline,
+            last_baseline: out.last_baseline,
+        };
+        ITEMS.with(|m| m.borrow_mut().insert(key, c));
+    }
+    out
 }
 
 /// Content height of an item's border box minus border/padding.

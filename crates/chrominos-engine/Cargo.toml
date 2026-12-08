@@ -19,6 +19,7 @@ chrominos-layout.workspace = true
 chrominos-paint.workspace = true
 chrominos-gfx.workspace = true
 chrominos-net.workspace = true
+chrominos-media.workspace = true
 chrominos-js.workspace = true
 url.workspace = true
 

@@ -163,6 +163,13 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
         let natural: ImageSizes = std::iter::once((node, (300.0, 150.0))).collect();
         return vec![image_box(el, style, node, &natural)];
     }
+    if el.local_name == "video" {
+        // A replaced box (HTML §15.4.1): the video's size once the engine
+        // knows it (or the poster's), else the default object size
+        // 300×150. Its children are fallback content, not rendered.
+        let natural: ImageSizes = std::iter::once((node, images.get(&node).copied().unwrap_or((300.0, 150.0)))).collect();
+        return vec![image_box(el, style, node, &natural)];
+    }
     if el.local_name == "canvas" {
         // A replaced box whose natural size is the bitmap's: the `width` and
         // `height` attributes, 300×150 by default (HTML §4.12.5). Its

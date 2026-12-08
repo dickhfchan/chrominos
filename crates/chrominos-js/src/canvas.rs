@@ -791,6 +791,27 @@ impl Canvases {
         match op {
             "cvColor" => parse_color(&text(a(0))).map_or(HostValue::Null, |c| HostValue::Array(c.iter().map(|v| HostValue::Number(f64::from(*v))).collect())),
             "cvFont" => parse_font(&text(a(0))).map_or(HostValue::Null, |f| HostValue::String(f.serialized)),
+            // The `font` shorthand as the CSS Font Loading API matches it:
+            // `[italic, weight, [[family, generic]…]]`, or null if invalid.
+            "cvFontParts" => parse_font(&text(a(0))).map_or(HostValue::Null, |f| {
+                let families = f
+                    .families
+                    .iter()
+                    .map(|fam| {
+                        let (name, generic) = match fam {
+                            FamilyName::Named(n) => (n.as_str(), false),
+                            FamilyName::Serif => ("serif", true),
+                            FamilyName::SansSerif => ("sans-serif", true),
+                            FamilyName::Monospace => ("monospace", true),
+                            FamilyName::Cursive => ("cursive", true),
+                            FamilyName::Fantasy => ("fantasy", true),
+                            FamilyName::SystemUi => ("system-ui", true),
+                        };
+                        HostValue::Array(vec![HostValue::String(name.to_owned()), HostValue::Bool(generic)])
+                    })
+                    .collect();
+                HostValue::Array(vec![HostValue::Bool(f.italic), HostValue::Number(f64::from(f.weight)), HostValue::Array(families)])
+            }),
             "cvInPath" => {
                 let Some(path) = build_path(a(0)) else { return HostValue::Bool(false) };
                 HostValue::Bool(contains(&path, f(a(1)), f(a(2)), fill_rule(a(3))))

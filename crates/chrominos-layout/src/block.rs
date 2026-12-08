@@ -682,8 +682,30 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
     AtomicLayout { baseline, width: (ml + bb.width + mr).max(0.0), height, fragment, oof }
 }
 
+thread_local! {
+    /// Min- and max-content sizes by box address, for one layout pass:
+    /// they depend on the box alone, and nested flex, grid and shrink-to-fit
+    /// layouts ask for the same ones again and again.
+    static SIZES: std::cell::RefCell<std::collections::HashMap<usize, (f32, f32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forgets remembered content sizes (see [`crate::flex::clear_cache`]).
+pub(crate) fn clear_cache() {
+    SIZES.with(|c| c.borrow_mut().clear());
+}
+
 /// Min-/max-content widths of `b`'s content box.
 pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
+    let key = std::ptr::from_ref(b) as usize;
+    if let Some(s) = SIZES.with(|c| c.borrow().get(&key).copied()) {
+        return s;
+    }
+    let s = content_sizes_uncached(ctx, b);
+    SIZES.with(|c| c.borrow_mut().insert(key, s));
+    s
+}
+
+fn content_sizes_uncached(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
     if b.style.is_flex_container() {
         return flex::intrinsic(ctx, b);
     }

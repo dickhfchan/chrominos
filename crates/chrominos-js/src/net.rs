@@ -3,9 +3,11 @@
 //!
 //! A request starts on its own thread (`netStart`) and is collected later
 //! (`netTake`), so the requests a page starts in one task overlap on the
-//! network, as in Chrome. The response is filtered by a CORS check
-//! (Fetch §4.9, simplified: no preflight, no credentials) so scripts see
-//! what Chrome would let them see.
+//! network, as in Chrome. Cookies go with a request as its credentials
+//! mode says (Fetch §3.1.4: `fetch`'s `credentials`, XHR's
+//! `withCredentials`), and the response is filtered by a CORS check
+//! (Fetch §4.9, simplified: no preflight) so scripts see what Chrome would
+//! let them see.
 
 use crate::engine::HostValue;
 use std::collections::HashMap;
@@ -56,13 +58,18 @@ pub(crate) struct Requests {
     /// Requests made in `no-cors` mode (subresources), whose responses are
     /// not CORS-checked.
     no_cors: std::collections::HashSet<u32>,
+    /// Requests in `include` credentials mode, whose responses get the
+    /// stricter CORS check.
+    include: std::collections::HashSet<u32>,
 }
 
 impl Requests {
     /// `netStart(method, url, headers: [[name, value]…], body | null,
-    /// binary)` → request id, or `null` for an unparsable URL. A text body
-    /// is sent as UTF-8; a binary one is a string of chars U+0000–U+00FF,
-    /// one per byte (ArrayBuffer, typed array and Blob bodies).
+    /// binary, credentials)` → request id, or `null` for an unparsable URL.
+    /// A text body is sent as UTF-8; a binary one is a string of chars
+    /// U+0000–U+00FF, one per byte (ArrayBuffer, typed array and Blob
+    /// bodies). `credentials` is `"omit"`, `"same-origin"` (the default)
+    /// or `"include"`.
     pub(crate) fn start(&mut self, base: Option<&Url>, args: &[HostValue]) -> HostValue {
         let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
         let Ok(url) = Url::parse(&s(1)) else { return HostValue::Null };
@@ -78,23 +85,46 @@ impl Requests {
             _ => Vec::new(),
         };
         let page_origin = page_origin(base);
-        // Fetch's default credentials mode, "same-origin" (and XHR without
-        // `withCredentials`): cookies only for the page's own origin.
-        let credentials = url.origin().ascii_serialization() == page_origin;
-        if !credentials {
+        let same_origin = url.origin().ascii_serialization() == page_origin;
+        let mode = args.get(5).map(|v| v.as_str().into_owned()).unwrap_or_default();
+        let include = mode == "include";
+        let credentials = match mode.as_str() {
+            "include" => true,
+            "omit" => false,
+            // "same-origin", the default (and XHR without withCredentials).
+            _ => same_origin,
+        };
+        // Request metadata Chrome sends with every script request; sites
+        // check `Origin` and `Referer` on POSTs against cross-site forgery
+        // (Facebook rejects a POST without them). `Origin` goes with
+        // cross-origin requests and with anything but GET and HEAD (Fetch
+        // §3.1.7, §4.1 step 6.5); `Referer` under the default policy,
+        // strict-origin-when-cross-origin.
+        let method = s(0).to_ascii_uppercase();
+        if !same_origin || !matches!(method.as_str(), "GET" | "HEAD") {
             headers.push(("origin".into(), page_origin));
         }
+        let initiator = chrominos_net::NavigationContext::from_page(base);
+        if let Some(r) = initiator.referrer(&url) {
+            headers.push(("referer".into(), r));
+        }
+        headers.push(("sec-fetch-site".into(), initiator.site(&url).to_owned()));
+        headers.push(("sec-fetch-mode".into(), "cors".into()));
+        headers.push(("sec-fetch-dest".into(), "empty".into()));
         let binary = matches!(args.get(4), Some(HostValue::Bool(true)));
         let body = match args.get(3) {
             None | Some(HostValue::Null | HostValue::Undefined) => None,
             Some(v) if binary => Some(v.as_str().chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect()),
             Some(v) => Some(v.as_str().into_owned().into_bytes()),
         };
-        let req = chrominos_net::Request { method: s(0).to_ascii_uppercase(), url: url.clone(), headers, body, credentials };
+        let req = chrominos_net::Request { method, url: url.clone(), headers, body, credentials };
         let handle = std::thread::spawn(move || chrominos_net::request(&req).map_err(|e| e.to_string()));
         self.next += 1;
         self.running.insert(self.next, (url, handle));
         self.started.insert(self.next, std::time::Instant::now());
+        if include {
+            self.include.insert(self.next);
+        }
         HostValue::Number(f64::from(self.next))
     }
 
@@ -147,8 +177,9 @@ impl Requests {
         let (url, handle) = self.running.remove(&id).ok_or("no such request")?;
         let resp = handle.join().map_err(|_| "request thread panicked".to_owned())??;
         let no_cors = self.no_cors.remove(&id);
+        let include = self.include.remove(&id);
         if !no_cors {
-            cors_check(base, &url, &resp)?;
+            cors_check(base, &url, &resp, include)?;
         }
         Ok((resp, no_cors))
     }
@@ -179,8 +210,9 @@ impl Requests {
             Ok(Err(e)) => return error(e),
             Err(_) => return error("request thread panicked".into()),
         };
+        let include = self.include.remove(&id);
         if !self.no_cors.remove(&id)
-            && let Err(msg) = cors_check(base, &url, &resp)
+            && let Err(msg) = cors_check(base, &url, &resp, include)
         {
             return error(msg);
         }
@@ -208,21 +240,33 @@ fn page_origin(base: Option<&Url>) -> String {
     base.map_or_else(|| "null".to_owned(), |b| b.origin().ascii_serialization())
 }
 
-/// Fetch §4.9 "CORS check", simplified: a cross-origin response must
-/// carry `Access-Control-Allow-Origin: *` or the page's origin.
-fn cors_check(base: Option<&Url>, requested: &Url, resp: &chrominos_net::Response) -> Result<(), String> {
+/// Fetch §4.9 "CORS check": a cross-origin response must carry
+/// `Access-Control-Allow-Origin: *` or the page's origin; when cookies were
+/// sent (`include`), exactly the page's origin and
+/// `Access-Control-Allow-Credentials: true`. The messages are Chrome's.
+fn cors_check(base: Option<&Url>, requested: &Url, resp: &chrominos_net::Response, include: bool) -> Result<(), String> {
     let origin = page_origin(base);
     let same = |u: &Url| u.scheme() == "data" || u.origin().ascii_serialization() == origin;
     if same(requested) && same(&resp.url) {
         return Ok(());
     }
+    let blocked = |why: &str| format!("Access to fetch at '{}' from origin '{origin}' has been blocked by CORS policy: {why}", resp.url);
     match resp.header("access-control-allow-origin").map(str::trim) {
-        Some("*") => Ok(()),
-        Some(o) if o == origin => Ok(()),
-        _ => Err(format!(
-            "Access to {} from origin '{origin}' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present",
-            resp.url
+        Some("*") if include => Err(blocked(
+            "The value of the 'Access-Control-Allow-Origin' header in the response must not be the wildcard '*' when the request's credentials mode is 'include'.",
         )),
+        Some(o) if o == "*" || o == origin => {
+            let allow = resp.header("access-control-allow-credentials").map_or("", str::trim);
+            if include && allow != "true" {
+                Err(blocked(&format!(
+                    "The value of the 'Access-Control-Allow-Credentials' header in the response is '{allow}' which must be 'true' when the request's credentials mode is 'include'."
+                )))
+            } else {
+                Ok(())
+            }
+        }
+        Some(o) => Err(blocked(&format!("The 'Access-Control-Allow-Origin' header has a value '{o}' that is not equal to the supplied origin."))),
+        None => Err(blocked("No 'Access-Control-Allow-Origin' header is present on the requested resource.")),
     }
 }
 
@@ -274,11 +318,11 @@ mod tests {
         let page = Url::parse("https://www.google.com/").unwrap();
         let same = Url::parse("https://www.google.com/x").unwrap();
         let other = Url::parse("https://api.example/x").unwrap();
-        assert!(cors_check(Some(&page), &same, &resp("https://www.google.com/x", None)).is_ok());
-        assert!(cors_check(Some(&page), &other, &resp("https://api.example/x", None)).is_err());
-        assert!(cors_check(Some(&page), &other, &resp("https://api.example/x", Some("*"))).is_ok());
-        assert!(cors_check(Some(&page), &other, &resp("https://api.example/x", Some("https://www.google.com"))).is_ok());
-        assert!(cors_check(Some(&page), &same, &resp("https://evil.example/", None)).is_err(), "redirected cross-origin");
+        assert!(cors_check(Some(&page), &same, &resp("https://www.google.com/x", None), false).is_ok());
+        assert!(cors_check(Some(&page), &other, &resp("https://api.example/x", None), false).is_err());
+        assert!(cors_check(Some(&page), &other, &resp("https://api.example/x", Some("*")), false).is_ok());
+        assert!(cors_check(Some(&page), &other, &resp("https://api.example/x", Some("https://www.google.com")), false).is_ok());
+        assert!(cors_check(Some(&page), &same, &resp("https://evil.example/", None), false).is_err(), "redirected cross-origin");
     }
 
     #[test]

@@ -33,6 +33,7 @@ chrominos-layout = { path = "crates/chrominos-layout" }
 chrominos-gfx = { path = "crates/chrominos-gfx" }
 chrominos-paint = { path = "crates/chrominos-paint" }
 chrominos-net = { path = "crates/chrominos-net" }
+chrominos-media = { path = "crates/chrominos-media" }
 chrominos-js = { path = "crates/chrominos-js" }
 chrominos-engine = { path = "crates/chrominos-engine" }
 chrominos-ui = { path = "crates/chrominos-ui" }
@@ -53,11 +54,22 @@ ttf-parser = "0.25"
 unicode-linebreak = "0.1"
 ureq = "3.5"
 url = "2.5"
+encoding_rs = "0.8"
 getrandom = "0.2"
 ring = "0.17"
 aes = "0.9"
 jiff = "0.2"
 winit = "0.30"
+mp4 = "0.14"
+# macOS video decoding (ADR-0021).
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"
+block2 = "0.6"
+symphonia-core = "0.5"
+symphonia-codec-aac = "0.5"
+cpal = "0.15"
 
 [profile.dev.package."*"]
 # Font rasterisation and PNG encoding are painfully slow unoptimised.

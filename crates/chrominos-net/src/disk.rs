@@ -51,7 +51,13 @@ pub(crate) fn load_any(url: &str) -> Option<Resource> {
     if tag != TAG || key != url {
         return None;
     }
-    Some(Resource { url: Url::parse(final_url).ok()?, mime_type: mime.to_owned(), body: data[split + 2..].to_vec(), status: status.parse().ok()? })
+    let (mime, charset) = split_mime(mime);
+    Some(Resource { url: Url::parse(final_url).ok()?, mime_type: mime, body: data[split + 2..].to_vec(), status: status.parse().ok()?, charset })
+}
+
+/// The stored MIME line: the type, with `;charset=…` when there was one.
+fn split_mime(line: &str) -> (String, Option<String>) {
+    (line.split(';').next().unwrap_or("").to_owned(), crate::encoding::charset_param(line))
 }
 
 fn file_for(url: &str) -> Option<PathBuf> {
@@ -83,7 +89,8 @@ pub(crate) fn load(url: &str) -> Option<(Resource, Duration)> {
         let _ = std::fs::remove_file(&path); // expired
         return None;
     };
-    let res = Resource { url: Url::parse(final_url).ok()?, mime_type: mime.to_owned(), body: data[split + 2..].to_vec(), status: status.parse().ok()? };
+    let (mime, charset) = split_mime(mime);
+    let res = Resource { url: Url::parse(final_url).ok()?, mime_type: mime, body: data[split + 2..].to_vec(), status: status.parse().ok()?, charset };
     Some((res, Duration::from_secs(left)))
 }
 
@@ -93,7 +100,8 @@ pub(crate) fn store(url: &str, res: &Resource, fresh: Duration) {
     if res.body.len() > MAX_ENTRY || fresh < Duration::from_secs(1) || url.contains('\n') {
         return;
     }
-    let header = format!("{TAG}\n{url}\n{}\n{}\n{}\n{}\n\n", res.url, res.mime_type, res.status, unix_now() + fresh.as_secs());
+    let mime = res.charset.as_ref().map_or_else(|| res.mime_type.clone(), |c| format!("{};charset={c}", res.mime_type));
+    let header = format!("{TAG}\n{url}\n{}\n{mime}\n{}\n{}\n\n", res.url, res.status, unix_now() + fresh.as_secs());
     let mut data = header.into_bytes();
     data.extend_from_slice(&res.body);
     let tmp = path.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), ""));
@@ -137,7 +145,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chrominos-disk-cache-test-{}", std::process::id()));
         enable_disk_cache(&dir);
         let url = "https://cache.test/disk.js";
-        let res = Resource { url: Url::parse("https://cdn.test/disk.js").unwrap(), mime_type: "text/javascript".into(), body: b"a\n\nb".to_vec(), status: 200 };
+        let res = Resource { url: Url::parse("https://cdn.test/disk.js").unwrap(), mime_type: "text/javascript".into(), body: b"a\n\nb".to_vec(), status: 200, charset: Some("gbk".into()) };
         store(url, &res, Duration::from_secs(600));
         let (back, left) = load(url).expect("stored");
         assert_eq!(back, res);

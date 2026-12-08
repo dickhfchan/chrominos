@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="1.0">
+<title>Video: first frames, sizing, letterboxing, poster, seeking</title>
+<style>
+  body { margin: 8px; font: 12px sans-serif; background: #eee; }
+  video { vertical-align: top; margin: 0 6px 6px 0; }
+  .box { width: 200px; height: 100px; background: #345; }
+</style>
+</head>
+<body>
+<!-- preload="auto": headless Chrome paints the first frame of a
+     preload="metadata" video only if decoding wins the race with the
+     screenshot. The clip's frame n shows n in binary along the top band; its colour ramps with n. -->
+<video src="assets/frames-320x240-high.mp4" preload="auto"></video>
+<video src="assets/frames-320x240-high.mp4" preload="auto" width="160"></video>
+<video class="box" src="assets/frames-320x240-high.mp4" preload="auto"></video>
+<br>
+<video poster="assets/quad-80x60.png"></video>
+<video style="background: #c84"></video>
+<video id="seeked" src="assets/frames-320x240-high.mp4" width="160"></video>
+<script>
+  const v = document.getElementById('seeked');
+  v.addEventListener('loadedmetadata', () => { v.currentTime = 1; });
+</script>
+</body>
+</html>

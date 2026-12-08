@@ -9,6 +9,7 @@
 mod cache;
 pub mod cookies;
 mod disk;
+pub mod encoding;
 mod limiter;
 mod replay;
 
@@ -31,14 +32,17 @@ pub struct Resource {
     /// HTTP status (200 for other schemes). Error statuses are returned
     /// as resources: a 404 document still renders.
     pub status: u16,
+    /// The `charset` parameter of `Content-Type`, lower-cased, if any.
+    pub charset: Option<String>,
 }
 
 impl Resource {
-    /// The body decoded as UTF-8 (lossily; charset sniffing is a TODO).
+    /// The body as text, in the encoding [`encoding::sniff`] picks (its
+    /// byte-order mark, the `charset` it was served with, a `<meta>` or
+    /// `@charset` declaration, else UTF-8).
     #[must_use]
     pub fn text(&self) -> String {
-        let bytes = self.body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&self.body);
-        String::from_utf8_lossy(bytes).into_owned()
+        encoding::decode(&self.body, &self.mime_type, self.charset.as_deref())
     }
 }
 
@@ -203,10 +207,10 @@ fn fetch_inner(url: &Url, body: Option<&str>, nav: Option<&NavigationContext>) -
         "file" => {
             let path = url.to_file_path().map_err(|()| NetError::InvalidUrl(url.to_string()))?;
             let body = std::fs::read(&path).map_err(NetError::Io)?;
-            Ok(Resource { url: url.clone(), mime_type: mime_from_path(url.path()).to_owned(), body, status: 200 })
+            Ok(Resource { url: url.clone(), mime_type: mime_from_path(url.path()).to_owned(), body, status: 200, charset: None })
         }
         "data" => fetch_data_url(url),
-        "about" => Ok(Resource { url: url.clone(), mime_type: "text/html".into(), body: Vec::new(), status: 200 }),
+        "about" => Ok(Resource { url: url.clone(), mime_type: "text/html".into(), body: Vec::new(), status: 200, charset: None }),
         "http" | "https" => fetch_http(url, body, nav),
         other => Err(NetError::UnsupportedScheme(other.to_owned())),
     }
@@ -365,11 +369,9 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     }
     let (final_url, mut resp) = send_following(method, url, body, &headers_for, true)?;
     let all_headers: Vec<(String, String)> = resp.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned()))).collect();
-    let mime_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map_or_else(|| mime_from_path(url.path()).to_owned(), |v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok());
+    let charset = content_type.and_then(encoding::charset_param);
+    let mime_type = content_type.map_or_else(|| mime_from_path(url.path()).to_owned(), |v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
     let fresh = if post.is_some() {
         Duration::ZERO
     } else {
@@ -380,7 +382,7 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     let status = resp.status().as_u16();
     let rec = replay::Recorded { url: final_url, status, headers: all_headers, body };
     replay::record(method, url, post.map(str::as_bytes), &rec);
-    Ok((Resource { url: rec.url, mime_type, body: rec.body, status }, fresh))
+    Ok((Resource { url: rec.url, mime_type, body: rec.body, status, charset }, fresh))
 }
 
 /// A request body and the headers that describe it (dropped with it when
@@ -459,6 +461,17 @@ fn host_key(url: &Url) -> String {
 /// headers, or between body reads) before the attempt counts as failed.
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Idle connections kept: per host as many as may run at once, and over
+/// all hosts as many as Chrome's socket pools keep (256). ureq's defaults
+/// (3 per host, 10 in all, 15 s) dropped them while a page like Taobao's
+/// still needed them, and each new TLS connection cost about a second on
+/// a slow link against 0.4 s for a request on an open one.
+const IDLE_PER_HOST: usize = limiter::PER_HOST;
+const IDLE_TOTAL: usize = 256;
+/// How long an idle connection is kept (Chrome keeps used sockets for
+/// 5 minutes; servers usually close theirs sooner).
+const IDLE_AGE: Duration = Duration::from_secs(120);
+
 /// One agent for the process, so connections (and TLS sessions) to a host
 /// are reused across a page's subresources, scripts' requests and
 /// navigations.
@@ -479,6 +492,9 @@ fn agent() -> &'static ureq::Agent {
             // Redirects are followed by `send_following`, which keeps
             // each response's cookies.
             .max_redirects(0)
+            .max_idle_connections(IDLE_TOTAL)
+            .max_idle_connections_per_host(IDLE_PER_HOST)
+            .max_idle_age(IDLE_AGE)
             .build()
             .into()
     })
@@ -598,11 +614,12 @@ fn fetch_data_url(url: &Url) -> Result<Resource, NetError> {
     let s = url.as_str().strip_prefix("data:").ok_or(NetError::BadDataUrl)?;
     let (meta, payload) = s.split_once(',').ok_or(NetError::BadDataUrl)?;
     let is_base64 = meta.ends_with(";base64");
+    let charset = encoding::charset_param(meta.trim_end_matches(";base64"));
     let mime = meta.trim_end_matches(";base64").split(';').next().unwrap_or("");
     let mime = if mime.is_empty() { "text/plain" } else { mime }.to_ascii_lowercase();
     let decoded = percent_decode(payload);
     let body = if is_base64 { base64_decode(&decoded).ok_or(NetError::BadDataUrl)? } else { decoded };
-    Ok(Resource { url: url.clone(), mime_type: mime, body, status: 200 })
+    Ok(Resource { url: url.clone(), mime_type: mime, body, status: 200, charset })
 }
 
 fn percent_decode(s: &str) -> Vec<u8> {
@@ -695,6 +712,18 @@ pub fn fixup_url_relative_to(input: &str, base_dir: &std::path::Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document is decoded in the `charset` it is served with, over a
+    /// contradicting `<meta>` (Taobao's GBK "My Taobao" page declares
+    /// UTF-8 in a meta tag; Chrome, and now Chrominos, read it as GBK).
+    #[test]
+    fn documents_are_decoded_in_their_served_charset() {
+        // 我的淘宝 in GBK, percent-encoded.
+        let url = Url::parse("data:text/html;charset=gbk,%3Cmeta%20charset%3Dutf-8%3E%CE%D2%B5%C4%CC%D4%B1%A6").unwrap();
+        let r = fetch(&url).unwrap();
+        assert_eq!(r.charset.as_deref(), Some("gbk"));
+        assert_eq!(r.text(), "<meta charset=utf-8>我的淘宝");
+    }
 
     /// A server whose first connection ends mid-response (a stale
     /// keep-alive socket) and whose second answers `ok`.

@@ -5,12 +5,24 @@
 //! starts render-blocking stylesheets before scripts, fonts and images.
 //! Without a limit, a page's preloads (dozens of requests to one CDN) slow
 //! each other down until the stylesheets the first paint needs arrive last.
+//!
+//! Images are "delayable" as in Chrome's `ResourceScheduler`: at most
+//! [`MAX_DELAYABLE`] run at once over all hosts, and only
+//! [`MAX_DELAYABLE_WHILE_BLOCKING`] while stylesheets or scripts are still
+//! loading or waiting. On a slow link Taobao's home page preloads about 150
+//! product images at once, and its 400 KB navigation script, which the page
+//! waits for, took 9 s instead of 2 s.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Concurrent requests per host (Chrome's `kDefaultMaxSocketsPerGroup`).
 pub(crate) const PER_HOST: usize = 6;
+/// Images in flight over all hosts (Chrome's
+/// `kDefaultMaxNumDelayableRequestsPerClient`).
+pub(crate) const MAX_DELAYABLE: usize = 10;
+/// Images in flight while a stylesheet or script is loading or waiting.
+pub(crate) const MAX_DELAYABLE_WHILE_BLOCKING: usize = 2;
 
 /// Request priority, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,6 +48,14 @@ struct Host {
 struct State {
     hosts: HashMap<String, Host>,
     next_ticket: u64,
+    /// Stylesheets, documents and preloaded scripts running or queued.
+    blocking: usize,
+    /// Images running.
+    delayable: usize,
+}
+
+const fn is_blocking(p: Priority) -> bool {
+    matches!(p, Priority::Highest | Priority::Medium)
 }
 
 fn limiter() -> &'static (Mutex<State>, Condvar) {
@@ -46,12 +66,19 @@ fn limiter() -> &'static (Mutex<State>, Condvar) {
 /// A running request's slot; released on drop.
 pub(crate) struct Permit {
     host: String,
+    priority: Priority,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         let (lock, cvar) = limiter();
         let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_blocking(self.priority) {
+            st.blocking -= 1;
+        }
+        if self.priority == Priority::Low {
+            st.delayable -= 1;
+        }
         if let Some(h) = st.hosts.get_mut(&self.host) {
             h.active -= 1;
             if h.active == 0 && h.queue.is_empty() {
@@ -69,12 +96,20 @@ pub(crate) fn acquire(host: &str, priority: Priority) -> Permit {
     let ticket = (priority, st.next_ticket);
     st.next_ticket += 1;
     st.hosts.entry(host.to_owned()).or_default().queue.insert(ticket);
+    if is_blocking(priority) {
+        st.blocking += 1;
+    }
     loop {
+        let delayable_cap = if st.blocking > 0 { MAX_DELAYABLE_WHILE_BLOCKING } else { MAX_DELAYABLE };
+        let room = priority != Priority::Low || st.delayable < delayable_cap;
         let h = st.hosts.get_mut(host).expect("present while queued");
-        if h.active < PER_HOST && h.queue.first() == Some(&ticket) {
+        if room && h.active < PER_HOST && h.queue.first() == Some(&ticket) {
             h.queue.remove(&ticket);
             h.active += 1;
-            return Permit { host: host.to_owned() };
+            if priority == Priority::Low {
+                st.delayable += 1;
+            }
+            return Permit { host: host.to_owned(), priority };
         }
         st = cvar.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
@@ -86,8 +121,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// The limiter is process-wide: its tests take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn at_most_six_per_host_and_urgent_first() {
+        let _turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let host = "limit.test";
         // Fill the host.
         let mut held: Vec<Permit> = (0..PER_HOST).map(|_| acquire(host, Priority::Medium)).collect();
@@ -105,8 +144,9 @@ mod tests {
         let css = spawn(Priority::Highest, "css");
         std::thread::sleep(Duration::from_millis(30));
         assert!(order.lock().unwrap().is_empty(), "the host is full");
-        // Another host is not affected.
-        drop(acquire("other.test", Priority::Low));
+        // Another host is not affected (an image would be: scripts are
+        // loading).
+        drop(acquire("other.test", Priority::High));
         // One slot frees up: the stylesheet takes it, though the image
         // queued first.
         drop(held.pop());
@@ -114,5 +154,29 @@ mod tests {
         drop(held);
         image.join().unwrap();
         assert_eq!(*order.lock().unwrap(), ["css", "image"]);
+    }
+
+    /// Images wait while scripts load (2 at a time over all hosts), then
+    /// run 10 at a time.
+    #[test]
+    fn images_are_delayed_while_scripts_load() {
+        let _turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let script = acquire("cdn-a.limit.test", Priority::Medium);
+        let images: Vec<Permit> = (0..2).map(|i| acquire(&format!("img{i}.limit.test"), Priority::Low)).collect();
+        let started = Arc::new(Mutex::new(0));
+        let waiting = {
+            let started = Arc::clone(&started);
+            std::thread::spawn(move || {
+                let _p = acquire("img9.limit.test", Priority::Low);
+                *started.lock().unwrap() += 1;
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*started.lock().unwrap(), 0, "a third image waits for the script");
+        drop(script);
+        waiting.join().unwrap();
+        // With nothing blocking, up to 10 run at once.
+        let more: Vec<Permit> = (0..7).map(|i| acquire(&format!("more{i}.limit.test"), Priority::Low)).collect();
+        assert_eq!(more.len() + images.len(), 9);
     }
 }

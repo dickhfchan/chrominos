@@ -14,9 +14,10 @@
 //! | `net` | `fetch` / `XMLHttpRequest` transport, CORS check, URL parsing | `core/fetch`, `core/xmlhttprequest` |
 //! | `prelude.js` | DOM classes, events, timers in JavaScript | IDL-generated bindings |
 //!
-//! **Milestone-1 simplifications** (SRS §6): all classic scripts run after
-//! parsing, in document order (deferred-script semantics, not
-//! parser-blocking); `async` scripts run in document order too; module
+//! **Milestone-1 simplifications** (SRS §6): the document is parsed whole
+//! before scripts run, but each parser-blocking script sees only the part
+//! parsed up to it (`ParserView`); `defer` and `async` external scripts run
+//! after parsing, in document order; module
 //! scripts are skipped and `nomodule` fallbacks run; there is no layout
 //! information for scripts (`getBoundingClientRect` returns zeros).
 //!
@@ -91,6 +92,10 @@ pub struct ScriptOptions {
     /// one, `getBoundingClientRect()` and the `offset*`/`client*`/`scroll*`
     /// members read zeros.
     pub layout: Option<LayoutHandle>,
+    /// The document's video players (FR-MEDIA-2), shared with the engine
+    /// that paints them. Without one, every media source fails as
+    /// unsupported.
+    pub media: Option<chrominos_media::Media>,
 }
 
 impl Default for ScriptOptions {
@@ -108,6 +113,7 @@ impl Default for ScriptOptions {
             worker: None,
             time_zone: None,
             layout: None,
+            media: None,
         }
     }
 }
@@ -671,19 +677,22 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
     host.borrow_mut().window_name.clone_from(&opts.window_name);
     host.borrow_mut().time_zone.clone_from(&opts.time_zone);
     host.borrow_mut().layout.clone_from(&opts.layout);
+    host.borrow_mut().media.clone_from(&opts.media);
     host.borrow_mut().ctx = ctx;
     host.borrow_mut().worker.clone_from(&opts.worker);
     host.borrow_mut().started.extend(parser_scripts.iter().copied());
     let h2 = Rc::clone(&host);
     // Waiting for a response (`netTake` blocks during the load) is not
     // script time: it moves the running code's deadline back and is left
-    // out of the page budget.
+    // out of the page budget. Nor is waiting for a video's first frame
+    // (`mediaOpen` and `mediaSeek` block in loads that end in a
+    // screenshot; starting the platform decoder takes seconds).
     let net_wait = Rc::new(std::cell::Cell::new(Duration::ZERO));
     let (deadline, waited) = (engine.deadline_cell(), Rc::clone(&net_wait));
     engine.install_host(Box::new(move |op, args| {
         let t = Instant::now();
         let r = h2.borrow_mut().call(op, args);
-        if op == "netTake" || op == "importScript" {
+        if matches!(op, "netTake" | "importScript" | "mediaOpen" | "mediaSeek" | "fontLoad") {
             let w = t.elapsed();
             deadline.set(deadline.get() + w);
             waited.set(waited.get() + w);
@@ -691,6 +700,16 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
         r
     }));
 
+    // Parser-blocking scripts see the document as parsed up to themselves
+    // (HTML §13.2.6.3 "prepare the script element": the parser pauses
+    // there): the rest of the parsed tree is held back and appended, as
+    // the parser would, before each later script runs. Scripts find their
+    // own element as the last `<script>` this way (SeaJS takes its base URL
+    // from it; Taobao's identity check loaded jQuery from the wrong place).
+    // `defer` and `async` external scripts run after parsing, with the
+    // whole document, in document order.
+    let (blocking, deferred): (Vec<_>, Vec<_>) = runnable.iter().copied().zip(sources).partition(|(n, _)| opts.worker.is_some() || !is_deferred(&host.borrow().doc, *n));
+    let mut parsing = ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n));
     let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new() };
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
@@ -699,7 +718,16 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
         run.error(format!("prelude: {e}"));
         false
     } else {
-        for (&n, source) in runnable.iter().zip(sources) {
+        for (n, source) in blocking {
+            parsing.parse_through(&mut run.host.borrow_mut().doc, Some(n));
+            if run.out_of_time() {
+                continue;
+            }
+            run.execute(n, source);
+            run.drain_pending();
+        }
+        parsing.parse_through(&mut run.host.borrow_mut().doc, None);
+        for (n, source) in deferred {
             if run.out_of_time() {
                 break;
             }
@@ -738,6 +766,65 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
         h.dirty = false;
     }
     (doc, report, booted.then_some(run))
+}
+
+/// Whether a parser-inserted script runs after parsing: an external
+/// script with `defer` or `async` (both are ignored on inline scripts).
+fn is_deferred(doc: &Document, n: NodeId) -> bool {
+    doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some() && (e.attr("defer").is_some() || e.attr("async").is_some()))
+}
+
+/// The document as the parser has built it so far, while parser-blocking
+/// scripts run: the fully parsed tree with the nodes after the running
+/// script held back (detached), each remembering the parent the parser
+/// put it in.
+struct ParserView {
+    /// Held-back nodes in document (tree) order, with their parents.
+    pending: std::collections::VecDeque<(NodeId, NodeId)>,
+}
+
+impl ParserView {
+    /// Detaches every node after `first` (the first parser-blocking
+    /// script) in tree order; with no such script nothing is held back.
+    fn hold_back(doc: &mut Document, first: Option<NodeId>) -> Self {
+        let mut pending = std::collections::VecDeque::new();
+        if let Some(first) = first {
+            let order: Vec<NodeId> = doc.descendants(doc.root()).collect();
+            if let Some(at) = order.iter().position(|&n| n == first) {
+                // The script's own contents stay.
+                let rest = order[at + 1..].iter().skip_while(|&&n| doc.is_inclusive_ancestor(first, n));
+                pending.extend(rest.filter_map(|&n| Some((n, doc.node(n).parent()?))));
+                for &(n, _) in pending.iter().rev() {
+                    doc.detach(n);
+                }
+            }
+        }
+        Self { pending }
+    }
+
+    /// Appends held-back nodes up to and including `node` (all of them for
+    /// `None`) to their parents, as the parser inserts them: at the end of
+    /// the parent, wherever a script has moved it.
+    fn parse_through(&mut self, doc: &mut Document, node: Option<NodeId>) {
+        // A node already in place (the first script) needs nothing.
+        if node.is_some_and(|stop| !self.pending.iter().any(|&(p, _)| p == stop)) {
+            return;
+        }
+        while let Some((n, parent)) = self.pending.pop_front() {
+            doc.append_child(parent, n);
+            if Some(n) == node {
+                // The script's own contents (its text) come with it.
+                while let Some(&(c, p)) = self.pending.front() {
+                    if !doc.is_inclusive_ancestor(n, p) {
+                        break;
+                    }
+                    self.pending.pop_front();
+                    doc.append_child(p, c);
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// A page's script context and its budget accounting.
@@ -1490,6 +1577,318 @@ mod tests {
         // The two requests race: either may fail first.
         let out = output(&doc);
         assert!(out == "TypeError:Failed to fetch;xhr-error 0 4" || out == "xhr-error 0 4TypeError:Failed to fetch;", "{out}");
+    }
+
+    /// A server for credentials tests, answering `n` requests from pages at
+    /// `page`: `/set` sets the cookie `credtest`; `/who` echoes the
+    /// `credtest` cookie it received, allowing `page` with credentials;
+    /// `/who-star` allows any origin (`*`); `/who-nocred` allows `page`
+    /// without `Access-Control-Allow-Credentials`.
+    fn serve_cookies(n: usize, page: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(n) {
+                let mut stream = stream.unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let mut cookie = String::new();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.eq_ignore_ascii_case("cookie")
+                    {
+                        cookie = v.split(';').map(str::trim).filter(|c| c.starts_with("credtest=")).collect::<Vec<_>>().join(";");
+                    }
+                }
+                let (cors, body) = match path.as_str() {
+                    "/set" => (format!("Set-Cookie: credtest=abc; Path=/\r\nAccess-Control-Allow-Origin: {page}\r\nAccess-Control-Allow-Credentials: true\r\n"), "set".to_owned()),
+                    "/who" => (format!("Access-Control-Allow-Origin: {page}\r\nAccess-Control-Allow-Credentials: true\r\n"), format!("[{cookie}]")),
+                    "/who-star" => ("Access-Control-Allow-Origin: *\r\n".to_owned(), format!("[{cookie}]")),
+                    _ => (format!("Access-Control-Allow-Origin: {page}\r\n"), format!("[{cookie}]")),
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{cors}Content-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// Cookies go to another origin only when the page asks (`credentials:
+    /// 'include'`, `withCredentials`), as logins that talk to an API host
+    /// of the same site need (x.com → api.x.com; FR-NET-12); the response
+    /// is readable only if that origin allows it by name with
+    /// `Access-Control-Allow-Credentials: true`. The expected line is
+    /// Chrome's, recorded with the same page and server paths on two ports
+    /// of one host (same site, other origin).
+    #[test]
+    fn credentials_include_sends_cookies_across_origins() {
+        let api = serve_cookies(8, "http://127.0.0.1:1");
+        let (doc, r) = run_at(
+            &format!(
+                "<body><script>\
+                const say = (s) => document.body.append(s + ';');\
+                const text = (p) => p.then((r) => r.text(), (e) => e.name);\
+                const xhr = (url, cred) => new Promise((done) => {{ const x = new XMLHttpRequest(); x.open('GET', url); x.withCredentials = cred;\
+                  x.onload = () => done(x.responseText); x.onerror = () => done('xhr-error'); x.send(); }});\
+                let bad; try {{ new Request('{api}who', {{ credentials: 'bogus' }}); }} catch (e) {{ bad = e.name + ': ' + e.message; }}\
+                (async () => {{\
+                  say(await text(fetch('{api}set', {{ credentials: 'include' }})));\
+                  say('default ' + await text(fetch('{api}who')));\
+                  say('include ' + await text(fetch('{api}who', {{ credentials: 'include' }})));\
+                  say('omit ' + await text(fetch('{api}who', {{ credentials: 'omit' }})));\
+                  say('star ' + await text(fetch('{api}who-star', {{ credentials: 'include' }})));\
+                  say('nocred ' + await text(fetch('{api}who-nocred', {{ credentials: 'include' }})));\
+                  say('xhr ' + await xhr('{api}who', true));\
+                  say('xhr-plain ' + await xhr('{api}who', false));\
+                  say(new Request('{api}who', {{ credentials: 'include' }}).credentials + ' ' + new Request(new Request('{api}who', {{ credentials: 'omit' }})).credentials);\
+                  say(bad);\
+                }})();</script>"
+            ),
+            "http://127.0.0.1:1/",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(
+            output(&doc),
+            "set;default [];include [credtest=abc];omit [];star TypeError;nocred TypeError;xhr [credtest=abc];xhr-plain [];include omit;\
+             TypeError: Failed to construct 'Request': Failed to read the 'credentials' property from 'RequestInit': The provided value 'bogus' is not a valid enum value of type RequestCredentials.;"
+        );
+        assert!(r.console.iter().any(|l| l.contains("must not be the wildcard '*' when the request's credentials mode is 'include'")), "{:?}", r.console);
+        assert!(r.console.iter().any(|l| l.contains("is '' which must be 'true' when the request's credentials mode is 'include'")), "{:?}", r.console);
+    }
+
+    /// A server answering `n` requests with the request metadata headers
+    /// it received (and `Access-Control-Allow-Origin: *`).
+    fn serve_headers(n: usize) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(n) {
+                let mut stream = stream.unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut got = std::collections::HashMap::new();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        got.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+                let len: usize = got.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let out = ["origin", "referer", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
+                    .iter()
+                    .map(|k| format!("{k}={}", got.get(*k).map_or("None", String::as_str)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// Script requests carry the metadata Chrome sends: `Origin` on
+    /// cross-origin requests and on POSTs, `Referer` (the page URL for
+    /// same-origin requests, its origin otherwise) and Fetch Metadata.
+    /// Sites check them on POSTs against cross-site forgery (Facebook
+    /// answered every POST without them with error 1357054). The expected
+    /// lines are Chrome's, recorded with the same page and paths.
+    #[test]
+    fn script_requests_carry_origin_referer_and_fetch_metadata() {
+        let (same, other) = (serve_headers(2), serve_headers(2));
+        let page = format!("{same}page?q=1");
+        let origin = same.trim_end_matches('/');
+        let (doc, r) = run_at(
+            &format!(
+                "<body><script>\
+                const say = (s) => document.body.append(s + '|');\
+                (async () => {{\
+                  say('same-post ' + await (await fetch('/h', {{ method: 'POST', body: 'x' }})).text());\
+                  say('same-get ' + await (await fetch('/h')).text());\
+                  say('cross-get ' + await (await fetch('{other}h')).text());\
+                  say('cross-post ' + await (await fetch('{other}h', {{ method: 'POST', body: 'x' }})).text());\
+                }})();</script>"
+            ),
+            &page,
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let meta = |o: &str, referer: &str, site: &str| format!("origin={o} referer={referer} sec-fetch-site={site} sec-fetch-mode=cors sec-fetch-dest=empty");
+        assert_eq!(
+            output(&doc),
+            format!(
+                "same-post {}|same-get {}|cross-get {}|cross-post {}|",
+                meta(origin, &page, "same-origin"),
+                meta("None", &page, "same-origin"),
+                meta(origin, &same, "same-site"),
+                meta(origin, &same, "same-site"),
+            )
+        );
+    }
+
+    /// `document.fonts` (CSS Font Loading 3): the page's `@font-face`
+    /// faces, matched against a `font` shorthand and loaded on request.
+    /// Facebook's QR code waits (through fontfaceobserver) for
+    /// `document.fonts.load()` to return its font before drawing. The
+    /// expected lines are Chrome's for the same page, served over HTTP.
+    #[test]
+    fn document_fonts_find_and_load_font_faces() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/fonts/").canonicalize().unwrap();
+        let page = format!("{}page.html", Url::from_directory_path(&dir).unwrap());
+        let (doc, r) = run_at(
+            r#"<style>
+            @font-face { font-family: Foo; src: url(missing.woff2) format("woff2"), url(csstest-weights-400.ttf) format("truetype"); }
+            @font-face { font-family: Foo; font-weight: 700; src: url(csstest-weights-400.ttf); }
+            @font-face { font-family: "Bad Font"; src: url(nothing.ttf); }
+            @media print { @font-face { font-family: PrintOnly; src: url(csstest-weights-400.ttf); } }
+            </style><body><script>
+            const say = (s) => document.body.append(s + '|');
+            const desc = (f) => `${f.family}/${f.weight}/${f.style}/${f.status}`;
+            const tryLoad = async (font) => { try { const r = await document.fonts.load(font); return '[' + r.map(desc).join(',') + ']'; } catch (e) { return `${e.name}: ${e.message}`; } };
+            (async () => {
+              say('type ' + Object.prototype.toString.call(document.fonts) + ' ' + typeof FontFace + ' ' + typeof FontFaceSet);
+              say('size ' + document.fonts.size + ' ' + [...document.fonts].map((f) => f.family).join(','));
+              say('check-before ' + document.fonts.check('16px Foo') + ' ' + document.fonts.check('16px Nope'));
+              say('foo ' + await tryLoad('16px Foo'));
+              say('bold ' + await tryLoad('bold 16px Foo'));
+              say('list ' + await tryLoad('italic 12px/2 Nope, "Foo", sans-serif'));
+              say('none ' + await tryLoad('16px Nope'));
+              say('generic ' + await tryLoad('16px sans-serif'));
+              say('bad ' + await tryLoad('16px "Bad Font"'));
+              say('print ' + await tryLoad('16px PrintOnly'));
+              say('syntax ' + await tryLoad('bogus'));
+              say('check-after ' + document.fonts.check('16px Foo') + ' ' + document.fonts.check('16px "Bad Font"') + ' ' + document.fonts.check('16px Nope'));
+              try { document.fonts.check('bogus'); say('check-syntax none'); } catch (e) { say(`check-syntax ${e.name}: ${e.message}`); }
+              const ff = new FontFace('Made', 'url(csstest-weights-400.ttf)', { weight: '300', style: 'italic' });
+              say('made ' + desc(ff) + ' ' + ff.display + ' ' + ff.unicodeRange + ' ' + ff.stretch);
+              document.fonts.add(ff);
+              say('added ' + document.fonts.size + ' ' + document.fonts.has(ff));
+              say('made-load ' + await tryLoad('italic 300 16px Made') + ' ' + ff.status);
+              const lost = new FontFace('Lost', 'url(gone.ttf)');
+              try { await lost.load(); say('lost ok'); } catch (e) { say(`lost ${e.name}: ${e.message} ${lost.status}`); }
+              say('deleted ' + document.fonts.delete(ff) + ' ' + document.fonts.size);
+              say('status ' + document.fonts.status + ' ' + (await document.fonts.ready === document.fonts));
+              try { new FontFace('X'); } catch (e) { say(`ctor ${e.name}: ${e.message}`); }
+            })();
+            </script>"#,
+            &page,
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let chrome = [
+            "type [object FontFaceSet] function function",
+            "size 3 Foo,Foo,Bad Font",
+            "check-before false true",
+            "foo [Foo/normal/normal/loaded]",
+            "bold [Foo/700/normal/loaded]",
+            "list [Foo/normal/normal/loaded]",
+            "none []",
+            "generic []",
+            "bad NetworkError: A network error occurred.",
+            "print []",
+            "syntax SyntaxError: Could not resolve 'bogus' as a font.",
+            "check-after true false true",
+            "check-syntax SyntaxError: Failed to execute 'check' on 'FontFaceSet': Could not resolve 'bogus' as a font.",
+            "made Made/300/italic/unloaded auto U+0-10FFFF normal",
+            "added 4 true",
+            "made-load [Made/300/italic/loaded] loaded",
+            "lost NetworkError: A network error occurred. error",
+            "deleted true 3",
+            "status loaded true",
+            "ctor TypeError: Failed to construct 'FontFace': 2 arguments required, but only 1 present.",
+        ];
+        assert_eq!(output(&doc), chrome.iter().map(|l| format!("{l}|")).collect::<String>());
+    }
+
+    /// Parser-blocking scripts see the document parsed up to themselves
+    /// (so the last `<script>` is the running one: SeaJS takes its base
+    /// URL from it), nodes they append land before the rest of the page,
+    /// and a `defer` script runs after parsing with the whole document.
+    /// The expected line is Chrome's for the same page.
+    #[test]
+    fn scripts_see_the_document_parsed_so_far() {
+        let (doc, r) = run_at(
+            r#"<!doctype html><head><script defer src="data:text/javascript,window.seen%2B%3D'defer:'%2Bdocument.scripts.length%2B(document.getElementById('later')%3F'%2Blater':'')%2B' '"></script></head><body>
+<script>window.seen=(window.seen||'')+'a:'+document.scripts.length+':'+document.body.childNodes.length+':'+!!document.getElementById('later')+':'+document.scripts[1].textContent.slice(0,6)+' ';</script>
+<div id=later></div>
+<script>var s=document.getElementsByTagName('script'); window.seen+='b:'+s.length+':'+s[s.length-1].textContent.slice(0,3)+':'+!!document.getElementById('later')+' '; document.body.appendChild(document.createElement('span')).id='added';</script>
+<p id=o></p>
+<script>window.seen+='c:'+document.body.lastElementChild.tagName+':'+document.body.children.length+' '; addEventListener('DOMContentLoaded',()=>document.getElementById('o').textContent=window.seen+'end:'+[...document.body.children].map(e=>e.id||e.tagName).join(','))</script>"#,
+            "http://127.0.0.1:1/t.html",
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(doc.text_content(by_id(&doc, "o")), "a:2:2:false:window b:3:var:true c:SCRIPT:6 defer:4+later end:SCRIPT,later,SCRIPT,added,o,SCRIPT");
+    }
+
+    /// `element.attributes` is a live `NamedNodeMap` read by index or by
+    /// name, holding one `Attr` per attribute (jQuery 1.9 feature-tests
+    /// `div.attributes["onfocusin"]` while it starts; Taobao's identity
+    /// check stalled when that threw). The expected lines are Chrome's.
+    #[test]
+    fn attributes_are_a_live_named_node_map() {
+        let (doc, r) = run(r#"<p id=o></p><div id=d class=c data-x=1></div><script>
+const out = []; const say = (s) => out.push(s);
+const d = document.getElementById('d'), m = d.attributes;
+say(Object.prototype.toString.call(m) + ' ' + typeof NamedNodeMap + ' ' + Array.isArray(m) + ' ' + (m === d.attributes) + ' ' + m.length);
+say([...m].map((a) => a.name + '=' + a.value).join(',') + ' ' + m[0].name + ' ' + m.item(1).name + ' ' + m.item(9) + ' ' + m[9]);
+say(m.id.value + ' ' + m['data-x'].value + ' ' + m.getNamedItem('CLASS').value + ' ' + m.nope + ' ' + ('class' in m) + ' ' + ('nope' in m) + ' ' + (1 in m) + ' ' + (5 in m));
+say((m.id === d.getAttributeNode('id')) + ' ' + (m.id === m[0]) + ' ' + Object.prototype.toString.call(m.id) + ' ' + m.id.ownerElement.id + ' ' + (m.id instanceof Attr) + ' ' + (m.id instanceof Node) + ' ' + m.id.nodeType + ' ' + m.id.nodeName);
+d.setAttribute('onfocusin', 't'); say(m.length + ' ' + m.onfocusin.value + ' ' + m.onfocusin.expando + ' ' + ('onfocusin' in window) + ' ' + ('onsubmit' in window) + ' ' + ('onchange' in window));
+const a = m.id; d.id = 'e'; say(a.value + ' ' + (m.id === a));
+d.removeAttribute('data-x'); say(m.length + ' ' + m['data-x'] + ' ' + Object.keys(m).join(','));
+const r = m.removeNamedItem('class'); say(r.name + ' ' + r.value + ' ' + r.ownerElement + ' ' + d.hasAttribute('class') + ' ' + m.length);
+try { m.removeNamedItem('zzz'); } catch (e) { say(e.name + ': ' + e.message); }
+const n = document.createAttribute('title'); n.value = 'T'; say(m.setNamedItem(n) + ' ' + d.title + ' ' + (m.title === n) + ' ' + n.ownerElement.id);
+say(Object.getOwnPropertyNames(m).join(','));
+document.getElementById('o').textContent = out.join(' | ');
+</script>"#);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let chrome = [
+            "[object NamedNodeMap] function false true 3",
+            "id=d,class=c,data-x=1 id class null undefined",
+            "d 1 c undefined true false true false",
+            "true true [object Attr] d true true 2 id",
+            "4 t undefined false true true",
+            "e true",
+            "3 undefined 0,1,2",
+            "class c null false 2",
+            "NotFoundError: Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name 'zzz' was found.",
+            "null T true e",
+            "0,1,2,id,onfocusin,title",
+        ];
+        assert_eq!(doc.text_content(by_id(&doc, "o")), chrome.join(" | "));
+    }
+
+    /// `DOMParser` parses an HTML string into a separate document whose
+    /// scripts never run (Taobao's "My Taobao" page needs it). The
+    /// expected line is Chrome's.
+    #[test]
+    fn dom_parser_makes_separate_html_documents() {
+        let (doc, r) = run(r#"<p id=o></p><script>
+const out = [];
+const d = new DOMParser().parseFromString('<title>T</title><p class=a>x<script>window.ran=1<\/script><noscript><b>n</b></noscript>', 'text/html');
+out.push(Object.prototype.toString.call(d) + ' ' + d.title + ' ' + d.body.innerHTML + ' ' + d.querySelectorAll('p').length + ' ' + (d === document) + ' ' + window.ran + ' ' + (d.documentElement.tagName) + ' ' + d.head.children.length);
+out.push((document.querySelector('.a') === null) + ' ' + typeof DOMParser + ' ' + new DOMParser().parseFromString('', 'text/html').body.outerHTML);
+try { new DOMParser().parseFromString('x', 'text/plain'); } catch (e) { out.push(e.name + ': ' + e.message); }
+try { new DOMParser().parseFromString('x'); } catch (e) { out.push(e.name + ': ' + e.message); }
+document.getElementById('o').textContent = out.join(' | ');
+</script>"#);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(
+            doc.text_content(by_id(&doc, "o")),
+            "[object HTMLDocument] T <p class=\"a\">x<script>window.ran=1</script><noscript><b>n</b></noscript></p> 1 false undefined HTML 1 | true function <body></body> | TypeError: Failed to execute 'parseFromString' on 'DOMParser': The provided value 'text/plain' is not a valid enum value of type SupportedType. | TypeError: Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only 1 present."
+        );
     }
 
     #[test]

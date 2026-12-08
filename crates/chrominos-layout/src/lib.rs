@@ -193,7 +193,12 @@ pub fn layout_document(doc: &Document, styles: &StyleMap, ctx: &LayoutContext<'_
         bfc_root: true,
         ..block::BlockInput::default()
     };
+    // Layout caches are keyed by box address: valid for this tree only.
+    flex::clear_cache();
+    block::clear_cache();
     let out = block::layout_block(ctx, &root_box, input, &mut float::ExclusionSpace::default());
+    flex::clear_cache();
+    block::clear_cache();
     let mut root = out.fragment;
     // Boxes without a positioned ancestor, and fixed boxes, are positioned
     // against the initial containing block (the viewport at scroll 0).

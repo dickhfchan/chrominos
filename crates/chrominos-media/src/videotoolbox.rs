@@ -1,0 +1,192 @@
+//! H.264 decoding with macOS's VideoToolbox (ADR-0021), the decoder
+//! Chrome itself uses on macOS.
+//!
+//! This module and its functions are the media crate's only `unsafe`
+//! code: CoreMedia and VideoToolbox are C APIs. Each call states why it is
+//! sound. The rest of the crate sees [`Decoder`], whose API is safe.
+//!
+//! Decoding is synchronous: `decode` hands one sample to the session and
+//! returns the picture it produced (in decoding order; the caller orders
+//! by presentation time).
+#![allow(unsafe_code)]
+
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
+use objc2_core_media::{
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    kCMBlockBufferAssureMemoryNowFlag,
+};
+use objc2_core_video::{
+    CVImageBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+};
+use objc2_video_toolbox::{VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession};
+use std::ptr::{NonNull, null, null_mut};
+use std::sync::{Arc, Mutex};
+
+/// A decoded picture: RGBA rows, top to bottom, and its presentation time
+/// in track units.
+pub(crate) struct Picture {
+    pub pts: i64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// One H.264 stream's decompression session.
+pub(crate) struct Decoder {
+    session: CFRetained<VTDecompressionSession>,
+    format: CFRetained<CMFormatDescription>,
+    timescale: i32,
+    /// Where the output handler leaves pictures.
+    out: Arc<Mutex<Vec<Result<Picture, i32>>>>,
+}
+
+impl Decoder {
+    /// A session for the stream with these parameter sets, whose samples
+    /// prefix NAL units with `nal_length_size`-byte lengths.
+    pub fn new(sps: &[u8], pps: &[u8], nal_length_size: usize, timescale: u32) -> Result<Self, String> {
+        let timescale = i32::try_from(timescale).map_err(|_| "timescale out of range")?;
+        let (Some(sps_ptr), Some(pps_ptr)) = (NonNull::new(sps.as_ptr().cast_mut()), NonNull::new(pps.as_ptr().cast_mut())) else {
+            return Err("empty parameter set".into());
+        };
+        let pointers = [sps_ptr, pps_ptr];
+        let sizes = [sps.len(), pps.len()];
+        let mut format: *const CMFormatDescription = null();
+        // SAFETY: `pointers` and `sizes` are two-element arrays that
+        // outlive the call, each pointer addresses `sizes[i]` readable
+        // bytes (the slices), and `format` is a valid out-pointer.
+        // CoreMedia copies the parameter sets.
+        let status = unsafe {
+            CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                None,
+                2,
+                NonNull::from(&pointers).cast(),
+                NonNull::from(&sizes).cast(),
+                i32::try_from(nal_length_size).unwrap_or(4),
+                NonNull::from(&mut format),
+            )
+        };
+        let format = NonNull::new(format.cast_mut()).filter(|_| status == 0).ok_or_else(|| format!("unsupported H.264 parameters ({status})"))?;
+        // SAFETY: the call succeeded, so `format` is a +1 reference we own.
+        let format: CFRetained<CMFormatDescription> = unsafe { CFRetained::from_raw(format) };
+
+        // Ask for 32-bit BGRA pictures (converted from the decoder's YUV
+        // by VideoToolbox).
+        let pixel_format = CFNumber::new_i32(i32::from_ne_bytes(kCVPixelFormatType_32BGRA.to_ne_bytes()));
+        // SAFETY: an immutable `CFString` constant exported by CoreVideo.
+        let key: &CFString = unsafe { kCVPixelBufferPixelFormatTypeKey };
+        let attributes = CFDictionary::<CFString, CFNumber>::from_slices(&[key], &[&pixel_format]);
+        let mut session: *mut VTDecompressionSession = null_mut();
+        // SAFETY: `format` and `attributes` are live CF objects; a null
+        // output callback is allowed when frames are decoded with an
+        // output handler (as `decode` does); `session` is a valid
+        // out-pointer.
+        let status = unsafe { VTDecompressionSession::create(None, &format, None, Some(attributes.as_opaque()), null(), NonNull::from(&mut session)) };
+        let session = NonNull::new(session).filter(|_| status == 0).ok_or_else(|| format!("no H.264 decoder ({status})"))?;
+        // SAFETY: the call succeeded, so `session` is a +1 reference we own.
+        let session: CFRetained<VTDecompressionSession> = unsafe { CFRetained::from_raw(session) };
+        Ok(Self { session, format, timescale, out: Arc::default() })
+    }
+
+    /// Decodes one sample (length-prefixed NAL units) with these times, in
+    /// track units. Returns the picture it completes, if any: a sample can
+    /// fail on its own (a damaged picture) without ending the stream.
+    pub fn decode(&mut self, data: &[u8], dts: i64, pts: i64, duration: i64) -> Result<Option<Picture>, String> {
+        let len = data.len();
+        let Some(src) = NonNull::new(data.as_ptr().cast_mut()) else { return Ok(None) };
+        let mut block: *mut CMBlockBuffer = null_mut();
+        // SAFETY: no memory block is passed, so CoreMedia allocates `len`
+        // bytes itself (assured now by the flag); `block` is a valid
+        // out-pointer.
+        let status = unsafe { CMBlockBuffer::create_with_memory_block(None, null_mut(), len, None, null(), 0, len, kCMBlockBufferAssureMemoryNowFlag, NonNull::from(&mut block)) };
+        let block = NonNull::new(block).filter(|_| status == 0).ok_or_else(|| format!("no sample buffer ({status})"))?;
+        // SAFETY: the call succeeded: a +1 reference we own.
+        let block: CFRetained<CMBlockBuffer> = unsafe { CFRetained::from_raw(block) };
+        // SAFETY: `src` addresses `len` readable bytes (`data`), and the
+        // block buffer holds exactly `len` bytes from offset 0.
+        let status = unsafe { CMBlockBuffer::replace_data_bytes(src.cast(), &block, 0, len) };
+        if status != 0 {
+            return Err(format!("sample copy failed ({status})"));
+        }
+        let time = |value: i64| CMTime { value, timescale: self.timescale, flags: CMTimeFlags::Valid, epoch: 0 };
+        let timing = CMSampleTimingInfo { duration: time(duration), presentationTimeStamp: time(pts), decodeTimeStamp: time(dts) };
+        let mut sample: *mut CMSampleBuffer = null_mut();
+        // SAFETY: one sample with one timing entry and one size entry, each
+        // pointer addressing a single live value; `block` and `format` are
+        // live; `sample` is a valid out-pointer.
+        let status = unsafe { CMSampleBuffer::create_ready(None, Some(&block), Some(&self.format), 1, 1, &raw const timing, 1, &raw const len, NonNull::from(&mut sample)) };
+        let sample = NonNull::new(sample).filter(|_| status == 0).ok_or_else(|| format!("no sample ({status})"))?;
+        // SAFETY: the call succeeded: a +1 reference we own.
+        let sample: CFRetained<CMSampleBuffer> = unsafe { CFRetained::from_raw(sample) };
+
+        let out = Arc::clone(&self.out);
+        let handler = block2::RcBlock::new(move |status: i32, _info: VTDecodeInfoFlags, image: *mut CVImageBuffer, pts: CMTime, _duration: CMTime| {
+            // SAFETY: VideoToolbox passes a pixel buffer that is valid for
+            // the duration of the handler, or null on failure.
+            let picture = if status == 0 { unsafe { image.as_ref() }.and_then(|img| unsafe { read_bgra(img) }).map(|(width, height, rgba)| Picture { pts: pts.value, width, height, rgba }) } else { None };
+            if let Ok(mut o) = out.lock() {
+                o.push(picture.ok_or(status));
+            }
+        });
+        // SAFETY: `sample` is live; without the asynchronous flag the
+        // handler runs before the call returns; `handler` is a live block
+        // whose signature matches `VTDecompressionOutputHandler`, and
+        // VideoToolbox copies (retains) it.
+        let status = unsafe { self.session.decode_frame_with_output_handler(&sample, VTDecodeFrameFlags::empty(), null_mut(), (&raw const *handler).cast_mut()) };
+        if status != 0 {
+            return Err(format!("decode failed ({status})"));
+        }
+        // SAFETY: the session is live.
+        unsafe { self.session.wait_for_asynchronous_frames() };
+        let mut out = self.out.lock().map_err(|_| "decoder poisoned")?;
+        match out.pop() {
+            Some(Ok(p)) => Ok(Some(p)),
+            Some(Err(_)) | None => Ok(None),
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: the session is live; invalidating it ends its work before
+        // the last reference goes.
+        unsafe { self.session.invalidate() };
+    }
+}
+
+/// Copies a BGRA pixel buffer into tightly packed RGBA rows.
+///
+/// # Safety
+/// `img` must be a live pixel buffer in `kCVPixelFormatType_32BGRA`.
+unsafe fn read_bgra(img: &CVImageBuffer) -> Option<(u32, u32, Vec<u8>)> {
+    // SAFETY: `img` is live (the caller's contract); locking for reading
+    // makes the base address valid until the matching unlock.
+    if unsafe { CVPixelBufferLockBaseAddress(img, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+        return None;
+    }
+    let (w, h) = (CVPixelBufferGetWidth(img), CVPixelBufferGetHeight(img));
+    let stride = CVPixelBufferGetBytesPerRow(img);
+    // The buffer is locked, so its base address stays valid.
+    let base = CVPixelBufferGetBaseAddress(img).cast::<u8>().cast_const();
+    let mut rgba = Vec::new();
+    if !base.is_null() && stride >= w * 4 {
+        rgba.reserve_exact(w * h * 4);
+        for y in 0..h {
+            // SAFETY: a locked BGRA buffer holds `h` rows of `stride`
+            // bytes, each with `w * 4` bytes of pixels.
+            let row = unsafe { std::slice::from_raw_parts(base.add(y * stride), w * 4) };
+            for [b, g, r, _] in row.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[*r, *g, *b, 255]);
+            }
+        }
+    }
+    // SAFETY: unlocks the lock taken above, with the same flags.
+    unsafe { CVPixelBufferUnlockBaseAddress(img, CVPixelBufferLockFlags::ReadOnly) };
+    (!rgba.is_empty()).then(|| (u32::try_from(w).ok(), u32::try_from(h).ok())).and_then(|(w, h)| Some((w?, h?, rgba)))
+}
+
+// The session and format description are thread-safe CF objects, used by
+// one thread at a time here (the player's decoding thread owns them).
+// SAFETY: VideoToolbox sessions and CoreMedia format descriptions may be
+// used from any thread; `Decoder` is moved, never shared.
+unsafe impl Send for Decoder {}

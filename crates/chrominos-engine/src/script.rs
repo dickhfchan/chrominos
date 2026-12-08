@@ -44,9 +44,20 @@ pub(crate) fn interactive_loads() -> bool {
 /// Runs `doc`'s scripts, printing console output and uncaught errors to
 /// stderr (prefixed `[js]`). The returned session keeps the page's script
 /// context alive for user input (SRS FR-JS-9).
-pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle) -> Ran {
+/// Script time limits in the window, where a person waits on a real page.
+/// Chrome stops no script; QuickJS runs page code several times slower
+/// than V8, so security scripts that take a second in Chrome can pass the
+/// load-time 2 s limit (Taobao's login identity check was cut off, and
+/// with it the login). These limits still end a script that never stops.
+pub(crate) const WINDOW_SCRIPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const WINDOW_PAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media) -> Ran {
     let interactive = INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+    let defaults = chrominos_js::ScriptOptions::default();
     let opts = chrominos_js::ScriptOptions {
+        script_budget: if interactive { WINDOW_SCRIPT_BUDGET } else { defaults.script_budget },
+        page_budget: if interactive { WINDOW_PAGE_BUDGET } else { defaults.page_budget },
         virtual_time_ms: if interactive { 0.0 } else { chrominos_js::ScriptOptions::default().virtual_time_ms },
         viewport: (f64::from(viewport.width), f64::from(viewport.height)),
         echo_console: std::env::var("CHROMINOS_JS_LOG").map_or(true, |v| v != "0"),
@@ -54,6 +65,7 @@ pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: c
         window_name: FRAMED.with(|f| f.borrow().clone()).unwrap_or_default(),
         parent_origin: FRAME_PARENT.with(|f| f.borrow().clone()),
         layout: Some(layout),
+        media: Some(media),
         ..chrominos_js::ScriptOptions::default()
     };
     let (report, session) = chrominos_js::start_session(doc, base, &opts);
@@ -74,4 +86,26 @@ pub struct Ran {
     pub messages: Vec<chrominos_js::OutMessage>,
     /// Scroll offsets script set on scroll containers during the load.
     pub scrolls: Vec<(chrominos_dom::NodeId, f32, f32)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A script task longer than the load-time 2 s limit runs to the end
+    /// under the window's limits (Taobao's login identity check needs it).
+    #[test]
+    fn window_limits_let_slow_scripts_finish() {
+        let html = "<body><script>const end = Date.now() + 2500; let n = 0; while (Date.now() < end) n++; document.body.textContent = 'done';</script>";
+        let run = |opts: &chrominos_js::ScriptOptions| {
+            let mut doc = chrominos_html::parse_with_scripting(html, true);
+            let report = chrominos_js::run_scripts(&mut doc, None, opts);
+            (doc.text_content(doc.body().unwrap()), report.errors)
+        };
+        let window = chrominos_js::ScriptOptions { script_budget: WINDOW_SCRIPT_BUDGET, page_budget: WINDOW_PAGE_BUDGET, ..chrominos_js::ScriptOptions::default() };
+        assert_eq!(run(&window), ("done".to_owned(), Vec::<String>::new()));
+        let (text, errors) = run(&chrominos_js::ScriptOptions::default());
+        assert_ne!(text, "done");
+        assert!(errors.iter().any(|e| e.contains("interrupted")), "{errors:?}");
+    }
 }

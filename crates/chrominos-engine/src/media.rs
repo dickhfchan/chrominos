@@ -1,0 +1,150 @@
+//! `<video>` elements (SRS FR-MEDIA-2): resource selection, the box's
+//! natural size, and painting the current frame (or the poster) into the
+//! content box.
+
+use crate::{Page, resolve};
+use chrominos_dom::{Document, NodeId};
+use chrominos_gfx::{Bitmap, Canvas, DisplayItem, DisplayList, RectF};
+use std::collections::HashSet;
+use std::sync::Arc;
+use url::Url;
+
+/// The URL a media element plays (HTML §4.8.11.5 resource selection): its
+/// `src` attribute, else the first `<source>` child with a `src` whose
+/// `type`, if any, is MP4.
+pub(crate) fn source(doc: &Document, node: NodeId, base: Option<&Url>) -> Option<Url> {
+    let el = doc.node(node).as_element()?;
+    if let Some(src) = el.attr("src") {
+        return resolve(base, src.trim()).filter(|_| !src.trim().is_empty());
+    }
+    doc.children(node).find_map(|c| {
+        let s = doc.node(c).as_element().filter(|e| e.local_name == "source")?;
+        let ty = s.attr("type").unwrap_or("").trim().to_ascii_lowercase();
+        let playable = ty.is_empty() || ["video/mp4", "audio/mp4", "audio/x-m4a"].iter().any(|t| ty.starts_with(t));
+        let src = s.attr("src")?.trim();
+        if playable && !src.is_empty() { resolve(base, src) } else { None }
+    })
+}
+
+#[derive(PartialEq, Eq)]
+enum Preload {
+    None,
+    Some,
+}
+
+/// Whether the `preload` attribute (HTML §4.8.11.4) is "none": nothing is
+/// fetched until playback. Metadata (Chrome's default) and auto both load
+/// the first frame.
+fn preload(v: Option<&str>) -> Preload {
+    if v.is_some_and(|v| v.trim().eq_ignore_ascii_case("none")) { Preload::None } else { Preload::Some }
+}
+
+/// Every `<video>` element, shadow trees included.
+fn videos(doc: &Document) -> Vec<NodeId> {
+    elements(doc, &["video"])
+}
+
+/// Every element with one of these names, shadow trees included.
+fn elements(doc: &Document, names: &[&str]) -> Vec<NodeId> {
+    doc.shadow_including_descendants(doc.root()).into_iter().filter(|&n| doc.node(n).as_element().is_some_and(|e| names.contains(&e.local_name.as_ref()))).collect()
+}
+
+impl Page {
+    /// Opens a player for each video element with a source and drops those
+    /// of removed elements; gives each video box its natural size (the
+    /// video's, else the poster's).
+    pub(crate) fn sync_media(&mut self) {
+        let mut keep = HashSet::new();
+        for node in elements(&self.document, &["video", "audio"]) {
+            let key = node.index();
+            let el = self.document.node(node).as_element();
+            let is_video = el.is_some_and(|e| e.local_name == "video");
+            let has = |a: &str| el.is_some_and(|e| e.attr(a).is_some());
+            // Autoplay needs `muted` (Chrome's autoplay policy: sound needs
+            // a user gesture first).
+            let autoplay = has("autoplay") && has("muted");
+            let preload = preload(el.and_then(|e| e.attr("preload")));
+            if self.media.has(key) {
+                keep.insert(key);
+            }
+            // `preload="none"` waits for play() (from script, which opens
+            // the player itself).
+            if let Some(url) = source(&self.document, node, self.url.as_ref()).filter(|_| autoplay || preload != Preload::None) {
+                self.media.open(key, &url, autoplay, has("loop"));
+                keep.insert(key);
+            }
+            if !is_video {
+                continue;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let size = self
+                .media
+                .size(key)
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(w, h)| (w as f32, h as f32))
+                .or_else(|| self.images.posters.get(&node).map(|b| (b.width() as f32, b.height() as f32)));
+            match size {
+                Some(s) => self.images.sizes.insert(node, s),
+                None => self.images.sizes.remove(&node),
+            };
+        }
+        self.media.retain(&keep);
+    }
+
+    /// Paints the video element with node index `id` into `area` (its
+    /// content box on the canvas): the current frame, else the poster,
+    /// scaled to fit and centred (`object-fit: contain`, the video
+    /// default). Returns false when `id` is not a video with either.
+    pub(crate) fn paint_video(&self, canvas: &mut Canvas, id: usize, area: RectF) -> bool {
+        let poster = || self.images.posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
+        let Some(bitmap) = self.media.frame(id).or_else(poster) else { return self.media.has(id) };
+        #[allow(clippy::cast_precision_loss)]
+        let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
+        if bw <= 0.0 || bh <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
+            return true;
+        }
+        let k = (area.w / bw).min(area.h / bh);
+        let (w, h) = (bw * k, bh * k);
+        let rect = RectF::new(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h);
+        canvas.push_clip(area);
+        let mut list = DisplayList::default();
+        list.push(DisplayItem::Image { rect, bitmap });
+        canvas.draw_display_list(&list, chrominos_text::FontContext::global(), 0.0, 0.0);
+        canvas.pop_clip();
+        true
+    }
+
+    /// Applies what the players did since the last poll: a new size lays
+    /// the page out again, a new frame paints it. Returns whether the
+    /// page changed.
+    pub(crate) fn poll_media(&mut self) -> bool {
+        let c = self.media.take_changes();
+        if c.relayout {
+            self.update_rendering();
+        }
+        c.relayout || c.repaint
+    }
+
+    /// When the players next need [`Page::poll_scripts`].
+    pub(crate) fn media_wake(&self) -> Option<std::time::Instant> {
+        self.media.next_wake()
+    }
+}
+
+/// Fetches each `<video poster>` image.
+pub(crate) fn load_posters(doc: &Document, base: Option<&Url>) -> std::collections::HashMap<NodeId, Arc<Bitmap>> {
+    let requests: Vec<(NodeId, Url)> = videos(doc)
+        .into_iter()
+        .filter_map(|n| {
+            let p = doc.node(n).as_element()?.attr("poster")?.trim();
+            if p.is_empty() { None } else { Some((n, resolve(base, p)?)) }
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = requests
+            .iter()
+            .map(|(n, u)| scope.spawn(move || Some((*n, Arc::new(Bitmap::decode(&chrominos_net::fetch(u).ok()?.body).ok()?)))))
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
+}

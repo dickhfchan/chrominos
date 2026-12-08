@@ -39,7 +39,8 @@ impl Recorded {
 
     pub fn into_resource(self, url: &Url) -> Resource {
         let mime_type = self.mime_type(url);
-        Resource { url: self.url, mime_type, body: self.body, status: self.status }
+        let charset = self.headers.iter().find(|(k, _)| k == "content-type").and_then(|(_, v)| crate::encoding::charset_param(v));
+        Resource { url: self.url, mime_type, body: self.body, status: self.status, charset }
     }
 }
 

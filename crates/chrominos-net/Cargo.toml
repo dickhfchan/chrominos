@@ -11,5 +11,6 @@ workspace = true
 
 [dependencies]
 url.workspace = true
+encoding_rs.workspace = true
 ureq.workspace = true
 httpdate.workspace = true

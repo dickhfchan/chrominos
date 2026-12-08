@@ -1040,8 +1040,10 @@
   }
   function aRemove(el, n) {
     const ce = ceObserves(el, n);
-    const old = moRegs.length || ce ? aGet(el, n) : null;
+    const held = attrCache.get(el)?.has(String(n).toLowerCase());
+    const old = moRegs.length || ce || held ? aGet(el, n) : null;
     H('removeAttr', idOf(el), String(n));
+    if (held && old !== null) attrDetach(el, String(n).toLowerCase(), old);
     if (ce && old !== null) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, null, null]);
     mediaAttr(el, n);
     handlerAttr(el, n, false);
@@ -1051,6 +1053,158 @@
     const want = force === undefined ? !aHas(el, n) : !!force;
     if (want) aSet(el, n, ''); else aRemove(el, n);
     return want;
+  }
+
+  // ---- Attr and NamedNodeMap (DOM §4.9) ------------------------------------
+  // An element keeps one Attr object per attribute (so `attributes.id ===
+  // getAttributeNode('id')`); a removed attribute's Attr keeps its last
+  // value and loses its owner. `element.attributes` is a live map read by
+  // index or by name (jQuery 1.9 feature-tests `div.attributes[name]`).
+  const attrState = new WeakMap(); // Attr → { el, name, value }
+  const attrCache = new WeakMap(); // Element → Map(name → Attr)
+  function attrFor(el, name) {
+    let m = attrCache.get(el);
+    if (!m) attrCache.set(el, (m = new Map()));
+    let a = m.get(name);
+    if (!a) {
+      a = Object.create(Attr.prototype);
+      attrState.set(a, { el, name, value: null });
+      m.set(name, a);
+    }
+    return a;
+  }
+  const attrNode = (el, name) => (aGet(el, name) === null ? null : attrFor(el, name));
+  function attrDetach(el, name, old) {
+    const m = attrCache.get(el), a = m && m.get(name);
+    if (!a) return;
+    m.delete(name);
+    Object.assign(attrState.get(a), { el: null, value: old });
+  }
+  function attrDetached(name, value) {
+    const a = Object.create(Attr.prototype);
+    attrState.set(a, { el: null, name, value });
+    return a;
+  }
+  // Puts a detached Attr on `el` (setNamedItem / setAttributeNode); returns
+  // the Attr it replaces, or null.
+  function attrAttach(el, a, method) {
+    const s = attrState.get(a);
+    if (!s) throw new TypeError(`Failed to execute '${method}': parameter 1 is not of type 'Attr'.`);
+    if (s.el === el) return a;
+    if (s.el) throw domError('InUseAttributeError', `Failed to execute '${method}': The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.`);
+    const old = attrNode(el, s.name);
+    const value = s.value ?? '';
+    if (old) attrDetach(el, s.name, aGet(el, s.name));
+    let m = attrCache.get(el);
+    if (!m) attrCache.set(el, (m = new Map()));
+    m.set(s.name, a);
+    Object.assign(s, { el, value: null });
+    aSet(el, s.name, value);
+    return old;
+  }
+  class Attr extends Node {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get name() { return attrState.get(this).name; }
+    get localName() { return this.name; }
+    get nodeName() { return this.name; }
+    get nodeType() { return 2; }
+    get value() {
+      const s = attrState.get(this);
+      return s.el ? (aGet(s.el, s.name) ?? '') : (s.value ?? '');
+    }
+    set value(v) {
+      const s = attrState.get(this);
+      if (s.el) aSet(s.el, s.name, String(v)); else s.value = String(v);
+    }
+    get nodeValue() { return this.value; }
+    set nodeValue(v) { this.value = v === null ? '' : v; }
+    get textContent() { return this.value; }
+    set textContent(v) { this.value = v === null ? '' : v; }
+    get ownerElement() { return attrState.get(this).el; }
+    get ownerDocument() { return document; }
+    get specified() { return true; }
+    get namespaceURI() { return null; }
+    get prefix() { return null; }
+    get parentNode() { return null; }
+    get parentElement() { return null; }
+    get firstChild() { return null; }
+    get lastChild() { return null; }
+    get previousSibling() { return null; }
+    get nextSibling() { return null; }
+    get isConnected() { return false; }
+    hasChildNodes() { return false; }
+    cloneNode() { return attrDetached(this.name, this.value); }
+  }
+  const nnmOwner = new WeakMap(); // NamedNodeMap → Element
+  const nnmMaps = new WeakMap(); // Element → NamedNodeMap
+  const nnmNames = (map) => {
+    const a = H('attrs', idOf(nnmOwner.get(map))) || [];
+    const out = [];
+    for (let i = 0; i < a.length; i += 2) out.push(a[i]);
+    return out;
+  };
+  class NamedNodeMap {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get length() { return nnmNames(this).length; }
+    item(i) {
+      const n = nnmNames(this)[Number(i) >>> 0];
+      return n === undefined ? null : attrFor(nnmOwner.get(this), n);
+    }
+    getNamedItem(n) { return attrNode(nnmOwner.get(this), String(n).toLowerCase()); }
+    getNamedItemNS(_, n) { return attrNode(nnmOwner.get(this), String(n)); }
+    setNamedItem(a) { return attrAttach(nnmOwner.get(this), a, "setNamedItem' on 'NamedNodeMap"); }
+    setNamedItemNS(a) { return attrAttach(nnmOwner.get(this), a, "setNamedItemNS' on 'NamedNodeMap"); }
+    removeNamedItem(n) {
+      const el = nnmOwner.get(this), name = String(n).toLowerCase();
+      const a = attrNode(el, name);
+      if (!a) throw domError('NotFoundError', `Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '${String(n)}' was found.`);
+      attrFor(el, name);
+      aRemove(el, name);
+      return a;
+    }
+    removeNamedItemNS(_, n) { return this.removeNamedItem(n); }
+    *[Symbol.iterator]() { const el = nnmOwner.get(this); for (const n of nnmNames(this)) yield attrFor(el, n); }
+  }
+  const isIndex = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k);
+  // Named properties: attribute names not hidden by the prototype.
+  const nnmNamed = (t, k) => typeof k === 'string' && !isIndex(k) && !(k in NamedNodeMap.prototype) && !Object.prototype.hasOwnProperty.call(t, k);
+  function nnmFor(el) {
+    let map = nnmMaps.get(el);
+    if (map) return map;
+    map = new Proxy(Object.create(NamedNodeMap.prototype), {
+      get(t, k, r) {
+        if (isIndex(k)) return r.item(Number(k)) ?? undefined;
+        if (nnmNamed(t, k)) { const a = attrNode(el, k); if (a) return a; }
+        return Reflect.get(t, k, r);
+      },
+      has(t, k) {
+        if (isIndex(k)) return Number(k) < nnmNames(map).length;
+        if (nnmNamed(t, k) && aGet(el, k) !== null) return true;
+        return Reflect.has(t, k);
+      },
+      ownKeys(t) {
+        const names = nnmNames(map);
+        return [...names.map((_, i) => String(i)), ...names.filter((n) => nnmNamed(t, n)), ...Reflect.ownKeys(t)];
+      },
+      getOwnPropertyDescriptor(t, k) {
+        if (isIndex(k)) {
+          const a = map.item(Number(k));
+          return a ? { value: a, writable: false, enumerable: true, configurable: true } : undefined;
+        }
+        if (nnmNamed(t, k)) {
+          const a = attrNode(el, k);
+          if (a) return { value: a, writable: false, enumerable: false, configurable: true };
+        }
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+    });
+    nnmOwner.set(map, el);
+    nnmMaps.set(el, map);
+    return map;
+  }
+  for (const C of [Attr, NamedNodeMap]) {
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    Object.defineProperty(g, C.name, { value: C, writable: true, configurable: true, enumerable: false });
   }
   class Element extends Node {
     get nodeName() { return this.tagName; }
@@ -1064,15 +1218,8 @@
     toggleAttribute(n, force) { return aToggle(this, n, force); }
     getAttributeNS(_, n) { return aGet(this, n); }
     setAttributeNS(_, n, v) { aSet(this, n, v); }
-    getAttributeNames() { return this.attributes.map((a) => a.name); }
-    get attributes() {
-      const a = H('attrs', this.__id) || [];
-      const out = [];
-      for (let i = 0; i < a.length; i += 2) out.push({ name: a[i], value: a[i + 1], nodeName: a[i], nodeValue: a[i + 1] });
-      out.item = (i) => out[i] || null;
-      out.getNamedItem = (n) => out.find((x) => x.name === String(n).toLowerCase()) || null;
-      return out;
-    }
+    getAttributeNames() { return nnmNames(this.attributes); }
+    get attributes() { return nnmFor(this); }
     get id() { return aGet(this, 'id') || ''; }
     set id(v) { aSet(this, 'id', v); }
     get className() { return aGet(this, 'class') || ''; }
@@ -1116,10 +1263,16 @@
     replaceWith(...nodes) { const p = this.parentNode; if (p) { this.before(...nodes); p.removeChild(this); } }
     get style() { return styleFor(this); }
     set style(v) { aSet(this, 'style', String(v)); }
+    // One DOMStringMap per element (HTML §3.2.6.6), as `el.dataset ===
+    // el.dataset` in Chrome.
     get dataset() {
       const el = this;
-      return new Proxy({}, {
-        get(_, p) { if (typeof p !== 'string') return undefined; const v = aGet(el, camelToData(p)); return v === null ? undefined : v; },
+      const known = datasets.get(el);
+      if (known) return known;
+      const map = new Proxy(Object.create(DOMStringMap.prototype), {
+        // Symbols (Symbol.toStringTag) and prototype members come from
+        // DOMStringMap.prototype.
+        get(t, p) { if (typeof p !== 'string') return Reflect.get(t, p); const v = aGet(el, camelToData(p)); return v === null ? undefined : v; },
         set(_, p, v) { aSet(el, camelToData(String(p)), String(v)); return true; },
         deleteProperty(_, p) { aRemove(el, camelToData(String(p))); return true; },
         has(_, p) { return aHas(el, camelToData(String(p))); },
@@ -1129,6 +1282,8 @@
           return v === null ? undefined : { value: v, enumerable: true, configurable: true, writable: true };
         },
       });
+      datasets.set(el, map);
+      return map;
     }
     get hidden() { return aHas(this, 'hidden'); }
     set hidden(v) { aToggle(this, 'hidden', !!v); }
@@ -1697,17 +1852,24 @@
   }
 
   // ---- <video> and <audio> (HTML §4.8.11) ----------------------------------------------
-  // Chrominos decodes no media: `canPlayType` answers "" and every source
-  // fails as unsupported, as in a browser without the format: the load
+  // Media elements. With the embedder's players (FR-MEDIA-2), a <video>
+  // plays MP4/H.264: the host opens a player for the chosen source, and a
+  // watcher mirrors its state into events (loadedmetadata … canplaythrough,
+  // play/playing/pause/ended, timeupdate, seeking/seeked). Without players
+  // (workers, or <audio>), every source fails as unsupported: the load
   // algorithm runs (loadstart, then error with MEDIA_ERR_SRC_NOT_SUPPORTED)
-  // and `play()` rejects with NotSupportedError. Pages fall back to their
-  // poster or static content.
+  // and `play()` rejects with NotSupportedError.
   class MediaError {
     get code() { return this.__code; }
     get message() { return this.__msg; }
   }
   Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
   for (const [k, v] of Object.entries(MediaError)) Object.defineProperty(MediaError.prototype, k, { value: v });
+  // `dataset`'s interface (HTML §3.2.6.6): not constructible by script.
+  const DOMStringMap = { DOMStringMap: function () { throw new TypeError("Failed to construct 'DOMStringMap': Illegal constructor"); } }.DOMStringMap;
+  Object.defineProperty(DOMStringMap.prototype, Symbol.toStringTag, { value: 'DOMStringMap', configurable: true });
+  Object.defineProperty(g, 'DOMStringMap', { value: DOMStringMap, writable: true, configurable: true, enumerable: false });
+  const datasets = new WeakMap();
   class TimeRanges {
     get length() { return 0; }
     start(i) { throw domError('IndexSizeError', `Failed to execute 'start' on 'TimeRanges': The index provided (${i >>> 0}) is greater than or equal to the maximum bound (0).`); }
@@ -1740,6 +1902,118 @@
     return st;
   }
   const fireMedia = (el, type) => el.dispatchEvent(new Event(type));
+  // Opens the player for the source the load algorithm chose.
+  function openPlayer(el, autoplay) {
+    const st = mediaState(el);
+    st.deferred = false;
+    if (!H('mediaOpen', el.__id, st.src, autoplay, aHas(el, 'loop'))) return false;
+    st.attached = true;
+    H('mediaVolume', el.__id, st.volume, st.muted);
+    watchMedia(el);
+    return true;
+  }
+  // The load algorithm for media elements the parser created, as their
+  // insertion would have started it (§4.8.11.5).
+  function startParserMedia() {
+    for (const el of document.querySelectorAll('video, audio')) {
+      const st = mediaState(el);
+      if (st.network === 0 && st.gen === 0 && (aHas(el, 'src') || el.querySelector('source'))) mediaLoad(el);
+    }
+  }
+  // The player's state: [readyState, currentTime, duration, videoWidth,
+  // videoHeight, paused, ended, seeking, error], or null without one.
+  const playerStatus = (el) => (el.localName === 'video' || el.localName === 'audio' ? H('mediaStatus', el.__id) : null);
+  // Tells the player the element's volume and muted state.
+  const sendVolume = (el) => { const st = mediaState(el); if (st.attached) H('mediaVolume', el.__id, st.volume, st.muted); };
+  // A player opened for this element (by script, or by the engine for a
+  // parser-inserted <video src>).
+  function attachedStatus(el) {
+    const st = mediaState(el);
+    const s = playerStatus(el);
+    if (s && !st.attached) {
+      st.attached = true;
+      if (st.network === 0) { st.network = 2; addTimer(() => fireMedia(el, 'loadstart'), 0, [], false); }
+      st.paused = s[5];
+      H('mediaVolume', el.__id, st.volume, st.muted);
+      watchMedia(el);
+    }
+    return s;
+  }
+  // Mirrors a player's state changes into the media events (HTML
+  // §4.8.11.7–9), polling while it loads, plays or seeks.
+  const watched = new Set();
+  // Often enough for prompt events (timeupdate is every 250 ms); a
+  // shorter tick only burns time while a video plays.
+  const MEDIA_TICK = 50;
+  let mediaTimer = false;
+  function watchMedia(el) {
+    watched.add(el);
+    if (mediaTimer) return;
+    mediaTimer = true;
+    addTimer(mediaTick, MEDIA_TICK, [], false);
+  }
+  function mediaTick() {
+    mediaTimer = false;
+    for (const el of [...watched]) {
+      const st = mediaState(el);
+      const s = st.attached ? playerStatus(el) : null;
+      if (!s) { watched.delete(el); continue; }
+      const [ready, time, , , , paused, ended, seeking, error] = s;
+      const was = st.ready || 0;
+      if (error !== null && !st.error) {
+        const err = Object.create(MediaError.prototype);
+        Object.defineProperties(err, { __code: { value: /^(network|HTTP)/.test(error) ? 2 : 4 }, __msg: { value: 'MEDIA_ELEMENT_ERROR: ' + error } });
+        st.error = err;
+        st.network = 3;
+        for (const p of st.pending.splice(0)) p.reject(domError('NotSupportedError', 'The element has no supported sources.'));
+        fireMedia(el, 'error');
+        watched.delete(el);
+        continue;
+      }
+      st.ready = ready;
+      // Chrome's order: … loadedmetadata, progress, suspend (the whole file
+      // is fetched), loadeddata, canplay, play, playing, canplaythrough.
+      if (was < 1 && ready >= 1) {
+        for (const t of ['durationchange', 'resize', 'loadedmetadata', 'progress', 'suspend']) fireMedia(el, t);
+        st.network = 1;
+      }
+      if (was < 2 && ready >= 2) fireMedia(el, 'loadeddata');
+      if (was < 3 && ready >= 3) { fireMedia(el, 'canplay'); if (!st.paused) st.playingDue = true; }
+      // Playback started by the player itself (autoplay).
+      // Autoplay (§4.8.11.8): playback starts once there is enough data.
+      if (!paused && st.paused && ready >= 3) { st.paused = false; fireMedia(el, 'play'); st.playingDue = true; }
+      if (st.playingDue && !st.paused && ready >= 3 && !seeking && !st.seekingFired) {
+        st.playingDue = false;
+        fireMedia(el, 'playing');
+        for (const p of st.pending.splice(0)) p.resolve();
+      }
+      if (was < 4 && ready >= 4) fireMedia(el, 'canplaythrough');
+      if (st.seekingFired && !seeking) {
+        st.seekingFired = false;
+        fireMedia(el, 'timeupdate');
+        fireMedia(el, 'seeked');
+        st.lastUpdate = vnow;
+      }
+      if (st.playingDue && !st.paused && ready >= 3 && !seeking) {
+        st.playingDue = false;
+        fireMedia(el, 'playing');
+        for (const p of st.pending.splice(0)) p.resolve();
+      }
+      if (!st.paused && !paused && vnow - (st.lastUpdate || 0) >= 250) { st.lastUpdate = vnow; fireMedia(el, 'timeupdate'); }
+      if (ended && !st.endedFired) {
+        st.endedFired = true;
+        st.paused = true;
+        fireMedia(el, 'timeupdate');
+        fireMedia(el, 'pause');
+        fireMedia(el, 'ended');
+      }
+      if (!ended) st.endedFired = false;
+      const idle = st.paused && ready >= 4 && !seeking && !st.seekingFired;
+      if (idle) watched.delete(el);
+      void time;
+    }
+    if (watched.size) { mediaTimer = true; addTimer(mediaTick, MEDIA_TICK, [], false); }
+  }
   // The media element load algorithm (§4.8.11.5) and resource selection,
   // ending in failure: nothing is fetched, as nothing could be decoded.
   function mediaLoad(el) {
@@ -1771,6 +2045,19 @@
       addTimer(() => {
         if (st.gen !== gen) return;
         fireMedia(el, 'loadstart');
+        if (abs && (el.localName === 'video' || el.localName === 'audio') && H('mediaSupported')) {
+          st.src = abs;
+          const autoplay = aHas(el, 'autoplay') && st.muted;
+          // preload="none": nothing is fetched until play() (§4.8.11.5).
+          if (el.preload === 'none' && !autoplay) {
+            st.network = 1;
+            st.deferred = true;
+            fireMedia(el, 'suspend');
+            return;
+          }
+          openPlayer(el, autoplay);
+          return;
+        }
         addTimer(() => {
           if (st.gen !== gen) return;
           const err = Object.create(MediaError.prototype);
@@ -1815,18 +2102,26 @@
     },
     currentSrc: { get() { return mediaState(this).currentSrc; }, configurable: true, enumerable: true },
     networkState: { get() { return mediaState(this).network; }, configurable: true, enumerable: true },
-    readyState: { get() { return 0; }, configurable: true, enumerable: true },
+    readyState: { get() { const s = attachedStatus(this); return s && !mediaState(this).error ? s[0] : 0; }, configurable: true, enumerable: true },
     error: { get() { return mediaState(this).error; }, configurable: true, enumerable: true },
-    paused: { get() { return mediaState(this).paused; }, configurable: true, enumerable: true },
-    ended: { get() { return false; }, configurable: true, enumerable: true },
-    seeking: { get() { return false; }, configurable: true, enumerable: true },
-    duration: { get() { return NaN; }, configurable: true, enumerable: true },
+    paused: { get() { attachedStatus(this); return mediaState(this).paused; }, configurable: true, enumerable: true },
+    ended: { get() { const s = attachedStatus(this); return s ? s[6] : false; }, configurable: true, enumerable: true },
+    seeking: { get() { const s = attachedStatus(this); return s ? s[7] || !!mediaState(this).seekingFired : false; }, configurable: true, enumerable: true },
+    duration: { get() { const s = attachedStatus(this); return s && s[0] >= 1 ? s[2] : NaN; }, configurable: true, enumerable: true },
     currentTime: {
-      get() { return mediaState(this).time; },
+      get() { const s = attachedStatus(this); return s ? s[1] : mediaState(this).time; },
       set(v) {
         v = Number(v);
         if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'currentTime' property on 'HTMLMediaElement': The provided double value is non-finite.");
-        mediaState(this).time = v;
+        const st = mediaState(this);
+        st.time = v;
+        if (attachedStatus(this)) {
+          H('mediaSeek', this.__id, v);
+          st.seekingFired = true;
+          st.endedFired = false;
+          addTimer(() => fireMedia(this, 'seeking'), 0, [], false);
+          watchMedia(this);
+        }
       }, configurable: true, enumerable: true,
     },
     volume: {
@@ -1835,12 +2130,12 @@
         v = Number(v);
         if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.");
         if (v < 0 || v > 1) throw domError('IndexSizeError', `Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${v}) is outside the range [0, 1].`);
-        if (v !== mediaState(this).volume) { mediaState(this).volume = v; addTimer(() => fireMedia(this, 'volumechange'), 0, [], false); }
+        if (v !== mediaState(this).volume) { mediaState(this).volume = v; sendVolume(this); addTimer(() => fireMedia(this, 'volumechange'), 0, [], false); }
       }, configurable: true, enumerable: true,
     },
     muted: {
       get() { return mediaState(this).muted; },
-      set(v) { v = !!v; if (v !== this.muted) { mediaState(this).muted = v; addTimer(() => fireMedia(this, 'volumechange'), 0, [], false); } }, configurable: true, enumerable: true,
+      set(v) { v = !!v; if (v !== this.muted) { mediaState(this).muted = v; sendVolume(this); addTimer(() => fireMedia(this, 'volumechange'), 0, [], false); } }, configurable: true, enumerable: true,
     },
     playbackRate: { get() { return mediaState(this).rate; }, set(v) { mediaState(this).rate = Number(v); }, configurable: true, enumerable: true },
     defaultPlaybackRate: { get() { return mediaState(this).defaultRate; }, set(v) { mediaState(this).defaultRate = Number(v); }, configurable: true, enumerable: true },
@@ -1851,7 +2146,23 @@
   });
   Object.assign(mediaProto, {
     load() { mediaLoad(this); },
-    canPlayType(type) { void type; return ''; },
+    // With players: MP4 with H.264 video and AAC-LC sound, answered as
+    // Chrome answers for them; '' for what the players cannot play
+    // (Chrome says "probably" for HE-AAC, Opus, MP3 and ADTS too).
+    canPlayType(type) {
+      if (!H('mediaSupported')) return '';
+      const m = /^\s*(video|audio)\/(?:mp4|x-m4a)\s*(?:;\s*codecs\s*=\s*"?([^"]*)"?)?\s*$/i.exec(String(type));
+      if (!m) return '';
+      if (m[2] === undefined) return 'maybe';
+      let answer = 'probably';
+      for (const c of m[2].split(',').map((c) => c.trim())) {
+        if (/^avc1\.[0-9a-f]{6}$/i.test(c) && m[1].toLowerCase() === 'video') continue;
+        if (/^mp4a\.(?:40\.0?2|67)$/i.test(c)) continue;
+        if (/^mp4a\.40$/i.test(c)) { answer = 'maybe'; continue; }
+        return '';
+      }
+      return answer;
+    },
     play() {
       const st = mediaState(this);
       return new Promise((resolve, reject) => {
@@ -1861,6 +2172,22 @@
           return;
         }
         if (st.error && st.error.code === 4) { reject(domError('NotSupportedError', 'The element has no supported sources.')); return; }
+        if (st.deferred) openPlayer(this, false);
+        const s = attachedStatus(this);
+        if (s) {
+          // A player: start it; the promise resolves at `playing`.
+          H('mediaPlay', this.__id);
+          if (st.paused) {
+            st.paused = false;
+            st.playingDue = true;
+            st.endedFired = false;
+            addTimer(() => fireMedia(this, 'play'), 0, [], false);
+          }
+          if (s[0] >= 3 && !s[7]) { st.playingDue = false; addTimer(() => { fireMedia(this, 'playing'); resolve(); }, 0, [], false); }
+          else st.pending.push({ resolve, reject });
+          watchMedia(this);
+          return;
+        }
         if (st.network === 0) mediaLoad(this);
         // Playback is requested (§4.8.11.8 play): `paused` turns false and
         // `play` fires; the promise waits for a source, and rejects when it
@@ -1874,7 +2201,8 @@
     },
     pause() {
       const st = mediaState(this);
-      if (st.network === 0) mediaLoad(this);
+      if (attachedStatus(this)) H('mediaPause', this.__id);
+      else if (st.network === 0) mediaLoad(this);
       if (!st.paused) {
         st.paused = true;
         for (const p of st.pending.splice(0)) p.reject(domError('AbortError', 'The play() request was interrupted by a call to pause().'));
@@ -1885,8 +2213,8 @@
     addTextTrack() { throw domError('NotSupportedError', "Failed to execute 'addTextTrack' on 'HTMLMediaElement': Not supported."); },
   });
   Object.defineProperties(g.HTMLVideoElement.prototype, {
-    videoWidth: { get() { return 0; }, configurable: true, enumerable: true },
-    videoHeight: { get() { return 0; }, configurable: true, enumerable: true },
+    videoWidth: { get() { const s = attachedStatus(this); return s && s[0] >= 1 ? s[3] : 0; }, configurable: true, enumerable: true },
+    videoHeight: { get() { const s = attachedStatus(this); return s && s[0] >= 1 ? s[4] : 0; }, configurable: true, enumerable: true },
     width: { get() { return Number.parseInt(aGet(this, 'width'), 10) >>> 0; }, set(v) { aSet(this, 'width', String(v >>> 0)); }, configurable: true, enumerable: true },
     height: { get() { return Number.parseInt(aGet(this, 'height'), 10) >>> 0; }, set(v) { aSet(this, 'height', String(v >>> 0)); }, configurable: true, enumerable: true },
   });
@@ -2128,17 +2456,6 @@
     get() { return H('cookieGet'); },
     set(v) { H('cookieSet', String(v)); },
   });
-  // FontFaceSet: web fonts are loaded before scripts run (FR-CSS-11), so
-  // every font is already "loaded" from the page's point of view.
-  const fonts = {
-    status: 'loaded',
-    ready: Promise.resolve(),
-    load: () => Promise.resolve([]),
-    check: () => true,
-    add() {}, delete() {}, clear() {}, forEach() {},
-    addEventListener() {}, removeEventListener() {},
-    size: 0,
-  };
   const document = Object.create(Document.prototype);
   Object.defineProperty(document, '__id', { value: 0 });
   document.readyState = 'loading';
@@ -3061,7 +3378,12 @@
       this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
       this.headers = new Headers(init.headers || (from && from.headers));
       this.signal = init.signal || (from && from.signal) || new AbortSignal();
-      this.credentials = init.credentials || 'same-origin';
+      // RequestCredentials (Fetch §5.3): which requests carry cookies.
+      const credentials = init.credentials !== undefined ? String(init.credentials) : from ? from.credentials : 'same-origin';
+      if (!['omit', 'same-origin', 'include'].includes(credentials)) {
+        throw new TypeError(`Failed to construct 'Request': Failed to read the 'credentials' property from 'RequestInit': The provided value '${credentials}' is not a valid enum value of type RequestCredentials.`);
+      }
+      this.credentials = credentials;
       this.mode = init.mode || 'cors';
       this.cache = init.cache || 'default';
       this.redirect = init.redirect || 'follow';
@@ -3497,6 +3819,225 @@
   }
   Object.defineProperty(Document.prototype, 'styleSheets', { get() { return styleSheetList; }, configurable: true, enumerable: true });
 
+  // ---- CSS Font Loading (CSS Font Loading 3) ------------------------------
+  // `document.fonts` holds the page's `@font-face` rules (CSS-connected
+  // faces, in document order, from sheets of any origin; rules inside
+  // `@media` that does not match are left out) and the faces scripts add.
+  // `load(font)` finds the faces the `font` shorthand would use (§2.5
+  // "find the matching font faces": its named families, then style, then
+  // weight, as CSS Fonts 4 §5.2 narrows them) and loads them; the
+  // `fontLoad` host op fetches a source and checks it is a font the text
+  // stack reads. Faces added by script do not change how text renders.
+  const faceData = new WeakMap();
+  const FFD = (f) => faceData.get(f);
+  const GENERIC_STYLE = { normal: 0, italic: 1, oblique: 1 };
+  // `src` descriptor → [{ url, format } | { local }], in priority order.
+  function parseFontSrc(src, base) {
+    const out = [];
+    let depth = 0, q = null, start = 0;
+    const parts = [];
+    for (let i = 0; i <= src.length; i++) {
+      const c = src[i];
+      if (q) { if (c === q) q = null; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if (c === '(') depth++;
+      else if (c === ')') depth--;
+      else if ((c === ',' || c === undefined) && depth <= 0) { parts.push(src.slice(start, i).trim()); start = i + 1; }
+    }
+    for (const p of parts) {
+      const u = /^url\(\s*(["']?)(.*?)\1\s*\)\s*(?:format\(\s*(["']?)([^"')]*)\3\s*\))?/i.exec(p);
+      if (u) {
+        let url = null;
+        try { url = new URL(u[2], base).href; } catch (e) { /* skipped */ }
+        if (url) out.push({ url, format: u[4] ? u[4].toLowerCase() : null });
+        continue;
+      }
+      const l = /^local\(\s*(["']?)(.*?)\1\s*\)/i.exec(p);
+      if (l) out.push({ local: l[2] });
+    }
+    return out;
+  }
+  const FORMATS = ['truetype', 'opentype', 'woff', 'woff2', 'collection', 'truetype-variations', 'opentype-variations', 'woff-variations', 'woff2-variations'];
+  const unquote = (s) => s.trim().replace(/^(["'])(.*)\1$/, '$2');
+  function newFace(family, descriptors, sources, css) {
+    const f = Object.create(FontFace.prototype);
+    let resolve, reject;
+    const loaded = new Promise((r, j) => { resolve = r; reject = j; });
+    loaded.catch(() => {});
+    const d = descriptors || {};
+    const desc = (k, def) => (d[k] === undefined ? def : String(d[k]).trim() || def);
+    faceData.set(f, {
+      family: String(family), sources, css, status: 'unloaded', loaded, resolve, reject,
+      style: desc('style', 'normal'), weight: desc('weight', 'normal'), stretch: desc('stretch', 'normal'),
+      unicodeRange: desc('unicodeRange', 'U+0-10FFFF'), variant: desc('variant', 'normal'),
+      featureSettings: desc('featureSettings', 'normal'), display: desc('display', 'auto'),
+    });
+    return f;
+  }
+  class FontFace {
+    constructor(family, source, descriptors) {
+      if (arguments.length < 2) throw new TypeError(`Failed to construct 'FontFace': 2 arguments required, but only ${arguments.length} present.`);
+      const binary = source instanceof ArrayBuffer || ArrayBuffer.isView(source);
+      const f = newFace(family, descriptors, binary ? [] : parseFontSrc(String(source), document.baseURI), false);
+      Object.setPrototypeOf(f, new.target.prototype);
+      // Binary data is not read: such a face fails to load.
+      if (binary) { FFD(f).status = 'error'; FFD(f).reject(domError('SyntaxError', 'Failed to load font data.')); }
+      return f;
+    }
+    get family() { return FFD(this).family; }
+    get style() { return FFD(this).style; }
+    get weight() { return FFD(this).weight; }
+    get stretch() { return FFD(this).stretch; }
+    get unicodeRange() { return FFD(this).unicodeRange; }
+    get variant() { return FFD(this).variant; }
+    get featureSettings() { return FFD(this).featureSettings; }
+    get display() { return FFD(this).display; }
+    get status() { return FFD(this).status; }
+    get loaded() { return FFD(this).loaded; }
+    load() {
+      const d = FFD(this);
+      if (d.status !== 'unloaded') return d.loaded;
+      d.status = 'loading';
+      // Sources are tried in order (CSS Fonts 4 §4.3); `local()` fonts
+      // and unsupported formats are skipped.
+      Promise.resolve().then(() => {
+        const ok = d.sources.some((s) => s.url && (!s.format || FORMATS.includes(s.format)) && H('fontLoad', s.url));
+        d.status = ok ? 'loaded' : 'error';
+        if (ok) d.resolve(this); else d.reject(domError('NetworkError', 'A network error occurred.'));
+      });
+      return d.loaded;
+    }
+  }
+  // Faces of the page's `@font-face` rules, kept per rule text so a face
+  // keeps its status while its sheet stays the same.
+  const cssFaces = new Map();
+  function collectFaces(rules, base, out) {
+    for (const r of rules) {
+      const d = RD(r);
+      if (d.type === 4) {
+        if (g.matchMedia && !g.matchMedia(d.prelude).matches) continue;
+        collectFaces(childRules(r), base, out);
+      } else if (d.type === 12) {
+        if (g.CSS && g.CSS.supports && !g.CSS.supports(d.prelude)) continue;
+        collectFaces(childRules(r), base, out);
+      } else if (d.type === 5) {
+        const decls = {};
+        for (const t of d.decls) { const k = t.indexOf(':'); decls[t.slice(0, k)] = t.slice(k + 1, -1).trim(); }
+        if (!decls['font-family'] || !decls.src) continue;
+        const key = base + '\n' + d.decls.join('');
+        let f = cssFaces.get(key);
+        if (!f) {
+          const desc = { style: decls['font-style'], weight: decls['font-weight'], stretch: decls['font-stretch'], unicodeRange: decls['unicode-range'], display: decls['font-display'] };
+          f = newFace(unquote(decls['font-family']), desc, parseFontSrc(decls.src, base), true);
+          cssFaces.set(key, f);
+        }
+        out.push(f);
+      }
+    }
+  }
+  const addedFaces = new Set();
+  function allFaces() {
+    const out = [];
+    for (const sh of styleSheetList.__list()) {
+      const src = sheetState.get(sh).source;
+      const base = typeof src === 'string' ? document.baseURI : src.url;
+      try { collectFaces(sheetRules(sh), base, out); } catch (e) { /* unreadable sheet */ }
+    }
+    return out.concat([...addedFaces]);
+  }
+  // A face's weight range from its descriptor.
+  function weightRange(w) {
+    const n = (t) => (t === 'normal' ? 400 : t === 'bold' ? 700 : Number(t));
+    const parts = String(w).trim().split(/\s+/).map(n).filter((x) => !Number.isNaN(x));
+    return parts.length ? [parts[0], parts[parts.length - 1]] : [400, 400];
+  }
+  // How far a face's weight is from `want`, in CSS Fonts 4 §5.2 step 4
+  // order: smaller is preferred (0 when the range holds it).
+  function weightDistance([lo, hi], want) {
+    if (lo <= want && want <= hi) return 0;
+    const below = hi < want, gap = below ? want - hi : lo - want;
+    if (want >= 400 && want <= 500) {
+      if (!below && lo <= 500) return gap;
+      return below ? 1000 + gap : 2000 + gap;
+    }
+    if (want < 400) return below ? gap : 1000 + gap;
+    return below ? 1000 + gap : gap;
+  }
+  function inUnicodeRange(range, text) {
+    const spans = String(range).split(',').map((r) => {
+      const m = /^\s*U\+([0-9A-F?]+)(?:-([0-9A-F]+))?\s*$/i.exec(r);
+      if (!m) return null;
+      if (m[1].includes('?')) return [parseInt(m[1].replace(/\?/g, '0'), 16), parseInt(m[1].replace(/\?/g, 'F'), 16)];
+      return [parseInt(m[1], 16), parseInt(m[2] || m[1], 16)];
+    }).filter(Boolean);
+    for (const ch of text) {
+      const c = ch.codePointAt(0);
+      if (spans.some(([a, b]) => c >= a && c <= b)) return true;
+    }
+    return false;
+  }
+  function matchFaces(font, text, method) {
+    const parts = H('cvFontParts', String(font));
+    if (!parts) {
+      const msg = `Could not resolve '${String(font)}' as a font.`;
+      throw domError('SyntaxError', method === 'check' ? `Failed to execute 'check' on 'FontFaceSet': ${msg}` : msg);
+    }
+    const [italic, weight, families] = parts;
+    const faces = allFaces();
+    const matched = [];
+    for (const [family, generic] of families) {
+      if (generic) continue;
+      let cands = faces.filter((f) => FFD(f).family.toLowerCase() === family.toLowerCase() && inUnicodeRange(FFD(f).unicodeRange, text));
+      if (!cands.length) continue;
+      // Style first: the requested style if present, else the other.
+      const want = italic ? 1 : 0;
+      const styleOf = (f) => GENERIC_STYLE[FFD(f).style.split(/\s/)[0].toLowerCase()] || 0;
+      if (cands.some((f) => styleOf(f) === want)) cands = cands.filter((f) => styleOf(f) === want);
+      // Then the nearest weight.
+      const dist = (f) => weightDistance(weightRange(FFD(f).weight), weight);
+      const best = Math.min(...cands.map(dist));
+      for (const f of cands) if (dist(f) === best && !matched.includes(f)) matched.push(f);
+    }
+    return matched;
+  }
+  class FontFaceSet extends EventTarget {
+    constructor() { super(); throw new TypeError('Illegal constructor'); }
+    get size() { return allFaces().length; }
+    get status() { return allFaces().some((f) => FFD(f).status === 'loading') ? 'loading' : 'loaded'; }
+    get ready() {
+      const pending = allFaces().filter((f) => FFD(f).status === 'loading').map((f) => FFD(f).loaded.catch(() => {}));
+      return Promise.all(pending).then(() => fonts);
+    }
+    add(face) {
+      if (!(face instanceof FontFace)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+      if (FFD(face).css) throw domError('InvalidModificationError', "Failed to execute 'add' on 'FontFaceSet': Cannot add a CSS-connected FontFace.");
+      addedFaces.add(face);
+      return this;
+    }
+    delete(face) { return !!face && !FFD(face)?.css && addedFaces.delete(face); }
+    clear() { addedFaces.clear(); }
+    has(face) { return allFaces().includes(face); }
+    forEach(cb, thisArg) { for (const f of allFaces()) cb.call(thisArg, f, f, this); }
+    values() { return allFaces()[Symbol.iterator](); }
+    keys() { return this.values(); }
+    entries() { return allFaces().map((f) => [f, f])[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.values(); }
+    load(font, text = ' ') {
+      let faces;
+      try { faces = matchFaces(font, String(text), 'load'); } catch (e) { return Promise.reject(e); }
+      return Promise.all(faces.map((f) => f.load()));
+    }
+    check(font, text = ' ') {
+      return matchFaces(font, String(text), 'check').every((f) => FFD(f).status === 'loaded');
+    }
+  }
+  for (const k of ['onloading', 'onloadingdone', 'onloadingerror']) FontFaceSet.prototype[k] = null;
+  const fonts = Object.create(FontFaceSet.prototype);
+  for (const C of [FontFace, FontFaceSet]) {
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    Object.defineProperty(g, C.name, { value: C, writable: true, configurable: true, enumerable: false });
+  }
+
   function startLinkLoads(root, sync) {
     if (!root || typeof root.__id !== 'number') return;
     if (root.nodeType === 1) startLinkLoad(root, sync);
@@ -3510,7 +4051,7 @@
     const signal = req.signal;
     if (signal.aborted) return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
-      const id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(req.__body));
+      const id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(req.__body), req.credentials);
       if (id === null) { reject(new TypeError('Failed to fetch')); return; }
       let done = false;
       const onAbort = () => { if (!done) { done = true; reject(signal.reason); } };
@@ -3577,7 +4118,8 @@
       if (this.readyState !== 1 || this.__id !== null) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError');
       const req = this.__req;
       const b = req.method === 'GET' || req.method === 'HEAD' ? null : bodyText(body, req.headers);
-      this.__id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(b));
+      // withCredentials: cookies on cross-origin requests too (XHR §3.5.4).
+      this.__id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(b), this.withCredentials ? 'include' : 'same-origin');
       const gen = this.__gen;
       if (!req.async) { this.__deliver(gen); return; }
       this.__event('loadstart');
@@ -5345,6 +5887,18 @@
     hasFeature() { return true; }
   }
   const implementation = Object.create(DOMImplementation.prototype);
+  // DOMParser (HTML §8.5.1): HTML strings become separate documents
+  // (scripting disabled, scripts never run). XML types are parsed as HTML.
+  const DOM_PARSER_TYPES = ['text/html', 'text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
+  class DOMParser {
+    parseFromString(string, type) {
+      if (arguments.length < 2) throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only ${arguments.length} present.`);
+      if (!DOM_PARSER_TYPES.includes(String(type))) throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${String(type)}' is not a valid enum value of type SupportedType.`);
+      return wrap(H('parseDocument', String(string)));
+    }
+  }
+  Object.defineProperty(DOMParser.prototype, Symbol.toStringTag, { value: 'DOMParser', configurable: true });
+  Object.defineProperty(g, 'DOMParser', { value: DOMParser, writable: true, configurable: true, enumerable: false });
   Object.defineProperty(Document.prototype, 'implementation', { get() { return implementation; }, configurable: true, enumerable: true });
 
   // ---- DOM traversal (DOM §6) and node constants -------------------------
@@ -6127,6 +6681,7 @@
     __fire(type) {
       if (isWorker) return; // a worker has no document to load
       if (type === 'DOMContentLoaded') {
+        startParserMedia();
         document.readyState = 'interactive';
         document.dispatchEvent(new Event('readystatechange'));
         document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
@@ -6654,16 +7209,6 @@
         Object.defineProperty(Element.prototype, 'role', accessor(function () { return aGet(this, 'role'); },
           function (v) { if (v === null) aRemove(this, 'role'); else aSet(this, 'role', String(v)); }));
       }
-      // Attr nodes are plain snapshots here.
-      const attrNode = (el, name) => {
-        const v = aGet(el, name);
-        if (v === null) return null;
-        const a = Object.create(g.Attr ? g.Attr.prototype : Object.prototype);
-        Object.defineProperties(a, { name: { value: name, enumerable: true }, localName: { value: name, enumerable: true }, ownerElement: { value: el, enumerable: true },
-          specified: { value: true, enumerable: true }, namespaceURI: { value: null, enumerable: true }, prefix: { value: null, enumerable: true },
-          value: { get() { return aGet(el, name); }, set(x) { aSet(el, name, x); }, enumerable: true } });
-        return a;
-      };
       const pointerCaptures = new Map();
       Object.defineProperties(Element.prototype, {
         hasAttributes: method(function hasAttributes() { return this.attributes.length > 0; }),
@@ -6671,7 +7216,7 @@
         removeAttributeNS: method(function removeAttributeNS(_, n) { aRemove(this, n); }),
         getAttributeNode: method(function getAttributeNode(n) { return attrNode(this, String(n).toLowerCase()); }),
         getAttributeNodeNS: method(function getAttributeNodeNS(_, n) { return attrNode(this, String(n)); }),
-        setAttributeNode: method(function setAttributeNode(a) { const old = attrNode(this, a.name); aSet(this, a.name, a.value); return old; }),
+        setAttributeNode: method(function setAttributeNode(a) { return attrAttach(this, a, "setAttributeNode' on 'Element"); }),
         setAttributeNodeNS: method(function setAttributeNodeNS(a) { return this.setAttributeNode(a); }),
         removeAttributeNode: method(function removeAttributeNode(a) { aRemove(this, a.name); return a; }),
         getElementsByTagNameNS: method(function getElementsByTagNameNS(_, n) { return this.getElementsByTagName(n); }),
@@ -6755,7 +7300,7 @@
       const docLegacy = { alinkColor: '', bgColor: '', fgColor: '', linkColor: '', vlinkColor: '' };
       let designMode = 'off';
       Object.defineProperties(Document.prototype, {
-        createAttribute: method(function createAttribute(n) { const el = document.createElement('div'); aSet(el, n, ''); return attrNode(el, String(n).toLowerCase()); }),
+        createAttribute: method(function createAttribute(n) { return attrDetached(String(n).toLowerCase(), ''); }),
         createAttributeNS: method(function createAttributeNS(_, n) { return this.createAttribute(String(n).replace(/^.*:/, '')); }),
         createCDATASection: method(function createCDATASection() { throw domError('NotSupportedError', "Failed to execute 'createCDATASection' on 'Document': This operation is not supported for HTML documents."); }),
         createProcessingInstruction: method(function createProcessingInstruction() { throw domError('NotSupportedError', 'Processing instructions are not supported here.'); }),

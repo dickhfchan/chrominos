@@ -1396,6 +1396,12 @@ impl Bitmap {
         Ok((Self { pixmap }, w, h))
     }
 
+    /// The pixels: premultiplied RGBA rows, top to bottom.
+    #[must_use]
+    pub fn pixels(&self) -> &[u8] {
+        self.pixmap.data()
+    }
+
     /// Natural width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {

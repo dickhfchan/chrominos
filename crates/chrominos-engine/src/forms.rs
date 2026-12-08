@@ -332,7 +332,7 @@ impl Page {
         // calling, which a fresh `Instant::now()` would always be after.
         let due = || std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1)).unwrap_or_else(std::time::Instant::now);
         let messages = (!self.outbox.is_empty() || mail).then(due);
-        [self.script_wake, self.frames_wake(), messages].into_iter().flatten().min()
+        [self.script_wake, self.frames_wake(), messages, self.media_wake()].into_iter().flatten().min()
     }
 
     /// Runs the page's timers that have come due and the handlers of
@@ -341,6 +341,10 @@ impl Page {
     /// navigation script asked for.
     pub fn poll_scripts(&mut self) -> PageAction {
         let mut frames_changed = self.poll_frames();
+        // Video frames and sizes the players produced.
+        if self.poll_media() {
+            frames_changed = true;
+        }
         // CSS images that finished loading.
         if self.images.take_css() {
             self.repaint();

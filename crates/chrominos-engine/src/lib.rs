@@ -46,6 +46,7 @@ mod script;
 mod fonts;
 mod forms;
 mod frames;
+mod media;
 mod pointer;
 mod script_layout;
 mod computed_style;
@@ -86,6 +87,8 @@ pub struct Timings {
 /// A loaded document and its rendering products.
 pub struct Page {
     url: Option<Url>,
+    /// The document's video players (FR-MEDIA-2), shared with its scripts.
+    media: chrominos_media::Media,
     document: Document,
     stylesheets: Vec<Stylesheet>,
     /// The document's `@font-face` families.
@@ -239,6 +242,7 @@ impl Page {
         let memo = SheetMemo::default();
         let has_scripts = scripting && document.descendants(document.root()).any(|n| document.node(n).as_element().is_some_and(|e| e.local_name == "script"));
         let shared = script_layout::Shared::new(base_url.clone(), viewport, linked_sheet_urls(&document, base_url.as_ref()));
+        let media = chrominos_media::Media::new(!script::interactive_loads());
         let script::Ran { session, navigation: load_navigation, messages, scrolls } = std::thread::scope(|scope| {
             if has_scripts {
                 let snapshot = document.clone();
@@ -246,12 +250,13 @@ impl Page {
                 scope.spawn(move || {
                     let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo);
                     let res = Subresources { stylesheets, web_fonts: WebFonts::new(), images: Images::default(), parse: Duration::ZERO };
-                    let mut preview = Self::assemble(snapshot, base, viewport, res, None);
+                    // No players: the preview must not start decoders.
+                    let mut preview = Self::assemble(snapshot, base, viewport, res, None, chrominos_media::Media::inert());
                     preview.update_rendering();
                     first_paint(preview);
                 });
             }
-            if scripting { script::run(&mut document, base_url.as_ref(), viewport, shared.handle()) } else { script::Ran::default() }
+            if scripting { script::run(&mut document, base_url.as_ref(), viewport, shared.handle(), media.clone()) } else { script::Ran::default() }
         });
         let parse = t0.elapsed(); // includes script execution
         let label = base_url.as_ref().map_or_else(String::new, |u| u.as_str().chars().take(90).collect::<String>());
@@ -261,13 +266,17 @@ impl Page {
         // at once. Web fonts need the stylesheets, so they load while
         // images do.
         let (stylesheets, web_fonts, images) = std::thread::scope(|scope| {
-            let images = scope.spawn(|| load_images(&document, base_url.as_ref()));
+            let images = scope.spawn(|| {
+                let mut images = load_images(&document, base_url.as_ref());
+                images.posters = media::load_posters(&document, base_url.as_ref());
+                images
+            });
             let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
             let web_fonts = fonts::load_web_fonts(&sheets, &env);
             (sheets, web_fonts, images.join().unwrap_or_default())
         });
         frames::trace(|| format!("load phase: subresources done after {} ms: {}", t0.elapsed().as_millis(), short()));
-        let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session);
+        let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session, media);
         page.load_navigation = match load_navigation {
             Some(chrominos_js::Navigation::Url(u)) => Some(u),
             // A form submitted by script during load: GET forms only.
@@ -289,10 +298,11 @@ impl Page {
         page
     }
 
-    fn assemble(document: Document, url: Option<Url>, viewport: Viewport, res: Subresources, script: Option<chrominos_js::ScriptSession>) -> Self {
+    fn assemble(document: Document, url: Option<Url>, viewport: Viewport, res: Subresources, script: Option<chrominos_js::ScriptSession>, media: chrominos_media::Media) -> Self {
         let Subresources { stylesheets, web_fonts, images, parse } = res;
         Self {
             url,
+            media,
             document,
             stylesheets,
             web_fonts: Arc::new(web_fonts),
@@ -324,6 +334,8 @@ impl Page {
 
     /// Re-runs style, layout and paint (e.g. after a viewport change).
     pub fn update_rendering(&mut self) {
+        // Videos: players for new sources, and their boxes' sizes.
+        self.sync_media();
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (self.viewport.width as f32, self.viewport.height as f32);
         let ctx = StyleContext {
@@ -508,7 +520,9 @@ impl Page {
     /// embed), so boxes stacked above a frame cover it.
     pub fn paint_into(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
         canvas.draw_scrolled_with(&self.display_list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| {
-            self.paint_frame(c, id, area);
+            if !self.paint_video(c, id, area) {
+                self.paint_frame(c, id, area);
+            }
         });
     }
 
@@ -1135,6 +1149,8 @@ struct Subresources {
 #[derive(Default)]
 struct Images {
     bitmaps: HashMap<NodeId, Arc<Bitmap>>,
+    /// `<video poster>` images, shown until the video has a frame.
+    posters: HashMap<NodeId, Arc<Bitmap>>,
     sizes: ImageSizes,
     /// The canvas pixels each `<canvas>` bitmap in `bitmaps` was made from.
     canvas_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
@@ -2017,7 +2033,10 @@ mod tests {
     fn sibling_frames_find_each_other_by_name() {
         let enc = |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
         let a = enc("<script>addEventListener('message', e => { if (e.source === parent.frames.b) parent.postMessage(name + ' got ' + e.data, '*'); });</script>");
-        let b = enc("<script>setTimeout(() => parent.frames.a.postMessage('hi from ' + name, '*'), 200);</script>");
+        // A message to a frame whose document has not loaded is lost (as in
+        // Chrome, where it reaches the initial about:blank document), and
+        // the frames load in parallel: `b` sends until `a` has answered.
+        let b = enc("<script>setInterval(() => parent.frames.a.postMessage('hi from ' + name, '*'), 200);</script>");
         let html = format!("<!doctype html><iframe name=a src=\"{a}\"></iframe><iframe name=b src=\"{b}\"></iframe><script>addEventListener('message', e => {{ document.title = e.data; }});</script>");
         let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
         poll_until(&mut p, |p| !p.title().is_empty());
@@ -2226,6 +2245,85 @@ mod tests {
         let mut p = Page::from_html(html, None, Viewport::new(400, 300));
         poll_until(&mut p, |p| !p.title().is_empty());
         assert_eq!(p.title(), "ad:true av:true bd:false bv:false size:100");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn videos_play_their_frames_and_fire_media_events() {
+        // FR-MEDIA-2: the test clip's frame n is drawn with red n·255/59 and
+        // n in binary along the top band; 60 frames at 30 fps.
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4").canonicalize().unwrap();
+        let html = format!(
+            "<!doctype html><body style='margin:0'><video id=v src='{}' muted autoplay></video><script>\
+             const v = document.getElementById('v'); const log = [];\
+             for (const t of ['loadstart','durationchange','resize','loadedmetadata','progress','suspend','loadeddata','canplay','canplaythrough','play','playing','pause','seeking','seeked','ended'])\
+               v.addEventListener(t, () => {{ if (!log.includes(t)) log.push(t); document.title = log.join(' '); }});\
+             </script>",
+            Url::from_file_path(&clip).unwrap()
+        );
+        let mut p = Page::from_html(&html, Some(Url::from_file_path(&clip).unwrap()), Viewport::new(400, 300));
+        assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size");
+        let red = |p: &Page| pixel_at(p, 0.0, 160, 200)[0];
+        let start = red(&p);
+        poll_until(&mut p, |p| red(p) > start.saturating_add(80));
+        let mid = red(&p);
+        assert!(start < 100 && mid > start + 80, "the frames advance as it plays: red {start} then {mid}");
+        poll_until(&mut p, |p| p.title().contains("ended"));
+        assert_eq!(
+            p.title(),
+            "loadstart durationchange resize loadedmetadata progress suspend loadeddata canplay play playing canplaythrough pause ended",
+            "Chrome's order for a muted autoplay video (recorded from Chrome up to canplaythrough), then the end (HTML §4.8.11.8)"
+        );
+        // The frame number along the top band (8 blocks of 40 px).
+        let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));
+        assert_eq!(number(&p), 59, "the last frame shows at the end");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn audio_elements_load_play_and_follow_the_autoplay_policy() {
+        // FR-MEDIA-3. canPlayType: Chrome's answers where the players can
+        // play the type (recorded from Chrome), '' where they cannot.
+        let tone = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/tone-aac.m4a").canonicalize().unwrap();
+        let html = format!(
+            "<!doctype html><script>\
+             const a = document.createElement('audio'); const log = [];\
+             const types = ['audio/mp4', 'audio/mp4; codecs=\"mp4a.40.2\"', 'audio/mp4; codecs=\"mp4a.40\"', 'video/mp4; codecs=\"avc1.640028,mp4a.40.2\"', 'audio/mp4; codecs=\"avc1.42E01E\"', 'audio/x-m4a', 'audio/mp4; codecs=\"mp4a.40.5\"', 'audio/webm; codecs=\"opus\"'];\
+             const answers = types.map((t) => a.canPlayType(t) || '-').join(' ');\
+             const s = new Audio('{}');\
+             for (const t of ['loadedmetadata', 'canplaythrough', 'play', 'playing', 'ended']) s.addEventListener(t, () => {{ log.push(t); report(); }});\
+             let refused = '';\
+             function report() {{ document.title = [answers, refused, s.duration, log.join(',')].join(' | '); }}\
+             s.addEventListener('canplaythrough', () => {{\
+               s.play().catch((e) => {{ refused = e.name; s.muted = true; s.currentTime = 1.8; s.play(); report(); }});\
+             }}, {{ once: true }});\
+             </script>",
+            Url::from_file_path(&tone).unwrap()
+        );
+        let mut p = Page::from_html(&html, Some(Url::from_file_path(&tone).unwrap()), Viewport::new(400, 300));
+        poll_until(&mut p, |p| p.title().ends_with("ended"));
+        assert_eq!(
+            p.title(),
+            "maybe probably maybe probably - maybe - - | NotAllowedError | 2 | loadedmetadata,canplaythrough,play,playing,ended",
+            "sound needs a user gesture; muted, it plays to the end"
+        );
+    }
+
+    /// Flex items are laid out several times (measured, laid out,
+    /// stretched); nested flex containers multiplied that until Facebook's
+    /// login page never finished. Remembered item layouts keep it linear.
+    #[test]
+    fn deeply_nested_flex_boxes_lay_out_quickly() {
+        let depth = 40;
+        let open: String = (0..depth).map(|i| format!("<div style='display:flex;flex-direction:{};padding:1px'>", if i % 2 == 0 { "column" } else { "row" })).collect();
+        let html = format!("<!doctype html><body style='margin:0'>{open}<span id=t>deep</span>{}</body>", "</div>".repeat(depth));
+        let t = std::time::Instant::now();
+        let p = Page::from_html(&html, None, Viewport::new(800, 600));
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{depth} nested flex boxes took {took:?}");
+        // The text sits inside 40 one-pixel paddings.
+        let (x, y, _, _) = rect(&p, "t");
+        assert_eq!((x, y), (40.0, 40.0));
     }
 
     #[test]

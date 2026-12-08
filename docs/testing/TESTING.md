@@ -78,6 +78,7 @@ For each page the harness:
 | 095-canvas | 0.37% (Canvas 2D: text and curve anti-aliasing; fills, gradients, patterns, composites, images and pixels match) | 0.6% |
 | 104-shadow-dom | 0.32% (declarative shadow roots, scoped styles, slots, custom elements; text anti-aliasing) | 0.4% |
 | 105-css-images | 0.30% (`url()` backgrounds sized, positioned and tiled; image, gradient and tiled masks; scaled SVGs are resampled, Chrome redraws them) | 0.4% |
+| 106-video | 0.14% (first frames of an H.264 High-profile clip with B-frames at natural size, a set width and letterboxed in a fixed box; a poster; an empty 300×150 box; a frame shown after a script seek from `loadedmetadata`; decoded colours within 1 level of Chrome's; the frame videos use `preload="auto"` because headless Chrome paints a `preload="metadata"` video's first frame only when decoding beats the screenshot) | 1.0% |
 
 The remaining text mismatch is glyph-edge anti-aliasing: CoreText versus
 tiny-skia (ADR-0002). Line positions, line breaks and ink bounding boxes match
@@ -216,7 +217,7 @@ Web Crypto, `DOMRect`, document collections, interface tags, body bytes,
 `TextDecoder`, `FormData`, and the members `CHROMINOS_API_LOG` showed Google's
 pages looking for: `window.chrome`, `Navigator`, permissions, battery,
 storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
-`tabIndex`, `Screen`, WHATWG Streams, Compression Streams; 284 cases). Event order across tasks is checked by unit tests whose expected
+`tabIndex`, `Screen`, WHATWG Streams, Compression Streams, `DOMStringMap`; 285 cases). Event order across tasks is checked by unit tests whose expected
 strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 
@@ -225,6 +226,51 @@ font serialisation, invalid values being ignored, exceptions, transforms,
 `ImageData`, hit testing, and single-pixel reads after fills, composites,
 clips, gradients, patterns, `drawImage` and `putImageData` (premultiplication
 rounding included). Rendering as a whole is compared by `tests/pages/095-canvas.html`.
+
+Video (FR-MEDIA-2, ADR-0021) uses `tests/pages/assets/frames-320x240-high.mp4`,
+made by macOS's encoder with `scripts/make-test-clip.swift` (H.264 High profile,
+B-frames, an edit list; frame n shows n in binary along its top band, so a
+wrong order or position shows as a wrong number). Besides `106-video`,
+`chrominos-media`'s tests check decoding order and seeking frame by frame,
+and the engine's `videos_play_their_frames_and_fire_media_events` plays a
+muted autoplay video to its end: the frames advance, the media events
+follow Chrome's order (recorded from headless Chrome with
+`--autoplay-policy=no-user-gesture-required`: loadstart, durationchange,
+resize, loadedmetadata, progress, suspend, loadeddata, canplay, play,
+playing, canplaythrough), and the last frame shows at `ended`.
+
+Sound (FR-MEDIA-3) uses `tests/pages/assets/tone-aac.m4a` and
+`frames-320x240-high-aac.mp4` (the same generator with an audio length: AAC-LC,
+44.1 kHz stereo, a sine at 440 Hz for the first second and 880 Hz after, 0.5
+on the left and 0.25 on the right, so pitch says which media time is heard and
+level says which channel). Sound cannot be screenshotted, so the oracle is
+macOS's own AAC decoder: `matches_the_platform_decoder` runs `afconvert` and
+compares sample by sample (same length and alignment after trimming the
+priming; measured 133 dB signal to noise). `sound_follows_the_clock_through_seeks_and_pauses`
+runs the real decoding thread against an output without a device and plays the
+device's part itself: the pitch heard follows seeks forward and back, pauses and
+mutes are silent, and volume scales the level. Durations and `canPlayType`
+answers were recorded from Chrome (`audio_elements_load_play_and_follow_the_autoplay_policy`).
+Sound tests never open the output device: page loads for screenshots and tests
+use blocking players, which are silent.
+
+`document.fonts` (FR-JS-19) is checked against Chrome the same way: a page
+with `@font-face` rules (one loadable font, one missing, one under
+`@media print`) was loaded in headless Chrome and its 20 result lines are the
+expected output of `document_fonts_find_and_load_font_faces`. The font it
+loads, `tests/pages/assets/fonts/csstest-weights-400.ttf`, is a CSSTest font
+from web-platform-tests under the SIL Open Font License
+(`OFL-csstest.txt` beside it).
+
+Request metadata and credentials (FR-NET-12, FR-NET-13) are checked against
+Chrome with local servers: the same page and paths were loaded in headless
+Chrome (a page origin and an API origin on two ports of 127.0.0.1: same site,
+other origin) and its results recorded as the expected lines of
+`credentials_include_sends_cookies_across_origins` and
+`script_requests_carry_origin_referer_and_fetch_metadata`. With the two
+origins on different sites (localhost and 127.0.0.1), Chrome sends no cookie
+even with `credentials: 'include'`: its SameSite=Lax default, which Chrominos
+does not implement yet.
 
 Inline SVG is compared by `tests/pages/103-inline-svg.html` (Google-style
 `currentColor` icons, CSS and attribute fills, `viewBox` scaling and

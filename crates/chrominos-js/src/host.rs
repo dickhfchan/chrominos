@@ -69,6 +69,8 @@ pub(crate) struct Host {
     pub canvas: crate::canvas::Canvases,
     /// Lays the document out for geometry reads (FR-JS-5).
     pub layout: Option<crate::LayoutHandle>,
+    /// The document's video players (FR-MEDIA-2), shared with the engine.
+    pub media: Option<chrominos_media::Media>,
     /// The last layout, until the document changes or the task ends.
     laid_out: Option<Box<dyn crate::PageLayout>>,
     /// Scroll offsets script set on scroll containers this task
@@ -78,7 +80,7 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, laid_out: None, scrolls: std::collections::HashMap::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, scrolls: std::collections::HashMap::new() }
     }
 
     /// Drops the cached layout: the document, the viewport or a scroll
@@ -321,6 +323,18 @@ impl Host {
                 self.doc.append_child(html, body);
                 id(d)
             }
+            // `DOMParser.parseFromString(…, 'text/html')`: a whole document,
+            // parsed with scripting disabled, whose scripts never run.
+            "parseDocument" => {
+                let src = chrominos_html::parse(&s(0));
+                let d = self.doc.create_element(chrominos_dom::INERT_DOCUMENT, Vec::new());
+                for c in src.children(src.root()).collect::<Vec<_>>() {
+                    let n = import(&src, c, &mut self.doc);
+                    self.mark_scripts_started(n);
+                    self.doc.append_child(d, n);
+                }
+                id(d)
+            }
             "text" => id(self.doc.create_text(&s(0))),
             "comment" => id(self.doc.create_comment(&s(0))),
             "insert" => {
@@ -487,6 +501,64 @@ impl Host {
             "framed" => HostValue::Bool(self.framed),
             op if op.starts_with("crypto") => crate::crypto::call(op, args),
             "compress" | "decompress" => crate::compression::call(op, args),
+            // Video players (FR-MEDIA-2). Without a player set (a worker,
+            // or an embedder without media), every source fails.
+            "mediaSupported" => HostValue::Bool(self.media.is_some()),
+            "mediaOpen" => {
+                let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Bool(false) };
+                let Ok(url) = Url::parse(&s(1)) else { return HostValue::Bool(false) };
+                let flag = |i: usize| matches!(arg(i), Some(HostValue::Bool(true)));
+                m.open(n.index(), &url, flag(2), flag(3));
+                // Script's players outlive their element's place in the
+                // document (`new Audio(url).play()`).
+                m.pin(n.index());
+                HostValue::Bool(true)
+            }
+            // Loads a web font for `FontFace.load()` (CSS Font Loading §2.2):
+            // true when the file arrives and is a font the text stack reads
+            // (`@font-face` fonts in the page's sheets are usually cached
+            // already: the engine loads them before scripts run).
+            "fontLoad" => {
+                let ok = arg(0)
+                    .and_then(|v| Url::parse(&v.as_str()).ok())
+                    .filter(|u| matches!(u.scheme(), "http" | "https" | "file" | "data"))
+                    .and_then(|u| chrominos_net::fetch(&u).ok())
+                    .filter(|r| (200..300).contains(&r.status))
+                    .and_then(|r| chrominos_text::FontContext::global().load_web_font(&r.body));
+                HostValue::Bool(ok.is_some())
+            }
+            "mediaVolume" => {
+                if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
+                    m.set_volume(n.index(), arg(1).and_then(HostValue::as_number).unwrap_or(1.0), matches!(arg(2), Some(HostValue::Bool(true))));
+                }
+                HostValue::Undefined
+            }
+            "mediaPlay" | "mediaPause" | "mediaSeek" | "mediaLoop" => {
+                if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
+                    let k = n.index();
+                    match op {
+                        "mediaPlay" => m.play(k),
+                        "mediaPause" => m.pause(k),
+                        "mediaSeek" => m.seek(k, arg(1).and_then(HostValue::as_number).unwrap_or(0.0)),
+                        _ => m.set_loop(k, matches!(arg(1), Some(HostValue::Bool(true)))),
+                    }
+                }
+                HostValue::Undefined
+            }
+            "mediaStatus" => {
+                let Some(st) = self.media.as_ref().zip(self.node(arg(0))).and_then(|(m, n)| m.status(n.index())) else { return HostValue::Null };
+                HostValue::Array(vec![
+                    HostValue::Number(f64::from(st.ready_state)),
+                    HostValue::Number(st.time),
+                    HostValue::Number(st.duration),
+                    HostValue::Number(f64::from(st.width)),
+                    HostValue::Number(f64::from(st.height)),
+                    HostValue::Bool(st.paused),
+                    HostValue::Bool(st.ended),
+                    HostValue::Bool(st.seeking),
+                    st.error.map_or(HostValue::Null, HostValue::String),
+                ])
+            }
             "parentOrigin" => self.parent_origin.clone().map_or(HostValue::Null, HostValue::String),
             "windowName" => HostValue::String(self.window_name.clone()),
             // ---- workers and transferred ports (see crate::mail) ----
@@ -676,7 +748,7 @@ impl Host {
             }
             // Canvas 2D (canvas.rs). Most operations take the canvas element
             // first; a few need no canvas.
-            "cvColor" | "cvFont" | "cvInPath" | "cvInStroke" | "cvMeasure" => self.canvas.call(op, None, args),
+            "cvColor" | "cvFont" | "cvFontParts" | "cvInPath" | "cvInStroke" | "cvMeasure" => self.canvas.call(op, None, args),
             op if op.starts_with("cv") || op == "imgSize" || op == "imgDrop" => {
                 let node = self.node(args.first()).map(NodeId::index);
                 let r = self.canvas.call(op, node, args.get(1..).unwrap_or(&[]));

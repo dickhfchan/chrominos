@@ -284,6 +284,7 @@
   "gzip:hello hello hello hello compression streams|deflate:hello hello hello hello compression streams|deflate-raw:hello hello hello hello compression streams",
   "31,139,8,true",
   "throws TypeError",
-  "TypeError"
+  "TypeError",
+  "true | true | [object DOMStringMap] | DOMStringMap | 0 | false | fooBar | true | TypeError: Failed to construct 'DOMStringMap': Illegal constructor | 5 | {\"fooBar\":\"x\",\"newKey\":\"5\"} | true | false"
  ]
 }

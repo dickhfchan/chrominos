@@ -2210,6 +2210,25 @@ mod tests {
     }
 
     #[test]
+    fn observers_report_sizes_and_intersections_with_any_root() {
+        // YouTube observes with `root: document`: the check threw ("not a
+        // function", a Document has no getBoundingClientRect) on every
+        // frame, so nothing was ever reported.
+        let html = "<!doctype html><body style='margin:0'><div id=a style='width:100px;height:50px'></div>\
+            <div id=b style='margin-top:2000px;height:10px'></div><script>\
+            const seen = [];\
+            const a = document.getElementById('a'), b = document.getElementById('b');\
+            const io = (root) => new IntersectionObserver(es => es.forEach(e => seen.push((e.target.id) + (root ? 'd' : 'v') + ':' + e.isIntersecting)), {root});\
+            for (const root of [null, document]) { const o = io(root); o.observe(a); o.observe(b); }\
+            new ResizeObserver(es => seen.push('size:' + es[0].contentRect.width)).observe(a);\
+            setTimeout(() => { document.title = seen.sort().join(' '); }, 100);\
+            </script>";
+        let mut p = Page::from_html(html, None, Viewport::new(400, 300));
+        poll_until(&mut p, |p| !p.title().is_empty());
+        assert_eq!(p.title(), "ad:true av:true bd:false bv:false size:100");
+    }
+
+    #[test]
     fn frames_paint_in_place_under_what_covers_them() {
         // Google's sign-in parks a 300×150 frame at the top-left with
         // `z-index: -1` under its full-page background: it showed as a

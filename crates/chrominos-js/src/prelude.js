@@ -5633,7 +5633,8 @@
     disconnect() { this.__targets.clear(); sizeObservers.delete(this); }
     takeRecords() { return []; }
     __check() {
-      const root = this.root ? this.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, g.innerWidth, g.innerHeight);
+      // A Document root (or none) means that document's viewport (IntersectionObserver §2.2).
+      const root = this.root && this.root.nodeType === 1 ? this.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, g.innerWidth, g.innerHeight);
       const entries = [];
       for (const [t, last] of this.__targets) {
         const b = t.getBoundingClientRect();

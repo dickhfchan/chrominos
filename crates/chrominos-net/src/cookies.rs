@@ -216,6 +216,71 @@ fn matching(url: &Url, origin: Origin) -> String {
     hits.iter().map(|c| if c.name.is_empty() { c.value.clone() } else { format!("{}={}", c.name, c.value) }).collect::<Vec<_>>().join("; ")
 }
 
+/// A cookie date (RFC 6265 §5.1.1), as lenient as Chrome: tokens in any
+/// order, so `Fri, 08-Dec-2027 01:33:00 GMT` (Netscape's form, which
+/// Taobao sends for its login cookies and a strict HTTP-date parser
+/// rejects), RFC 1123, RFC 850 and asctime dates all parse. Two-digit
+/// years 70–99 are 19xx, 00–69 20xx.
+fn parse_cookie_date(s: &str) -> Option<SystemTime> {
+    let delimiter = |ch: char| matches!(ch, '\t' | '\x20'..='\x2f' | '\x3b'..='\x40' | '\x5b'..='\x60' | '\x7b'..='\x7e');
+    // 1*max DIGIT, then nothing or a non-digit and anything.
+    let digits = |t: &str, min: usize, max: usize| -> Option<u32> {
+        let n = t.bytes().take_while(u8::is_ascii_digit).count();
+        (min..=max).contains(&n).then(|| t[..n].parse().ok())?
+    };
+    let (mut time, mut day, mut month, mut year) = (None, None, None, None);
+    for token in s.split(delimiter).filter(|t| !t.is_empty()) {
+        if time.is_none() {
+            let mut f = token.splitn(3, ':');
+            if let (Some(h), Some(m), Some(sec)) = (f.next(), f.next(), f.next())
+                && let (Some(h), Some(m), Some(sec)) = (digits(h, 1, 2).filter(|_| h.len() <= 2), digits(m, 1, 2).filter(|_| m.len() <= 2), digits(sec, 1, 2))
+            {
+                time = Some((h, m, sec));
+                continue;
+            }
+        }
+        if day.is_none()
+            && let Some(d) = digits(token, 1, 2)
+        {
+            day = Some(d);
+            continue;
+        }
+        if month.is_none() && token.len() >= 3 {
+            const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+            let head = token.get(..3).map(str::to_ascii_lowercase);
+            if let Some(m) = MONTHS.iter().position(|m| head.as_deref() == Some(*m)) {
+                month = Some(m as u32 + 1);
+                continue;
+            }
+        }
+        if year.is_none()
+            && let Some(y) = digits(token, 2, 4)
+        {
+            year = Some(y);
+        }
+    }
+    let ((h, mi, sec), d, mo, mut y) = (time?, day?, month?, year?);
+    if (70..=99).contains(&y) {
+        y += 1900;
+    } else if y <= 69 {
+        y += 2000;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo as usize - 1];
+    if y < 1601 || d < 1 || d > month_days || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    // Days since 1970-01-01 (Hinnant's days_from_civil).
+    let (yy, mm) = (i64::from(if mo <= 2 { y - 1 } else { y }), i64::from(mo));
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if mm > 2 { mm - 3 } else { mm + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let secs = days * 86_400 + i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(sec);
+    // Before 1970: already expired.
+    Some(u64::try_from(secs).map_or(SystemTime::UNIX_EPOCH, |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)))
+}
+
 /// RFC 6265 §5.1.3.
 fn domain_match(host: &str, domain: &str) -> bool {
     host == domain || (host.ends_with(domain) && host[..host.len() - domain.len()].ends_with('.') && host.parse::<std::net::IpAddr>().is_err())
@@ -278,7 +343,7 @@ fn set(url: &Url, line: &str, origin: Origin) {
             }
             "path" if v.starts_with('/') => c.path = v.to_owned(),
             "expires" => {
-                if let Ok(t) = httpdate::parse_http_date(v) {
+                if let Some(t) = parse_cookie_date(v) {
                     c.expires = Some(t);
                 }
             }
@@ -353,6 +418,29 @@ mod tests {
         set_from_script(&page, "g=bad\nvalue; Path=/");
         set_from_header(&page, "h=x\u{7f}y");
         assert_eq!(script_cookies(&page), "a=7");
+    }
+
+    /// Cookie dates in the forms servers send. Taobao's login cookies use
+    /// Netscape's `08-Dec-2027`; read as session cookies, they were not
+    /// kept across restarts.
+    #[test]
+    fn cookie_dates_parse_as_rfc_6265_says() {
+        let at = |s: &str| parse_cookie_date(s).map(|t| t.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+        let want = Some(1_828_229_580); // 2027-12-08 01:33:00 UTC
+        assert_eq!(at("Wed, 08-Dec-2027 01:33:00 GMT"), want, "Netscape");
+        assert_eq!(at("Wed, 08 Dec 2027 01:33:00 GMT"), want, "RFC 1123");
+        assert_eq!(at("Wednesday, 08-Dec-27 01:33:00 GMT"), want, "RFC 850, two-digit year");
+        assert_eq!(at("Wed Dec  8 01:33:00 2027"), want, "asctime");
+        assert_eq!(at("08 December 2027 1:33:0"), want, "long month, short fields");
+        assert_eq!(at("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(at("Thu, 01-Jan-99 00:00:00 GMT"), Some(915_148_800), "99 is 1999");
+        assert_eq!(at("Mon, 29 Feb 2027 00:00:00 GMT"), None, "no such day");
+        assert_eq!(at("Mon, 01 Foo 2027 00:00:00 GMT"), None);
+        assert_eq!(at("Mon, 01 Jan 2027 24:00:00 GMT"), None);
+        assert_eq!(at("Mon, 01 Jan 1600 00:00:00 GMT"), None);
+        assert_eq!(at("tomorrow"), None);
+        set_from_header(&u("https://www.datefmt.test/"), "unb=1; Expires=Wed, 08-Dec-2027 01:33:00 GMT; Domain=.datefmt.test; Path=/");
+        assert!(jar().lock().unwrap().iter().any(|c| c.name == "unb" && c.expires.is_some()), "a persistent cookie");
     }
 
     /// Logins survive a restart of the window: cookies with an expiry are

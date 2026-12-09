@@ -22,6 +22,12 @@ impl Page {
     /// The pointer moved to document position `(x, y)` with `buttons`
     /// pressed (`MouseEvent.buttons`: 1 the primary).
     pub fn pointer_move(&mut self, x: f32, y: f32, buttons: u16) -> PageAction {
+        // Moves are not waited for: the last one during a script task is
+        // delivered when the task is over.
+        if self.script_task.is_some() {
+            self.deferred_move = Some((x, y, buttons));
+            return PageAction::Ignored;
+        }
         if let Some(Pressed::Frame(node)) = self.pressed {
             let Some((fx, fy)) = self.frame_point(node, x, y) else { return PageAction::Ignored };
             let action = self.frame_page(node).map_or(PageAction::Ignored, |p| p.pointer_move(fx, fy, buttons));
@@ -44,6 +50,7 @@ impl Page {
     /// The pointer left the page (into the browser's own UI, or out of the
     /// window): `mouseout`/`mouseleave` and their pointer events.
     pub fn pointer_leave(&mut self) -> PageAction {
+        self.settle_scripts();
         let left = self.leave_hovered_frame();
         merge(left, self.pointer_script(UserInput::PointerMove { target: None, x: 0.0, y: 0.0, buttons: 0, moved: false }))
     }
@@ -52,6 +59,7 @@ impl Page {
     /// `pointerdown`/`mousedown`, and the keyboard focus moves (to a frame
     /// pressed in).
     pub fn pointer_down(&mut self, x: f32, y: f32) -> PageAction {
+        self.settle_scripts();
         if !self.frames.is_empty() {
             self.trace_press(x, y);
         }
@@ -78,6 +86,7 @@ impl Page {
     /// ([`Page::click`]) unless the scripts canceled it or the press began
     /// over another element. Ignored without a press in this page.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> PageAction {
+        self.settle_scripts();
         match self.pressed.take() {
             None => PageAction::Ignored,
             Some(Pressed::Frame(node)) => {
@@ -151,7 +160,7 @@ impl Page {
 
 /// The more significant of two actions: a navigation or submission over a
 /// repaint over nothing.
-fn merge(a: PageAction, b: PageAction) -> PageAction {
+pub(crate) fn merge(a: PageAction, b: PageAction) -> PageAction {
     match (&a, &b) {
         (PageAction::Navigate(_) | PageAction::Post { .. }, _) => a,
         (_, PageAction::Navigate(_) | PageAction::Post { .. }) | (PageAction::Ignored, _) => b,

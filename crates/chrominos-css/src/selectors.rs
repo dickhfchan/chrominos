@@ -38,6 +38,11 @@ pub trait Element: Copy {
     fn is_root(&self) -> bool {
         self.parent_element().is_none()
     }
+    /// Whether this is the `:scope` element: the one a DOM query
+    /// (`querySelectorAll`, `matches`) was called on, or the root.
+    fn is_scope(&self) -> bool {
+        self.is_root()
+    }
     /// Whether the `class` attribute contains `class`.
     fn has_class(&self, class: &str) -> bool {
         self.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|t| t == class))
@@ -166,6 +171,9 @@ pub enum AttrOp {
 pub enum PseudoClass {
     /// `:root`
     Root,
+    /// `:scope` (Selectors 4 §8.3): the element a DOM query starts from;
+    /// in a stylesheet, the root.
+    Scope,
     /// `:empty`
     Empty,
     /// `:link`, `:any-link`
@@ -259,6 +267,73 @@ pub struct Selector {
     pub pseudo_element: Option<PseudoElement>,
     /// The argument of `::slotted()`: what the slotted element must match.
     slotted: Vec<Selector>,
+    /// What some ancestor of a matching element must have: the hashes of
+    /// the type, id and class selectors in the compounds a child or
+    /// descendant combinator leads to (see [`AncestorFilter`]).
+    ancestor_hashes: Vec<u32>,
+}
+
+/// A Bloom filter of the tag names, ids and classes of an element's
+/// ancestors (Blink's `SelectorFilter`): most selectors with a descendant
+/// combinator name something none of them has, and are rejected by a few
+/// bit tests instead of a walk up the tree for each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AncestorFilter([u64; 4]);
+
+impl AncestorFilter {
+    fn hash(kind: u8, text: &str) -> u32 {
+        let mut h: u32 = 0x811c_9dc5 ^ u32::from(kind);
+        for b in text.bytes() {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+        h
+    }
+
+    fn bits(h: u32) -> [(usize, u64); 2] {
+        [((h & 3) as usize, 1 << ((h >> 2) & 63)), (((h >> 8) & 3) as usize, 1 << ((h >> 10) & 63))]
+    }
+
+    fn insert(&mut self, h: u32) {
+        for (word, bit) in Self::bits(h) {
+            self.0[word] |= bit;
+        }
+    }
+
+    fn may_have(&self, h: u32) -> bool {
+        Self::bits(h).iter().all(|&(word, bit)| self.0[word] & bit != 0)
+    }
+
+    /// Adds an ancestor: its tag name, id and classes, as they are written.
+    pub fn add(&mut self, local_name: &str, id: Option<&str>, class: Option<&str>) {
+        self.insert(Self::hash(1, local_name));
+        if let Some(id) = id {
+            self.insert(Self::hash(2, id));
+        }
+        for c in class.unwrap_or("").split_ascii_whitespace() {
+            self.insert(Self::hash(3, c));
+        }
+    }
+}
+
+/// See [`Selector::ancestor_hashes`].
+fn ancestor_hashes(parts: &[(Combinator, Vec<SimpleSelector>)]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut above = false;
+    for (combinator, compound) in parts.iter().skip(1) {
+        above |= matches!(combinator, Combinator::Child | Combinator::Descendant);
+        if !above {
+            continue; // a sibling of the subject
+        }
+        for s in compound {
+            match s {
+                SimpleSelector::Type(t) => out.push(AncestorFilter::hash(1, t)),
+                SimpleSelector::Id(id) => out.push(AncestorFilter::hash(2, id)),
+                SimpleSelector::Class(c) => out.push(AncestorFilter::hash(3, c)),
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// Where a selector's rule is filed for fast lookup: the subject
@@ -310,6 +385,13 @@ impl Selector {
     /// Whether `el` matches this selector (ignoring any pseudo-element).
     pub fn matches<E: Element>(&self, el: E) -> bool {
         match_from(&self.parts, 0, el)
+    }
+
+    /// Whether an element whose ancestors are in `filter` can match:
+    /// `false` only when it cannot.
+    #[must_use]
+    pub fn may_match_under(&self, filter: &AncestorFilter) -> bool {
+        self.ancestor_hashes.iter().all(|&h| filter.may_have(h))
     }
 
     /// For a `::slotted()` selector: whether `el`, an element assigned to
@@ -422,6 +504,7 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
         }
         SimpleSelector::PseudoClass(pc) => match pc {
             PseudoClass::Root => el.is_root(),
+            PseudoClass::Scope => el.is_scope(),
             PseudoClass::Empty => el.is_empty(),
             PseudoClass::Link => el.is_link(),
             PseudoClass::Checked => el.is_checked(),
@@ -576,7 +659,8 @@ fn parse_selector(tokens: &[Token]) -> Option<Selector> {
             (c, compound)
         })
         .collect::<Vec<_>>();
-    Some(Selector { parts, pseudo_element, slotted: p.slotted.take().unwrap_or_default() })
+    let ancestor_hashes = ancestor_hashes(&parts);
+    Some(Selector { parts, pseudo_element, slotted: p.slotted.take().unwrap_or_default(), ancestor_hashes })
 }
 
 struct SelParser<'a> {
@@ -729,7 +813,8 @@ impl<'a> SelParser<'a> {
                     "user-invalid" | "user-valid" | "out-of-range" | "playing" | "paused"
                     | "picture-in-picture" | "-webkit-full-screen" => PseudoClass::Never,
                     "in-range" => PseudoClass::Is(Vec::new()).negate(),
-                    "read-write" | "optional" | "valid" | "scope" => {
+                    "scope" => PseudoClass::Scope,
+                    "read-write" | "optional" | "valid" => {
                         // Approximations that hold for typical static content.
                         PseudoClass::Is(Vec::new()).negate()
                     }
@@ -827,6 +912,7 @@ impl PseudoClass {
             parts: vec![(Combinator::Descendant, vec![SimpleSelector::PseudoClass(self)])],
             pseudo_element: None,
             slotted: Vec::new(),
+            ancestor_hashes: Vec::new(),
         }])
     }
 }
@@ -919,6 +1005,21 @@ mod tests {
             ("a", vec![("href", "/x"), ("lang", "en-US")], Some(4)), // 5
             ("li", vec![], Some(2)),                                 // 6
         ])
+    }
+
+    #[test]
+    fn the_ancestor_filter_rejects_only_what_cannot_match() {
+        // NFR-PERF: a selector names what its subject's ancestors must
+        // have; siblings and the subject itself are not ancestors.
+        let mut under = AncestorFilter::default();
+        under.add("div", Some("main"), Some("card  wide"));
+        under.add("body", None, None);
+        for ok in ["div a", ".card > a", "#main .card a", "body div.wide a", "a", ".x + a", ".zzz ~ a", "div .q + a", ":not(.zzz) a", "[data-x] a"] {
+            assert!(sel(ok).may_match_under(&under), "{ok}");
+        }
+        for no in ["#main .x a", "span a", ".zzz a", "#other > a", "div .zzz a", ".zzz .q + a", "body.zzz a"] {
+            assert!(!sel(no).may_match_under(&under), "{no}");
+        }
     }
 
     fn sel(s: &str) -> Selector {

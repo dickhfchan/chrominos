@@ -115,7 +115,7 @@ pub(crate) fn font_urls(sheet: &Stylesheet, env: &MediaEnvironment) -> Vec<Strin
         .collect()
 }
 
-pub(crate) fn load_web_fonts(sheets: &[Stylesheet], env: &MediaEnvironment) -> WebFonts {
+pub(crate) fn load_web_fonts(sheets: &[std::sync::Arc<Stylesheet>], env: &MediaEnvironment) -> WebFonts {
     let media = |q: &MediaQueryList| q.matches(env);
     let rules: Vec<_> = sheets.iter().flat_map(|s| s.font_faces(&media)).collect();
     let faces: Vec<Option<FaceId>> = std::thread::scope(|scope| {

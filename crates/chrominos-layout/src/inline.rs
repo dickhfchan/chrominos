@@ -595,7 +595,10 @@ pub(crate) fn layout<'b>(
                     PieceKind::Close(_) => {
                         carried.pop();
                     }
-                    PieceKind::OutOfFlow(b) => oof.push(OofCandidate { b, static_pos: (line_left, y), parent: None }),
+                    PieceKind::OutOfFlow(b) => {
+                        let x = if b.style.positioned_from_inline { line_left } else { 0.0 };
+                        oof.push(OofCandidate { b, static_pos: (x, y), parent: None });
+                    }
                     _ => {}
                 }
             }
@@ -665,9 +668,9 @@ pub(crate) fn layout<'b>(
         let free = (line_avail - width).max(0.0);
         let mut x = line_left
             + match container.text_align {
-                TextAlign::Right | TextAlign::End => free,
-                TextAlign::Center => free / 2.0,
-                TextAlign::Left | TextAlign::Start | TextAlign::Justify => 0.0,
+                TextAlign::Right | TextAlign::End | TextAlign::WebkitRight => free,
+                TextAlign::Center | TextAlign::WebkitCenter => free / 2.0,
+                TextAlign::Left | TextAlign::Start | TextAlign::Justify | TextAlign::WebkitLeft => 0.0,
             };
 
         // --- place pieces ---------------------------------------------------
@@ -690,6 +693,15 @@ pub(crate) fn layout<'b>(
                 control: None,
             }
         };
+        // Whether text or an atomic box comes before each piece on the line.
+        let seen_content: Vec<bool> = line
+            .iter()
+            .scan(false, |seen, p| {
+                let before = *seen;
+                *seen |= matches!(p.kind, PieceKind::Text { .. } | PieceKind::Atomic(_));
+                Some(before)
+            })
+            .collect();
         for (i, p) in line.iter().enumerate() {
             match &p.kind {
                 PieceKind::Text { text, run, font, metrics } => {
@@ -736,7 +748,14 @@ pub(crate) fn layout<'b>(
                     }
                     x += p.width;
                 }
-                PieceKind::OutOfFlow(b) => oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None }),
+                // A box that was inline continues the line; one that was
+                // block-level starts at the content box's left, on a line of
+                // its own after any content already on this one (Chrome).
+                PieceKind::OutOfFlow(b) if b.style.positioned_from_inline => oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None }),
+                PieceKind::OutOfFlow(b) => {
+                    let after_content = seen_content[i];
+                    oof.push(OofCandidate { b, static_pos: (0.0, if after_content { line_bottom } else { line_top }), parent: None });
+                }
                 PieceKind::ForcedBreak | PieceKind::Float(_) => {}
             }
         }

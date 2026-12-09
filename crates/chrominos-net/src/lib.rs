@@ -3,7 +3,7 @@
 //! Resource loading — a minimal stand-in for Chromium's network service.
 //!
 //! Supports `file:`, `data:` (base64 and percent-encoded), `about:blank`,
-//! and `http:`/`https:` (blocking, via [`ureq`] with rustls). Also provides
+//! and `http:`/`https:` (HTTP/2 and HTTP/1.1 over rustls, see `transport`). Also provides
 //! omnibox-style input fixing ([`fixup_url`]).
 
 mod cache;
@@ -12,6 +12,7 @@ mod disk;
 pub mod encoding;
 mod limiter;
 mod replay;
+mod transport;
 
 pub use cookies::{enable_cookie_store, save_if_changed as save_cookies};
 pub use disk::enable_disk_cache;
@@ -196,9 +197,10 @@ fn sec_fetch_site(from: Option<&Url>, target: &Url) -> &'static str {
 }
 
 /// User-Agent client hints sent with every request (Chromium sends the
-/// low-entropy ones by default): brands consistent with [`USER_AGENT`].
+/// low-entropy ones by default): Chrome's brands, consistent with
+/// [`USER_AGENT`] (the user's choice: servers get what Chrome sends).
 const CLIENT_HINTS: [(&str, &str); 3] = [
-    ("sec-ch-ua", "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"99\""),
+    ("sec-ch-ua", "\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not.A/Brand\";v=\"99\""),
     ("sec-ch-ua-mobile", "?0"),
     ("sec-ch-ua-platform", "\"macOS\""),
 ];
@@ -267,12 +269,12 @@ pub fn cached(url: &Url) -> Option<Resource> {
     cache::peek(url.as_str())
 }
 
-/// The `User-Agent` header: Chrome's macOS string plus a `Chrominos` product
-/// token, the convention Chromium-based browsers (Edge, Opera) follow.
-/// Servers sniff the `Chrome/` token: with a bare `Chrominos/0.1`, Google
-/// serves its legacy no-JS page instead of the one Chrome gets.
+/// The `User-Agent` header: Chrome's macOS string, with no product token of
+/// our own (as Brave and other Chromium-based browsers send it), so that
+/// servers and scripts take every path they take for Chrome. Servers sniff
+/// the `Chrome/` token: without it Google serves its legacy no-JS page.
 pub const USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Chrominos/0.1";
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 
 /// Chrome's `Accept` header for navigations and subresources.
 const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
@@ -368,19 +370,13 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     if replay::offline() {
         return replay::replay(method, url, post.map(str::as_bytes)).map(|r| (r.into_resource(url), Duration::ZERO));
     }
-    let (final_url, mut resp) = send_following(method, url, body, &headers_for, true)?;
-    let all_headers: Vec<(String, String)> = resp.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned()))).collect();
-    let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok());
+    let (final_url, resp) = send_following(method, url, body, &headers_for, true)?;
+    let content_type = resp.header("content-type");
     let charset = content_type.and_then(encoding::charset_param);
     let mime_type = content_type.map_or_else(|| mime_from_path(url.path()).to_owned(), |v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
-    let fresh = if post.is_some() {
-        Duration::ZERO
-    } else {
-        let headers = resp.headers();
-        cache::freshness(resp.status().as_u16(), &|name| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned))
-    };
-    let body = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| NetError::Http(e.to_string()))?;
-    let status = resp.status().as_u16();
+    let fresh = if post.is_some() { Duration::ZERO } else { cache::freshness(resp.status, &|name| resp.header(name).map(str::to_owned)) };
+    let status = resp.status;
+    let (all_headers, body) = (resp.headers, resp.body);
     let rec = replay::Recorded { url: final_url, status, headers: all_headers, body };
     replay::record(method, url, post.map(str::as_bytes), &rec);
     Ok((Resource { url: rec.url, mime_type, body: rec.body, status, charset }, fresh))
@@ -405,33 +401,24 @@ fn send_following(
     mut body: Option<RequestBody>,
     headers_for: &dyn Fn(&Url) -> Vec<(String, String)>,
     credentials: bool,
-) -> Result<(Url, ureq::http::Response<ureq::Body>), NetError> {
+) -> Result<(Url, transport::Raw), NetError> {
     let mut method = method.to_owned();
     let mut url = url.clone();
     for _ in 0..=20 {
-        let mut builder = ureq::http::Request::builder().method(method.as_str()).uri(url.as_str());
-        for (k, v) in headers_for(&url) {
-            builder = builder.header(k, v);
-        }
+        let mut headers = headers_for(&url);
         if let Some((_, h)) = &body {
-            for (k, v) in h {
-                builder = builder.header(k.as_str(), v.as_str());
-            }
+            headers.extend(h.iter().cloned());
         }
         if credentials && let Some(c) = cookies::header_for(&url) {
-            builder = builder.header("cookie", c);
+            headers.push(("cookie".to_owned(), c));
         }
-        let request = match &body {
-            Some((b, _)) => agent().run(builder.body(b.clone()).map_err(|e| NetError::Http(e.to_string()))?),
-            None => agent().run(builder.body(()).map_err(|e| NetError::Http(e.to_string()))?),
-        };
-        let resp = request.map_err(|e| NetError::Http(e.to_string()))?;
+        let resp = transport::send(&method, &url, &headers, body.as_ref().map(|(b, _)| b.as_slice()))?;
         if credentials {
             store_cookies(&url, &resp);
         }
-        let status = resp.status().as_u16();
+        let status = resp.status;
         let next = matches!(status, 301 | 302 | 303 | 307 | 308)
-            .then(|| resp.headers().get("location").and_then(|v| v.to_str().ok()).and_then(|l| url.join(l).ok()))
+            .then(|| resp.header("location").and_then(|l| url.join(l).ok()))
             .flatten()
             .filter(|u| matches!(u.scheme(), "http" | "https"));
         let Some(next) = next else { return Ok((url, resp)) };
@@ -445,11 +432,9 @@ fn send_following(
 }
 
 /// Keeps the cookies a response sets, for the URL it answered.
-fn store_cookies(url: &Url, resp: &ureq::http::Response<ureq::Body>) {
-    for v in resp.headers().get_all("set-cookie") {
-        if let Ok(line) = v.to_str() {
-            cookies::set_from_header(url, line);
-        }
+fn store_cookies(url: &Url, resp: &transport::Raw) {
+    for (_, line) in resp.headers.iter().filter(|(k, _)| k == "set-cookie") {
+        cookies::set_from_header(url, line);
     }
 }
 
@@ -463,43 +448,13 @@ fn host_key(url: &Url) -> String {
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Idle connections kept: per host as many as may run at once, and over
-/// all hosts as many as Chrome's socket pools keep (256). ureq's defaults
-/// (3 per host, 10 in all, 15 s) dropped them while a page like Taobao's
-/// still needed them, and each new TLS connection cost about a second on
-/// a slow link against 0.4 s for a request on an open one.
+/// for two minutes: dropped sooner, a page like Taobao's still needed them,
+/// and each new TLS connection cost about a second on a slow link against
+/// 0.4 s for a request on an open one.
 const IDLE_PER_HOST: usize = limiter::PER_HOST;
-const IDLE_TOTAL: usize = 256;
 /// How long an idle connection is kept (Chrome keeps used sockets for
 /// 5 minutes; servers usually close theirs sooner).
 const IDLE_AGE: Duration = Duration::from_secs(120);
-
-/// One agent for the process, so connections (and TLS sessions) to a host
-/// are reused across a page's subresources, scripts' requests and
-/// navigations.
-fn agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        // A healthy response starts within a few seconds even on slow
-        // links; one that has not (or whose body stalls) is stuck on a bad
-        // connection and is retried on a fresh one (`retry_idempotent`)
-        // rather than waited out. Slow but steady transfers are fine.
-        ureq::Agent::config_builder()
-            .timeout_connect(Some(STALL_TIMEOUT))
-            .timeout_recv_response(Some(STALL_TIMEOUT))
-            .timeout_per_read(Some(STALL_TIMEOUT))
-            .timeout_global(Some(Duration::from_secs(60)))
-            .user_agent(USER_AGENT)
-            .http_status_as_error(false)
-            // Redirects are followed by `send_following`, which keeps
-            // each response's cookies.
-            .max_redirects(0)
-            .max_idle_connections(IDLE_TOTAL)
-            .max_idle_connections_per_host(IDLE_PER_HOST)
-            .max_idle_age(IDLE_AGE)
-            .build()
-            .into()
-    })
-}
 
 /// A script-initiated request (`fetch()`, `XMLHttpRequest`): Fetch
 /// Standard §4 "HTTP-network fetch", without cookies or caching.
@@ -597,16 +552,13 @@ fn request_once(req: &Request) -> Result<Response, NetError> {
         }
         h
     };
-    let reason = |s: u16| ureq::http::StatusCode::from_u16(s).ok().and_then(|c| c.canonical_reason()).unwrap_or("").to_owned();
+    let reason = |s: u16| reqwest::StatusCode::from_u16(s).ok().and_then(|c| c.canonical_reason()).unwrap_or("").to_owned();
     if replay::offline() {
         let r = replay::replay(&req.method, &req.url, req.body.as_deref())?;
         return Ok(Response { status_text: reason(r.status), url: r.url, status: r.status, headers: r.headers, body: r.body });
     }
-    let (url, mut resp) = send_following(&req.method, &req.url, body, &headers_for, req.credentials)?;
-    let status = resp.status();
-    let headers = resp.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_ascii_lowercase(), v.to_str().ok()?.to_owned()))).collect();
-    let body = resp.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| NetError::Http(e.to_string()))?;
-    let rec = replay::Recorded { url, status: status.as_u16(), headers, body };
+    let (url, resp) = send_following(&req.method, &req.url, body, &headers_for, req.credentials)?;
+    let rec = replay::Recorded { url, status: resp.status, headers: resp.headers, body: resp.body };
     replay::record(&req.method, &req.url, req.body.as_deref(), &rec);
     Ok(Response { url: rec.url, status: rec.status, status_text: reason(rec.status), headers: rec.headers, body: rec.body })
 }

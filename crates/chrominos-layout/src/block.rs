@@ -26,7 +26,7 @@ use crate::inline;
 use crate::positioned::{self, OofCandidate};
 use crate::replaced;
 use crate::table;
-use chrominos_css::properties::{BoxSizing, Clear, Display};
+use chrominos_css::properties::{BoxSizing, Clear, Display, TextAlign};
 use chrominos_style::{ComputedStyle, LengthPercentageAuto};
 use std::sync::Arc;
 
@@ -95,6 +95,11 @@ pub(crate) struct BlockInput {
     /// Lay the box out at its content's height, ignoring `height` (a table
     /// cell: its specified height sizes the row instead, CSS 2 §17.5.3).
     pub natural_height: bool,
+    /// The parent's `text-align` when it is `-webkit-center` or
+    /// `-webkit-right`: a block-level child with space left over and no
+    /// `auto` margin is centred or moved right in it (what `<center>` does
+    /// to blocks; Blink's block alignment).
+    pub align: Option<TextAlign>,
 }
 
 /// Output of [`layout_block`].
@@ -289,6 +294,15 @@ pub(crate) fn layout_block<'b>(
         (None, None) if b.control.is_some() => resolve_horizontal(s, cb.width, control::auto_width(ctx, b, cb.width)),
         _ => resolve_horizontal(s, cb.width, input.width_override),
     };
+    let mut h = h;
+    if let Some(align) = input.align
+        && let (Some(_), Some(mr)) = (s.margin[3].resolve(cb.width), s.margin[1].resolve(cb.width))
+    {
+        let free = cb.width - (h.margin_left + h.border_left + h.padding_left + h.content_width + h.padding_right + h.border_right + mr);
+        if free > 0.0 {
+            h.margin_left += if align == TextAlign::WebkitCenter { free / 2.0 } else { free };
+        }
+    }
     let (bt, bb) = (s.border_width[0], s.border_width[2]);
     let (pt, pb) = (s.padding[0].resolve(cb.width), s.padding[2].resolve(cb.width));
     let mt = s.margin[0].resolve(cb.width).unwrap_or(0.0);
@@ -387,6 +401,7 @@ pub(crate) fn layout_block<'b>(
         }
     } else {
         let mut pending_floats: Vec<&'b LayoutBox> = Vec::new();
+        let block_align = matches!(s.text_align, TextAlign::WebkitCenter | TextAlign::WebkitRight).then_some(s.text_align);
         for child in &b.children {
             if child.style.is_absolutely_positioned() {
                 oof.push(OofCandidate { b: child, static_pos: (child_cb.x, cursor + child_strut.resolve()), parent: None });
@@ -423,7 +438,7 @@ pub(crate) fn layout_block<'b>(
                 ccb.width = width;
             }
             let child_input =
-                BlockInput { cb: ccb, cursor_y: cursor, incoming: child_strut, bfc_root: child_bfc, clearance_y, ..BlockInput::default() };
+                BlockInput { cb: ccb, cursor_y: cursor, incoming: child_strut, bfc_root: child_bfc, clearance_y, align: block_align, ..BlockInput::default() };
             let mut out = layout_block(ctx, child, child_input, space);
             child_strut = out.end_strut;
             let (dx, dy) = positioned::relative_offset(&child.style, child_cb.width, child_cb.height);

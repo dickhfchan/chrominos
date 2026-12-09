@@ -293,6 +293,11 @@ impl Resolver<'_> {
         put("min-height", min(&s.min_height));
         put("min-width", min(&s.min_width));
         put("opacity", num(s.opacity));
+        let secs = |v: &[f32]| v.iter().map(|t| format!("{}s", num(*t))).collect::<Vec<_>>().join(", ");
+        put("transition-delay", secs(&s.transition_delay));
+        put("transition-duration", secs(&s.transition_duration));
+        put("transition-property", s.transition_property.join(", "));
+        put("transition-timing-function", s.transition_timing_function.iter().map(|e| crate::transitions::easing_text(*e)).collect::<Vec<_>>().join(", "));
         put("order", s.order.to_string());
         put("overflow-x", kebab(s.overflow_x));
         put("overflow-y", kebab(s.overflow_y));
@@ -305,6 +310,9 @@ impl Resolver<'_> {
         put("right", inset(1));
         put("text-align", match s.text_align {
             TextAlign::Start => "start".to_owned(),
+            TextAlign::WebkitLeft => "-webkit-left".to_owned(),
+            TextAlign::WebkitRight => "-webkit-right".to_owned(),
+            TextAlign::WebkitCenter => "-webkit-center".to_owned(),
             other => kebab(other),
         });
         let d = s.text_decoration_line;

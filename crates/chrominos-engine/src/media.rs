@@ -13,6 +13,8 @@ use url::Url;
 /// `src` attribute, else the first `<source>` child with a `src` whose
 /// `type`, if any, is MP4.
 pub(crate) fn source(doc: &Document, node: NodeId, base: Option<&Url>) -> Option<Url> {
+    let base = crate::doc_base(doc, base);
+    let base = base.as_ref();
     let el = doc.node(node).as_element()?;
     if let Some(src) = el.attr("src") {
         return resolve(base, src.trim()).filter(|_| !src.trim().is_empty());
@@ -133,6 +135,8 @@ impl Page {
 
 /// Fetches each `<video poster>` image.
 pub(crate) fn load_posters(doc: &Document, base: Option<&Url>) -> std::collections::HashMap<NodeId, Arc<Bitmap>> {
+    let base = crate::doc_base(doc, base);
+    let base = base.as_ref();
     let requests: Vec<(NodeId, Url)> = videos(doc)
         .into_iter()
         .filter_map(|n| {

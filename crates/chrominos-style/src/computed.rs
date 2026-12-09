@@ -352,6 +352,12 @@ pub struct ComputedStyle {
     // --- not inherited ---------------------------------------------------
     /// `display`
     pub display: Display,
+    /// An absolutely positioned box whose `display` was inline-level before
+    /// positioning blockified it (CSS 2 §9.7). In a line, its static
+    /// position is where the line has got to; a box that was block-level
+    /// starts as a block box would: at the line's start, below content
+    /// already on the line (CSS 2 §10.3.7, as Chrome places it).
+    pub positioned_from_inline: bool,
     /// `background-color`
     pub background_color: Rgba,
     /// `background-image` layers, topmost first (`None`: no image, or one
@@ -460,6 +466,14 @@ pub struct ComputedStyle {
     pub overflow_y: Overflow,
     /// `opacity`, in [0, 1].
     pub opacity: f32,
+    /// `transition-property`: lower-cased names, `all` or `none`.
+    pub transition_property: Arc<[String]>,
+    /// `transition-duration`, in seconds.
+    pub transition_duration: Arc<[f32]>,
+    /// `transition-delay`, in seconds.
+    pub transition_delay: Arc<[f32]>,
+    /// `transition-timing-function`.
+    pub transition_timing_function: Arc<[chrominos_css::properties::Easing]>,
     /// `clip`: `rect()` offsets from the border box's top-left corner (top,
     /// right, bottom, left; `None` = that border edge), or `None` for
     /// `auto`. Only absolutely positioned boxes are clipped.
@@ -544,6 +558,7 @@ impl ComputedStyle {
             applied_text_decorations: TextDecorationLine::NONE,
             text_decoration_color: Rgba::BLACK,
             display: Display::Inline,
+            positioned_from_inline: false,
             background_color: Rgba::TRANSPARENT,
             background_image: Arc::from([]),
             background_clip: Arc::from([BgBox::BorderBox]),
@@ -596,6 +611,10 @@ impl ComputedStyle {
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
             opacity: 1.0,
+            transition_property: Arc::from(["all".to_owned()]),
+            transition_duration: Arc::from([0.0]),
+            transition_delay: Arc::from([0.0]),
+            transition_timing_function: Arc::from([chrominos_css::properties::Easing::EASE]),
             clip: None,
             fill: chrominos_css::properties::SvgPaint::Color(chrominos_css::Color::Rgba(chrominos_css::Rgba { r: 0, g: 0, b: 0, a: 255 })),
             stroke: chrominos_css::properties::SvgPaint::None,

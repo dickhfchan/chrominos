@@ -30,7 +30,7 @@ pub(crate) struct Inputs {
     images: ImageSizes,
     web_fonts: Arc<WebFonts>,
     /// Parsed stylesheets, by source.
-    sheets: HashMap<SheetKey, Vec<Stylesheet>>,
+    sheets: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
     /// The parser's linked stylesheets, fetched before the first layout
     /// during the load.
     parser_sheets: Vec<Url>,
@@ -38,6 +38,9 @@ pub(crate) struct Inputs {
     live: bool,
     /// Query containers' sizes from the last script layout (`@container`).
     container_sizes: HashMap<NodeId, (f32, f32)>,
+    /// The styles of the last script layout: the before-change styles of
+    /// the next one's transitions.
+    styles: Option<Arc<StyleMap>>,
 }
 
 /// The page's end of its scripts' layout.
@@ -57,6 +60,7 @@ impl Shared {
             parser_sheets,
             live: false,
             container_sizes: HashMap::new(),
+            styles: None,
         })))
     }
 
@@ -123,7 +127,13 @@ impl chrominos_js::LayoutProvider for Shared {
         if let Some(root) = &result.root {
             index(root, (0.0, 0.0), false, &offsets, &mut boxes);
         }
-        Box::new(Laid { result, styles, boxes, scroll_offsets: offsets, viewport: (w, h), viewport_scroll: i.viewport_scroll })
+        let styles = Arc::new(styles);
+        let mut rendered: Vec<NodeId> = boxes.keys().copied().collect();
+        rendered.sort_unstable_by_key(|n| n.index());
+        let transition_starts = i.styles.as_ref().map_or_else(Vec::new, |old| crate::transitions::starts(old, &styles, &rendered));
+        let wants_transitions = crate::transitions::declared(&sheets) || rendered.iter().any(|&n| styles.get(n).is_some_and(|s| crate::transitions::wanted(s)));
+        i.styles = Some(Arc::clone(&styles));
+        Box::new(Laid { result, styles, boxes, scroll_offsets: offsets, viewport: (w, h), viewport_scroll: i.viewport_scroll, transition_starts, wants_transitions })
     }
 
     fn viewport_scroll(&self) -> (f32, f32) {
@@ -168,7 +178,9 @@ fn index(f: &BoxFragment, shift: (f32, f32), fixed: bool, offsets: &HashMap<Node
 /// One layout of the document, for one script task.
 struct Laid {
     result: LayoutResult,
-    styles: StyleMap,
+    styles: Arc<StyleMap>,
+    transition_starts: Vec<chrominos_js::TransitionStart>,
+    wants_transitions: bool,
     boxes: HashMap<NodeId, Vec<Placed>>,
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
     viewport: (f32, f32),
@@ -266,6 +278,14 @@ impl PageLayout for Laid {
 
     fn document_size(&self) -> (f32, f32) {
         (self.result.document_width, self.result.document_height)
+    }
+
+    fn transition_starts(&self) -> Vec<chrominos_js::TransitionStart> {
+        self.transition_starts.clone()
+    }
+
+    fn wants_transitions(&self) -> bool {
+        self.wants_transitions
     }
 
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>> {

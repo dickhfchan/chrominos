@@ -89,6 +89,8 @@ pub struct Tab {
     /// Whether a navigation is in flight.
     pub loading: bool,
     pending_nav: u64,
+    /// Where the load under way is going.
+    pending_url: Option<Url>,
     /// Whether `page` is the preview of the navigation in flight.
     previewing: bool,
     /// The current page's icon, once fetched.
@@ -185,7 +187,7 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, previewing: false, favicon: None, favicon_nav: 0 });
+        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, pending_url: None, previewing: false, favicon: None, favicon_nav: 0 });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
     }
@@ -212,6 +214,7 @@ impl Browser {
         tab.loading = true;
         tab.previewing = false;
         tab.pending_nav = nav_id;
+        tab.pending_url = Some(url.clone());
         LoadRequest { tab_id: tab.id, nav_id, url, viewport, post: None, context: chrominos_engine::NavigationContext::default() }
     }
 
@@ -229,6 +232,16 @@ impl Browser {
         let mut req = self.request(url);
         req.context = chrominos_engine::NavigationContext { initiator, scripted: true, frame: false };
         Some(req)
+    }
+
+    /// Whether the active tab is already on its way to `url`: a page that
+    /// asks for the same navigation again (YouTube sets `location.href`
+    /// twice on its way to sign-in) gets the one under way, where Chrome
+    /// would restart it, to the same end.
+    #[must_use]
+    pub fn already_loading(&self, url: &Url) -> bool {
+        let tab = &self.tabs[self.active];
+        tab.loading && tab.pending_url.as_ref() == Some(url)
     }
 
     /// Navigates the active tab as the user asked from its page (a link

@@ -14,6 +14,23 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use url::Url;
 
+/// How far a change to the DOM reaches.
+enum Reach {
+    /// It changes nothing.
+    Nothing,
+    /// Nodes outside the document only.
+    Detached,
+    /// The document: its layout is stale.
+    Document,
+}
+
+/// `CHROMINOS_LAYOUT_LOG=1`: report each layout script forces and the
+/// change that made it necessary (for finding what makes a site slow).
+fn layout_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some_and(|v| v != "0"))
+}
+
 /// Layouts scripts caused (a read after a change) and their time, since
 /// the last page's scripts started: for the `[js]` summary (diagnostics
 /// only; frames' scripts add to the same counters).
@@ -38,6 +55,33 @@ pub(crate) struct Host {
     pub console: Vec<String>,
     /// Print console output to stderr as it happens.
     pub echo: bool,
+    /// The script and page time limits of this context, which the workers
+    /// it starts inherit (a worker in the window must not get the 2 s / 10 s
+    /// headless limits: Taobao's slider computes in a worker).
+    pub(crate) limits: (std::time::Duration, std::time::Duration),
+    /// With `CHROMINOS_LAYOUT_LOG`: the change that made the last layout
+    /// stale, reported when script asks for the next one.
+    invalidated_by: Option<String>,
+    /// Inline scripts inserted by script and not run yet (the prelude
+    /// runs them at once; see `queue_scripts`).
+    pub(crate) inline_ready: Vec<NodeId>,
+    /// Transitions started by a style pass whose events are not sent yet.
+    transition_starts: Vec<crate::TransitionStart>,
+    /// Whether the last style pass found the document may transition
+    /// something (true before the first one).
+    wants_transitions: bool,
+    /// A script changed the document since the last style pass.
+    style_stale: bool,
+    /// When the next unasked style pass may run.
+    next_style_check: std::time::Instant,
+    /// The document base URL, until the document next changes.
+    base_cache: Option<Option<Url>>,
+    /// The virtual time of the last unasked style pass during the load,
+    /// and how many more are spaced by virtual time alone.
+    style_checked_at: f64,
+    free_style_checks: u32,
+    /// How many of them the prelude has run since the count was taken.
+    pub(crate) inline_run: usize,
     /// In-flight `fetch()` / `XMLHttpRequest` requests.
     net: crate::net::Requests,
     /// The latest navigation script asked for (performed by the embedder).
@@ -80,13 +124,66 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, scrolls: std::collections::HashMap::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
     }
 
     /// Drops the cached layout: the document, the viewport or a scroll
     /// position changed.
     pub(crate) fn forget_layout(&mut self) {
         self.laid_out = None;
+        self.base_cache = None;
+    }
+
+    /// Restyles the document if a script changed it and it may transition
+    /// something, and says whether transitions wait for their events.
+    ///
+    /// Such a restyle stands for a frame: at most one per 16 ms. After the
+    /// load that is real time, and restyling takes at most a quarter of
+    /// the thread. During it timers run on virtual time, `due` being the
+    /// next one's: the first restyles are spaced by it alone, so what a
+    /// page sees does not depend on the machine, and later ones by both.
+    pub(crate) fn check_transitions(&mut self, due: Option<f64>) -> bool {
+        // Nothing lays the document out: nothing to keep up to date.
+        self.style_stale &= self.layout.is_some();
+        if self.style_stale && self.wants_transitions && self.laid_out.is_none() {
+            let rested = std::time::Instant::now() >= self.next_style_check;
+            let run = match due {
+                None => rested,
+                Some(due) if due >= self.style_checked_at + 16.0 => {
+                    let free = self.free_style_checks > 0;
+                    self.free_style_checks = self.free_style_checks.saturating_sub(1);
+                    free || rested
+                }
+                Some(_) => false,
+            };
+            if run {
+                if let Some(due) = due {
+                    self.style_checked_at = due;
+                }
+                self.lay_out();
+            }
+        }
+        !self.transition_starts.is_empty()
+    }
+
+    /// How long until a restyle that was put off may run, if one waits.
+    pub(crate) fn style_check_wake(&self) -> Option<std::time::Duration> {
+        (self.style_stale && self.wants_transitions && self.laid_out.is_none() && self.layout.is_some())
+            .then(|| self.next_style_check.saturating_duration_since(std::time::Instant::now()))
+    }
+
+    /// The document base URL (HTML §2.4.3): the first `<base href>`,
+    /// resolved against the document's URL, or that URL.
+    pub(crate) fn doc_base(&mut self) -> Option<Url> {
+        if self.base_cache.is_none() {
+            let href = self.doc.base_href().map(|h| h.trim().to_owned());
+            let from_base = href.and_then(|h| match &self.base {
+                Some(b) => b.join(&h).ok(),
+                None => Url::parse(&h).ok(),
+            });
+            self.base_cache = Some(from_base.filter(|u| !matches!(u.scheme(), "data" | "javascript")).or_else(|| self.base.clone()));
+        }
+        self.base_cache.clone().flatten()
     }
 
     /// The viewport's scroll position, `(0, 0)` without a layout provider.
@@ -108,7 +205,16 @@ impl Host {
         {
             self.canvas.flush(&mut self.doc);
             let t = std::time::Instant::now();
-            self.laid_out = Some(provider.0.layout(&self.doc, &self.scrolls));
+            let laid = provider.0.layout(&self.doc, &self.scrolls);
+            self.transition_starts.extend(laid.transition_starts());
+            self.wants_transitions = laid.wants_transitions();
+            self.laid_out = Some(laid);
+            self.style_stale = false;
+            // Unasked restyles take at most a quarter of the thread.
+            self.next_style_check = std::time::Instant::now() + (t.elapsed() * 3).max(std::time::Duration::from_millis(16));
+            if let Some(why) = self.invalidated_by.take() {
+                eprintln!("[layout] (ctx {}) {} ms, after {why}", self.ctx, t.elapsed().as_millis());
+            }
             SCRIPT_LAYOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[allow(clippy::cast_possible_truncation)]
             SCRIPT_LAYOUT_MICROS.fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -166,6 +272,40 @@ impl Host {
         self.console.push(line);
     }
 
+    /// How far a mutating op's effect goes, asked before it runs.
+    fn mutation_reach(&self, op: &str, args: &[HostValue]) -> Reach {
+        let node = |i: usize| self.node(args.get(i));
+        let text = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
+        let placed = |n: Option<NodeId>| if n.is_some_and(|n| self.doc.is_connected(n)) { Reach::Document } else { Reach::Detached };
+        match op {
+            "setAttr" | "removeAttr" => {
+                let Some(n) = node(0) else { return Reach::Nothing };
+                let Some(e) = self.doc.node(n).as_element() else { return Reach::Nothing };
+                let now = e.attr(&text(1).to_ascii_lowercase());
+                let same = if op == "setAttr" { now == Some(text(2).as_str()) } else { now.is_none() };
+                if same { Reach::Nothing } else { placed(Some(n)) }
+            }
+            "setTextContent" | "setInnerHTML" | "remove" => placed(node(0)),
+            // Moving a node out of the document changes it too.
+            "insert" => match (placed(node(0)), placed(node(1))) {
+                (Reach::Detached, Reach::Detached) => Reach::Detached,
+                _ => Reach::Document,
+            },
+            _ => Reach::Document,
+        }
+    }
+
+    /// For `CHROMINOS_LAYOUT_LOG`: the op and the element it changed.
+    fn describe_mutation(&self, op: &str, args: &[HostValue]) -> String {
+        let el = self.node(args.first()).and_then(|n| self.doc.node(n).as_element()).map_or_else(String::new, |e| {
+            let id = e.id().map(|i| format!("#{i}")).unwrap_or_default();
+            let class = e.attr("class").map(|c| format!(".{}", c.split_whitespace().next().unwrap_or_default())).unwrap_or_default();
+            format!(" <{}{id}{class}>", e.local_name)
+        });
+        let name = if op.ends_with("Attr") { args.get(1).map(|v| format!(" {}", v.as_str())).unwrap_or_default() } else { String::new() };
+        format!("{op}{name}{el}")
+    }
+
     fn node(&self, v: Option<&HostValue>) -> Option<NodeId> {
         let n = v?.as_number()?;
         if n < 0.0 || n.fract() != 0.0 {
@@ -192,8 +332,25 @@ impl Host {
         let opt = |n: Option<NodeId>| n.map_or(HostValue::Null, id);
         let ids = |v: Vec<NodeId>| HostValue::Array(v.into_iter().map(id).collect());
         if matches!(op, "insert" | "remove" | "setAttr" | "removeAttr" | "setTextContent" | "setInnerHTML" | "touch" | "imgTake" | "imgBytes" | "imgDrop" | "attachShadow" | "ceDefined" | "adoptSheets" | "popover") {
-            self.dirty |= !op.starts_with("img");
-            self.laid_out = None;
+            // A change that changes nothing (an attribute set to the value
+            // it has: animation and polling code does it every tick) costs
+            // no layout, and one outside the document leaves the layout
+            // as it is: a page is restyled whole, which a script reading
+            // geometry after each such write would make it do every time.
+            // Any change may add, move or change a `<base>`.
+            self.base_cache = None;
+            match self.mutation_reach(op, args) {
+                Reach::Nothing => {}
+                Reach::Detached => self.dirty |= !op.starts_with("img"),
+                Reach::Document => {
+                    self.dirty |= !op.starts_with("img");
+                    if self.laid_out.is_some() && layout_log() {
+                        self.invalidated_by = Some(self.describe_mutation(op, args));
+                    }
+                    self.laid_out = None;
+                    self.style_stale = true;
+                }
+            }
         }
         match op {
             "documentElement" => opt(self.doc.document_element()),
@@ -208,12 +365,12 @@ impl Host {
                 ids(self
                     .doc
                     .descendants(scope)
-                    .filter(|&n| n != scope && self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n))))
+                    .filter(|&n| n != scope && self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n).scoped(Some(scope)))))
                     .collect())
             }
             "matches" => {
                 let (Some(n), Some(sels)) = (self.node(arg(0)), parse_selectors(&s(1))) else { return HostValue::Null };
-                HostValue::Bool(self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n))))
+                HostValue::Bool(self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n).scoped(Some(n)))))
             }
             "type" => match self.node(arg(0)).map(|n| &self.doc.node(n).data) {
                 Some(NodeData::Element(e)) if e.local_name == FRAGMENT || e.local_name == chrominos_dom::SHADOW_ROOT => HostValue::Number(11.0),
@@ -356,6 +513,10 @@ impl Host {
                 for n in moved {
                     self.queue_scripts(n);
                 }
+                // Text put into an empty script that is in the document.
+                if is_script(&self.doc, p) {
+                    self.queue_scripts(p);
+                }
                 HostValue::Bool(true)
             }
             "remove" => {
@@ -455,6 +616,27 @@ impl Host {
                 id(clone_node(&mut self.doc, n, deep))
             }),
             "currentScript" => opt(self.current_script),
+            // Inline scripts an insertion made ready, for the prelude to
+            // run before the inserting call returns.
+            "inlineReady" => HostValue::Bool(!self.inline_ready.is_empty()),
+            "takeInline" => HostValue::Array({
+                self.inline_run += self.inline_ready.len();
+                std::mem::take(&mut self.inline_ready)
+                    .into_iter()
+                    .map(|n| HostValue::Array(vec![id(n), HostValue::String(self.doc.text_content(n))]))
+                    .collect()
+            }),
+            "takeTransitions" => HostValue::Array(
+                std::mem::take(&mut self.transition_starts)
+                    .into_iter()
+                    .map(|t| HostValue::Array(vec![id(t.node), HostValue::String(t.property.to_owned()), HostValue::Number(f64::from(t.duration)), HostValue::Number(f64::from(t.delay)), HostValue::String(t.easing), HostValue::String(t.from), HostValue::String(t.to)]))
+                    .collect(),
+            ),
+            "setCurrentScript" => {
+                let previous = self.current_script;
+                self.current_script = self.node(arg(0));
+                opt(previous)
+            }
             "log" => {
                 let level = s(0);
                 let msg = s(1);
@@ -487,9 +669,17 @@ impl Host {
             "url" => HostValue::String(self.base.as_ref().map_or_else(|| "about:blank".to_owned(), ToString::to_string)),
             "ua" => HostValue::String(chrominos_net::USER_AGENT.to_owned()),
             "viewport" => HostValue::Array(vec![HostValue::Number(self.viewport.0), HostValue::Number(self.viewport.1)]),
+            // `matchMedia(q).matches`: the query against the viewport, as
+            // the style system evaluates `@media`.
+            "mediaMatches" => {
+                let tokens = chrominos_css::tokenizer::tokenize(&s(0));
+                #[allow(clippy::cast_possible_truncation)]
+                let env = chrominos_css::MediaEnvironment { width: self.viewport.0 as f32, height: self.viewport.1 as f32 };
+                HostValue::Bool(chrominos_css::MediaQueryList::parse(&tokens).matches(&env))
+            }
             "resolve" => {
                 let href = s(0);
-                let base = self.base.clone();
+                let base = self.doc_base();
                 match base.as_ref().map_or_else(|| Url::parse(&href), |b| b.join(&href)) {
                     Ok(u) => HostValue::String(u.to_string()),
                     Err(_) => HostValue::Null,
@@ -570,7 +760,7 @@ impl Host {
                 let Ok(url) = Url::parse(&s(0)) else { return HostValue::Null };
                 let source = arg(1).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
                 let ctx = crate::mail::new_context();
-                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), self.echo));
+                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), self.echo, self.limits));
                 HostValue::Number(ctx as f64)
             }
             "workerPost" => {
@@ -760,7 +950,7 @@ impl Host {
             // subresource unless `crossorigin` asks for a CORS request.
             "imgStart" => {
                 let href = s(0);
-                let url = match &self.base {
+                let url = match &self.doc_base() {
                     Some(b) => b.join(&href).ok(),
                     None => Url::parse(&href).ok(),
                 };
@@ -801,7 +991,7 @@ impl Host {
             }
             "subresourceStart" => {
                 let href = args.first().map(|v| v.as_str().into_owned()).unwrap_or_default();
-                let url = match &self.base {
+                let url = match &self.doc_base() {
                     Some(b) => b.join(&href).ok(),
                     None => Url::parse(&href).ok(),
                 };
@@ -858,7 +1048,16 @@ impl Host {
             let has_source = el.is_some_and(|e| e.attr("src").is_some()) || !self.doc.text_content(sc).is_empty();
             if has_source && !self.started.contains(&sc) {
                 self.started.insert(sc);
-                self.pending.push(sc);
+                // An inline classic script runs at once, inside the call
+                // that inserted it (HTML §4.12.1.1 "prepare the script
+                // element": nothing to fetch, so it is executed
+                // immediately): the prelude takes it right after the
+                // insertion. One with a `src` waits for its fetch.
+                if el.is_some_and(|e| e.attr("src").is_none()) && crate::is_classic_script(&self.doc, sc) {
+                    self.inline_ready.push(sc);
+                } else {
+                    self.pending.push(sc);
+                }
             }
         }
     }

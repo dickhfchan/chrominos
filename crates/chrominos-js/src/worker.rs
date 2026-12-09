@@ -40,7 +40,13 @@ pub(crate) struct WorkerHandle {
     doc: Document,
     /// When the worker's next timer or response is due.
     due: Option<Instant>,
+    /// A task the worker is running now, started without waiting: its
+    /// document and outcome arrive here.
+    running: Option<Receiver<(Document, crate::InputOutcome)>>,
 }
+
+/// How often an owner looks at a worker that is running a task.
+const TASK_POLL: Duration = Duration::from_millis(4);
 
 /// How often to check on a worker still loading its script.
 const BOOT_POLL: Duration = Duration::from_millis(16);
@@ -49,7 +55,7 @@ impl WorkerHandle {
     /// Starts worker `ctx` running `url` (or `source`), owned by context
     /// `owner`. The script is fetched and run on a thread of its own; the
     /// owner carries on meanwhile.
-    pub(crate) fn spawn(owner: u64, ctx: u64, url: Url, source: Option<String>, name: String, echo_console: bool) -> Self {
+    pub(crate) fn spawn(owner: u64, ctx: u64, url: Url, source: Option<String>, name: String, echo_console: bool, limits: (Duration, Duration)) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("chrominos-worker".into()).spawn(move || {
             let mut doc = chrominos_html::parse("");
@@ -58,6 +64,11 @@ impl WorkerHandle {
                 // the wall clock from the start.
                 virtual_time_ms: 0.0,
                 echo_console,
+                // The owner's limits: in the window, a worker gets a
+                // window's time, not the headless defaults.
+                script_budget: limits.0,
+                page_budget: limits.1,
+                worker_budgets: Some(limits),
                 worker: Some(WorkerInit { owner, context: ctx, source, name }),
                 ..ScriptOptions::default()
             };
@@ -66,12 +77,14 @@ impl WorkerHandle {
             let _ = tx.send((doc, session));
         });
         let state = if spawned.is_ok() { State::Booting(rx) } else { State::Ended };
-        Self { ctx, state, doc: Document::default(), due: None }
+        Self { ctx, state, doc: Document::default(), due: None, running: None }
     }
 
     /// Runs the worker's task if one is due (mail has arrived for it, or a
-    /// timer or response is due). Returns when it next needs a turn.
-    pub(crate) fn pump(&mut self) -> Option<Duration> {
+    /// timer or response is due). With `wait`, returns when the task is
+    /// done; without, starts it and returns at once (the task's outcome is
+    /// collected by a later call). Returns when it next needs a turn.
+    pub(crate) fn pump(&mut self, wait: bool) -> Option<Duration> {
         if let State::Booting(rx) = &self.state {
             match rx.try_recv() {
                 Ok((doc, session)) => {
@@ -89,9 +102,35 @@ impl WorkerHandle {
             self.state = State::Ended;
         }
         let State::Live(session) = &self.state else { return None };
+        // A task started earlier: collect it (waiting for it if asked to).
+        if let Some(rx) = self.running.take() {
+            let done = if wait { rx.recv().map_err(|_| TryRecvError::Disconnected) } else { rx.try_recv() };
+            match done {
+                Ok((doc, outcome)) => {
+                    self.doc = doc;
+                    self.due = outcome.wake_in.map(|d| Instant::now() + d);
+                }
+                Err(TryRecvError::Empty) => {
+                    self.running = Some(rx);
+                    return Some(TASK_POLL);
+                }
+                // The worker's thread died holding its document.
+                Err(TryRecvError::Disconnected) => {
+                    self.state = State::Ended;
+                    return None;
+                }
+            }
+        }
         if mail::has_mail(self.ctx) || self.due.is_some_and(|t| t <= Instant::now()) {
-            let outcome = session.poll(&mut self.doc);
-            self.due = outcome.wake_in.map(|d| Instant::now() + d);
+            if wait {
+                let outcome = session.poll(&mut self.doc);
+                self.due = outcome.wake_in.map(|d| Instant::now() + d);
+            } else {
+                self.running = session.poll_start(&mut self.doc);
+                if self.running.is_some() {
+                    return Some(TASK_POLL);
+                }
+            }
         }
         self.wake()
     }
@@ -101,6 +140,7 @@ impl WorkerHandle {
         match self.state {
             State::Booting(_) => Some(BOOT_POLL),
             State::Ended => None,
+            State::Live(_) if self.running.is_some() => Some(TASK_POLL),
             State::Live(_) if mail::has_mail(self.ctx) => Some(Duration::ZERO),
             State::Live(_) => self.due.map(|t| t.saturating_duration_since(Instant::now())),
         }
@@ -112,7 +152,7 @@ impl WorkerHandle {
     pub(crate) fn busy(&self) -> bool {
         match self.state {
             State::Booting(_) => true,
-            State::Live(_) => mail::has_mail(self.ctx),
+            State::Live(_) => self.running.is_some() || mail::has_mail(self.ctx),
             State::Ended => false,
         }
     }

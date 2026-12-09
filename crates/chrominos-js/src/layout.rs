@@ -41,6 +41,37 @@ pub trait PageLayout {
     /// pairs, serialised as CSS (`getComputedStyle`, CSSOM §9), or `None`
     /// when it has no computed style (not an element, not connected).
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>>;
+    /// The CSS transitions this layout's styles start, against those of
+    /// the provider's layout before it (CSS Transitions 1 §3).
+    fn transition_starts(&self) -> Vec<TransitionStart> {
+        Vec::new()
+    }
+    /// Whether the document's styles ask for transitions at all: only
+    /// then is it restyled, unasked, after a script changed it.
+    fn wants_transitions(&self) -> bool {
+        false
+    }
+}
+
+/// A CSS transition that starts: `property` of `node` changes over
+/// `duration` seconds, after `delay` seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionStart {
+    /// The element.
+    pub node: NodeId,
+    /// The longhand property.
+    pub property: &'static str,
+    /// `transition-duration`, in seconds (not negative).
+    pub duration: f32,
+    /// `transition-delay`, in seconds.
+    pub delay: f32,
+    /// `transition-timing-function`, as CSS text.
+    pub easing: String,
+    /// The value before and the value after, as comparable keys (a
+    /// transition back to where a running one began is shortened, §3.1).
+    pub from: String,
+    /// See `from`.
+    pub to: String,
 }
 
 /// An element's geometry, in CSS px.

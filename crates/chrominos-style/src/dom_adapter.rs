@@ -15,6 +15,8 @@ pub struct DomElement<'a> {
     doc: &'a Document,
     id: NodeId,
     featureless: bool,
+    /// The `:scope` element of a DOM query; the root otherwise.
+    scope: Option<NodeId>,
 }
 
 impl<'a> DomElement<'a> {
@@ -22,13 +24,21 @@ impl<'a> DomElement<'a> {
     #[must_use]
     pub fn new(doc: &'a Document, id: NodeId) -> Self {
         debug_assert!(doc.node(id).as_element().is_some());
-        Self { doc, id, featureless: false }
+        Self { doc, id, featureless: false, scope: None }
+    }
+
+    /// The same element in a DOM query on `scope`, which `:scope` then
+    /// matches (a document or fragment has none: `:scope` is the root).
+    #[must_use]
+    pub fn scoped(mut self, scope: Option<NodeId>) -> Self {
+        self.scope = scope.filter(|&s| self.doc.node(s).as_element().is_some_and(|e| !e.local_name.starts_with('#')));
+        self
     }
 
     /// A shadow host as seen by the rules of its own shadow tree.
     #[must_use]
     pub fn featureless_host(doc: &'a Document, id: NodeId) -> Self {
-        Self { doc, id, featureless: true }
+        Self { doc, id, featureless: true, scope: None }
     }
 
     fn data(&self) -> &'a chrominos_dom::ElementData {
@@ -41,16 +51,23 @@ impl<'a> DomElement<'a> {
         let p = self.doc.node(self.id).parent()?;
         let e = self.doc.node(p).as_element()?;
         if !e.local_name.starts_with('#') {
-            return Some(Self { doc: self.doc, id: p, featureless: false });
+            return Some(Self { doc: self.doc, id: p, featureless: false, scope: self.scope });
         }
         if e.local_name == chrominos_dom::SHADOW_ROOT {
-            return self.doc.shadow_host(p).map(|h| Self { doc: self.doc, id: h, featureless: featureless_host });
+            return self.doc.shadow_host(p).map(|h| Self { doc: self.doc, id: h, featureless: featureless_host, scope: self.scope });
         }
         None
     }
 }
 
 impl Element for DomElement<'_> {
+    fn is_scope(&self) -> bool {
+        match self.scope {
+            Some(s) => s == self.id,
+            None => self.is_root(),
+        }
+    }
+
     fn parent_element(&self) -> Option<Self> {
         if self.featureless {
             return None;
@@ -62,7 +79,7 @@ impl Element for DomElement<'_> {
         if self.featureless {
             return None;
         }
-        self.doc.prev_element_sibling(self.id).map(|id| Self { doc: self.doc, id, featureless: false })
+        self.doc.prev_element_sibling(self.id).map(|id| Self { doc: self.doc, id, featureless: false, scope: self.scope })
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
@@ -72,7 +89,7 @@ impl Element for DomElement<'_> {
         let mut cur = self.doc.next_sibling(self.id);
         while let Some(c) = cur {
             if self.doc.node(c).as_element().is_some() {
-                return Some(Self { doc: self.doc, id: c, featureless: false });
+                return Some(Self { doc: self.doc, id: c, featureless: false, scope: self.scope });
             }
             cur = self.doc.next_sibling(c);
         }

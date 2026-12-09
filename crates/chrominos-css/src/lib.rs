@@ -39,5 +39,5 @@ pub use media::{MediaEnvironment, MediaQueryList};
 pub use container::{ContainerCondition, ContainerSize};
 pub use parser::{CssRule, StyleRule, Stylesheet, parse_declaration_list};
 pub use properties::{Declaration, DeclaredValue, PropertyId, PropertyValue, Side};
-pub use selectors::{BucketKey, Element, Selector, Specificity};
+pub use selectors::{AncestorFilter, BucketKey, Element, Selector, Specificity};
 pub use values::{Color, Length, LengthPercentage, LengthPercentageAuto, Rgba};

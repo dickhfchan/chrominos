@@ -124,7 +124,15 @@ fn load(method: &str, url: &Url, body: Option<&[u8]>) -> Option<Recorded> {
         let prefix = format!("{} #", key(method, url, None));
         let mut files: Vec<_> = std::fs::read_dir(dir()?).ok()?.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
-        files.into_iter().find_map(|(_, p)| parse(&std::fs::read(p).ok()?, |rk| rk.starts_with(&prefix)))
+        let data: Vec<Vec<u8>> = files.into_iter().filter_map(|(_, p)| std::fs::read(p).ok()).collect();
+        data.iter().find_map(|d| parse(d, |rk| rk.starts_with(&prefix))).or_else(|| {
+            // A request that is not a GET carries tokens of its own run in
+            // its query: the most recent recording for the same path.
+            let mut path = url.clone();
+            path.set_query(None);
+            let stem = key(method, &path, None);
+            (method != "GET").then(|| data.iter().find_map(|d| parse(d, |rk| rk.strip_prefix(&stem).is_some_and(|rest| rest.starts_with(['?', ' '])))))?
+        })
     })
 }
 

@@ -11,7 +11,7 @@
 //   matrix that maps the style's space to the space the host draws in.
 (function (I) {
   'use strict';
-  const { H, g, domError, addTimer, Blob, bytesToStr, strToBytes, document, imageState, canvasSize } = I;
+  const { H, g, domError, addTimer, Blob, bytesToStr, strToBytes, document, imageState, canvasSize, nid } = I;
   const hidden = (o, props) => {
     for (const [k, v] of Object.entries(props)) Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false });
   };
@@ -458,17 +458,17 @@
       const st = imageState(img);
       if (st.status === 'error') throw domError('InvalidStateError', `Failed to execute '${method}' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.`);
       if (st.status !== 'ok') return null;
-      return ['img', img.__id, st.w, st.h];
+      return ['img', nid(img), st.w, st.h];
     }
     if (img instanceof g.HTMLCanvasElement) {
       const [w, h] = canvasSize(img);
       if (!w || !h) throw domError('InvalidStateError', `Failed to execute '${method}' on 'CanvasRenderingContext2D': The image argument is a canvas element with a width or height of 0.`);
       surfaceOf(img);
-      return ['cv', img.__id, w, h];
+      return ['cv', nid(img), w, h];
     }
     if (img instanceof ImageBitmap) {
       if (!img.__c) throw domError('InvalidStateError', `Failed to execute '${method}' on 'CanvasRenderingContext2D': The image source is detached.`);
-      return ['cv', img.__c.__id, img.__w, img.__h];
+      return ['cv', nid(img.__c), img.__w, img.__h];
     }
     if (g.HTMLVideoElement && img instanceof g.HTMLVideoElement) return null; // no video frames
     throw new TypeError(`Failed to execute '${method}' on 'CanvasRenderingContext2D': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.`);
@@ -481,7 +481,7 @@
     let s = surfaces.get(canvas);
     if (!s) {
       s = canvasSize(canvas);
-      H('cvInit', canvas.__id, s[0], s[1], !!opaque);
+      H('cvInit', nid(canvas), s[0], s[1], !!opaque);
       surfaces.set(canvas, s);
     }
     return s;
@@ -503,7 +503,7 @@
     get canvas() { return this.__canvas; }
     __path() { return this.__p; }
     __m() { return this.__s.m; }
-    __id() { this.__touched = true; surfaceOf(this.__canvas, !this.__attrs.alpha); return this.__canvas.__id; }
+    __id() { this.__touched = true; surfaceOf(this.__canvas, !this.__attrs.alpha); return nid(this.__canvas); }
     __state() {
       const s = this.__s;
       return [s.alpha, s.op, s.smoothing, s.shadowColor, s.shadowBlur, s.shadowOffsetX, s.shadowOffsetY];
@@ -621,7 +621,7 @@
         const copy = document.createElement('canvas');
         copy.width = src[2]; copy.height = src[3];
         copy.getContext('2d').drawImage(image instanceof ImageBitmap ? image : image, 0, 0);
-        id = copy.__id;
+        id = nid(copy);
         hidden(copy, { __keep: true });
         kindHold.add(copy);
       }
@@ -795,15 +795,15 @@
     },
     toDataURL(type, quality) {
       surfaceOf(this);
-      if (H('cvTainted', this.__id)) throw domError('SecurityError', "Failed to execute 'toDataURL' on 'HTMLCanvasElement': Tainted canvases may not be exported.");
-      return H('cvEncode', this.__id, type === undefined ? 'image/png' : String(type), typeof quality === 'number' ? quality : null, true);
+      if (H('cvTainted', nid(this))) throw domError('SecurityError', "Failed to execute 'toDataURL' on 'HTMLCanvasElement': Tainted canvases may not be exported.");
+      return H('cvEncode', nid(this), type === undefined ? 'image/png' : String(type), typeof quality === 'number' ? quality : null, true);
     },
     toBlob(callback, type, quality) {
       if (typeof callback !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
       surfaceOf(this);
-      if (H('cvTainted', this.__id)) throw domError('SecurityError', "Failed to execute 'toBlob' on 'HTMLCanvasElement': Tainted canvases may not be exported.");
+      if (H('cvTainted', nid(this))) throw domError('SecurityError', "Failed to execute 'toBlob' on 'HTMLCanvasElement': Tainted canvases may not be exported.");
       const [w, h] = canvasSize(this);
-      const r = w && h ? H('cvEncode', this.__id, type === undefined ? 'image/png' : String(type), typeof quality === 'number' ? quality : null, false) : null;
+      const r = w && h ? H('cvEncode', nid(this), type === undefined ? 'image/png' : String(type), typeof quality === 'number' ? quality : null, false) : null;
       addTimer(() => callback(r ? new Blob([strToBytes(r[1])], { type: r[0] }) : null), 0, [], false);
     },
     captureStream() { throw domError('NotSupportedError', "Failed to execute 'captureStream' on 'HTMLCanvasElement': Not supported."); },

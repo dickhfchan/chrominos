@@ -49,6 +49,7 @@ mod frames;
 mod media;
 mod pointer;
 mod script_layout;
+mod transitions;
 mod computed_style;
 mod svg;
 pub mod save;
@@ -90,7 +91,7 @@ pub struct Page {
     /// The document's video players (FR-MEDIA-2), shared with its scripts.
     media: chrominos_media::Media,
     document: Document,
-    stylesheets: Vec<Stylesheet>,
+    stylesheets: Vec<std::sync::Arc<Stylesheet>>,
     /// The document's `@font-face` families.
     web_fonts: Arc<WebFonts>,
     /// The viewport's scroll position, as the embedder shows the page.
@@ -109,7 +110,7 @@ pub struct Page {
     focus: Option<forms::Focus>,
     /// Parsed stylesheets by source (linked by URL, inline by a hash of
     /// their text), for restyling after scripts change the document.
-    sheet_memo: HashMap<SheetKey, Vec<Stylesheet>>,
+    sheet_memo: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
     /// Query containers' content-box sizes from the last layout (`@container`).
     container_sizes: HashMap<NodeId, (f32, f32)>,
     /// A navigation the page's scripts asked for during the load.
@@ -133,6 +134,18 @@ pub struct Page {
     script: Option<chrominos_js::ScriptSession>,
     /// When the scripts next need [`Page::poll_scripts`].
     script_wake: Option<Instant>,
+    /// The script task under way in the window (NFR-PERF-12): the script
+    /// thread has the document and will send it back with the outcome;
+    /// `document` is the copy taken when the task began, to show and
+    /// scroll meanwhile.
+    script_task: Option<std::sync::mpsc::Receiver<(Document, chrominos_js::InputOutcome)>>,
+    /// What a task that was waited for asked of the embedder, for the
+    /// next [`Page::poll_scripts`] to return.
+    deferred_action: Option<PageAction>,
+    /// The last pointer move that came during a task, delivered after it.
+    deferred_move: Option<(f32, f32, u16)>,
+    /// When to look next whether the task under way is done.
+    task_check: Instant,
 }
 
 impl std::fmt::Debug for Page {
@@ -364,6 +377,10 @@ impl Page {
             container_sizes: HashMap::new(),
             // Timers set during load may be pending: look soon.
             script_wake: script.as_ref().map(|_| Instant::now()),
+            script_task: None,
+            deferred_action: None,
+            deferred_move: None,
+            task_check: Instant::now(),
             script,
         }
     }
@@ -581,7 +598,8 @@ impl Page {
     #[must_use]
     pub fn favicon_url(&self) -> Option<Url> {
         let doc = &self.document;
-        let base = self.url.as_ref();
+        let base = doc_base(&self.document, self.url.as_ref());
+        let base = base.as_ref();
         let mut best: Option<(u32, Url)> = None;
         for n in doc.descendants(doc.root()) {
             let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "link") else { continue };
@@ -634,7 +652,7 @@ impl Page {
             }
             let (delay, url) = parse_refresh(el.attr("content")?)?;
             let url = match url {
-                Some(u) => resolve(self.url.as_ref(), &u)?,
+                Some(u) => resolve(doc_base(&self.document, self.url.as_ref()).as_ref(), &u)?,
                 None => self.url.clone()?,
             };
             Some((delay, url))
@@ -652,7 +670,7 @@ impl Page {
                 && el.local_name == "a"
                 && let Some(href) = el.attr("href")
             {
-                return resolve(self.url.as_ref(), href);
+                return resolve(doc_base(&self.document, self.url.as_ref()).as_ref(), href);
             }
             node = self.document.node(n).parent();
         }
@@ -1034,6 +1052,13 @@ pub(crate) fn paint_layer(b: &BoxFragment) -> (i8, i32) {
     }
 }
 
+/// The document base URL (HTML §2.4.3): the first `<base href>`, resolved
+/// against the document's URL `url`, or `url` itself without a usable one.
+pub(crate) fn doc_base(doc: &Document, url: Option<&Url>) -> Option<Url> {
+    let from_base = doc.base_href().and_then(|href| resolve(url, href.trim())).filter(|u| !matches!(u.scheme(), "data" | "javascript"));
+    from_base.or_else(|| url.cloned())
+}
+
 fn resolve(base: Option<&Url>, href: &str) -> Option<Url> {
     match base {
         Some(b) => b.join(href).ok(),
@@ -1047,7 +1072,7 @@ fn escape_html(s: &str) -> String {
 
 /// Linked stylesheets (with their imports) already parsed during this
 /// load, by URL.
-type SheetMemo = std::sync::Mutex<HashMap<Url, Vec<Stylesheet>>>;
+type SheetMemo = std::sync::Mutex<HashMap<Url, Vec<std::sync::Arc<Stylesheet>>>>;
 
 /// Where a stylesheet came from, for [`Page::sheet_memo`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1071,7 +1096,9 @@ impl Page {
 /// `<style>` text and linked sheet once (`memo`). A linked sheet not
 /// parsed before is taken from the HTTP cache, or skipped until it has
 /// arrived.
-pub(crate) fn gather_stylesheets(doc: &Document, base: Option<&Url>, memo: &mut HashMap<SheetKey, Vec<Stylesheet>>) -> Vec<Stylesheet> {
+pub(crate) fn gather_stylesheets(doc: &Document, base: Option<&Url>, memo: &mut HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>) -> Vec<std::sync::Arc<Stylesheet>> {
+    let base = doc_base(doc, base);
+    let base = base.as_ref();
     use std::hash::{Hash, Hasher};
     let mut sheets = Vec::new();
     for n in doc.descendants(doc.root()) {
@@ -1106,7 +1133,7 @@ pub(crate) fn gather_stylesheets(doc: &Document, base: Option<&Url>, memo: &mut 
 }
 
 /// A fetched stylesheet with its imports.
-pub(crate) fn parse_linked_sheet(res: &chrominos_net::Resource) -> Vec<Stylesheet> {
+pub(crate) fn parse_linked_sheet(res: &chrominos_net::Resource) -> Vec<std::sync::Arc<Stylesheet>> {
     let mut parsed = Vec::new();
     push_with_imports(&mut parsed, Stylesheet::parse(&res.text()), Some(&res.url), 0);
     parsed
@@ -1114,6 +1141,8 @@ pub(crate) fn parse_linked_sheet(res: &chrominos_net::Resource) -> Vec<Styleshee
 
 /// The `<link rel=stylesheet>` URLs of `doc`, in document order.
 pub(crate) fn linked_sheet_urls(doc: &Document, base: Option<&Url>) -> Vec<Url> {
+    let base = doc_base(doc, base);
+    let base = base.as_ref();
     doc.descendants(doc.root())
         .filter_map(|n| {
             let el = doc.node(n).as_element()?;
@@ -1127,7 +1156,9 @@ pub(crate) fn linked_sheet_urls(doc: &Document, base: Option<&Url>) -> Vec<Url> 
 /// `<link rel=stylesheet>`, expanding `@import`s. Linked sheets are fetched
 /// concurrently (as Blink's preload scanner starts them all at once) and
 /// then applied in document order.
-fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> Vec<Stylesheet> {
+fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> Vec<std::sync::Arc<Stylesheet>> {
+    let base = doc_base(doc, base);
+    let base = base.as_ref();
     enum Source {
         Inline(String),
         Linked(Url),
@@ -1145,7 +1176,7 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> 
             }
         })
         .collect();
-    let loaded: Vec<Vec<Stylesheet>> = std::thread::scope(|scope| {
+    let loaded: Vec<Vec<std::sync::Arc<Stylesheet>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = sources
             .iter()
             .map(|src| {
@@ -1174,7 +1205,7 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> 
 
 /// What a page loaded besides its document.
 struct Subresources {
-    stylesheets: Vec<Stylesheet>,
+    stylesheets: Vec<std::sync::Arc<Stylesheet>>,
     web_fonts: WebFonts,
     images: Images,
     /// Parsing and script time.
@@ -1401,6 +1432,8 @@ fn arrived_images(doc: &Document, base: Option<&Url>, decoded: &InterimImages) -
 }
 
 fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option<Arc<Bitmap>> + Sync)) -> Images {
+    let base = doc_base(doc, base);
+    let base = base.as_ref();
     let requests: Vec<(NodeId, Url)> = doc
         .shadow_including_descendants(doc.root())
         .into_iter()
@@ -1438,7 +1471,7 @@ fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option
     images
 }
 
-fn push_with_imports(out: &mut Vec<Stylesheet>, mut sheet: Stylesheet, base: Option<&Url>, depth: u8) {
+fn push_with_imports(out: &mut Vec<std::sync::Arc<Stylesheet>>, mut sheet: Stylesheet, base: Option<&Url>, depth: u8) {
     fonts::absolutize_font_urls(&mut sheet, base);
     fonts::absolutize_image_urls(&mut sheet, base);
     if depth < 4 {
@@ -1451,7 +1484,7 @@ fn push_with_imports(out: &mut Vec<Stylesheet>, mut sheet: Stylesheet, base: Opt
             }
         }
     }
-    out.push(sheet);
+    out.push(std::sync::Arc::new(sheet));
 }
 
 #[cfg(test)]
@@ -1461,6 +1494,91 @@ mod tests {
 
     fn page(html: &str) -> Page {
         Page::from_html(html, None, Viewport::new(800, 600))
+    }
+
+    #[test]
+    fn a_script_task_does_not_hold_the_page() {
+        // NFR-PERF-12: the window starts a task and goes on with a copy of
+        // the document; an input waits for the task, whose changes stay.
+        let mut p = page("<!doctype html><title>before</title><button id=b style='width:100px;height:40px'>x</button><script>\
+            let n = 0; setInterval(() => { const t = Date.now(); while (Date.now() - t < 30) {} document.body.setAttribute('data-n', ++n); }, 100);\
+            document.getElementById('b').onclick = () => { document.title = 'clicked ' + document.body.hasAttribute('data-n'); };\
+            </script>");
+        let ticks = |p: &Page| p.document.find_element("body").and_then(|b| p.document.node(b).as_element()?.attr("data-n").map(str::to_owned));
+        let before = ticks(&p);
+        std::thread::sleep(Duration::from_millis(120));
+        p.share_layout_inputs();
+        let began = Instant::now();
+        assert!(p.start_task());
+        assert!(began.elapsed() < Duration::from_millis(40), "starting waits for nothing");
+        assert_eq!(ticks(&p), before, "the copy is shown meanwhile");
+        assert!(p.script_wake().is_some(), "the task is looked at again");
+        // A click is an input: it waits for the task.
+        let _ = p.click(20.0, 20.0);
+        assert!(p.script_task.is_none());
+        assert_ne!(ticks(&p), before, "what the task changed is there");
+        assert_eq!(p.title(), "clicked true");
+    }
+
+    #[test]
+    fn css_transitions_send_their_events() {
+        // FR-CSS-21. Chrome 158's events for this page, sorted; its
+        // elapsed times for the interrupted transitions are a frame or
+        // so later (0.13, 0.08, then 0.07 for the shortened transform),
+        // as its 120 ms timer runs late and time here is exact. `#b`
+        // gains the transition with the change (`width` leaves `auto`: no
+        // transition; its borders follow `color`: none of their own);
+        // `#c` was not rendered; `#d` has a negative delay.
+        let html = "<!doctype html><style>\
+            #a { width: 100px; height: 20px; opacity: 1; transition: opacity 0.2s, transform 100ms ease-in 50ms; }\
+            #a.on { opacity: 0.5; transform: translateX(10px); }\
+            #b { height: 20px; width: auto; }\
+            #b.go { transition: all .1s; width: 50px; margin-left: 5px; color: rgb(1, 2, 3); }\
+            #c { transition: left 1s; position: relative; left: 0; display: none; }\
+            #c.on { left: 10px; display: block; }\
+            #d { transition: padding .1s -40ms, border-color 50ms; padding: 0; border: 1px solid red; }\
+            #d.on { padding: 4px 0 0 0; border-color: red blue red red; }\
+            </style><div id=a></div><div id=b>x</div><div id=c></div><div id=d></div><script>\
+            const $ = (i) => document.getElementById(i), log = [];\
+            for (const t of ['transitionrun', 'transitionstart', 'transitionend', 'transitioncancel'])\
+              document.addEventListener(t, (e) => log.push(`${e.type}:${e.target.id}:${e.propertyName}:${Math.round(e.elapsedTime * 100) / 100}:${e.bubbles}:${e.cancelable}:${e.constructor.name}`));\
+            const cs = getComputedStyle($('a'));\
+            log.push([cs.transitionProperty, cs.transitionDuration, cs.transitionDelay, cs.transitionTimingFunction].join('|'));\
+            $('a').offsetWidth;\
+            $('a').className = 'on'; $('b').className = 'go'; $('c').className = 'on'; $('d').className = 'on';\
+            setTimeout(() => { $('a').className = ''; }, 120);\
+            setTimeout(() => { document.title = log.sort().join(' '); }, 900);\
+            </script>";
+        let p = page(html);
+        let e = ":true:true:TransitionEvent";
+        let expected = [
+            "opacity, transform|0.2s, 0.1s|0s, 0.05s|ease, ease-in".to_owned(),
+            format!("transitioncancel:a:opacity:0.12{e}"),
+            format!("transitioncancel:a:transform:0.07{e}"),
+            format!("transitionend:a:opacity:0.18{e}"),
+            format!("transitionend:a:transform:0.06{e}"),
+            format!("transitionend:b:color:0.1{e}"),
+            format!("transitionend:b:margin-left:0.1{e}"),
+            format!("transitionend:d:border-right-color:0.05{e}"),
+            format!("transitionend:d:padding-top:0.1{e}"),
+            format!("transitionrun:a:opacity:0{e}"),
+            format!("transitionrun:a:opacity:0{e}"),
+            format!("transitionrun:a:transform:0{e}"),
+            format!("transitionrun:a:transform:0{e}"),
+            format!("transitionrun:b:color:0{e}"),
+            format!("transitionrun:b:margin-left:0{e}"),
+            format!("transitionrun:d:border-right-color:0{e}"),
+            format!("transitionrun:d:padding-top:0.04{e}"),
+            format!("transitionstart:a:opacity:0{e}"),
+            format!("transitionstart:a:opacity:0{e}"),
+            format!("transitionstart:a:transform:0{e}"),
+            format!("transitionstart:a:transform:0{e}"),
+            format!("transitionstart:b:color:0{e}"),
+            format!("transitionstart:b:margin-left:0{e}"),
+            format!("transitionstart:d:border-right-color:0{e}"),
+            format!("transitionstart:d:padding-top:0.04{e}"),
+        ];
+        assert_eq!(p.title(), expected.join(" "));
     }
 
     fn find_box<'a>(f: &'a chrominos_layout::BoxFragment, doc: &Document, tag: &str) -> Option<&'a chrominos_layout::BoxFragment> {

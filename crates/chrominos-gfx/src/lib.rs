@@ -429,6 +429,63 @@ fn layer_paint(layer: &tiny_skia::Pixmap, opacity: f32, quality: tiny_skia::Filt
     }
 }
 
+/// Draws the pixels of `layer` in device rectangle `r` (whole pixels)
+/// over the same pixels of `below`, at `opacity`: source-over on
+/// premultiplied pixels, `below = layer + below × (1 − layer alpha)`. Both
+/// are the same size. Done by hand: a pattern fill of the layer goes
+/// through tiny-skia's float pipeline, several times slower, for the same
+/// pixels (NFR-PERF-12).
+fn composite_over(below: &mut tiny_skia::Pixmap, layer: &tiny_skia::Pixmap, r: RectF, opacity: f32) {
+    // x / 255, rounded, for x up to 255 × 255.
+    fn div255(x: u32) -> u32 {
+        let x = x + 128;
+        (x + (x >> 8)) >> 8
+    }
+    let (w, h) = (below.width() as usize, below.height() as usize);
+    if layer.width() as usize != w || layer.height() as usize != h {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (x0, y0, x1, y1) = ((r.x.max(0.0) as usize).min(w), (r.y.max(0.0) as usize).min(h), ((r.x + r.w).max(0.0) as usize).min(w), ((r.y + r.h).max(0.0) as usize).min(h));
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let src = layer.data();
+    let dst = below.data_mut();
+    for y in y0..y1 {
+        let row = y * w * 4;
+        let (s, d) = (&src[row + x0 * 4..row + x1 * 4], &mut dst[row + x0 * 4..row + x1 * 4]);
+        for (s, d) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0) {
+            if s[3] == 0 {
+                continue;
+            }
+            if opacity >= 1.0 {
+                if s[3] == 255 {
+                    *d = *s;
+                    continue;
+                }
+                let keep = 255 - u32::from(s[3]);
+                for i in 0..4 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        d[i] = (u32::from(s[i]) + div255(u32::from(d[i]) * keep)).min(255) as u8;
+                    }
+                }
+            } else {
+                // Unrounded opacity, as the pattern fill had it.
+                let keep = 1.0 - f32::from(s[3]) / 255.0 * opacity;
+                for i in 0..4 {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        d[i] = (f32::from(s[i]) * opacity + f32::from(d[i]) * keep).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One layer of a [`DisplayItem::PushMask`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskLayer {
@@ -1016,19 +1073,13 @@ impl Canvas {
                             }
                         }
                     }
-                    if let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h) {
-                        let paint = layer_paint(&layer, 1.0, tiny_skia::FilterQuality::Nearest);
-                        self.pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
-                        self.mark_dirty(r);
-                    }
+                    composite_over(&mut self.pixmap, &layer, r, 1.0);
+                    self.mark_dirty(r);
                 }
             }
             LayerKind::Opacity(alpha) => {
-                if let Some(r) = region
-                    && let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h)
-                {
-                    let paint = layer_paint(&layer, alpha, tiny_skia::FilterQuality::Nearest);
-                    self.pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+                if let Some(r) = region {
+                    composite_over(&mut self.pixmap, &layer, r, alpha);
                     self.mark_dirty(r);
                 }
             }
@@ -1574,6 +1625,23 @@ mod tests {
         let mut ico = std::io::Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(48, 48, image::Rgba([0, 0, 255, 255])).write_to(&mut ico, image::ImageFormat::Ico).unwrap();
         assert_eq!(Bitmap::decode_icon(ico.get_ref(), 32).unwrap().width(), 32);
+    }
+
+    #[test]
+    fn layers_composite_as_source_over() {
+        // NFR-PERF-12: the hand-written blit is premultiplied source-over,
+        // only inside the rectangle.
+        let mut below = tiny_skia::Pixmap::new(4, 1).unwrap();
+        below.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        let mut layer = tiny_skia::Pixmap::new(4, 1).unwrap();
+        // Opaque red, half red (premultiplied), nothing, opaque red.
+        layer.data_mut().copy_from_slice(&[255, 0, 0, 255, 128, 0, 0, 128, 0, 0, 0, 0, 255, 0, 0, 255]);
+        let mut half = below.clone();
+        composite_over(&mut below, &layer, RectF::new(0.0, 0.0, 3.0, 1.0), 1.0);
+        assert_eq!(below.data(), &[255, 0, 0, 255, 128, 0, 127, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
+        composite_over(&mut half, &layer, RectF::new(0.0, 0.0, 4.0, 1.0), 0.5);
+        assert_eq!(&half.data()[..8], &[128, 0, 128, 255, 64, 0, 191, 255]);
+        assert_eq!(&half.data()[8..12], &[0, 0, 255, 255]);
     }
 
     #[test]

@@ -108,7 +108,7 @@ pub fn user_agent_stylesheet() -> &'static Stylesheet {
 /// Inputs to style resolution.
 pub struct StyleContext<'a> {
     /// Author stylesheets in document order.
-    pub author_sheets: &'a [Stylesheet],
+    pub author_sheets: &'a [Arc<Stylesheet>],
     /// Viewport, for media queries and viewport units.
     pub viewport: MediaEnvironment,
     /// Whether scripting is enabled: then `<noscript>` is hidden (HTML
@@ -200,6 +200,45 @@ fn layer_ranks(names: impl IntoIterator<Item = Arc<str>>) -> HashMap<Arc<str>, u
     out
 }
 
+/// A map keyed by property: every element's cascade fills two, and the
+/// standard library's keyed SipHash cost a third of style computation
+/// (NFR-PERF-12). The keys are small enum values the page does not choose
+/// freely, so a multiplicative hash does.
+type PropMap<V> = HashMap<PropertyId, V, std::hash::BuildHasherDefault<PropHasher>>;
+
+#[derive(Default)]
+struct PropHasher(u64);
+
+impl PropHasher {
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for PropHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.add(u64::from(v));
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
+    }
+    fn write_isize(&mut self, v: isize) {
+        #[allow(clippy::cast_sign_loss)]
+        self.add(v as u64);
+    }
+}
+
 /// Computes styles for every element in `doc`.
 #[must_use]
 pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
@@ -220,7 +259,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
     let ua_rules = rules.len();
     // The document's author sheets, then sheets it adopted.
     let adopted_doc: Vec<Arc<Stylesheet>> = doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
-    let doc_sheets: Vec<&Stylesheet> = ctx.author_sheets.iter().chain(adopted_doc.iter().map(|s| &**s)).collect();
+    let doc_sheets: Vec<&Stylesheet> = ctx.author_sheets.iter().chain(adopted_doc.iter()).map(|s| &**s).collect();
     push_author_rules(&mut rules, &doc_sheets, &media);
     let mut scopes = vec![Scope::new(rules)];
     // Each shadow tree's `<style>`s and adopted sheets apply only inside
@@ -267,6 +306,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
     while let Some(Item { node, parent: parent_style, undisplayed, tree, slot }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
         let dom_el = DomElement::new(doc, node);
+        let under = ancestor_filter(doc, node);
         let scope = &scopes[scope_for(tree)];
         let own_shadow = if shadows { doc.shadow_root(node) } else { None };
         // The rules that reach an element (for a pseudo-element): its own
@@ -276,12 +316,12 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
             let mut matched = Vec::new();
             let matched_ref = &mut matched;
             scope.index.candidates(el, candidates);
-            collect_matches(&scope.rules, candidates, &scope.index.offsets, dom_el, pseudo, true, None, matched_ref, holds);
+            collect_matches(&scope.rules, candidates, &scope.index.offsets, dom_el, pseudo, true, None, Some(&under), matched_ref, holds);
             if let Some(r) = own_shadow {
                 let inner = &scopes[scope_for(r)];
                 inner.index.candidates(el, candidates);
                 candidates.retain(|&i| inner.rules[i as usize].0 == Origin::Author);
-                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::featureless_host(doc, node), pseudo, false, None, matched_ref, holds);
+                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::featureless_host(doc, node), pseudo, false, None, None, matched_ref, holds);
             }
             if pseudo.is_none()
                 && let Some(s) = slot
@@ -291,7 +331,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
                 let inner = &scopes[scope_for(slot_tree)];
                 inner.index.candidates(slot_el, candidates);
                 candidates.retain(|&i| inner.rules[i as usize].0 == Origin::Author);
-                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::new(doc, s), Some(PseudoElement::Slotted), false, Some(dom_el), matched_ref, holds);
+                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::new(doc, s), Some(PseudoElement::Slotted), false, Some(dom_el), None, matched_ref, holds);
             }
             matched
         };
@@ -313,8 +353,8 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         }
         matched.sort_by_key(Matched::key);
 
-        let mut winners: HashMap<PropertyId, &DeclaredValue> = HashMap::new();
-        let mut author: HashMap<PropertyId, bool> = HashMap::new();
+        let mut winners: PropMap<&DeclaredValue> = PropMap::default();
+        let mut author: PropMap<bool> = PropMap::default();
         for m in &matched {
             winners.insert(m.decl.property, &m.decl.value);
             author.insert(m.decl.property, m.origin == Origin::Author);
@@ -374,7 +414,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         if matches!(el.local_name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some_and(|p| !p.is_empty()) {
             let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
             matched.sort_by_key(Matched::key);
-            let winners: HashMap<PropertyId, &DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
+            let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
             let ph = compute(&winners, Some(&style), root_font_size, &env);
             map.placeholders.insert(node, Arc::new(ph));
         }
@@ -387,7 +427,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
                     continue;
                 }
                 matched.sort_by_key(Matched::key);
-                let winners: HashMap<PropertyId, &DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
+                let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
                 let ps = compute(&winners, Some(&style), root_font_size, &env);
                 let Some(text) = generated_text(&ps.content, el) else { continue };
                 if ps.display == Display::None {
@@ -547,6 +587,23 @@ impl RuleIndex {
     }
 }
 
+/// The filter of `node`'s ancestors, through shadow hosts: every element
+/// a combinator can reach from it going up.
+fn ancestor_filter(doc: &Document, node: NodeId) -> chrominos_css::AncestorFilter {
+    let mut filter = chrominos_css::AncestorFilter::default();
+    let mut at = doc.node(node).parent();
+    while let Some(p) = at {
+        let Some(e) = doc.node(p).as_element() else { break };
+        if e.local_name == chrominos_dom::SHADOW_ROOT {
+            at = doc.shadow_host(p);
+            continue;
+        }
+        filter.add(&e.local_name, e.attr("id"), e.attr("class"));
+        at = doc.node(p).parent();
+    }
+    filter
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_matches<'a>(
     rules: &[(Origin, &'a chrominos_css::StyleRule, u32)],
@@ -556,6 +613,7 @@ fn collect_matches<'a>(
     pseudo: Option<PseudoElement>,
     outer: bool,
     slotted: Option<DomElement<'_>>,
+    under: Option<&chrominos_css::AncestorFilter>,
     matched: &mut Vec<Matched<'a>>,
     containers_hold: &dyn Fn(&chrominos_css::StyleRule) -> bool,
 ) {
@@ -566,7 +624,7 @@ fn collect_matches<'a>(
         let best = rule
             .selectors
             .iter()
-            .filter(|s| s.pseudo_element == pseudo && slotted.is_none_or(|e| s.slotted_matches(e)) && s.matches(el))
+            .filter(|s| s.pseudo_element == pseudo && under.is_none_or(|f| s.may_match_under(f)) && slotted.is_none_or(|e| s.slotted_matches(e)) && s.matches(el))
             .map(chrominos_css::Selector::specificity)
             .max()
             .filter(|_| rule.containers.is_empty() || containers_hold(rule));
@@ -769,7 +827,7 @@ fn compute_order(id: PropertyId) -> u8 {
 }
 
 fn compute(
-    winners: &HashMap<PropertyId, &DeclaredValue>,
+    winners: &PropMap<&DeclaredValue>,
     parent: Option<&ComputedStyle>,
     root_font_size: f32,
     env: &MediaEnvironment,
@@ -846,6 +904,8 @@ fn compute(
         style.float = chrominos_css::properties::Float::None;
     }
     if style.is_out_of_flow() && style.display != Display::Contents {
+        style.positioned_from_inline =
+            style.is_absolutely_positioned() && matches!(style.display, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable);
         style.display = blockify(style.display);
     }
     // CSS Overflow 3 §3.1: if one axis is scrollable, `visible` on the other
@@ -883,7 +943,7 @@ fn compute(
 /// substituted (CSS Variables 1 §3), the rest inherited. A reference cycle
 /// or a `var()` with nothing to substitute makes the property
 /// guaranteed-invalid, i.e. absent.
-fn resolve_custom_properties(style: &mut ComputedStyle, winners: &HashMap<PropertyId, &DeclaredValue>, parent: &ComputedStyle) {
+fn resolve_custom_properties(style: &mut ComputedStyle, winners: &PropMap<&DeclaredValue>, parent: &ComputedStyle) {
     let declared: HashMap<u32, &DeclaredValue> = winners
         .iter()
         .filter_map(|(id, v)| match id {
@@ -1178,6 +1238,10 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::OverflowX, V::Overflow(o)) => style.overflow_x = *o,
         (P::OverflowY, V::Overflow(o)) => style.overflow_y = *o,
         (P::Opacity, V::Number(n)) => style.opacity = *n,
+        (P::TransitionProperty, V::Names(v)) => style.transition_property = v.as_slice().into(),
+        (P::TransitionDuration, V::Times(v)) => style.transition_duration = v.as_slice().into(),
+        (P::TransitionDelay, V::Times(v)) => style.transition_delay = v.as_slice().into(),
+        (P::TransitionTimingFunction, V::Easings(v)) => style.transition_timing_function = v.as_slice().into(),
         (P::Appearance, V::Appearance(a)) => style.appearance = *a,
         (P::Resize, V::Resize(r)) => style.resizable = *r,
         (P::Transform, V::Transform(list)) => {
@@ -1296,6 +1360,10 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::OverflowX => style.overflow_x = from.overflow_x,
         P::OverflowY => style.overflow_y = from.overflow_y,
         P::Opacity => style.opacity = from.opacity,
+        P::TransitionProperty => style.transition_property = Arc::clone(&from.transition_property),
+        P::TransitionDuration => style.transition_duration = Arc::clone(&from.transition_duration),
+        P::TransitionDelay => style.transition_delay = Arc::clone(&from.transition_delay),
+        P::TransitionTimingFunction => style.transition_timing_function = Arc::clone(&from.transition_timing_function),
         P::Appearance => style.appearance = from.appearance,
         P::Resize => style.resizable = from.resizable,
         P::Transform => style.transform = Arc::clone(&from.transform),
@@ -1312,7 +1380,7 @@ mod tests {
 
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
-        let sheets = [Stylesheet::parse(css)];
+        let sheets = [Arc::new(Stylesheet::parse(css))];
         let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
@@ -1588,7 +1656,7 @@ mod tests {
     fn noscript_hidden_only_with_scripting() {
         let doc = chrominos_html_for_tests::parse("<html><body><noscript id=\"n\"></noscript></body></html>");
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
-        let sheets = [Stylesheet::parse("noscript { display: block !important }")];
+        let sheets = [Arc::new(Stylesheet::parse("noscript { display: block !important }"))];
         for (scripting, shown) in [(false, true), (true, false)] {
             let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting, undisplayed: false, container_sizes: None };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
@@ -1601,10 +1669,10 @@ mod tests {
             "<html><body><a id=\"a\" href=\"/x\" title=\"T\">l</a><p id=\"p\"></p><img id=\"i\"></body></html>",
         );
         let id = |name: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some(name)).unwrap();
-        let sheets = [Stylesheet::parse(
+        let sheets = [Arc::new(Stylesheet::parse(
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
-        )];
+        ))];
         let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();

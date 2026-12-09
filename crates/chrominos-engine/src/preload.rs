@@ -16,6 +16,8 @@ use url::Url;
 
 /// Starts background fetches for `doc`'s subresources.
 pub(crate) fn scan(doc: &Document, base: Option<&Url>, env: MediaEnvironment) {
+    let base = crate::doc_base(doc, base);
+    let base = base.as_ref();
     let resolve = |href: &str| match base {
         Some(b) => b.join(href.trim()).ok(),
         None => Url::parse(href.trim()).ok(),

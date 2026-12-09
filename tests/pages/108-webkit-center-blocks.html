@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>text-align: -webkit-center places block children</title>
+<style>
+  /* Chrome's -webkit-center / -webkit-right (and <center>, whose UA rule is
+     -webkit-center) align block-level children too: one with space left
+     over and no auto margin is centred or moved right. Auto margins and
+     plain `center` behave as CSS says. Taobao's slider is a max-width
+     block inside `text-align: -webkit-center`. No text: pure geometry. */
+  body { margin: 0; font: 20px/20px monospace; color: transparent; }
+  .row { width: 400px; background: #eee; margin-bottom: 6px; }
+  .row > div, center > div, .in > div { height: 16px; background: #1a73e8; }
+  .c { text-align: -webkit-center; }
+  .r { text-align: -webkit-right; }
+  .l { text-align: -webkit-left; }
+</style>
+</head>
+<body>
+  <div class="row c"><div style="width: 100px"></div></div>
+  <div class="row c"><div style="max-width: 300px; margin: 0 15px"></div></div>
+  <div class="row c"><div style="width: 100px; margin-left: auto"></div></div>
+  <div class="row c"><div style="width: 100px; margin-right: auto"></div></div>
+  <div class="row c"><div style="width: 100px; margin-left: 40px"></div></div>
+  <div class="row c"><div style="width: 500px"></div></div>
+  <div class="row c"><div></div></div>
+  <div class="row r"><div style="width: 100px"></div></div>
+  <div class="row l"><div style="width: 100px"></div></div>
+  <div class="row" style="text-align: center"><div style="width: 100px"></div></div>
+  <div class="row"><center><div style="width: 100px"></div></center></div>
+  <div class="row c"><div class="in" style="width: 200px; background: #fbbc04; height: auto"><div style="width: 50px"></div></div></div>
+  <div class="row c"><div class="in" style="width: 200px; background: #fbbc04; height: auto; text-align: left"><div style="width: 50px"></div></div></div>
+  <div class="row c"><div style="width: 100px; float: left"></div><div style="width: 60px; clear: both; background: #d93025"></div></div>
+  <div class="row c"><table style="width: 100px; height: 16px; background: #188038; border-spacing: 0"><tr><td></td></tr></table></div>
+</body>
+</html>

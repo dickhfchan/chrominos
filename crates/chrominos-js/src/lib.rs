@@ -45,7 +45,7 @@ pub(crate) mod worker;
 
 pub use mail::{clock, set_mail_waker};
 pub use worker::WorkerInit;
-pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout};
+pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
 
 use chrominos_dom::{Document, NodeId};
 use engine::{HostValue, ScriptEngine};
@@ -96,6 +96,11 @@ pub struct ScriptOptions {
     /// that paints them. Without one, every media source fails as
     /// unsupported.
     pub media: Option<chrominos_media::Media>,
+    /// The script and page limits of the workers this context starts,
+    /// instead of its own. After load a worker runs beside its page and
+    /// holds nothing up, so the window lets one compute far longer than a
+    /// page task (Chrome stops neither).
+    pub worker_budgets: Option<(Duration, Duration)>,
     /// Receives the document as the load has built it so far, between
     /// tasks and at most every [`PROGRESS_EVERY`], so the embedder can
     /// paint it while scripts and their requests are still running
@@ -132,6 +137,7 @@ impl Default for ScriptOptions {
             time_zone: None,
             layout: None,
             media: None,
+            worker_budgets: None,
             progress: None,
         }
     }
@@ -209,7 +215,7 @@ pub(crate) const INTL: &str = include_str!("intl.js");
 pub(crate) const CANVAS: &str = include_str!("canvas.js");
 
 /// Whether a `<script type=…>` is a classic script we run (HTML §4.12.1.1).
-fn is_classic_script(doc: &Document, n: NodeId) -> bool {
+pub(crate) fn is_classic_script(doc: &Document, n: NodeId) -> bool {
     let Some(el) = doc.node(n).as_element() else { return false };
     match el.attr("type").map(|t| t.trim().to_ascii_lowercase()) {
         None => true,
@@ -264,7 +270,12 @@ fn script_source(doc: &Document, n: NodeId, base: Option<&Url>) -> Option<Result
     if src.is_empty() {
         return Some(Err(()));
     }
-    Some(match base {
+    // Against the document base URL: a `<base href>` counts.
+    let from_base = doc.base_href().and_then(|h| match base {
+        Some(b) => b.join(h.trim()).ok(),
+        None => Url::parse(h.trim()).ok(),
+    });
+    Some(match from_base.as_ref().or(base) {
         Some(b) => b.join(&src).map_err(drop),
         None => Url::parse(&src).map_err(drop),
     })
@@ -617,6 +628,21 @@ impl ScriptSession {
         self.round_trip(doc, Command::Poll)
     }
 
+    /// Starts [`ScriptSession::poll`] without waiting for it: the document
+    /// and the outcome arrive on the returned channel when the task is
+    /// done (a worker's owner carries on meanwhile). `None`, with `doc`
+    /// untouched, when the session's thread has gone.
+    pub fn poll_start(&self, doc: &mut Document) -> Option<std::sync::mpsc::Receiver<(Document, InputOutcome)>> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        match self.tx.send(Command::Poll(std::mem::take(doc), reply_tx)) {
+            Ok(()) => Some(reply_rx),
+            Err(std::sync::mpsc::SendError(Command::Poll(d, _) | Command::Dispatch(d, ..))) => {
+                *doc = d;
+                None
+            }
+        }
+    }
+
     /// Whether another context (a worker, a frame holding one end of a
     /// transferred `MessagePort`) has sent this one a message since its
     /// last task: it needs [`ScriptSession::poll`] now.
@@ -691,6 +717,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
         }
     };
     let host = Rc::new(RefCell::new(Host::new(doc, base, opts.viewport, opts.echo_console)));
+    host.borrow_mut().limits = opts.worker_budgets.unwrap_or((opts.script_budget, opts.page_budget));
     host.borrow_mut().framed = opts.framed;
     host.borrow_mut().parent_origin = opts.parent_origin.clone();
     host.borrow_mut().window_name.clone_from(&opts.window_name);
@@ -932,6 +959,7 @@ impl Runner {
         self.deliver_mail();
         self.run_arrived_scripts();
         self.run_timers_until(self.live_now());
+        self.update_transitions();
         let ctx = self.host.borrow().ctx;
         let wake_in = if mail::has_mail(ctx) {
             Some(Duration::ZERO)
@@ -944,7 +972,8 @@ impl Runner {
             }
         };
         let workers_wake = self.host.borrow().workers.iter().filter_map(worker::WorkerHandle::wake).min();
-        let wake_in = [wake_in, workers_wake].into_iter().flatten().min();
+        let style_wake = self.host.borrow().style_check_wake();
+        let wake_in = [wake_in, workers_wake, style_wake].into_iter().flatten().min();
         let mut h = self.host.borrow_mut();
         h.console.clear();
         let outcome = InputOutcome {
@@ -965,8 +994,13 @@ impl Runner {
     /// Gives each of the context's workers a turn if one is due.
     fn pump_workers(&mut self) {
         let mut workers = std::mem::take(&mut self.host.borrow_mut().workers);
+        // After load a worker computes alongside its owner, as in Chrome:
+        // the page stays responsive (Taobao's slider is dragged while its
+        // worker computes). During the load the owner waits for each task,
+        // so a load's result does not depend on thread timing.
+        let wait = self.live_clock.is_none();
         for w in &mut workers {
-            w.pump();
+            w.pump(wait);
         }
         workers.retain(|w| !w.ended());
         // Pumping runs no script here, so no worker was started meanwhile.
@@ -1169,13 +1203,17 @@ impl Runner {
     /// of queued scripts is fetched concurrently, then run in insertion
     /// order (they are async scripts, so any order is conforming).
     fn drain_pending(&mut self) {
+        self.report.scripts_run += std::mem::take(&mut self.host.borrow_mut().inline_run);
         loop {
             if self.out_of_time() {
                 return;
             }
             let batch: Vec<NodeId> = {
                 let mut h = self.host.borrow_mut();
-                let all = std::mem::take(&mut h.pending);
+                // Inline scripts the prelude did not get to run (none, in
+                // practice) are not lost.
+                let mut all = std::mem::take(&mut h.inline_ready);
+                all.append(&mut h.pending);
                 all.into_iter().filter(|&n| is_classic_script(&h.doc, n)).collect()
             };
             if batch.is_empty() {
@@ -1301,6 +1339,20 @@ impl Runner {
         arrived
     }
 
+    /// The part of "update the rendering" scripts can observe: styles are
+    /// brought up to date if the page transitions anything, and the
+    /// transitions that started get their events and timers.
+    fn update_transitions(&mut self) {
+        let due = if self.live_clock.is_some() {
+            None
+        } else {
+            Some(self.eval_hook("__nextDue()").as_number().unwrap_or(f64::INFINITY))
+        };
+        if self.host.borrow_mut().check_transitions(due) {
+            self.eval_hook("__transitions()");
+        }
+    }
+
     fn run_timers_until(&mut self, limit: f64) {
         let started = Instant::now();
         while self.report.timers_run < self.opts.max_timer_runs && !self.out_of_time() {
@@ -1316,6 +1368,7 @@ impl Runner {
             if self.await_network(limit) {
                 continue;
             }
+            self.update_transitions();
             let ran = self.eval_hook(&format!("__runNextTimer({limit})"));
             if ran != HostValue::Bool(true) {
                 return;
@@ -1439,7 +1492,8 @@ mod tests {
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.scripts_run, 2);
         let text = doc.text_content(doc.body().unwrap());
-        assert!(text.contains("bold") && text.ends_with("bolddyn"), "{text}");
+        // The inserted script ran inside `appendChild`, before the rest.
+        assert!(text.ends_with("dynbold"), "{text}");
         assert!(!text.ends_with("never"));
     }
 
@@ -2200,6 +2254,146 @@ document.getElementById('o').textContent = out.join(' | ');
             }
         }
         assert_eq!(seen, ["-", "-+", "late"]);
+    }
+
+    /// A worker gets the limits of the context that starts it: in the
+    /// window, a worker's 2.5 s task finishes (Taobao's slider computes in
+    /// a worker, and was cut off at the headless 2 s).
+    /// A blank `<iframe>` has a window at once, same-origin, with built-ins
+    /// of its own (HTML §7.3.1) and an empty document; the page's own
+    /// variables and patches are not in it.
+    #[test]
+    fn a_blank_frame_has_a_window_of_its_own() {
+        let (doc, report) = run("<p id=out></p><script>
+            window.pageVar = 1; const origFetch = fetch; window.fetch = () => 0;
+            const f = document.createElement('iframe');
+            const before = f.contentWindow === null && f.contentDocument === null;
+            document.body.appendChild(f);
+            const w = f.contentWindow, d = f.contentDocument;
+            const div = d.createElement('div'); div.innerHTML = '<b>x</b>'; d.body.appendChild(div);
+            const out = [before, w === f.contentWindow, d === w.document, w.window === w, w.parent === window, w.frameElement === f, d.defaultView === w,
+              w.Array !== Array, [] instanceof w.Array, w.eval('[] instanceof Array'), w.eval('typeof document + typeof pageVar'), w.Function('return this')() === w,
+              w.fetch === origFetch, Object.prototype.toString.call(w), d.documentElement.outerHTML, d.URL, w.location.href, document.querySelectorAll('b').length];
+            f.remove(); out.push(f.contentWindow); document.body.appendChild(f); out.push(f.contentWindow !== w);
+            document.getElementById('out').textContent = out.join(' ');
+          </script>");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            doc.text_content(by_id(&doc, "out")),
+            "true true true true true true true true false true objectundefined true true [object Window] <html><head></head><body><div><b>x</b></div></body></html> about:blank about:blank 0  true"
+        );
+    }
+
+    /// Counts the layouts scripts force.
+    struct CountingLayout(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    struct NoBoxes;
+    impl PageLayout for NoBoxes {
+        fn element(&self, _: &Document, _: NodeId) -> Option<ElementBoxes> {
+            Some(ElementBoxes::default())
+        }
+        fn element_at(&self, _: f32, _: f32) -> Option<NodeId> {
+            None
+        }
+        fn document_size(&self) -> (f32, f32) {
+            (0.0, 0.0)
+        }
+        fn computed_style(&self, _: &Document, _: NodeId) -> Option<Vec<(&'static str, String)>> {
+            None
+        }
+    }
+    impl LayoutProvider for CountingLayout {
+        fn layout(&self, _: &Document, _: &std::collections::HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::new(NoBoxes)
+        }
+        fn viewport_scroll(&self) -> (f32, f32) {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Reading geometry after a write lays the page out again only when
+    /// the write changed the document: not when it set an attribute to the
+    /// value it had or removed one that was absent (animation and polling
+    /// code does that every tick), nor when it changed nodes that are not
+    /// in the document.
+    #[test]
+    fn only_changes_to_the_document_make_its_layout_stale() {
+        let layouts = |body: &str| {
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let opts = ScriptOptions { layout: Some(LayoutHandle(std::sync::Arc::new(CountingLayout(std::sync::Arc::clone(&count))))), ..ScriptOptions::default() };
+            let html = format!("<div id=a class=x style='left: 1px;'>t</div><script>const a = document.getElementById('a'); a.offsetWidth; {body}</script>");
+            let mut doc = chrominos_html::parse_with_scripting(&html, true);
+            let report = run_scripts(&mut doc, None, &opts);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            count.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let again = "document.body.offsetWidth;";
+        assert_eq!(layouts(again), 1, "nothing changed");
+        assert_eq!(layouts(&format!("for (let i = 0; i < 5; i++) {{ a.style.left = '1px'; a.className = 'x'; a.setAttribute('id', 'a'); a.removeAttribute('hidden'); {again} }}")), 1, "same values");
+        assert_eq!(layouts(&format!("const d = document.createElement('div'); d.className = 'y'; d.innerHTML = '<b>x</b>'; d.append(document.createElement('i')); d.textContent = 'z'; d.firstChild.remove(); {again}")), 1, "detached nodes");
+        assert_eq!(layouts(&format!("a.style.left = '2px'; {again}")), 2, "a new value");
+        assert_eq!(layouts(&format!("a.removeAttribute('class'); {again}")), 2, "an attribute removed");
+        assert_eq!(layouts(&format!("a.textContent = 'u'; {again}")), 2, "text");
+        assert_eq!(layouts(&format!("const d = document.createElement('div'); document.body.append(d); {again} d.remove(); {again}")), 3, "inserted, then removed");
+        assert_eq!(layouts(&format!("const d = document.createElement('div'); d.append(a); {again}")), 2, "moved out of the document");
+    }
+
+    #[test]
+    fn workers_inherit_their_owners_time_limits() {
+        let html = "<p id=out>-</p><script>
+            const src = 'onmessage = () => { const end = Date.now() + 2500; while (Date.now() < end); postMessage(\"done\"); };';
+            const w = new Worker(URL.createObjectURL(new Blob([src])));
+            w.onmessage = (e) => { document.getElementById('out').textContent = e.data; };
+            w.postMessage(1);
+          </script>";
+        let run = |opts: &ScriptOptions| {
+            let mut doc = chrominos_html::parse_with_scripting(html, true);
+            let (_, s) = start_session(&mut doc, None, opts);
+            let s = s.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while doc.text_content(by_id(&doc, "out")) == "-" && Instant::now() < deadline {
+                let o = s.poll(&mut doc);
+                std::thread::sleep(o.wake_in.unwrap_or(Duration::from_millis(20)).min(Duration::from_millis(50)));
+            }
+            doc.text_content(by_id(&doc, "out"))
+        };
+        let window = ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
+        assert_eq!(run(&window), "done");
+        assert_eq!(run(&ScriptOptions::default()), "-", "headless limits still stop it");
+    }
+
+    /// After load, a worker computes alongside its page: the page's tasks
+    /// (and the window waiting on them) are not held up by a busy worker.
+    /// Taobao's slider page hung while its worker computed.
+    #[test]
+    fn a_busy_worker_does_not_block_its_page() {
+        let html = "<button id=b>go</button><p id=out>-</p><script>
+            const src = 'onmessage = () => { const end = Date.now() + 1500; while (Date.now() < end); postMessage(\"done\"); };';
+            const w = new Worker(URL.createObjectURL(new Blob([src])));
+            const out = document.getElementById('out');
+            w.onmessage = (e) => { out.textContent += e.data; };
+            document.getElementById('b').onclick = () => { w.postMessage(1); setTimeout(() => { out.textContent += 'tick,'; }, 100); };
+          </script>";
+        let mut doc = chrominos_html::parse_with_scripting(html, true);
+        let window = ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
+        let (_, s) = start_session(&mut doc, None, &window);
+        let s = s.unwrap();
+        let b = by_id(&doc, "b");
+        s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
+        let (mut longest, mut seen) = (Duration::ZERO, Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !doc.text_content(by_id(&doc, "out")).ends_with("done") && Instant::now() < deadline {
+            let t = Instant::now();
+            let o = s.poll(&mut doc);
+            longest = longest.max(t.elapsed());
+            let text = doc.text_content(by_id(&doc, "out"));
+            if seen.last() != Some(&text) {
+                seen.push(text);
+            }
+            std::thread::sleep(o.wake_in.unwrap_or(Duration::from_millis(20)).min(Duration::from_millis(20)));
+        }
+        assert_eq!(seen, ["-", "-tick,", "-tick,done"], "the page's timer ran while the worker was busy");
+        assert!(longest < Duration::from_millis(500), "no poll waited for the worker: {longest:?}");
     }
 
     #[test]

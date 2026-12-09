@@ -314,6 +314,16 @@
   "31,139,8,true",
   "throws TypeError",
   "TypeError",
-  "true | true | [object DOMStringMap] | DOMStringMap | 0 | false | fooBar | true | TypeError: Failed to construct 'DOMStringMap': Illegal constructor | 5 | {\"fooBar\":\"x\",\"newKey\":\"5\"} | true | false"
+  "true | true | [object DOMStringMap] | DOMStringMap | 0 | false | fooBar | true | TypeError: Failed to construct 'DOMStringMap': Illegal constructor | 5 | {\"fooBar\":\"x\",\"newKey\":\"5\"} | true | false",
+  ", object true true true true true true true true false true true function [object Window] <html><head></head><body></body></html> about:blank about:blank complete  ",
+  "undefined undefinedobjectfunctionfunctionfunctionobject true true {\"a\":[1]} 3 function fetch() { [native code] } function q(){} <div><b>x</b></div> x 0",
+  "function createElement() { [native code] } | function fetch() { [native code] } | function HTMLElement() { [native code] } | function get cookie() { [native code] } | function setTimeout() { [native code] } | function sendBeacon() { [native code] } | function toString() { [native code] } | function push() { [native code] } | function addEventListener() { [native code] } | function open() { [native code] } | function appendChild() { [native code] } | function Event() { [native code] } | function matchMedia() { [native code] }",
+  "function foo(a) { return a + 1; } | () => 1 | class A {} | false | TypeError",
+  "||location|0|0|1|createElement",
+  "HTMLDocument>Document>Node>EventTarget>Object [object Window]>[object WindowProperties]>[object EventTarget]>[object Object] [object HTMLDocument] true true true [object HTMLDocument] function function function loading true",
+  "true false true false true false (min-width: 1px) [object MediaQueryList] true true function function  function TypeError TypeError",
+  "3 1 2 1 4 n true false 0 1 true 1 true",
+  "a,true | SCRIPT | a,true,nest,inner,after | 5 | 6 | late | late | detached | 1 | false | false | true | 7 | false",
+  "https://example.org/dir/web/x?i=0 | /dir/web/x | https://example.org | https://example.org/dir/p.png | https://example.org/dir/go | https://example.org/dir/page | https://example.org/dir/page | ./web/x?i=0 | true | https://example.org/dir/web/x?i=0 | true | https://other.example/web/x?i=0 | true | true"
  ]
 }

@@ -647,6 +647,14 @@ impl Document {
         self.children(html).find(|&c| self.node(c).as_element().is_some_and(|e| e.local_name == "body"))
     }
 
+    /// The `href` of the first `<base>` element that has one, in tree
+    /// order (HTML §4.2.3): what the document's relative URLs resolve
+    /// against, itself resolved against the document's URL.
+    #[must_use]
+    pub fn base_href(&self) -> Option<&str> {
+        self.descendants(self.root()).find_map(|n| self.node(n).as_element().filter(|e| e.local_name == "base").and_then(|e| e.attr("href")))
+    }
+
     /// Concatenated text of all descendant text nodes (DOM `textContent`).
     #[must_use]
     pub fn text_content(&self, node: NodeId) -> String {

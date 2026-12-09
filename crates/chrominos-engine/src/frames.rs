@@ -72,7 +72,7 @@ impl Page {
                 trace(|| format!("iframe name={:?} has no src: not loaded", el.attr("name").unwrap_or("")));
                 continue;
             };
-            let Some(url) = resolve(self.url.as_ref(), src).filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file")) else {
+            let Some(url) = resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), src).filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file")) else {
                 trace(|| format!("iframe src {:?} not loadable", src.chars().take(120).collect::<String>()));
                 continue;
             };

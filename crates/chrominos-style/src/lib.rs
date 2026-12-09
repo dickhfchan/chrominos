@@ -12,7 +12,7 @@
 //! let mut doc = Document::new();
 //! let html = doc.create_element("html", vec![]);
 //! doc.append_child(doc.root(), html);
-//! let sheets = [Stylesheet::parse("html { color: red }")];
+//! let sheets = [std::sync::Arc::new(Stylesheet::parse("html { color: red }"))];
 //! let ctx = StyleContext {
 //!     author_sheets: &sheets,
 //!     viewport: MediaEnvironment { width: 800.0, height: 600.0 },

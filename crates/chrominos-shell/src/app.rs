@@ -328,6 +328,7 @@ impl App {
     /// there was one.
     fn page_action(&mut self, action: PageAction) -> bool {
         let req = match action {
+            PageAction::Navigate(url) if self.browser.already_loading(&url) => return false,
             PageAction::Navigate(url) => self.browser.navigate_from_page(url, None),
             PageAction::Post { url, body } => self.browser.navigate_from_page(url, Some(body)),
             PageAction::Ignored | PageAction::Repaint => return false,

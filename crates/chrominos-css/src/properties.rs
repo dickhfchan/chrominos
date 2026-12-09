@@ -86,6 +86,14 @@ pub enum PropertyId {
     Visibility,
     /// `pointer-events` (CSS UI 4 §6.2; SVG values behave as `auto`).
     PointerEvents,
+    /// `transition-property` (CSS Transitions 1 §2.1).
+    TransitionProperty,
+    /// `transition-duration` (§2.2).
+    TransitionDuration,
+    /// `transition-delay` (§2.4).
+    TransitionDelay,
+    /// `transition-timing-function` (§2.3).
+    TransitionTimingFunction,
     Float,
     Clear,
     VerticalAlign,
@@ -356,6 +364,12 @@ pub enum TextAlign {
     Right,
     Center,
     Justify,
+    /// `-webkit-left`, `-webkit-right`, `-webkit-center` (Chrome and
+    /// Safari; `<center>` and `align` use them): align lines as `left`,
+    /// `right` and `center` do, and block-level children as well.
+    WebkitLeft,
+    WebkitRight,
+    WebkitCenter,
 }
 
 /// `text-decoration-line` as a set of flags.
@@ -856,6 +870,22 @@ impl Position {
     }
 }
 
+/// An `<easing-function>` (CSS Easing 1 §2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Easing {
+    /// `linear` (and `linear()` with stops, which is not followed).
+    Linear,
+    /// `cubic-bezier(x1, y1, x2, y2)`; the keywords are curves too.
+    CubicBezier([f32; 4]),
+    /// `steps(n, <position>)`: `true` when the jump is at the start.
+    Steps(u32, bool),
+}
+
+impl Easing {
+    /// `ease`, the initial value.
+    pub const EASE: Self = Self::CubicBezier([0.25, 0.1, 0.25, 1.0]);
+}
+
 /// A typed specified value. Which variant is valid depends on the
 /// [`PropertyId`] it is paired with.
 #[derive(Clone, Debug, PartialEq)]
@@ -903,6 +933,12 @@ pub enum PropertyValue {
     Position(Position),
     /// `z-index`: `None` = `auto`.
     ZIndex(Option<i32>),
+    /// `transition-property`: lower-cased property names, `all` or `none`.
+    Names(Vec<String>),
+    /// `transition-duration` / `transition-delay`, in seconds.
+    Times(Vec<f32>),
+    /// `transition-timing-function`.
+    Easings(Vec<Easing>),
     /// `clip`: `None` for `auto`, else `rect()`'s top, right, bottom and
     /// left (`None` = `auto`).
     ClipRect(Option<[Option<Length>; 4]>),
@@ -1143,6 +1179,7 @@ fn longhands_of(name: &str) -> Vec<PropertyId> {
         "gap" | "grid-gap" => vec![PropertyId::RowGap, PropertyId::ColumnGap],
         "border-spacing" => vec![PropertyId::BorderSpacingX, PropertyId::BorderSpacingY],
         "overflow" => vec![PropertyId::OverflowX, PropertyId::OverflowY],
+        "transition" | "-webkit-transition" => vec![PropertyId::TransitionProperty, PropertyId::TransitionDuration, PropertyId::TransitionDelay, PropertyId::TransitionTimingFunction],
         "container" => vec![PropertyId::ContainerName, PropertyId::ContainerType],
         "grid-row" => vec![PropertyId::GridRowStart, PropertyId::GridRowEnd],
         "grid-column" => vec![PropertyId::GridColumnStart, PropertyId::GridColumnEnd],
@@ -1264,6 +1301,10 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "overflow-x" => P::OverflowX,
         "overflow-y" => P::OverflowY,
         "opacity" => P::Opacity,
+        "transition-property" | "-webkit-transition-property" => P::TransitionProperty,
+        "transition-duration" | "-webkit-transition-duration" => P::TransitionDuration,
+        "transition-delay" | "-webkit-transition-delay" => P::TransitionDelay,
+        "transition-timing-function" | "-webkit-transition-timing-function" => P::TransitionTimingFunction,
         "clip" => P::Clip,
         "grid-template-columns" => P::GridTemplateColumns,
         "grid-template-rows" => P::GridTemplateRows,
@@ -1447,6 +1488,7 @@ fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
             }
             any.then(|| vec![(P::TextDecorationLine, V::TextDecorationLine(line))])
         }
+        "transition" | "-webkit-transition" => transition_shorthand(p),
         other => {
             if let Some(side) = side_of_border_shorthand(other) {
                 return border_side(p, side);
@@ -1455,6 +1497,132 @@ fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
             parse_longhand(id, p).map(|v| vec![(id, v)])
         }
     }
+}
+
+/// A `<time>`, in seconds.
+fn time(p: &mut Parser<'_>) -> Option<f32> {
+    p.try_parse(|p| match p.next()? {
+        Token::Dimension { value, unit } if unit == "s" => Some(*value),
+        Token::Dimension { value, unit } if unit == "ms" => Some(*value / 1000.0),
+        _ => None,
+    })
+}
+
+/// One or more comma-separated items.
+fn comma_list<T>(p: &mut Parser<'_>, mut item: impl FnMut(&mut Parser<'_>) -> Option<T>) -> Option<Vec<T>> {
+    let mut out = vec![item(p)?];
+    while matches!(p.peek(), Some(Token::Comma)) {
+        p.next();
+        out.push(item(p)?);
+    }
+    Some(out)
+}
+
+/// An `<easing-function>` (CSS Easing 1 §2).
+fn easing(p: &mut Parser<'_>) -> Option<Easing> {
+    fn numbers(args: &[Token]) -> Option<Vec<f32>> {
+        let mut p = Parser::new(args);
+        comma_list(&mut p, |p| match p.next()? {
+            Token::Number { value, .. } => Some(*value),
+            _ => None,
+        })
+        .filter(|_| p.is_exhausted())
+    }
+    p.try_parse(|p| match p.next()? {
+        Token::Ident(s) => Some(match s.to_ascii_lowercase().as_str() {
+            "linear" => Easing::Linear,
+            "ease" => Easing::EASE,
+            "ease-in" => Easing::CubicBezier([0.42, 0.0, 1.0, 1.0]),
+            "ease-out" => Easing::CubicBezier([0.0, 0.0, 0.58, 1.0]),
+            "ease-in-out" => Easing::CubicBezier([0.42, 0.0, 0.58, 1.0]),
+            "step-start" => Easing::Steps(1, true),
+            "step-end" => Easing::Steps(1, false),
+            _ => return None,
+        }),
+        Token::Function(f) => {
+            let args = p.function_args();
+            match f.to_ascii_lowercase().as_str() {
+                "cubic-bezier" => {
+                    let n = numbers(args)?;
+                    let [x1, y1, x2, y2] = n.as_slice() else { return None };
+                    ((0.0..=1.0).contains(x1) && (0.0..=1.0).contains(x2)).then_some(Easing::CubicBezier([*x1, *y1, *x2, *y2]))
+                }
+                "steps" => {
+                    let mut a = Parser::new(args);
+                    let n = match a.next()? {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        Token::Number { value, is_integer: true } if *value >= 1.0 => *value as u32,
+                        _ => return None,
+                    };
+                    let start = if a.is_exhausted() {
+                        false
+                    } else {
+                        if !matches!(a.next()?, Token::Comma) {
+                            return None;
+                        }
+                        match a.ident()?.as_str() {
+                            "start" | "jump-start" => true,
+                            "end" | "jump-end" | "jump-none" | "jump-both" => false,
+                            _ => return None,
+                        }
+                    };
+                    a.is_exhausted().then_some(Easing::Steps(n, start))
+                }
+                "linear" => Some(Easing::Linear),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// `transition: <single-transition>#` (CSS Transitions 1 §2.5): in each,
+/// a property name (or `none`), up to two times (the first is the
+/// duration, the second the delay), an easing function and a
+/// `transition-behavior`, in any order.
+fn transition_shorthand(p: &mut Parser<'_>) -> Parsed {
+    let (mut names, mut durations, mut delays, mut easings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    loop {
+        let (mut name, mut times, mut eased, mut behavior, mut any) = (None, Vec::new(), None, false, false);
+        while !p.is_exhausted() && !matches!(p.peek(), Some(Token::Comma)) {
+            if times.len() < 2
+                && let Some(t) = time(p)
+            {
+                times.push(t);
+            } else if eased.is_none()
+                && let Some(e) = easing(p)
+            {
+                eased = Some(e);
+            } else if !behavior && (p.keyword("normal") || p.keyword("allow-discrete")) {
+                behavior = true;
+            } else if name.is_none() {
+                name = Some(p.ident()?);
+            } else {
+                return None;
+            }
+            any = true;
+        }
+        if !any || times.first().is_some_and(|d| *d < 0.0) {
+            return None;
+        }
+        names.push(name.unwrap_or_else(|| "all".to_owned()));
+        durations.push(times.first().copied().unwrap_or(0.0));
+        delays.push(times.get(1).copied().unwrap_or(0.0));
+        easings.push(eased.unwrap_or(Easing::EASE));
+        if p.next().is_none() {
+            break;
+        }
+    }
+    // `none` is only valid as the whole list.
+    if names.len() > 1 && names.iter().any(|n| n == "none") {
+        return None;
+    }
+    Some(vec![
+        (PropertyId::TransitionProperty, PropertyValue::Names(names)),
+        (PropertyId::TransitionDuration, PropertyValue::Times(durations)),
+        (PropertyId::TransitionDelay, PropertyValue::Times(delays)),
+        (PropertyId::TransitionTimingFunction, PropertyValue::Easings(easings)),
+    ])
 }
 
 /// Parses the value of a single longhand.
@@ -1517,6 +1685,10 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             let v = p.try_parse(non_negative_lp).unwrap_or_else(|| h.clone());
             V::Pair(h, v)
         }
+        P::TransitionProperty => V::Names(comma_list(p, |p| p.ident())?),
+        P::TransitionDuration => V::Times(comma_list(p, |p| time(p).filter(|t| *t >= 0.0))?),
+        P::TransitionDelay => V::Times(comma_list(p, time)?),
+        P::TransitionTimingFunction => V::Easings(comma_list(p, easing)?),
         // `<number> | <percentage>`, clamped to [0, 1] at computed-value time.
         P::Opacity => V::Number(match p.next()? {
             Token::Number { value, .. } => value.clamp(0.0, 1.0),
@@ -1681,9 +1853,12 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::TextAlign => V::TextAlign(match p.ident()?.as_str() {
             "start" => TextAlign::Start,
             "end" => TextAlign::End,
-            "left" | "-webkit-left" => TextAlign::Left,
-            "right" | "-webkit-right" => TextAlign::Right,
-            "center" | "-webkit-center" => TextAlign::Center,
+            "left" => TextAlign::Left,
+            "right" => TextAlign::Right,
+            "center" => TextAlign::Center,
+            "-webkit-left" => TextAlign::WebkitLeft,
+            "-webkit-right" => TextAlign::WebkitRight,
+            "-webkit-center" => TextAlign::WebkitCenter,
             "justify" => TextAlign::Justify,
             _ => return None,
         }),
@@ -2372,6 +2547,28 @@ mod tests {
 
     fn val(v: PropertyValue) -> DeclaredValue {
         DeclaredValue::Value(v)
+    }
+
+    #[test]
+    fn transition_properties_parse() {
+        // FR-CSS-21 (CSS Transitions 1 §2).
+        let v = parse("transition", "opacity .2s, transform 100ms ease-in 50ms, 1s cubic-bezier(0.1, 0.7, 1, 0.1) allow-discrete");
+        let get = |id| v.iter().find(|d| d.0 == id).map(|d| d.1.clone());
+        assert_eq!(get(PropertyId::TransitionProperty), Some(DeclaredValue::Value(PropertyValue::Names(vec!["opacity".into(), "transform".into(), "all".into()]))));
+        assert_eq!(get(PropertyId::TransitionDuration), Some(DeclaredValue::Value(PropertyValue::Times(vec![0.2, 0.1, 1.0]))));
+        assert_eq!(get(PropertyId::TransitionDelay), Some(DeclaredValue::Value(PropertyValue::Times(vec![0.0, 0.05, 0.0]))));
+        assert_eq!(
+            get(PropertyId::TransitionTimingFunction),
+            Some(DeclaredValue::Value(PropertyValue::Easings(vec![Easing::EASE, Easing::CubicBezier([0.42, 0.0, 1.0, 1.0]), Easing::CubicBezier([0.1, 0.7, 1.0, 0.1])])))
+        );
+        assert_eq!(parse("transition", "none").len(), 4);
+        // Invalid: a negative duration, `none` in a list, two names, a bare number.
+        for bad in ["opacity -1s", "none, opacity 1s", "opacity color 1s", "opacity 1"] {
+            assert!(parse("transition", bad).is_empty(), "{bad}");
+        }
+        assert_eq!(parse("transition-duration", "1s, 20ms")[0].1, DeclaredValue::Value(PropertyValue::Times(vec![1.0, 0.02])));
+        assert!(parse("transition-duration", "-1s").is_empty());
+        assert_eq!(parse("transition-timing-function", "steps(3, start), linear")[0].1, DeclaredValue::Value(PropertyValue::Easings(vec![Easing::Steps(3, true), Easing::Linear])));
     }
 
     #[test]

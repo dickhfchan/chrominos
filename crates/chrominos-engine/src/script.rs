@@ -52,12 +52,24 @@ pub(crate) fn interactive_loads() -> bool {
 pub(crate) const WINDOW_SCRIPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) const WINDOW_PAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// A worker's limits in the window: it runs beside the page and holds
+/// nothing up, and a security computation that takes a second in V8 can
+/// take a minute here (Taobao's slider).
+pub(crate) const WINDOW_WORKER_BUDGETS: (std::time::Duration, std::time::Duration) = (std::time::Duration::from_secs(600), std::time::Duration::from_secs(3600));
+
+/// A window limit, unless `var` gives one in seconds
+/// (`CHROMINOS_SCRIPT_LIMIT`, `CHROMINOS_PAGE_SCRIPT_LIMIT`): for telling
+/// a slow script from one that never ends.
+fn window_limit(var: &str, default: std::time::Duration) -> std::time::Duration {
+    std::env::var(var).ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, std::time::Duration::from_secs)
+}
+
 pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media, progress: Option<chrominos_js::Progress>) -> Ran {
     let interactive = INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed);
     let defaults = chrominos_js::ScriptOptions::default();
     let opts = chrominos_js::ScriptOptions {
-        script_budget: if interactive { WINDOW_SCRIPT_BUDGET } else { defaults.script_budget },
-        page_budget: if interactive { WINDOW_PAGE_BUDGET } else { defaults.page_budget },
+        script_budget: if interactive { window_limit("CHROMINOS_SCRIPT_LIMIT", WINDOW_SCRIPT_BUDGET) } else { defaults.script_budget },
+        page_budget: if interactive { window_limit("CHROMINOS_PAGE_SCRIPT_LIMIT", WINDOW_PAGE_BUDGET) } else { defaults.page_budget },
         virtual_time_ms: if interactive { 0.0 } else { chrominos_js::ScriptOptions::default().virtual_time_ms },
         viewport: (f64::from(viewport.width), f64::from(viewport.height)),
         echo_console: std::env::var("CHROMINOS_JS_LOG").map_or(true, |v| v != "0"),
@@ -67,6 +79,7 @@ pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: c
         layout: Some(layout),
         media: Some(media),
         progress,
+        worker_budgets: interactive.then_some(WINDOW_WORKER_BUDGETS),
         ..chrominos_js::ScriptOptions::default()
     };
     let (report, session) = chrominos_js::start_session(doc, base, &opts);

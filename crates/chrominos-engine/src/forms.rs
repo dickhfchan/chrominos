@@ -84,6 +84,9 @@ enum ControlType {
     Other,
 }
 
+/// How often the window looks whether its script task is done.
+const TASK_CHECK: std::time::Duration = std::time::Duration::from_millis(4);
+
 impl Page {
     /// Handles a primary click at document position `(x, y)`: focuses a
     /// text control (placing the caret under the pointer), toggles a
@@ -93,6 +96,7 @@ impl Page {
     /// press and release at one point ([`Page::pointer_down`],
     /// [`Page::pointer_up`]).
     pub fn click(&mut self, x: f32, y: f32) -> PageAction {
+        self.settle_scripts();
         let down = self.pointer_down(x, y);
         if let PageAction::Navigate(_) | PageAction::Post { .. } = down {
             return down;
@@ -157,6 +161,7 @@ impl Page {
 
     /// Removes the focus. Returns whether a control had it.
     pub fn blur(&mut self) -> bool {
+        self.settle_scripts();
         let had = self.focus.take().is_some();
         if had {
             self.repaint();
@@ -179,6 +184,7 @@ impl Page {
 
     /// Applies an editing key to the focused text control.
     pub fn edit(&mut self, key: EditKey) -> PageAction {
+        self.settle_scripts();
         if let Some(action) = self.edit_frame(key.clone()) {
             return action;
         }
@@ -269,6 +275,7 @@ impl Page {
     /// kind. The page's scripts then see `focus` and an `input` per edited
     /// field, as if the user had acted on the finished page.
     pub fn adopt_user_state(&mut self, preview: &Page) {
+        self.settle_scripts();
         let mut changed = false;
         for &n in &preview.user_edited {
             let Some(m) = locate(&preview.document, n, &self.document) else { continue };
@@ -315,6 +322,7 @@ impl Page {
     /// Delivers `input` to the page's scripts and applies what they asked
     /// for. Without scripts, the default action is allowed.
     pub(crate) fn script_input(&mut self, input: UserInput) -> ScriptResult {
+        self.settle_scripts();
         self.share_layout_inputs();
         let Some(session) = &self.script else { return ScriptResult { allowed: true, changed: false, action: None } };
         let outcome = session.dispatch(&mut self.document, input);
@@ -331,8 +339,10 @@ impl Page {
         // Due already: a caller compares with an `Instant` it took before
         // calling, which a fresh `Instant::now()` would always be after.
         let due = || std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1)).unwrap_or_else(std::time::Instant::now);
-        let messages = (!self.outbox.is_empty() || mail).then(due);
-        [self.script_wake, self.frames_wake(), messages, self.media_wake()].into_iter().flatten().min()
+        let messages = (!self.outbox.is_empty() || mail || self.deferred_action.is_some()).then(due);
+        // A task under way is looked at again shortly.
+        let task = self.script_task.as_ref().map(|_| self.task_check);
+        [task, self.script_wake, self.frames_wake(), messages, self.media_wake()].into_iter().flatten().min()
     }
 
     /// Runs the page's timers that have come due and the handlers of
@@ -340,6 +350,25 @@ impl Page {
     /// Returns [`PageAction::Repaint`] if the page changed, or the
     /// navigation script asked for.
     pub fn poll_scripts(&mut self) -> PageAction {
+        if let Some(action) = self.deferred_action.take() {
+            self.script_wake.get_or_insert_with(std::time::Instant::now);
+            return action;
+        }
+        if self.script_task.is_some() {
+            let Some(action) = self.take_task(false) else {
+                // Still running: frames, media and images go on meanwhile.
+                let mut frames = self.poll_frames() | self.poll_media();
+                if self.images.take_css() {
+                    self.repaint();
+                    frames = true;
+                }
+                return if frames { PageAction::Repaint } else { PageAction::Ignored };
+            };
+            if let Some((x, y, buttons)) = self.deferred_move.take() {
+                return crate::pointer::merge(action, self.pointer_move(x, y, buttons));
+            }
+            return action;
+        }
         let mut frames_changed = self.poll_frames();
         // Video frames and sizes the players produced.
         if self.poll_media() {
@@ -359,13 +388,74 @@ impl Page {
             return if frames_changed { PageAction::Repaint } else { PageAction::Ignored };
         };
         self.share_layout_inputs();
+        if crate::script::interactive_loads() && self.start_task() {
+            return if frames_changed { PageAction::Repaint } else { PageAction::Ignored };
+        }
         let Some(session) = self.script.as_ref() else { return PageAction::Ignored };
         let outcome = session.poll(&mut self.document);
+        self.finish_task(outcome, frames_changed)
+    }
+
+    /// Starts the due script task without waiting for it (the window,
+    /// NFR-PERF-12): the script thread takes the document, a copy stays
+    /// here to show, scroll and hit-test until [`Page::poll_scripts`]
+    /// finds the task done. False when the script thread has gone.
+    pub(crate) fn start_task(&mut self) -> bool {
+        let Some(session) = self.script.as_ref() else { return false };
+        let copy = self.document.clone();
+        self.script_task = session.poll_start(&mut self.document);
+        if self.script_task.is_some() {
+            self.document = copy;
+            self.script_wake = None; // the task's outcome says when next
+            self.task_check = std::time::Instant::now() + TASK_CHECK;
+        }
+        self.script_task.is_some()
+    }
+
+    fn finish_task(&mut self, outcome: chrominos_js::InputOutcome, frames_changed: bool) -> PageAction {
         let changed = outcome.dom_changed || outcome.focus.is_some() || !outcome.scrolls.is_empty() || frames_changed;
         match self.apply_script_outcome(outcome).action {
             Some(action) => action,
             None if changed => PageAction::Repaint,
             None => PageAction::Ignored,
+        }
+    }
+
+    /// Takes the result of the script task under way, if it is there (or,
+    /// with `wait`, when it is): the document comes back as the scripts
+    /// left it. `None` while it still runs or when there is none.
+    fn take_task(&mut self, wait: bool) -> Option<PageAction> {
+        let task = self.script_task.as_ref()?;
+        let done = if wait { task.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected) } else { task.try_recv() };
+        match done {
+            Ok((document, outcome)) => {
+                self.script_task = None;
+                self.document = document;
+                Some(self.finish_task(outcome, false))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.task_check = std::time::Instant::now() + TASK_CHECK;
+                None
+            }
+            // The script thread is gone, and the document with it: the
+            // copy stays.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.script_task = None;
+                Some(PageAction::Ignored)
+            }
+        }
+    }
+
+    /// Before the page changes its document or sends its scripts an input:
+    /// waits for the script task under way, whose document is the one to
+    /// change. What that task asked of the embedder is kept for the next
+    /// [`Page::poll_scripts`].
+    pub(crate) fn settle_scripts(&mut self) {
+        if let Some(action) = self.take_task(true)
+            && !matches!(action, PageAction::Ignored)
+            && !matches!(self.deferred_action, Some(PageAction::Navigate(_) | PageAction::Post { .. }))
+        {
+            self.deferred_action = Some(action);
         }
     }
 
@@ -644,7 +734,7 @@ impl Page {
             return None;
         }
         let action = submitter.and_then(|s| self.element(s).attr("formaction")).or_else(|| fel.attr("action")).unwrap_or_default();
-        let mut url = if action.trim().is_empty() { self.url.clone()? } else { resolve(self.url.as_ref(), action.trim())? };
+        let mut url = if action.trim().is_empty() { self.url.clone()? } else { resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), action.trim())? };
         if !matches!(url.scheme(), "http" | "https" | "file") {
             return None;
         }

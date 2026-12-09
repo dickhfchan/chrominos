@@ -5,7 +5,7 @@
 use crate::engine::{HostFn, HostValue, ScriptEngine, ScriptError};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
-use rquickjs::{Array, Context, Ctx, Function, Runtime, Value};
+use rquickjs::{Array, Context, Ctx, Function, Object, Persistent, Runtime, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -20,9 +20,27 @@ const STACK_LIMIT: usize = 4 * 1024 * 1024;
 /// calls, the prelude and Rust frames, whatever thread the caller is on.
 pub(crate) const THREAD_STACK: usize = 4 * STACK_LIMIT;
 
+/// Realms for the page's blank same-origin frames (HTML §7.3.1: each
+/// browsing context has a window with built-ins of its own, and pages take
+/// pristine `Array`, `JSON`, `eval`… from a blank `<iframe>`). A context
+/// cannot be made while script runs (the runtime is locked), so a few are
+/// kept ready and replaced between evaluations.
+#[derive(Default)]
+struct Realms {
+    /// The global objects of realms not handed out yet.
+    spare: Vec<Persistent<Object<'static>>>,
+    /// Every realm made, alive as long as the page.
+    contexts: Vec<Context>,
+}
+
+/// Realms kept ready, and the most one page may have.
+const SPARE_REALMS: usize = 4;
+const MAX_REALMS: usize = 64;
+
 /// A QuickJS runtime and context for one document.
 pub struct QuickJs {
-    // Field order: the context must drop before the runtime.
+    // Field order: realms and the context must drop before the runtime.
+    realms: Rc<RefCell<Realms>>,
     context: Context,
     _runtime: Runtime,
     deadline: Rc<Cell<Instant>>,
@@ -69,7 +87,28 @@ impl QuickJs {
             }
         })));
         let context = Context::full(&runtime).map_err(err)?;
-        Ok(Self { context, _runtime: runtime, deadline, rejections })
+        let engine = Self { realms: Rc::default(), context, _runtime: runtime, deadline, rejections };
+        engine.refill_realms();
+        Ok(engine)
+    }
+}
+
+impl QuickJs {
+    /// Makes the realms script took since the last call good again.
+    fn refill_realms(&self) {
+        loop {
+            {
+                let r = self.realms.borrow();
+                if r.spare.len() >= SPARE_REALMS || r.contexts.len() >= MAX_REALMS {
+                    return;
+                }
+            }
+            let Ok(context) = Context::full(&self._runtime) else { return };
+            let global = context.with(|ctx| Persistent::save(&ctx, ctx.globals()));
+            let mut r = self.realms.borrow_mut();
+            r.spare.push(global);
+            r.contexts.push(context);
+        }
     }
 }
 
@@ -77,7 +116,7 @@ impl ScriptEngine for QuickJs {
     fn install_host(&mut self, host: HostFn) {
         let host = Rc::new(RefCell::new(host));
         self.context.with(|ctx| {
-            if let Err(e) = install(&ctx, host, Rc::clone(&self.deadline)) {
+            if let Err(e) = install(&ctx, host, Rc::clone(&self.deadline), Rc::downgrade(&self.realms)) {
                 eprintln!("[js] cannot install the host function: {e}");
             }
         });
@@ -85,7 +124,7 @@ impl ScriptEngine for QuickJs {
 
     fn eval(&mut self, source: &str, name: &str, deadline: Instant) -> Result<HostValue, ScriptError> {
         self.deadline.set(deadline);
-        self.context.with(|ctx| {
+        let result = self.context.with(|ctx| {
             let mut opts = EvalOptions::default();
             opts.strict = false; // classic scripts are sloppy-mode
             opts.filename = Some(name.to_owned());
@@ -94,7 +133,9 @@ impl ScriptEngine for QuickJs {
                 Err(rquickjs::Error::Exception) => Err(describe(&ctx.catch())),
                 Err(e) => Err(ScriptError(e.to_string())),
             }
-        })
+        });
+        self.refill_realms();
+        result
     }
 
     fn deadline_cell(&self) -> Rc<Cell<Instant>> {
@@ -118,6 +159,7 @@ impl ScriptEngine for QuickJs {
         for (_, msg) in self.rejections.borrow_mut().drain(..) {
             errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
         }
+        self.refill_realms();
         errors
     }
 }
@@ -130,7 +172,17 @@ impl ScriptEngine for QuickJs {
 /// interpreter steps, so a loop whose every step forces a layout (tens of
 /// milliseconds) would otherwise run for minutes past its budget, with the
 /// window waiting on it (Google's sign-in, after "Next").
-fn install<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<HostFn>>, deadline: Rc<Cell<Instant>>) -> rquickjs::Result<()> {
+fn install<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<HostFn>>, deadline: Rc<Cell<Instant>>, realms: std::rc::Weak<RefCell<Realms>>) -> rquickjs::Result<()> {
+    // `__newRealm()`: the global object of a fresh realm, or undefined
+    // when none is ready.
+    let realm = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+        let spare = realms.upgrade().and_then(|r| r.borrow_mut().spare.pop());
+        match spare {
+            Some(global) => Ok(global.restore(&ctx)?.into_value()),
+            None => Ok(Value::new_undefined(ctx)),
+        }
+    })?;
+    ctx.globals().set("__newRealm", realm)?;
     let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, op: String, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
         if Instant::now() > deadline.get() {
             return Err(rquickjs::Exception::throw_internal(&ctx, "interrupted: script deadline passed"));

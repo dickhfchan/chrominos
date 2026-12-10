@@ -119,6 +119,10 @@ pub(crate) struct Host {
     pub media: Option<chrominos_media::Media>,
     /// The last layout, until the document changes or the task ends.
     laid_out: Option<Box<dyn crate::PageLayout>>,
+    /// The document's version and the layout provider's generation when
+    /// the last task ended: a layout kept from it is still good if the
+    /// next task starts with the same.
+    seen: Option<(u64, u64)>,
     /// Scroll offsets script set on scroll containers this task
     /// (`scrollTop = …`), for the embedder to apply.
     pub scrolls: std::collections::HashMap<NodeId, (f32, f32)>,
@@ -126,14 +130,23 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
     }
 
-    /// Drops the cached layout: the document, the viewport or a scroll
-    /// position changed.
-    pub(crate) fn forget_layout(&mut self) {
-        self.laid_out = None;
+    /// At the start of a task: drops the cached layout unless nothing it
+    /// depends on changed since [`Host::end_task`] (the embedder may have
+    /// changed the document, the viewport or a scroll position).
+    pub(crate) fn begin_task(&mut self) {
+        let now = self.layout.as_ref().map(|p| (self.doc.version(), p.0.generation()));
+        if now.is_none() || now != self.seen {
+            self.laid_out = None;
+        }
         self.base_cache = None;
+    }
+
+    /// At the end of a task, before the document goes back.
+    pub(crate) fn end_task(&mut self) {
+        self.seen = self.laid_out.as_ref().and(self.layout.as_ref()).map(|p| (self.doc.version(), p.0.generation()));
     }
 
     /// Restyles the document if a script changed it and it may transition
@@ -364,10 +377,11 @@ impl Host {
             }
             "qsa" => {
                 let (Some(scope), Some(sels)) = (self.node(arg(0)), parse_selectors(&s(1))) else { return HostValue::Null };
+                let indices = chrominos_style::SiblingIndices::default();
                 ids(self
                     .doc
                     .descendants(scope)
-                    .filter(|&n| n != scope && self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n).scoped(Some(scope)))))
+                    .filter(|&n| n != scope && self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n).scoped(Some(scope)).indexed(&indices))))
                     .collect())
             }
             "matches" => {
@@ -391,6 +405,28 @@ impl Host {
             },
             "parent" => opt(self.node(arg(0)).and_then(|n| self.doc.node(n).parent())),
             "children" => self.node(arg(0)).map_or(HostValue::Null, |n| ids(self.doc.children(n).collect())),
+            // One step in the tree, without the child list: `firstChild`,
+            // `lastChild`, `nextSibling`, `previousSibling`, and with a
+            // true second argument their element-only forms.
+            "firstChild" | "lastChild" | "nextSibling" | "prevSibling" => {
+                let elements = matches!(arg(1), Some(HostValue::Bool(true)));
+                let doc = &self.doc;
+                let forward = matches!(op, "firstChild" | "nextSibling");
+                let step = |n: NodeId| if forward { doc.next_sibling(n) } else { doc.prev_sibling(n) };
+                let mut at = self.node(arg(0)).and_then(|n| match op {
+                    "firstChild" => doc.first_child(n),
+                    "lastChild" => doc.last_child(n),
+                    _ => step(n),
+                });
+                while let Some(n) = at {
+                    let is_element = matches!(&doc.node(n).data, NodeData::Element(e) if e.local_name != FRAGMENT && e.local_name != chrominos_dom::SHADOW_ROOT && e.local_name != chrominos_dom::INERT_DOCUMENT);
+                    if !elements || is_element {
+                        break;
+                    }
+                    at = step(n);
+                }
+                opt(at)
+            }
             "create" => {
                 let name = s(0).to_ascii_lowercase();
                 if name.is_empty() || name.contains(|c: char| c.is_ascii_whitespace() || c == '<' || c == '>') {
@@ -670,6 +706,16 @@ impl Host {
             }
             "focus" => {
                 self.focus_request = Some(self.node(arg(0)));
+                HostValue::Undefined
+            }
+            // The focus moved (`:focus`, `:focus-within`): a restyle.
+            "focusState" => {
+                let to = self.node(arg(0));
+                if self.doc.interaction.focus != to {
+                    self.doc.interaction.focus = to;
+                    self.laid_out = None;
+                    self.style_stale = true;
+                }
                 HostValue::Undefined
             }
             "url" => HostValue::String(self.base.as_ref().map_or_else(|| "about:blank".to_owned(), ToString::to_string)),

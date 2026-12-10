@@ -224,18 +224,6 @@ fn stroke_style(v: Option<&HostValue>) -> Stroke {
     }
 }
 
-fn pixmap_from_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Pixmap> {
-    for px in rgba.as_chunks_mut::<4>().0 {
-        let a = u16::from(px[3]);
-        if a < 255 {
-            for c in &mut px[..3] {
-                *c = u8::try_from((u16::from(*c) * a + 127) / 255).unwrap_or(255);
-            }
-        }
-    }
-    Pixmap::from_vec(rgba, IntSize::from_wh(width, height)?)
-}
-
 /// Straight-alpha bytes as a "binary string" (one char per byte), the form
 /// the prelude converts to and from typed arrays.
 fn latin1(bytes: &[u8]) -> String {
@@ -634,12 +622,13 @@ impl Canvases {
     /// its natural size.
     pub(crate) fn decode_image(&mut self, node: usize, bytes: &[u8], tainted: bool) -> HostValue {
         self.dirty_images.insert(node);
-        let Ok(img) = image::load_from_memory(bytes) else {
-            self.images.remove(&node);
-            return HostValue::Null;
-        };
-        let (w, h) = (img.width(), img.height());
-        let Some(pixmap) = pixmap_from_rgba(w, h, img.into_rgba8().into_raw()) else {
+        // The decoder the page's own images use: every format it reads
+        // (AVIF among them) loads from script too.
+        let decoded = chrominos_gfx::Bitmap::decode(bytes).ok().and_then(|b| {
+            let size = IntSize::from_wh(b.width(), b.height())?;
+            Some((b.width(), b.height(), Pixmap::from_vec(b.pixels().to_vec(), size)?))
+        });
+        let Some((w, h, pixmap)) = decoded else {
             self.images.remove(&node);
             return HostValue::Null;
         };

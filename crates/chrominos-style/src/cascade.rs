@@ -64,6 +64,31 @@ pub struct Generated {
 }
 
 impl StyleMap {
+    /// The first node (in tree order) whose styles differ from `other`'s:
+    /// its own, its `::placeholder`'s or its generated content's. For
+    /// checking a cached pass against a full one (`CHROMINOS_STYLE_CHECK`).
+    #[must_use]
+    pub fn first_difference(&self, doc: &Document, other: &Self) -> Option<NodeId> {
+        fn same(a: Option<&Arc<ComputedStyle>>, b: Option<&Arc<ComputedStyle>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        doc.descendants(doc.root()).find(|&n| {
+            let i = n.index();
+            !same(self.styles.get(i).and_then(Option::as_ref), other.styles.get(i).and_then(Option::as_ref))
+                || !same(self.undisplayed.get(&n), other.undisplayed.get(&n))
+                || !same(self.placeholders.get(&n), other.placeholders.get(&n))
+                || [false, true].iter().any(|&after| match (self.generated.get(&(n, after)), other.generated.get(&(n, after))) {
+                    (Some(a), Some(b)) => a.text != b.text || a.style != b.style,
+                    (None, None) => false,
+                    _ => true,
+                })
+        })
+    }
+
     /// Whether the styles depend on `@container` queries, so they must be
     /// recomputed once layout has sized the query containers.
     #[must_use]
@@ -242,6 +267,173 @@ impl std::hash::Hasher for PropHasher {
 /// Computes styles for every element in `doc`.
 #[must_use]
 pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
+    styles(doc, ctx, None)
+}
+
+/// [`compute_styles`], reusing what `cache` kept from the last pass for
+/// the elements nothing changed for: the same result, sooner.
+pub fn compute_styles_cached(doc: &Document, ctx: &StyleContext<'_>, cache: &mut StyleCache) -> StyleMap {
+    styles(doc, ctx, Some(cache))
+}
+
+/// What one style pass keeps for the next: each element's style with
+/// fingerprints of everything it was computed from. An element whose
+/// fingerprints are the same in the next pass, under ancestors for which
+/// that holds too, gets the same style without matching a selector
+/// (Blink restyles only what its invalidation sets mark; this reaches
+/// the same elements from the other side, by checking what could have
+/// changed an element's style).
+#[derive(Default)]
+pub struct StyleCache {
+    key: Option<CacheKey>,
+    features: chrominos_css::ContextFeatures,
+    entries: Vec<Option<CacheEntry>>,
+    /// The number of the last pass; an entry counts only if it is from it.
+    pass: u64,
+    root_font_size: f32,
+    /// Elements the last pass took from the cache.
+    pub reused: usize,
+    /// Elements the last pass matched and computed.
+    pub computed: usize,
+}
+
+impl StyleCache {
+    /// The [`chrominos_css::selectors::state`] bits the last pass's
+    /// stylesheets test (`:hover`, `:focus`, …): a change of any other
+    /// changes no style. All of them when the pass kept nothing.
+    #[must_use]
+    pub fn dynamic_states(&self) -> u8 {
+        if self.key.is_some() { self.features.dynamic } else { u8::MAX }
+    }
+}
+
+/// What every style of a pass depends on.
+struct CacheKey {
+    sheets: Vec<Arc<Stylesheet>>,
+    viewport: MediaEnvironment,
+    flags: [bool; 3],
+    /// Of the defined custom element names and the open popovers.
+    sets: u64,
+}
+
+impl CacheKey {
+    fn same(&self, o: &Self) -> bool {
+        self.viewport == o.viewport && self.flags == o.flags && self.sets == o.sets && self.sheets.len() == o.sheets.len() && self.sheets.iter().zip(&o.sheets).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
+struct CacheEntry {
+    pass: u64,
+    /// Of the element's own attributes (and whether it is `:empty`).
+    own: u64,
+    /// Of what other elements' selectors read on this one.
+    shown_to_others: u64,
+    /// Of its parent and its place among its siblings.
+    place: u64,
+    parent: Option<Arc<ComputedStyle>>,
+    /// Of the query containers above it, with their sizes, and its own
+    /// size as one (`@container` rules).
+    containers: u64,
+    own_size: Option<(u32, u32)>,
+    /// Whether it is inside a `display: none` subtree.
+    undisplayed: bool,
+    style: Arc<ComputedStyle>,
+    /// Whether it generates boxes (its style is in the map proper).
+    rendered: bool,
+    placeholder: Option<Arc<ComputedStyle>>,
+    generated: [Option<Generated>; 2],
+}
+
+fn fnv(h: u64, bytes: &[u8]) -> u64 {
+    chrominos_dom::mix(h, bytes)
+}
+
+const FNV_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn is_empty_element(doc: &Document, node: NodeId) -> bool {
+    doc.children(node).all(|c| match &doc.node(c).data {
+        chrominos_dom::NodeData::Element(_) => false,
+        chrominos_dom::NodeData::Text(t) => t.is_empty(),
+        _ => true,
+    })
+}
+
+/// The fingerprint of everything an element's own match and style read
+/// on the element.
+fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData) -> u64 {
+    let mut h = fnv(FNV_SEED, el.local_name.as_bytes());
+    for a in &el.attributes {
+        h = fnv(fnv(h, a.name.as_bytes()), a.value.as_bytes());
+    }
+    fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node)])
+}
+
+/// The fingerprint of what selectors matching *other* elements read on
+/// this one (see [`chrominos_css::ContextFeatures`]).
+fn print_for_others(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: &chrominos_css::ContextFeatures) -> u64 {
+    let mut h = fnv(FNV_SEED, el.local_name.as_bytes());
+    for a in &el.attributes {
+        let name = a.name.as_str();
+        let whole = f.attrs.contains(name) || name.bytes().any(|b| b.is_ascii_uppercase());
+        if whole || (name == "id" && f.ids.contains(a.value.as_str())) {
+            h = fnv(fnv(h, name.as_bytes()), a.value.as_bytes());
+        } else if name == "class" {
+            for c in a.value.split_ascii_whitespace().filter(|c| f.classes.contains(*c)) {
+                h = fnv(h, c.as_bytes());
+            }
+        }
+    }
+    if f.empty {
+        h = fnv(h, &[u8::from(is_empty_element(doc, node))]);
+    }
+    if f.states {
+        h = fnv(h, &[crate::dom_adapter::interaction_state(doc, node)]);
+    }
+    h
+}
+
+/// For each of `kids` (the children of `parent`, in order) that is an
+/// element: its [`print_for_others`] and the fingerprint of its place,
+/// which covers the siblings a selector can reach from it.
+fn places(doc: &Document, parent: NodeId, kids: &[NodeId], f: &chrominos_css::ContextFeatures) -> Vec<(u64, u64)> {
+    let mut out = vec![(0, 0); kids.len()];
+    let elements: Vec<usize> = (0..kids.len()).filter(|&i| doc.node(kids[i]).as_element().is_some()).collect();
+    let base = fnv(FNV_SEED, &parent.index().to_le_bytes());
+    let mut before = base;
+    for (at, &i) in elements.iter().enumerate() {
+        let kid = kids[i];
+        let shown = doc.node(kid).as_element().map_or(0, |el| print_for_others(doc, kid, el, f));
+        let mut place = fnv(base, &[u8::from(at == 0), u8::from(at + 1 == elements.len())]);
+        if f.siblings || f.nth_forward {
+            place = fnv(place, &before.to_le_bytes());
+            before = fnv(before, &kid.index().to_le_bytes());
+            if f.siblings {
+                before = fnv(before, &shown.to_le_bytes());
+            }
+        }
+        out[i] = (shown, place);
+    }
+    if f.nth_backward {
+        let mut after = base;
+        for &i in elements.iter().rev() {
+            out[i].1 = fnv(out[i].1, &after.to_le_bytes());
+            after = fnv(after, &kids[i].index().to_le_bytes());
+        }
+    }
+    out
+}
+
+/// `above` (the print of the query containers above `node`) with `node`
+/// added if it is one: what `@container` rules can ask of it.
+fn with_container(above: u64, node: NodeId, style: &ComputedStyle, ctx: &StyleContext<'_>) -> u64 {
+    if style.container_type == chrominos_css::properties::ContainerType::Normal {
+        return above;
+    }
+    let size = ctx.container_sizes.and_then(|s| s.get(&node)).map(|&(w, h)| (w.to_bits(), h.to_bits()));
+    fnv(above, format!("{} {:?} {:?} {} {size:?}", node.index(), style.container_type, style.container_name, style.font_size.to_bits()).as_bytes())
+}
+
+fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCache>) -> StyleMap {
     let env = ctx.viewport;
     let media = |q: &MediaQueryList| q.matches(&env);
     // Flatten applicable rules once: (origin, rule, layer rank).
@@ -298,6 +490,46 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
     let mut map = StyleMap { styles: vec![None; doc.len()], placeholders: HashMap::new(), generated: HashMap::new(), undisplayed: HashMap::new(), container_queries: any_container_rule };
     let Some(root) = doc.document_element() else { return map };
     let shadows = doc.has_shadow_trees();
+    // Styles are reused only where every dependency is fingerprinted: not
+    // across shadow trees.
+    if shadows
+        && let Some(c) = cache.take()
+    {
+        *c = StyleCache::default();
+    }
+    if let Some(c) = cache.as_deref_mut() {
+        let mut sets = FNV_SEED;
+        // Order-independent: the sets are unordered.
+        for n in &doc.defined_custom_elements {
+            sets ^= fnv(FNV_SEED, n.as_bytes());
+        }
+        for n in &doc.open_popovers {
+            sets ^= fnv(1, &n.index().to_le_bytes());
+        }
+        let key = CacheKey {
+            sheets: ctx.author_sheets.iter().chain(adopted_doc.iter()).cloned().collect(),
+            viewport: env,
+            flags: [ctx.scripting, ctx.undisplayed, doc.quirks_mode],
+            sets,
+        };
+        if !c.key.as_ref().is_some_and(|k| k.same(&key)) {
+            *c = StyleCache { key: Some(key), ..StyleCache::default() };
+            for (_, rule, _) in &scopes[0].rules {
+                for s in &rule.selectors {
+                    c.features.add(s);
+                }
+            }
+            // A table's `cellpadding` and `border` reach its cells
+            // (`legacy_hints`).
+            c.features.attrs.extend(["cellpadding", "border"].map(str::to_owned));
+        }
+        c.entries.resize_with(doc.len().max(c.entries.len()), || None);
+        (c.reused, c.computed) = (0, 0);
+    }
+    let last_pass = cache.as_ref().map_or(0, |c| c.pass);
+    let features = cache.as_deref().map(|c| c.features.clone());
+    // Set when the root's font size changed: every `rem` with it.
+    let mut all_stale = false;
     // Which tree a shadow tree's host is in, recorded on the way down.
     let mut host_tree: HashMap<NodeId, NodeId> = HashMap::new();
     let mut root_font_size = DEFAULT_FONT_SIZE;
@@ -311,14 +543,105 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         undisplayed: bool,
         tree: NodeId,
         slot: Option<NodeId>,
+        /// With a cache: [`print_for_others`], the place among the
+        /// siblings, and whether every ancestor shows other elements what
+        /// it did in the last pass, from the same place.
+        shown_to_others: u64,
+        place: u64,
+        clean: bool,
+        /// The print of the query containers above ([`with_container`]).
+        containers: u64,
     }
-    let mut stack: Vec<Item> = vec![Item { node: root, parent: None, undisplayed: false, tree: doc.root(), slot: None }];
-    while let Some(Item { node, parent: parent_style, undisplayed, tree, slot }) = stack.pop() {
+    // The document does not change during the pass.
+    let indices = crate::SiblingIndices::default();
+    let mut filters: HashMap<NodeId, chrominos_css::AncestorFilter> = HashMap::new();
+    let root_item = {
+        let at = cache.as_deref().map(|c| places(doc, doc.root(), &[root], &c.features)[0]).unwrap_or_default();
+        Item { node: root, parent: None, undisplayed: false, tree: doc.root(), slot: None, shown_to_others: at.0, place: at.1, clean: true, containers: FNV_SEED }
+    };
+    let mut stack: Vec<Item> = vec![root_item];
+    while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, containers }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
-        let dom_el = DomElement::new(doc, node);
-        let under = ancestor_filter(doc, node);
-        let scope = &scopes[scope_for(tree)];
+        // What the last pass kept for this element, and whether it holds.
+        let own = if cache.is_some() { own_print(doc, node, el) } else { 0 };
+        let own_size = if any_container_rule { ctx.container_sizes.and_then(|s| s.get(&node)).map(|&(w, h)| (w.to_bits(), h.to_bits())) } else { None };
+        let kept = cache.as_deref_mut().and_then(|c| c.entries[node.index()].take()).filter(|e| e.pass == last_pass && last_pass > 0);
+        let same_context = !all_stale && kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.place == place);
+        let kids_clean = clean && same_context;
+        let reusable = kids_clean
+            && kept.as_ref().is_some_and(|e| {
+                e.own == own
+                    && e.containers == containers
+                    && e.own_size == own_size
+                    && e.undisplayed == undisplayed
+                    && match (&e.parent, &parent_style) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        _ => false,
+                    }
+            });
+        let features = features.as_ref();
+        // The flat-tree children, with their tree and slot.
         let own_shadow = if shadows { doc.shadow_root(node) } else { None };
+        let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool| {
+            let push = |stack: &mut Vec<Item>, kids: Vec<NodeId>, tree: NodeId, slot: Option<NodeId>| {
+                let at = features.map(|f| places(doc, node, &kids, f));
+                let containers = if any_container_rule { with_container(containers, node, style, ctx) } else { containers };
+                for (i, child) in kids.into_iter().enumerate().rev() {
+                    let (shown_to_others, place) = at.as_ref().map_or((0, 0), |v| v[i]);
+                    stack.push(Item { node: child, parent: Some(Arc::clone(style)), undisplayed, tree, slot, shown_to_others, place, clean: kids_clean, containers });
+                }
+            };
+            if let Some(r) = own_shadow {
+                host_tree.insert(r, tree);
+                push(stack, doc.children(r).collect(), r, None);
+            } else if shadows && el.local_name == "slot" && tree != doc.root() && host_tree.contains_key(&tree) {
+                let assigned = doc.assigned_nodes(node);
+                if assigned.is_empty() {
+                    push(stack, doc.children(node).collect(), tree, None);
+                } else {
+                    push(stack, assigned, host_tree[&tree], Some(node));
+                }
+            } else {
+                push(stack, doc.children(node).collect(), tree, None);
+            }
+        };
+        if reusable && let Some(mut e) = kept {
+            if parent_style.is_none() {
+                root_font_size = e.style.font_size;
+            }
+            if e.rendered {
+                map.styles[node.index()] = Some(Arc::clone(&e.style));
+                if let Some(p) = &e.placeholder {
+                    map.placeholders.insert(node, Arc::clone(p));
+                }
+                for (after, g) in e.generated.iter().enumerate() {
+                    if let Some(g) = g {
+                        map.generated.insert((node, after == 1), g.clone());
+                    }
+                }
+                children(&mut stack, &mut host_tree, &e.style, false);
+            } else if ctx.undisplayed {
+                map.undisplayed.insert(node, Arc::clone(&e.style));
+                children(&mut stack, &mut host_tree, &e.style, true);
+            }
+            if let Some(c) = cache.as_deref_mut() {
+                e.pass = last_pass + 1;
+                c.entries[node.index()] = Some(e);
+                c.reused += 1;
+            }
+            continue;
+        }
+        // The same style as before keeps its allocation, so the children
+        // still see the parent they were computed under.
+        let old_style = kept.map(|e| e.style);
+        let share = |style: ComputedStyle| match &old_style {
+            Some(old) if **old == style => Arc::clone(old),
+            _ => Arc::new(style),
+        };
+        let dom_el = DomElement::new(doc, node).indexed(&indices);
+        let under = ancestor_filter(doc, node, &mut filters);
+        let scope = &scopes[scope_for(tree)];
         // The rules that reach an element (for a pseudo-element): its own
         // tree's, its shadow tree's `:host` rules, and the `::slotted()`
         // rules of the tree its slot is in.
@@ -341,7 +664,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
                 let inner = &scopes[scope_for(slot_tree)];
                 inner.index.candidates(slot_el, candidates);
                 candidates.retain(|&i| inner.rules[i as usize].0 == Origin::Author);
-                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::new(doc, s), Some(PseudoElement::Slotted), false, Some(dom_el), None, matched_ref, holds);
+                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::new(doc, s).indexed(&indices), Some(PseudoElement::Slotted), false, Some(dom_el), None, matched_ref, holds);
             }
             matched
         };
@@ -386,47 +709,38 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         });
         if is_root {
             root_font_size = style.font_size;
+            if let Some(c) = cache.as_deref_mut() {
+                all_stale = c.pass > 0 && c.root_font_size.to_bits() != root_font_size.to_bits();
+                c.root_font_size = root_font_size;
+            }
             // The root element is always blockified (CSS Display 3 §2.7).
             style.display = blockify(style.display);
         }
-        // The flat-tree children, with their tree and slot.
-        let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool| {
-            let push = |stack: &mut Vec<Item>, kids: Vec<NodeId>, tree: NodeId, slot: Option<NodeId>| {
-                for child in kids.into_iter().rev() {
-                    stack.push(Item { node: child, parent: Some(Arc::clone(style)), undisplayed, tree, slot });
-                }
-            };
-            if let Some(r) = own_shadow {
-                host_tree.insert(r, tree);
-                push(stack, doc.children(r).collect(), r, None);
-            } else if shadows && el.local_name == "slot" && tree != doc.root() && host_tree.contains_key(&tree) {
-                let assigned = doc.assigned_nodes(node);
-                if assigned.is_empty() {
-                    push(stack, doc.children(node).collect(), tree, None);
-                } else {
-                    push(stack, assigned, host_tree[&tree], Some(node));
-                }
-            } else {
-                push(stack, doc.children(node).collect(), tree, None);
-            }
-        };
         if undisplayed || style.display == Display::None {
             // No styles in the map for the subtree: it generates no boxes.
+            let style = share(style);
             if ctx.undisplayed {
-                let style = Arc::new(style);
                 map.undisplayed.insert(node, Arc::clone(&style));
                 children(&mut stack, &mut host_tree, &style, true);
             }
+            if let Some(c) = cache.as_deref_mut() {
+                c.entries[node.index()] =
+                    Some(CacheEntry { pass: last_pass + 1, own, shown_to_others, place, parent: parent_style, containers, own_size, undisplayed, style, rendered: false, placeholder: None, generated: [None, None] });
+                c.computed += 1;
+            }
             continue;
         }
-        let style = Arc::new(style);
+        let style = share(style);
+        let mut entry = CacheEntry { pass: last_pass + 1, own, shown_to_others, place, parent: parent_style.clone(), containers, own_size, undisplayed, style: Arc::clone(&style), rendered: true, placeholder: None, generated: [None, None] };
         map.styles[node.index()] = Some(Arc::clone(&style));
         if matches!(el.local_name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some_and(|p| !p.is_empty()) {
             let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
             matched.sort_by_key(Matched::key);
             let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
             let ph = compute(&winners, Some(&style), root_font_size, &env);
-            map.placeholders.insert(node, Arc::new(ph));
+            let ph = Arc::new(ph);
+            entry.placeholder = Some(Arc::clone(&ph));
+            map.placeholders.insert(node, ph);
         }
         // CSS Pseudo 4 §2.1: `::before`/`::after` on elements that can have
         // children (replaced elements and void controls do not get them).
@@ -443,10 +757,19 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
                 if ps.display == Display::None {
                     continue;
                 }
-                map.generated.insert((node, after), Generated { style: Arc::new(ps), text });
+                let g = Generated { style: Arc::new(ps), text };
+                entry.generated[usize::from(after)] = Some(g.clone());
+                map.generated.insert((node, after), g);
             }
         }
         children(&mut stack, &mut host_tree, &style, false);
+        if let Some(c) = cache.as_deref_mut() {
+            c.entries[node.index()] = Some(entry);
+            c.computed += 1;
+        }
+    }
+    if let Some(c) = cache {
+        c.pass = last_pass + 1;
     }
     resolve_counters(doc, &mut map);
     map
@@ -764,15 +1087,19 @@ impl RuleIndex {
     fn candidates(&self, el: &chrominos_dom::ElementData, out: &mut Vec<u32>) {
         out.clear();
         out.extend_from_slice(&self.universal);
-        if let Some(v) = self.types.get(&el.local_name.to_ascii_lowercase()) {
+        // Lower-cased only when needed: no allocation for the usual name.
+        fn lower(s: &str) -> std::borrow::Cow<'_, str> {
+            if s.bytes().any(|b| b.is_ascii_uppercase()) { std::borrow::Cow::Owned(s.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(s) }
+        }
+        if let Some(v) = self.types.get(lower(&el.local_name).as_ref()) {
             out.extend_from_slice(v);
         }
-        if let Some(v) = el.attr("id").and_then(|id| self.ids.get(&id.to_ascii_lowercase())) {
+        if let Some(v) = el.attr("id").and_then(|id| self.ids.get(lower(id).as_ref())) {
             out.extend_from_slice(v);
         }
         if let Some(classes) = el.attr("class") {
             for c in classes.split_ascii_whitespace() {
-                if let Some(v) = self.classes.get(&c.to_ascii_lowercase()) {
+                if let Some(v) = self.classes.get(lower(c).as_ref()) {
                     out.extend_from_slice(v);
                 }
             }
@@ -784,7 +1111,11 @@ impl RuleIndex {
 
 /// The filter of `node`'s ancestors, through shadow hosts: every element
 /// a combinator can reach from it going up.
-fn ancestor_filter(doc: &Document, node: NodeId) -> chrominos_css::AncestorFilter {
+fn ancestor_filter(doc: &Document, node: NodeId, memo: &mut HashMap<NodeId, chrominos_css::AncestorFilter>) -> chrominos_css::AncestorFilter {
+    // The chain of ancestors that are not counted yet, then down again:
+    // each element's filter is its parent's with the parent added, kept
+    // for its siblings and descendants.
+    let mut chain = Vec::new();
     let mut filter = chrominos_css::AncestorFilter::default();
     let mut at = doc.node(node).parent();
     while let Some(p) = at {
@@ -793,8 +1124,19 @@ fn ancestor_filter(doc: &Document, node: NodeId) -> chrominos_css::AncestorFilte
             at = doc.shadow_host(p);
             continue;
         }
-        filter.add(&e.local_name, e.attr("id"), e.attr("class"));
+        // `memo[p]`: the filter of `p` and everything above it.
+        if let Some(f) = memo.get(&p) {
+            filter = *f;
+            break;
+        }
+        chain.push(p);
         at = doc.node(p).parent();
+    }
+    for p in chain.into_iter().rev() {
+        if let Some(e) = doc.node(p).as_element() {
+            filter.add(&e.local_name, e.attr("id"), e.attr("class"));
+        }
+        memo.insert(p, filter);
     }
     filter
 }
@@ -1121,7 +1463,11 @@ fn compute(
         style.float = chrominos_css::properties::Float::None;
         style.display = blockify(style.display);
     }
-    // Text decorations propagate to descendants.
+    // Text decorations propagate to descendants, but not into floats,
+    // absolutely positioned boxes or atomic inlines (CSS 2 §16.3.1).
+    if style.is_out_of_flow() || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable) {
+        style.applied_text_decorations = chrominos_css::properties::TextDecorationLine::NONE;
+    }
     if style.text_decoration_line.any() {
         let own = style.text_decoration_line;
         let inherited = style.applied_text_decorations;
@@ -2134,6 +2480,21 @@ mod tests {
         assert_eq!(s.color, Rgba::rgb(0, 0, 255));
     }
 
+    /// FR-CSS-27: a link's underline does not reach into the atomic
+    /// inlines, floats and positioned boxes inside it (CSS 2 §16.3.1).
+    #[test]
+    fn decorations_stop_at_atomic_and_out_of_flow_boxes() {
+        let (doc, map) = styles(
+            "<html><body><a id=\"a\"><span id=\"in\"></span><span id=\"ib\"><b id=\"deep\"></b></span><span id=\"fl\"></span><span id=\"abs\"></span><span id=\"own\"></span></a></body></html>",
+            "a { text-decoration: underline } #ib { display: inline-block } #fl { float: left } #abs { position: absolute } \
+             #own { display: inline-flex; text-decoration: line-through }",
+        );
+        let deco = |id| by_id(&doc, &map, id).applied_text_decorations;
+        assert!(deco("in").underline);
+        assert!(!deco("ib").underline && !deco("deep").underline && !deco("fl").underline && !deco("abs").underline);
+        assert!(deco("own").line_through && !deco("own").underline);
+    }
+
     #[test]
     fn custom_properties_cascade_and_inherit() {
         let (doc, map) = styles(
@@ -2334,5 +2695,156 @@ mod tests {
         let (doc, map) = styled(html, "", false);
         let d = map.get(node(&doc, "d")).unwrap();
         assert_eq!((d.font_size, d.font_weight), (30.0, 700));
+    }
+
+    /// The first node whose styles differ between two maps.
+    fn difference(doc: &Document, a: &StyleMap, b: &StyleMap) -> Option<String> {
+        if let Some(n) = a.first_difference(doc, b) {
+            return Some(format!("styles of {:?}", doc.node(n).as_element().map(|e| format!("{} {:?}", e.local_name, e.attributes))));
+        }
+        (a.undisplayed.len() != b.undisplayed.len() || a.generated.len() != b.generated.len() || a.placeholders.len() != b.placeholders.len()).then(|| "entries for nodes outside the tree".to_owned())
+    }
+
+    /// A pass with the cache gives exactly the styles of a pass without,
+    /// whatever changed in between: attributes, classes, the tree, text.
+    #[test]
+    fn cached_passes_give_the_styles_of_full_passes() {
+        use chrominos_dom::NodeData;
+        const WITH_SIBLINGS: &str = "
+            html { font-size: 10px } .big { font-size: 2rem } .em { font-size: 1.5em; color: red }
+            .a .b { color: blue } .a > .c { margin-left: 3px } .c + .d { padding-left: 2px } .a ~ .e { padding-top: 4px }
+            li:nth-child(2n+1) { color: green } li:nth-last-child(2) { margin-top: 7px } li:first-child { margin-left: 9px }
+            p:last-child { margin-bottom: 1px } span:only-child { padding-right: 5px } div:first-of-type > span { color: teal }
+            p:last-of-type { text-align: center } div:empty { width: 11px } div:empty + p { width: 12px }
+            input:checked + span { color: purple } input:disabled { color: gray } fieldset:disabled span { margin-right: 6px }
+            :not(.a) > .f { padding-bottom: 8px } :is(.b, .c) .f { margin-right: 2px } [data-x] .b { text-align: right }
+            [data-x=\"2\"] { width: 20px } #one .d { height: 5px } .hide { display: none } .hide .b { color: orange }
+            td { color: navy } .q::before { content: 'x'; color: red } .a .q::after { content: attr(data-x) }
+            input::placeholder { color: pink } .a input::placeholder { color: brown }
+            .a:hover .b { margin-top: 13px } li:hover { color: maroon } div:focus-within > span { padding-top: 6px }
+            :target { width: 77px } p:active + p { height: 9px } input:focus { width: 31px } :focus-visible { height: 17px }";
+        const PLAIN: &str = "
+            html { font-size: 12px } .big { font-size: 2rem } .a .b { color: blue } .a > .c { margin-left: 3px }
+            li:first-child { margin-left: 9px } p:last-child { margin-bottom: 1px } .hide { display: none } .em { font-size: 1.5em }
+            [data-x] .b { text-align: right } .q::before { content: 'x' } div:empty { width: 11px } #one .d { height: 5px }
+            .b:hover { margin-top: 13px } :target { width: 77px } input:focus { width: 31px }";
+        let tags = ["div", "span", "p", "ul", "li", "input", "table", "tr", "td", "fieldset"];
+        let classes = ["a", "b", "c", "d", "e", "f", "big", "em", "hide", "q"];
+        const CONTAINERS: &str = "
+            .c { container-type: inline-size } .e { container-type: size; container-name: side }
+            @container (min-width: 100px) { .d { color: cyan } .q::before { content: 'wide' } .big { font-size: 3rem } }
+            @container side (min-height: 100px) { span { margin-left: 21px } .hide { display: block } }";
+        let with_containers = format!("{WITH_SIBLINGS}{CONTAINERS}");
+        let plain_with_containers = format!("{PLAIN}{CONTAINERS}");
+        for (seed, css, undisplayed) in
+            [(1u64, WITH_SIBLINGS, true), (2, WITH_SIBLINGS, false), (3, PLAIN, true), (4, PLAIN, false), (5, with_containers.as_str(), true), (6, plain_with_containers.as_str(), false)]
+        {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: usize| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                usize::try_from((state >> 33) % (n as u64)).unwrap()
+            };
+            let mut doc = Document::new();
+            let html = doc.create_element("html", Vec::new());
+            doc.append_child(doc.root(), html);
+            let body = doc.create_element("body", Vec::new());
+            doc.append_child(html, body);
+            let mut nodes = vec![body];
+            for i in 0..70 {
+                // With container rules: containers with content that asks.
+                let class = if !css.contains("@container") { Vec::new() } else { vec![chrominos_dom::Attribute::new("class", ["c", "d q", "e", "big hide"][i % 4])] };
+                let el = doc.create_element(tags[rnd(tags.len())], class);
+                let parent = nodes[rnd(nodes.len())];
+                doc.append_child(parent, el);
+                nodes.push(el);
+            }
+            let sheets = [Arc::new(Stylesheet::parse(css))];
+            // Query containers' sizes, as layout would report them.
+            let mut sizes: HashMap<NodeId, (f32, f32)> = HashMap::new();
+            let mut cache = StyleCache::default();
+            let (mut reused, mut computed) = (0, 0);
+            for step in 0..400 {
+                let n = nodes[1 + rnd(nodes.len() - 1)];
+                let what = if css.contains("@container") && rnd(4) == 0 { 14 } else { rnd(14) };
+                let class = classes[rnd(classes.len())];
+                let attr = |doc: &mut Document, name: &str, on: bool| {
+                    if let NodeData::Element(e) = doc.data_mut(n) {
+                        if on { e.set_attr(name, "2") } else { e.remove_attr(name) }
+                    }
+                };
+                match what {
+                    0..=2 => {
+                        let old = doc.node(n).as_element().and_then(|e| e.attr("class")).unwrap_or("").to_owned();
+                        let new = if old.split(' ').any(|c| c == class) { old.split(' ').filter(|c| *c != class).collect::<Vec<_>>().join(" ") } else { format!("{old} {class}") };
+                        if let NodeData::Element(e) = doc.data_mut(n) {
+                            e.set_attr("class", new.trim());
+                        }
+                    }
+                    3 => attr(&mut doc, "checked", rnd(2) == 0),
+                    4 => attr(&mut doc, "disabled", rnd(2) == 0),
+                    5 => attr(&mut doc, "data-x", rnd(2) == 0),
+                    6 => attr(&mut doc, "placeholder", rnd(2) == 0),
+                    7 => {
+                        if let NodeData::Element(e) = doc.data_mut(n) {
+                            if rnd(2) == 0 { e.set_attr("id", "one") } else { e.set_attr("style", ["color: lime", "font-size: 3em", "display: none", ""][step % 4]) }
+                        }
+                    }
+                    8 => {
+                        // Move under another element that is not inside it.
+                        let to = nodes[rnd(nodes.len())];
+                        if !std::iter::successors(Some(to), |&p| doc.node(p).parent()).any(|p| p == n) {
+                            let before = doc.children(to).nth(rnd(3));
+                            doc.insert_before(to, n, before);
+                        }
+                    }
+                    9 => doc.detach(n),
+                    10 => {
+                        let el = doc.create_element(tags[rnd(tags.len())], Vec::new());
+                        let before = doc.children(n).nth(rnd(3));
+                        doc.insert_before(n, el, before);
+                        nodes.push(el);
+                    }
+                    14 => {
+                        // A query container changes size (or one that will be).
+                        let containers: Vec<NodeId> =
+                            nodes.iter().copied().filter(|&c| doc.node(c).as_element().and_then(|e| e.attr("class")).is_some_and(|v| v.split(' ').any(|c| c == "c" || c == "e"))).collect();
+                        let n = if containers.is_empty() { n } else { containers[rnd(containers.len())] };
+                        if rnd(4) == 0 {
+                            sizes.remove(&n);
+                        } else {
+                            sizes.insert(n, ([50.0, 150.0][rnd(2)], [50.0, 150.0][rnd(2)]));
+                        }
+                    }
+                    12 | 13 => {
+                        // The pointer, the button, the focus or the fragment moves.
+                        let to = (rnd(4) > 0).then_some(n);
+                        match rnd(4) {
+                            0 => doc.interaction.hover = to,
+                            1 => doc.interaction.active = to,
+                            2 => doc.interaction.focus = to,
+                            _ => doc.interaction.target = to,
+                        }
+                    }
+                    _ => match doc.children(n).find(|&c| doc.node(c).as_text().is_some()) {
+                        Some(t) => doc.detach(t),
+                        None => doc.append_text(n, "t"),
+                    },
+                }
+                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+                let full = compute_styles(&doc, &ctx);
+                let cached = compute_styles_cached(&doc, &ctx, &mut cache);
+                if let Some(d) = difference(&doc, &full, &cached) {
+                    panic!("seed {seed}, step {step} (change {what}): {d}");
+                }
+                reused += cache.reused;
+                computed += cache.computed;
+            }
+            // Nothing changed: nothing is computed.
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+            let again = compute_styles_cached(&doc, &ctx, &mut cache);
+            assert!(difference(&doc, &compute_styles(&doc, &ctx), &again).is_none());
+            assert_eq!(cache.computed, 0, "seed {seed}");
+            assert!(reused > computed, "seed {seed}: reused {reused}, computed {computed}");
+        }
     }
 }

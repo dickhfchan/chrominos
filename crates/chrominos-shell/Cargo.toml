@@ -20,6 +20,7 @@ chrominos-gfx.workspace = true
 clap.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
+arboard.workspace = true
 
 [[bin]]
 name = "chrominos"

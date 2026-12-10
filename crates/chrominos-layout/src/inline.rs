@@ -256,7 +256,23 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
             spaced.width += shift;
             run = Arc::new(spaced);
         }
-        let metrics = self.ctx.fonts.metrics(font);
+        let mut metrics = self.ctx.fonts.metrics(font);
+        // `line-height: normal` makes room for every font the text uses,
+        // not only the first of the list (CSS Inline 3 §5.2; Blink's
+        // `InlineBoxState::ComputeTextMetrics` unites the fallback fonts'
+        // heights): a line of Chinese in a Latin font is taller.
+        if style.line_height == chrominos_style::LineHeight::Normal {
+            let mut seen = font.face;
+            for g in &run.glyphs {
+                if g.face != seen && g.face != font.face {
+                    seen = g.face;
+                    let m = self.ctx.fonts.metrics(chrominos_text::Font { face: g.face, size: font.size });
+                    metrics.ascent = metrics.ascent.max(m.ascent);
+                    metrics.descent = metrics.descent.max(m.descent);
+                    metrics.line_spacing = metrics.line_spacing.max(m.line_spacing).max(metrics.ascent + metrics.descent);
+                }
+            }
+        }
         // The space is shaped with the text around it in a browser: the
         // kerning between the word's last character and the space counts
         // (and the space's with the next word, see `push_word`).
@@ -439,21 +455,33 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                 continue;
             }
             if wraps {
-                // Break after each run of spaces.
+                // Break after each run of spaces, and inside a word where
+                // any text may (between ideographs, after a hyphen).
+                let flush = |this: &mut Self, chunk: String, break_after: bool| {
+                    let word = chunk.trim_end_matches(' ');
+                    let mut from = 0;
+                    for end in soft_wrap_opportunities(word) {
+                        if end > from && end < word.len() {
+                            let p = this.text_piece(chunk[from..end].to_owned(), style, false, true);
+                            this.push(p);
+                            from = end;
+                        }
+                    }
+                    let p = this.text_piece(chunk[from..].to_owned(), style, false, break_after);
+                    this.push(p);
+                };
                 let mut chunk = String::new();
                 let mut in_spaces = false;
                 for c in line.chars() {
                     if c != ' ' && in_spaces {
-                        let p = self.text_piece(std::mem::take(&mut chunk), style, false, true);
-                        self.push(p);
+                        flush(self, std::mem::take(&mut chunk), true);
                         in_spaces = false;
                     }
                     in_spaces |= c == ' ';
                     chunk.push(c);
                 }
                 if !chunk.is_empty() {
-                    let p = self.text_piece(chunk, style, false, false);
-                    self.push(p);
+                    flush(self, chunk, false);
                 }
             } else {
                 let p = self.text_piece(line, style, false, false);

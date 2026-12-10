@@ -28,7 +28,9 @@ pub fn save_page(page: &Page, dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir.join("res"))?;
     let mut saver = Saver { dir: dir.to_owned(), files: HashMap::new(), base: page.url().cloned() };
     let doc = page.document();
-    let mut out = String::from("<!DOCTYPE html>\n");
+    // A byte order mark: the file is UTF-8 whatever the page declared
+    // (a page served with a `charset` header has no `<meta charset>`).
+    let mut out = String::from("\u{feff}<!DOCTYPE html>\n");
     if let Some(u) = &saver.base {
         let _ = writeln!(out, "<!-- saved by Chrominos from {u} -->");
     }

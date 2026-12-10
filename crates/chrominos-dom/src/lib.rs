@@ -200,7 +200,16 @@ pub const INERT_DOCUMENT: &str = "#document";
 /// An HTML document: the arena that owns every node.
 #[derive(Clone)]
 pub struct Document {
-    nodes: Vec<Node>,
+    /// Shared with the document's copies until one of them changes a
+    /// node (the page keeps a copy to show while a script task has the
+    /// document, NFR-PERF-17): copying costs a count per node.
+    nodes: Vec<std::sync::Arc<Node>>,
+    /// Counts the changes made through `&mut` methods (see
+    /// [`Document::version`]).
+    version: u64,
+    /// What the user is doing to which element (`:hover`, `:focus`, …).
+    /// Set by the embedder and by `focus()`; not counted in the version.
+    pub interaction: Interaction,
     /// `true` when the parser saw no (or a legacy) doctype; enables quirks.
     pub quirks_mode: bool,
     /// Bitmaps of `<canvas>` elements that script has drawn on, by element.
@@ -228,6 +237,39 @@ pub struct Document {
     pub images: std::collections::HashMap<NodeId, CanvasPixels>,
 }
 
+/// The elements the user's pointer and keyboard are on (Selectors 4 §9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Interaction {
+    /// Under the pointer (the innermost element): it and its ancestors
+    /// match `:hover`.
+    pub hover: Option<NodeId>,
+    /// Where the primary button went down, while it is down: `:active`.
+    pub active: Option<NodeId>,
+    /// With the keyboard focus: `:focus`, and `:focus-within` up from it.
+    pub focus: Option<NodeId>,
+    /// Named by the URL's fragment: `:target`.
+    pub target: Option<NodeId>,
+}
+
+/// Mixes `bytes` into the running 64-bit hash `h`, eight bytes at a time,
+/// with a terminator (so consecutive strings do not run together). Not
+/// for hash tables that take untrusted keys: it is what the style and
+/// layout caches fingerprint attributes and text with, on every pass.
+#[must_use]
+pub fn mix(mut h: u64, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let (words, rest) = bytes.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(K).rotate_left(29);
+    }
+    let mut tail = [0u8; 8];
+    tail[..rest.len()].copy_from_slice(rest);
+    h = (h ^ u64::from_le_bytes(tail)).wrapping_mul(K).rotate_left(29);
+    // The length ends the string.
+    h = (h ^ bytes.len() as u64 ^ 0xff00_0000_0000_0000).wrapping_mul(K);
+    h ^ (h >> 32)
+}
+
 impl Default for Document {
     fn default() -> Self {
         Self::new()
@@ -239,7 +281,9 @@ impl Document {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            nodes: vec![Node::new(NodeData::Document)],
+            nodes: vec![std::sync::Arc::new(Node::new(NodeData::Document))],
+            version: 0,
+            interaction: Interaction::default(),
             quirks_mode: false,
             canvases: std::collections::HashMap::new(),
             images: std::collections::HashMap::new(),
@@ -261,6 +305,7 @@ impl Document {
             return r;
         }
         let r = self.create_element(SHADOW_ROOT, vec![Attribute::new("mode", mode)]);
+        self.version += 1;
         self.shadow_roots.insert(host, r);
         self.shadow_hosts.insert(r, host);
         r
@@ -454,14 +499,29 @@ impl Document {
         &self.nodes[id.index()]
     }
 
+    /// A number that grows whenever the tree or a node's data may have
+    /// changed: two reads of the same document that see the same version
+    /// saw the same tree. Changes to the public maps (`canvases`,
+    /// `images`, …) are not counted; use [`Document::touch`] for those.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Counts a change made outside the tree's methods.
+    pub fn touch(&mut self) {
+        self.version += 1;
+    }
+
     /// Mutably borrows a node's data. Tree links cannot be changed this way.
     pub fn data_mut(&mut self, id: NodeId) -> &mut NodeData {
-        &mut self.nodes[id.index()].data
+        self.version += 1;
+        &mut std::sync::Arc::make_mut(&mut self.nodes[id.index()]).data
     }
 
     fn alloc(&mut self, data: NodeData) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("DOM exceeds 2^32 nodes"));
-        self.nodes.push(Node::new(data));
+        self.nodes.push(std::sync::Arc::new(Node::new(data)));
         id
     }
 
@@ -495,18 +555,19 @@ impl Document {
     /// previous parent first.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
         debug_assert_ne!(parent, child, "a node cannot be its own child");
+        self.version += 1;
         self.detach(child);
         let last = self.nodes[parent.index()].last_child;
         {
-            let c = &mut self.nodes[child.index()];
+            let c = std::sync::Arc::make_mut(&mut self.nodes[child.index()]);
             c.parent = Some(parent);
             c.prev_sibling = last;
         }
         match last {
-            Some(last) => self.nodes[last.index()].next_sibling = Some(child),
-            None => self.nodes[parent.index()].first_child = Some(child),
+            Some(last) => std::sync::Arc::make_mut(&mut self.nodes[last.index()]).next_sibling = Some(child),
+            None => std::sync::Arc::make_mut(&mut self.nodes[parent.index()]).first_child = Some(child),
         }
-        self.nodes[parent.index()].last_child = Some(child);
+        std::sync::Arc::make_mut(&mut self.nodes[parent.index()]).last_child = Some(child);
     }
 
     /// Inserts `child` into `parent` before `reference` (appends when
@@ -521,15 +582,15 @@ impl Document {
         self.detach(child);
         let prev = self.nodes[reference.index()].prev_sibling;
         {
-            let c = &mut self.nodes[child.index()];
+            let c = std::sync::Arc::make_mut(&mut self.nodes[child.index()]);
             c.parent = Some(parent);
             c.prev_sibling = prev;
             c.next_sibling = Some(reference);
         }
-        self.nodes[reference.index()].prev_sibling = Some(child);
+        std::sync::Arc::make_mut(&mut self.nodes[reference.index()]).prev_sibling = Some(child);
         match prev {
-            Some(p) => self.nodes[p.index()].next_sibling = Some(child),
-            None => self.nodes[parent.index()].first_child = Some(child),
+            Some(p) => std::sync::Arc::make_mut(&mut self.nodes[p.index()]).next_sibling = Some(child),
+            None => std::sync::Arc::make_mut(&mut self.nodes[parent.index()]).first_child = Some(child),
         }
     }
 
@@ -550,9 +611,10 @@ impl Document {
     /// one (as the HTML parser's "insert a character" step requires).
     pub fn append_text(&mut self, parent: NodeId, text: &str) {
         if let Some(last) = self.nodes[parent.index()].last_child
-            && let NodeData::Text(existing) = &mut self.nodes[last.index()].data
+            && let NodeData::Text(existing) = &mut std::sync::Arc::make_mut(&mut self.nodes[last.index()]).data
         {
             existing.push_str(text);
+            self.version += 1;
             return;
         }
         let t = self.create_text(text);
@@ -561,20 +623,21 @@ impl Document {
 
     /// Removes `node` from its parent. No-op if already detached.
     pub fn detach(&mut self, node: NodeId) {
+        self.version += 1;
         let (parent, prev, next) = {
             let n = &self.nodes[node.index()];
             (n.parent, n.prev_sibling, n.next_sibling)
         };
         let Some(parent) = parent else { return };
         match prev {
-            Some(p) => self.nodes[p.index()].next_sibling = next,
-            None => self.nodes[parent.index()].first_child = next,
+            Some(p) => std::sync::Arc::make_mut(&mut self.nodes[p.index()]).next_sibling = next,
+            None => std::sync::Arc::make_mut(&mut self.nodes[parent.index()]).first_child = next,
         }
         match next {
-            Some(n) => self.nodes[n.index()].prev_sibling = prev,
-            None => self.nodes[parent.index()].last_child = prev,
+            Some(n) => std::sync::Arc::make_mut(&mut self.nodes[n.index()]).prev_sibling = prev,
+            None => std::sync::Arc::make_mut(&mut self.nodes[parent.index()]).last_child = prev,
         }
-        let n = &mut self.nodes[node.index()];
+        let n = std::sync::Arc::make_mut(&mut self.nodes[node.index()]);
         n.parent = None;
         n.prev_sibling = None;
         n.next_sibling = None;
@@ -589,6 +652,12 @@ impl Document {
     #[must_use]
     pub fn first_child(&self, node: NodeId) -> Option<NodeId> {
         self.nodes[node.index()].first_child
+    }
+
+    /// The last child of `node`.
+    #[must_use]
+    pub fn last_child(&self, node: NodeId) -> Option<NodeId> {
+        self.nodes[node.index()].last_child
     }
 
     /// The next sibling of `node`.

@@ -14,6 +14,8 @@
 //! [tiny-skia]: https://github.com/linebender/tiny-skia
 
 mod glyph_cache;
+#[cfg(target_os = "macos")]
+mod imageio;
 
 use chrominos_text::{FaceId, FontContext};
 use std::path::Path;
@@ -1373,6 +1375,13 @@ impl Bitmap {
     /// # Errors
     /// Fails for unsupported formats, corrupt data, or zero-sized images.
     pub fn decode(bytes: &[u8]) -> Result<Self, GfxError> {
+        // AVIF and HEIC (ISO media files) are the system's to decode.
+        #[cfg(target_os = "macos")]
+        if bytes.get(4..8) == Some(b"ftyp")
+            && let Some((width, height, rgba)) = imageio::decode(bytes)
+        {
+            return Self::from_premultiplied(width, height, rgba);
+        }
         let img = image::load_from_memory(bytes).map_err(|e| GfxError::Png(e.to_string()))?;
         Self::from_rgba(img.width(), img.height(), img.into_rgba8().into_raw())
     }
@@ -1608,6 +1617,22 @@ mod svg_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-LAYOUT-14: AVIF (what YouTube serves its thumbnails as) decodes, with
+    /// the system's decoder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn avif_decodes() {
+        let b = Bitmap::decode(include_bytes!("../testdata/red-blue.avif")).unwrap();
+        assert_eq!((b.width(), b.height()), (16, 8));
+        let at = |x: usize, y: usize| <[u8; 4]>::try_from(&b.pixels()[(y * 16 + x) * 4..][..4]).unwrap();
+        let (left, right) = (at(2, 4), at(13, 4));
+        assert!(left[0] > 200 && left[2] < 60 && left[3] == 255, "{left:?}");
+        assert!(right[2] > 200 && right[0] < 60, "{right:?}");
+        // Not an image at all, though it looks like an ISO media file.
+        assert!(Bitmap::decode(b"\0\0\0\x18ftypavif nothing here").is_err());
+    }
+
 
     #[test]
     fn icons_decode_and_shrink() {

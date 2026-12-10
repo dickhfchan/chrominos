@@ -10,7 +10,7 @@ in [SRS.md](../requirements/SRS.md) and decisions in [`docs/adr/`](../adr/).
 |---|---|
 | **Measurable Chrome compatibility** | Chrome is the test oracle ([ADR-0005](../adr/0005-chrome-as-test-oracle.md)). Each stage reproduces Blink's algorithms, *including their integer rounding* |
 | **Changeability** | Strict crate layering enforced by a test; one crate per pipeline stage; immutable stage outputs |
-| **Safety** | `unsafe_code = "deny"` across the workspace, with two audited exceptions: `mark_html_dda`, which gives `document.all` its [[IsHTMLDDA]] slot (ADR-0020), and `chrominos-media`'s `videotoolbox` module, the platform H.264 decoder (ADR-0021); pure-Rust dependencies for text and raster |
+| **Safety** | `unsafe_code = "deny"` across the workspace, with three audited exceptions: `mark_html_dda`, which gives `document.all` its [[IsHTMLDDA]] slot (ADR-0020), and `chrominos-media`'s `videotoolbox` module, the platform H.264 decoder (ADR-0021), and `chrominos-gfx`'s `imageio` module, the platform AVIF/HEIC decoder (ADR-0028); pure-Rust dependencies for text and raster |
 | **Testability** | Every stage is a pure function of its inputs; the UI is a windowing-free model |
 
 Constraints: Rust 2024 edition, stable toolchain ≥ 1.88; the reference platform is macOS
@@ -108,6 +108,31 @@ content-box sizes from the previous layout and lays out again until the
 sizes settle (at most three passes), starting from the sizes the last
 render ended with, so an unchanged page takes one pass. Per-stage timings are in
 `Page::timings()` (`chrominos render --timings`).
+
+Style passes are incremental ([ADR-0026](../adr/0026-style-reuse-by-fingerprint.md), SRS
+NFR-PERF-13): the page and the script thread's layout each keep a
+`StyleCache`, and an element whose attributes, parent style, place among
+its siblings and ancestors' selector-visible features are unchanged keeps
+its style without matching. A layout made for a script outlives its task
+until the document's version or the shared inputs' generation changes
+(NFR-PERF-14). Layout reuses too ([ADR-0027](../adr/0027-layout-reuse-across-passes.md),
+NFR-PERF-16): a `LayoutCache` beside each style cache keeps the fragments
+of small, self-contained subtrees, and `layout_block` returns them moved
+when the subtree's print and the constraints are the same. A document's
+nodes are shared with its copies until changed (the window keeps a copy
+to show while a script task has the document), and a script's lookups of
+boxes go through a `FragmentIndex` per layout (NFR-PERF-17).
+
+Images decode in `chrominos-gfx` (`Bitmap::decode`): the `image` crate,
+and on macOS ImageIO for AVIF and HEIC
+([ADR-0028](../adr/0028-avif-decoding-with-imageio.md)), for the page's
+images and the ones scripts load alike.
+
+What the user is doing lives in the document (`Interaction`: hover,
+active, focus, target; SRS FR-CSS-26). `Page::interact` sets it from
+pointer moves, presses and fragment navigation and restyles when a
+stylesheet tests the state that changed; the script host sets the focus
+when it moves.
 
 ### 4.1 Layout model
 

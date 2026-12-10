@@ -109,6 +109,11 @@ impl Page {
     pub(crate) fn click_default(&mut self, target: Option<NodeId>, x: f32, y: f32) -> PageAction {
         let control = target.and_then(|n| self.control_ancestor(n));
         let had_focus = self.focus.take().is_some();
+        if self.script.is_none() {
+            // Scripts move the focus themselves (`focusState`).
+            let to = control.filter(|&(n, _)| !self.is_disabled(n)).map(|(n, _)| n);
+            self.interact(|i| i.focus = to);
+        }
         let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
             if let Some(url) = self.link_at(x, y) {
                 return PageAction::Navigate(url);
@@ -413,7 +418,7 @@ impl Page {
     }
 
     fn finish_task(&mut self, outcome: chrominos_js::InputOutcome, frames_changed: bool) -> PageAction {
-        let changed = outcome.dom_changed || outcome.focus.is_some() || !outcome.scrolls.is_empty() || frames_changed;
+        let changed = outcome.dom_changed || outcome.focus.is_some() || !outcome.scrolls.is_empty() || frames_changed || self.document.interaction.focus != self.styled_focus;
         match self.apply_script_outcome(outcome).action {
             Some(action) => action,
             None if changed => PageAction::Repaint,
@@ -430,7 +435,10 @@ impl Page {
         match done {
             Ok((document, outcome)) => {
                 self.script_task = None;
+                // The pointer is the page's; the focus is the scripts'.
+                let shown = self.document.interaction;
                 self.document = document;
+                self.document.interaction = chrominos_dom::Interaction { focus: self.document.interaction.focus, ..shown };
                 Some(self.finish_task(outcome, false))
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -461,7 +469,7 @@ impl Page {
 
     fn apply_script_outcome(&mut self, outcome: chrominos_js::InputOutcome) -> ScriptResult {
         self.script_wake = outcome.wake_in.map(|d| std::time::Instant::now() + d);
-        let scrolled = !outcome.scrolls.is_empty();
+        let mut scrolled = !outcome.scrolls.is_empty();
         self.outbox.extend(outcome.messages.iter().cloned());
         if let Some(u) = outcome.url.clone() {
             self.url = Some(u); // history.pushState(): same document, new URL
@@ -475,6 +483,13 @@ impl Page {
             self.update_rendering();
             self.sync_frames();
             self.dump_if_framing();
+        } else if self.document.interaction.focus != self.styled_focus {
+            // The scripts moved the focus (`:focus`, `:focus-within`).
+            use chrominos_css::selectors::state;
+            if self.style_cache.dynamic_states() & (state::FOCUS | state::FOCUS_VISIBLE | state::FOCUS_WITHIN) != 0 {
+                self.update_rendering();
+                scrolled = true; // what is shown changed: repaint
+            }
         }
         if outcome.fragment_scroll {
             self.scroll_to_fragment();

@@ -28,6 +28,15 @@ pub trait LayoutProvider: Send + Sync {
     /// the document's images (HTML §8.4 "delay the load event"), so the
     /// layouts its listeners ask for are of the page with its images.
     fn before_load(&self, _doc: &Document) {}
+    /// A number that changes whenever something a layout depends on,
+    /// other than the document, changed: the viewport, a scroll position,
+    /// an image's size, the fonts, a stylesheet. While it and the
+    /// document's version stay the same, a layout stays valid across
+    /// tasks. The default changes on every call: never reuse.
+    fn generation(&self) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// One layout of a document, queried by element.

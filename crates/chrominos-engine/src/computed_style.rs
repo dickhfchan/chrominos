@@ -5,7 +5,6 @@
 //! resolved-value special cases). Properties the style engine does not
 //! compute are left out (the script layer then reads them as `""`).
 
-use crate::find_fragment;
 use chrominos_css::properties::{BorderStyle, BoxSizing, Display, FontFamily, ListStyleType, TextAlign, WhiteSpace};
 use chrominos_css::values::Rgba;
 use chrominos_dom::{Document, NodeId};
@@ -19,6 +18,8 @@ pub(crate) struct Resolver<'a> {
     pub doc: &'a Document,
     pub styles: &'a StyleMap,
     pub root: Option<&'a BoxFragment>,
+    /// Where the nodes' boxes are in `root`.
+    pub index: &'a crate::FragmentIndex,
     pub viewport: (f32, f32),
 }
 
@@ -108,7 +109,7 @@ fn family(f: &FontFamily) -> String {
 
 impl Resolver<'_> {
     fn fragment(&self, node: NodeId) -> Option<&BoxFragment> {
-        self.root.and_then(|r| find_fragment(r, node))
+        self.root.and_then(|r| self.index.get(r, node))
     }
 
     /// The content box of a fragment.

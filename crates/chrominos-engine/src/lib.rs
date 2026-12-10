@@ -21,7 +21,7 @@
 use chrominos_css::{CssRule, MediaEnvironment, Stylesheet};
 use chrominos_dom::{Document, NodeId};
 use chrominos_gfx::{Bitmap, Canvas, DisplayList, GfxError};
-use chrominos_layout::{BoxFragment, ImageSizes};
+use chrominos_layout::{BoxFragment, Fragment, ImageSizes};
 use chrominos_layout::{LayoutContext, LayoutResult};
 use chrominos_net::{NetError, Url};
 use chrominos_style::{StyleContext, StyleMap};
@@ -113,6 +113,12 @@ pub struct Page {
     sheet_memo: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
     /// Query containers' content-box sizes from the last layout (`@container`).
     container_sizes: HashMap<NodeId, (f32, f32)>,
+    /// The last style pass, for the next (NFR-PERF-6).
+    style_cache: chrominos_style::StyleCache,
+    /// The last layout pass, for the next (NFR-PERF-16).
+    layout_cache: chrominos_layout::LayoutCache,
+    /// The focused element the styles were last computed with.
+    styled_focus: Option<NodeId>,
     /// A navigation the page's scripts asked for during the load.
     load_navigation: Option<Url>,
     /// Browsing contexts of the document's `<iframe>`s.
@@ -378,6 +384,9 @@ impl Page {
             outbox: Vec::new(),
             sheet_memo: HashMap::new(),
             container_sizes: HashMap::new(),
+            style_cache: chrominos_style::StyleCache::default(),
+            layout_cache: chrominos_layout::LayoutCache::default(),
+            styled_focus: None,
             // Timers set during load may be pending: look soon.
             script_wake: script.as_ref().map(|_| Instant::now()),
             script_task: None,
@@ -389,10 +398,43 @@ impl Page {
         }
     }
 
+    /// Changes what the user is interacting with (`:hover`, `:active`,
+    /// `:focus`, `:target`), and restyles if a stylesheet tests a state
+    /// that changed (FR-CSS-26). Returns whether it did.
+    pub(crate) fn interact(&mut self, change: impl FnOnce(&mut chrominos_dom::Interaction)) -> bool {
+        use chrominos_css::selectors::state;
+        let old = self.document.interaction;
+        let mut new = old;
+        change(&mut new);
+        if new == old {
+            return false;
+        }
+        self.document.interaction = new;
+        let mut bits = 0;
+        if new.hover != old.hover {
+            bits |= state::HOVER;
+        }
+        if new.active != old.active {
+            bits |= state::ACTIVE;
+        }
+        if new.focus != old.focus {
+            bits |= state::FOCUS | state::FOCUS_VISIBLE | state::FOCUS_WITHIN;
+        }
+        if new.target != old.target {
+            bits |= state::TARGET;
+        }
+        if self.style_cache.dynamic_states() & bits == 0 {
+            return false;
+        }
+        self.update_rendering();
+        true
+    }
+
     /// Re-runs style, layout and paint (e.g. after a viewport change).
     pub fn update_rendering(&mut self) {
         // Videos: players for new sources, and their boxes' sizes.
         self.sync_media();
+        self.styled_focus = self.document.interaction.focus;
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (self.viewport.width as f32, self.viewport.height as f32);
         let ctx = StyleContext {
@@ -410,8 +452,9 @@ impl Page {
             viewport_width: w,
             viewport_height: h,
             images: &self.images.sizes,
+            cache: Some(&self.layout_cache),
         };
-        let (styles, layout, timings) = style_and_layout(&self.document, &ctx, &lctx, &mut self.container_sizes);
+        let (styles, layout, timings) = style_and_layout(&self.document, &ctx, &lctx, &mut self.container_sizes, &mut self.style_cache);
         (self.styles, self.layout) = (styles, layout);
         (self.timings.style, self.timings.layout) = timings;
         self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref());
@@ -549,6 +592,8 @@ impl Page {
             els().find(|(_, e)| e.attr("id") == Some(want)).or_else(|| els().find(|(_, e)| e.local_name == "a" && e.attr("name") == Some(want))).map(|(n, _)| n)
         };
         let target = if fragment.is_empty() { None } else { find(&fragment).or_else(|| find(&decoded)) };
+        let named = target;
+        self.interact(|i| i.target = named);
         let Some(target) = target else {
             if fragment.is_empty() || fragment.eq_ignore_ascii_case("top") {
                 self.scroll_request = Some(0.0);
@@ -813,6 +858,48 @@ pub(crate) fn find_fragment(f: &BoxFragment, node: NodeId) -> Option<&BoxFragmen
     })
 }
 
+/// Where each node's box is in a fragment tree (what [`find_fragment`]
+/// finds), for the many lookups a script makes against one layout: a
+/// search of the tree per lookup made a page that measures its elements
+/// one by one quadratic (NFR-PERF-17).
+#[derive(Default)]
+pub(crate) struct FragmentIndex(HashMap<NodeId, Box<[u32]>>);
+
+impl FragmentIndex {
+    pub(crate) fn new(root: &BoxFragment) -> Self {
+        fn walk(f: &BoxFragment, path: &mut Vec<u32>, out: &mut HashMap<NodeId, Box<[u32]>>) {
+            if let Some(n) = f.node
+                && !matches!(f.kind, chrominos_layout::BoxKind::InlineBox { .. })
+            {
+                out.entry(n).or_insert_with(|| path.as_slice().into());
+            }
+            for (i, c) in f.children.iter().enumerate() {
+                if let chrominos_layout::Fragment::Box(b) = c {
+                    path.push(u32::try_from(i).unwrap_or(u32::MAX));
+                    walk(b, path, out);
+                    path.pop();
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        walk(root, &mut Vec::new(), &mut out);
+        Self(out)
+    }
+
+    /// The fragment [`find_fragment`] gives for `node` in `root`, the tree
+    /// this index was made of.
+    pub(crate) fn get<'a>(&self, root: &'a BoxFragment, node: NodeId) -> Option<&'a BoxFragment> {
+        let mut f = root;
+        for &i in self.0.get(&node)?.iter() {
+            match f.children.get(i as usize)? {
+                chrominos_layout::Fragment::Box(b) => f = b,
+                _ => return None,
+            }
+        }
+        Some(f)
+    }
+}
+
 /// Percent-decodes a URL fragment (invalid sequences are kept as they
 /// are; invalid UTF-8 is replaced).
 fn percent_decode(s: &str) -> String {
@@ -842,13 +929,15 @@ fn percent_decode(s: &str) -> String {
 /// restyled with the sizes the last layout gave and laid out again, until
 /// they settle (at most three passes). `sizes` holds the sizes the last
 /// call ended with and is updated: starting from them, a page whose
-/// containers did not change size takes one pass. Returns the styles, the
+/// containers did not change size takes one pass. `cache` holds the last
+/// call's styles: elements nothing changed for keep theirs. Returns the styles, the
 /// layout and the time spent in each.
 pub(crate) fn style_and_layout(
     doc: &Document,
     ctx: &StyleContext<'_>,
     lctx: &LayoutContext<'_>,
     sizes: &mut HashMap<NodeId, (f32, f32)>,
+    cache: &mut chrominos_style::StyleCache,
 ) -> (chrominos_style::StyleMap, chrominos_layout::LayoutResult, (std::time::Duration, std::time::Duration)) {
     let (mut style_time, mut layout_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     let mut pass = 0;
@@ -861,10 +950,29 @@ pub(crate) fn style_and_layout(
             undisplayed: ctx.undisplayed,
             container_sizes: Some(sizes),
         };
-        let styles = chrominos_style::compute_styles(doc, &pass_ctx);
+        let styles = chrominos_style::compute_styles_cached(doc, &pass_ctx, cache);
+        if style_check() {
+            let full = chrominos_style::compute_styles(doc, &pass_ctx);
+            match styles.first_difference(doc, &full) {
+                Some(n) => eprintln!("[style-check] MISMATCH at node {} <{}>", n.index(), doc.node(n).as_element().map_or("?", |e| e.local_name.as_str())),
+                None => eprintln!("[style-check] ok: {} reused, {} computed", cache.reused, cache.computed),
+            }
+        }
         style_time += t.elapsed();
         let t = Instant::now();
         let layout = chrominos_layout::layout_document(doc, &styles, lctx);
+        if layout_check() {
+            let full = chrominos_layout::layout_document(doc, &styles, &LayoutContext { fonts: lctx.fonts, web_fonts: lctx.web_fonts, viewport_width: lctx.viewport_width, viewport_height: lctx.viewport_height, images: lctx.images, cache: None });
+            let counts = lctx.cache.map_or((0, 0), chrominos_layout::LayoutCache::counts);
+            match (&layout.root, &full.root) {
+                (Some(a), Some(b)) => match fragment_difference(a, b) {
+                    Some(d) => eprintln!("[layout-check] MISMATCH: {d}"),
+                    None => eprintln!("[layout-check] ok: {} boxes reused, {} laid out to keep", counts.0, counts.1),
+                },
+                (None, None) => {}
+                _ => eprintln!("[layout-check] MISMATCH: one layout has no root"),
+            }
+        }
         layout_time += t.elapsed();
         pass += 1;
         if !styles.container_queries() {
@@ -880,6 +988,52 @@ pub(crate) fn style_and_layout(
             return (styles, layout, (style_time, layout_time));
         }
     }
+}
+
+/// `CHROMINOS_LAYOUT_CHECK=1`: every layout that used the cache is checked
+/// against one that did not, and the result logged (TESTING.md).
+fn layout_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_CHECK").is_some())
+}
+
+/// Where two fragment trees first differ (positions to 0.01 px), if they
+/// do.
+pub(crate) fn fragment_difference(a: &BoxFragment, b: &BoxFragment) -> Option<String> {
+    let near = |x: f32, y: f32| (x - y).abs() <= 0.01;
+    let rect = |r: &chrominos_layout::Rect, q: &chrominos_layout::Rect| near(r.x, q.x) && near(r.y, q.y) && near(r.width, q.width) && near(r.height, q.height);
+    let here = || format!("box of node {:?} at {:?} / {:?}", a.node.map(NodeId::index), a.border_box, b.border_box);
+    if a.node != b.node || a.kind != b.kind || !rect(&a.border_box, &b.border_box) || a.children.len() != b.children.len() || *a.style != *b.style {
+        return Some(format!("{} ({} / {} children)", here(), a.children.len(), b.children.len()));
+    }
+    for (x, y) in a.children.iter().zip(&b.children) {
+        match (x, y) {
+            (Fragment::Box(x), Fragment::Box(y)) => {
+                if let Some(d) = fragment_difference(x, y) {
+                    return Some(d);
+                }
+            }
+            (Fragment::Text(x), Fragment::Text(y)) => {
+                if x.text != y.text || !near(x.origin.0, y.origin.0) || !near(x.origin.1, y.origin.1) {
+                    return Some(format!("text {:?} at {:?} / {:?} in {}", x.text, x.origin, y.origin, here()));
+                }
+            }
+            (Fragment::Marker(x), Fragment::Marker(y)) => {
+                if !rect(&x.rect, &y.rect) {
+                    return Some(format!("marker in {}", here()));
+                }
+            }
+            _ => return Some(format!("different kinds of children in {}", here())),
+        }
+    }
+    None
+}
+
+/// `CHROMINOS_STYLE_CHECK=1`: every cached style pass is checked against
+/// a full one and the result logged (TESTING.md).
+fn style_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CHROMINOS_STYLE_CHECK").is_some())
 }
 
 /// The content-box sizes of the query containers in a fragment tree
@@ -1670,6 +1824,152 @@ mod tests {
 
     fn page(html: &str) -> Page {
         Page::from_html(html, None, Viewport::new(800, 600))
+    }
+
+    /// NFR-PERF-16: a layout that reuses the last pass's subtrees is the
+    /// layout a pass from nothing gives, whatever changed in between.
+    #[test]
+    fn layouts_with_reuse_match_layouts_from_nothing() {
+        use chrominos_dom::NodeData;
+        let mut html = String::from(
+            "<!doctype html><style>
+               body { font: 14px sans-serif; margin: 8px }
+               .w { width: 300px } .n { width: 120px } .pad { padding: 7px; border: 2px solid } .m { margin: 12px 0 } .neg { margin-top: -6px }
+               .fl { float: left; width: 90px; height: 40px } .fr { float: right; width: 60px } .cl { clear: both }
+               .rel { position: relative } .abs { position: absolute; top: 3px; left: 5px; width: 50px } .fix { position: fixed; bottom: 0 }
+               .flex { display: flex; gap: 4px } .grow { flex: 1 } .ib { display: inline-block; width: 70px } .hid { display: none }
+               .ov { overflow: hidden } .big { font-size: 22px } .cols { columns: 2 } .tall { height: 55px } td { padding: 2px; border: 1px solid }
+               .grid { display: grid; grid-template-columns: 1fr 2fr } .ctr { text-align: center } li.q::before { content: '> ' }
+             </style><body>",
+        );
+        for i in 0..14 {
+            html.push_str(&format!(
+                "<div><p>Paragraph {i} with <b>bold</b> and <a href=#>a link</a> and enough words to wrap over several lines in a narrow box.</p>
+                 <ol><li>one {i}</li><li>two</li><li>three <span>inline</span></li></ol>
+                 <div><span>left</span><div>inner block {i}</div><i>tail text</i></div>
+                 <table><tr><td>a{i}</td><td>bb</td></tr><tr><td>ccc</td><td><div>d</div></td></tr></table>
+                 <section><div>x</div><div>yy <em>e</em></div><div>zzz</div></section></div>"
+            ));
+        }
+        let mut page = page(&html);
+        let classes = ["w", "n", "pad", "m", "neg", "fl", "fr", "cl", "rel", "abs", "fix", "flex", "grow", "ib", "hid", "ov", "big", "cols", "tall", "grid", "ctr", "q"];
+        let mut state = 0x1234_5678_9abc_def1_u64;
+        let mut rnd = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from((state >> 33) % (n as u64)).unwrap()
+        };
+        let (mut reused, mut passes) = (0, 0);
+        for step in 0..260 {
+            let doc = &mut page.document;
+            let body = doc.body().unwrap();
+            let elements: Vec<NodeId> = doc.descendants(body).filter(|&n| n != body && doc.node(n).as_element().is_some()).collect();
+            let n = elements[rnd(elements.len())];
+            let what = rnd(10);
+            match what {
+                0..=4 => {
+                    let class = classes[rnd(classes.len())];
+                    let old = doc.node(n).as_element().and_then(|e| e.attr("class")).unwrap_or("").to_owned();
+                    let new = if old.split(' ').any(|c| c == class) { old.split(' ').filter(|c| *c != class).collect::<Vec<_>>().join(" ") } else { format!("{old} {class}") };
+                    if let NodeData::Element(e) = doc.data_mut(n) {
+                        e.set_attr("class", new.trim());
+                    }
+                }
+                5 => doc.append_text(n, [" more", " text that is rather longer than the rest", "!"][step % 3]),
+                6 => {
+                    let el = doc.create_element(["div", "span", "p", "li"][rnd(4)], Vec::new());
+                    doc.append_text(el, "new");
+                    let before = doc.children(n).nth(rnd(3));
+                    doc.insert_before(n, el, before);
+                }
+                7 if elements.len() > 40 => doc.detach(n),
+                8 => {
+                    let to = elements[rnd(elements.len())];
+                    let table_part = |x: NodeId| doc.node(x).as_element().is_some_and(|e| matches!(e.local_name.as_str(), "table" | "tbody" | "tr" | "td"));
+                    if !table_part(n) && !table_part(to) && !std::iter::successors(Some(to), |&p| doc.node(p).parent()).any(|p| p == n) {
+                        doc.append_child(to, n);
+                    }
+                }
+                _ => {
+                    if let NodeData::Element(e) = doc.data_mut(n) {
+                        e.set_attr("style", ["width: 45%", "margin-left: 20px", "height: 30px", ""][step % 4]);
+                    }
+                }
+            }
+            page.update_rendering();
+            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: script::enabled(), undisplayed: false, container_sizes: None };
+            let styles = chrominos_style::compute_styles(&page.document, &ctx);
+            let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(page.web_fonts.as_ref()), viewport_width: 800.0, viewport_height: 600.0, images: &page.images.sizes, cache: None };
+            let fresh = chrominos_layout::layout_document(&page.document, &styles, &lctx);
+            if let Some(d) = fragment_difference(page.layout.root.as_ref().unwrap(), fresh.root.as_ref().unwrap()) {
+                panic!("step {step} (change {what}): {d}");
+            }
+            assert_eq!(page.layout.document_height.to_bits(), fresh.document_height.to_bits(), "step {step}");
+            reused += page.layout_cache.counts().0;
+            passes += 1;
+        }
+        assert!(reused > passes * 20, "{reused} boxes reused in {passes} passes");
+    }
+
+    /// FR-CSS-26: `:hover`, `:active`, `:focus` and `:target` follow the
+    /// pointer, the button, the focus and the URL's fragment.
+    /// FR-CSS-28: preserved-space text that wraps breaks between
+    /// ideographs as any text does, so both boxes are as tall.
+    #[test]
+    fn pre_wrap_text_breaks_between_ideographs() {
+        let p = page(
+            "<!doctype html><style>div { width: 100px; font: 16px sans-serif }</style>
+             <div id=a>上海的一套二手房从挂牌到成交究竟要降多少价</div>
+             <div id=b style='white-space: pre-wrap'>上海的一套二手房从挂牌到成交究竟要降多少价</div>",
+        );
+        let doc = p.document();
+        let rect = |id: &str| by_id(p.layout().root.as_ref().unwrap(), doc, id).unwrap().border_box;
+        let (a, b) = (rect("a"), rect("b"));
+        assert!(a.height > 60.0, "{a:?}");
+        assert_eq!((a.width, a.height), (b.width, b.height));
+    }
+
+    #[test]
+    fn dynamic_pseudo_classes_follow_the_user() {
+        let mut p = Page::from_html(
+            "<!doctype html><style>
+               body { margin: 0 } div { height: 50px; width: 100px }
+               #a:hover { width: 200px } #b:active { width: 300px } .wrap:hover #c { width: 150px }
+               #t:target { width: 400px } input { display: block } input:focus { width: 250px } form:focus-within { padding-left: 9px }
+             </style>
+             <div id=a></div><div id=b></div><div class=wrap><div id=c></div></div><div id=t></div>
+             <form><input id=i></form>
+             <p id=out>-</p>
+             <script>
+               const i = document.getElementById('i');
+               i.focus();
+               document.getElementById('out').textContent = [i.matches(':focus'), getComputedStyle(i).width, i.matches(':hover')].join(' ');
+             </script>",
+            Some(Url::parse("https://example.test/page#t").unwrap()),
+            Viewport::new(800, 600),
+        );
+        fn width(p: &Page, id: &str) -> f32 {
+            let n = p.document.descendants(p.document.root()).find(|&n| p.document.node(n).as_element().and_then(|e| e.attr("id")) == Some(id)).unwrap();
+            find_fragment(p.layout.root.as_ref().unwrap(), n).unwrap().border_box.width
+        }
+        let text = |p: &Page| p.layout.root.as_ref().unwrap().text_content();
+        if script::enabled() {
+            assert!(text(&p).contains("true 250px false"), "{}", text(&p));
+            assert!(width(&p, "i") > 250.0, "the focused input keeps its style");
+        }
+        p.scroll_to_fragment();
+        assert_eq!(width(&p, "t"), 400.0, ":target");
+        assert_eq!(width(&p, "a"), 100.0);
+        assert!(matches!(p.pointer_move(10.0, 10.0, 0), PageAction::Repaint));
+        assert_eq!(width(&p, "a"), 200.0, ":hover");
+        assert!(matches!(p.pointer_move(20.0, 20.0, 0), PageAction::Ignored), "the same element: nothing to do");
+        p.pointer_move(10.0, 120.0, 0);
+        assert_eq!((width(&p, "a"), width(&p, "c")), (100.0, 150.0), "an ancestor's :hover");
+        p.pointer_down(10.0, 60.0);
+        assert_eq!(width(&p, "b"), 300.0, ":active");
+        p.pointer_up(10.0, 60.0);
+        assert_eq!(width(&p, "b"), 100.0);
+        p.pointer_leave();
+        assert_eq!(width(&p, "c"), 100.0);
     }
 
     #[test]

@@ -958,7 +958,7 @@ impl Runner {
             h.doc = doc;
             // The embedder may have changed the document, the viewport or
             // a scroll position since the last task.
-            h.forget_layout();
+            h.begin_task();
         }
         // Each input gets a fresh budget, like a task in its own right.
         self.report = ScriptReport::default();
@@ -1000,6 +1000,7 @@ impl Runner {
         };
         let h = &mut *h;
         h.canvas.flush(&mut h.doc);
+        h.end_task();
         (std::mem::take(&mut h.doc), outcome)
     }
 
@@ -2391,6 +2392,63 @@ document.getElementById('o').textContent = out.join(' | ');
         assert_eq!(layouts(&format!("a.textContent = 'u'; {again}")), 2, "text");
         assert_eq!(layouts(&format!("const d = document.createElement('div'); document.body.append(d); {again} d.remove(); {again}")), 3, "inserted, then removed");
         assert_eq!(layouts(&format!("const d = document.createElement('div'); d.append(a); {again}")), 2, "moved out of the document");
+    }
+
+    /// A layout provider whose inputs change only when the test says so.
+    struct SteadyLayout(std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicU64>);
+    impl LayoutProvider for SteadyLayout {
+        fn layout(&self, _: &Document, _: &std::collections::HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::new(NoBoxes)
+        }
+        fn viewport_scroll(&self) -> (f32, f32) {
+            (0.0, 0.0)
+        }
+        fn generation(&self) -> u64 {
+            self.1.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// A layout lasts from one task to the next while neither the
+    /// document nor what the embedder lays it out with changed: a page
+    /// that reads a size on every click (or timer tick) is laid out once.
+    #[test]
+    fn a_layout_is_kept_across_tasks_until_something_changes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let provider = SteadyLayout(std::sync::Arc::clone(&count), std::sync::Arc::clone(&generation));
+        let opts = ScriptOptions { layout: Some(LayoutHandle(std::sync::Arc::new(provider))), ..ScriptOptions::default() };
+        let mut doc = chrominos_html::parse_with_scripting(
+            "<div id=b>read</div><div id=w>write</div><p id=p>t</p><script>
+               document.getElementById('b').onclick = () => document.body.offsetWidth;
+               document.getElementById('w').onclick = () => { document.getElementById('p').textContent += '!'; document.body.offsetWidth; };
+               setTimeout(() => {}, 10);
+             </script>",
+            true,
+        );
+        let (report, s) = start_session(&mut doc, None, &opts);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let s = s.unwrap();
+        let (b, w) = (by_id(&doc, "b"), by_id(&doc, "w"));
+        let click = |doc: &mut Document, target| {
+            s.dispatch(doc, UserInput::Click { target, x: 1.0, y: 1.0 });
+            count.load(Relaxed)
+        };
+        let first = click(&mut doc, b);
+        assert_eq!(click(&mut doc, b), first, "nothing changed between the tasks");
+        assert_eq!(click(&mut doc, b), first);
+        assert_eq!(click(&mut doc, w), first + 1, "the script changed the document");
+        assert_eq!(click(&mut doc, b), first + 1, "and that layout is kept in turn");
+        // The embedder changes the document (the user types, say).
+        let p = by_id(&doc, "p");
+        doc.append_text(p, "?");
+        assert_eq!(click(&mut doc, b), first + 2);
+        assert_eq!(click(&mut doc, b), first + 2);
+        // The embedder's own inputs change (a resize, a scroll, an image).
+        generation.fetch_add(1, Relaxed);
+        assert_eq!(click(&mut doc, b), first + 3);
+        assert_eq!(click(&mut doc, b), first + 3);
     }
 
     #[test]

@@ -14,3 +14,8 @@ chrominos-text.workspace = true
 tiny-skia.workspace = true
 resvg.workspace = true
 image.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-image-io.workspace = true

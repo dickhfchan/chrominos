@@ -36,6 +36,7 @@ impl Page {
         if let Some((node, fx, fy)) = self.frame_at(x, y) {
             let left = if self.hovered_frame == Some(node) { PageAction::Ignored } else { self.leave_hovered_frame() };
             self.hovered_frame = Some(node);
+            let left = merge(left, self.hover(Some(node)));
             // This document hovers the <iframe>; its own document gets the moves.
             let here = self.pointer_script(UserInput::PointerMove { target: Some(node), x, y, buttons, moved: false });
             let inner = self.frame_page(node).map_or(PageAction::Ignored, |p| p.pointer_move(fx, fy, buttons));
@@ -44,6 +45,7 @@ impl Page {
         }
         let left = self.leave_hovered_frame();
         let target = self.hit_during_press(x, y);
+        let left = merge(left, self.hover(target));
         merge(left, self.pointer_script(UserInput::PointerMove { target, x, y, buttons, moved: true }))
     }
 
@@ -52,6 +54,7 @@ impl Page {
     pub fn pointer_leave(&mut self) -> PageAction {
         self.settle_scripts();
         let left = self.leave_hovered_frame();
+        let left = merge(left, self.hover(None));
         merge(left, self.pointer_script(UserInput::PointerMove { target: None, x: 0.0, y: 0.0, buttons: 0, moved: false }))
     }
 
@@ -75,9 +78,10 @@ impl Page {
         self.focused_frame = None;
         let target = self.hit(x, y);
         self.pressed = Some(Pressed::Doc(target));
+        let styled = if self.interact(|i| i.active = target) { PageAction::Repaint } else { PageAction::Ignored };
         match target {
-            Some(t) => self.pointer_script(UserInput::PointerDown { target: t, x, y }),
-            None => PageAction::Ignored,
+            Some(t) => merge(styled, self.pointer_script(UserInput::PointerDown { target: t, x, y })),
+            None => styled,
         }
     }
 
@@ -101,7 +105,7 @@ impl Page {
                 self.pressed = Some(Pressed::Doc(down)); // for hit_during_press
                 let target = self.hit_during_press(x, y);
                 self.pressed = None;
-                let mut changed = false;
+                let mut changed = self.interact(|i| i.active = None);
                 if let Some(t) = target {
                     let r = self.script_input(UserInput::PointerUp { target: t, x, y });
                     if let Some(action) = r.action {
@@ -119,6 +123,11 @@ impl Page {
                 self.click_default(target, x, y)
             }
         }
+    }
+
+    /// The pointer is over `target` now (`:hover`).
+    fn hover(&mut self, target: Option<NodeId>) -> PageAction {
+        if self.interact(|i| i.hover = target) { PageAction::Repaint } else { PageAction::Ignored }
     }
 
     /// The element hit at document position `(x, y)`.

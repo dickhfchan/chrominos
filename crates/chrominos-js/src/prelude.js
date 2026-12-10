@@ -567,6 +567,8 @@
     const prev = active;
     if (prev === to) return;
     active = to;
+    // `:focus` follows at once: the handlers below may read styles.
+    H('focusState', to ? nid(to) : null);
     if (prev) {
       prev.dispatchEvent(new FocusEvent('blur', { relatedTarget: to }));
       prev.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: to }));
@@ -858,8 +860,8 @@
     get parentNode() { return wrap(H('parent', nid(this))); }
     get parentElement() { const p = nParent(this); return p && nType(p) === 1 ? p : null; }
     get childNodes() { return list(H('children', nid(this))); }
-    get firstChild() { return nKids(this)[0] || null; }
-    get lastChild() { const c = nKids(this); return c[c.length - 1] || null; }
+    get firstChild() { return wrap(H('firstChild', nid(this))); }
+    get lastChild() { return wrap(H('lastChild', nid(this))); }
     get nextSibling() { return sibling(this, 1, false); }
     get previousSibling() { return sibling(this, -1, false); }
     get ownerDocument() {
@@ -886,7 +888,7 @@
       H('setTextContent', nid(this), String(v));
       if (moRegs.length) moQueue('characterData', this, { oldValue: old });
     }
-    hasChildNodes() { return H('children', nid(this)).length > 0; }
+    hasChildNodes() { return H('firstChild', nid(this)) !== null; }
     appendChild(c) { return insert(this, c, null); }
     insertBefore(c, ref) { return insert(this, c, ref || null); }
     removeChild(c) {
@@ -915,13 +917,7 @@
   const nid = Node.nid;
   delete Node.nid;
   function sibling(node, dir, elementsOnly) {
-    const p = nParent(node);
-    if (!p) return null;
-    const c = nKids(p);
-    for (let i = c.indexOf(node) + dir; i >= 0 && i < c.length; i += dir) {
-      if (!elementsOnly || nType(c[i]) === 1) return c[i];
-    }
-    return null;
+    return wrap(H(dir > 0 ? 'nextSibling' : 'prevSibling', nid(node), elementsOnly));
   }
   class CharacterData extends Node {
     get data() { return this.textContent; }
@@ -939,8 +935,8 @@
   // Mixin: ParentNode / ChildNode.
   const parentNodeMixin = {
     get children() { return htmlCollection(nKids(this).filter((n) => nType(n) === 1)); },
-    get firstElementChild() { return nKids(this).find((n) => nType(n) === 1) || null; },
-    get lastElementChild() { return nKids(this).findLast((n) => nType(n) === 1) || null; },
+    get firstElementChild() { return wrap(H('firstChild', nid(this), true)); },
+    get lastElementChild() { return wrap(H('lastChild', nid(this), true)); },
     get childElementCount() { return nKids(this).filter((n) => nType(n) === 1).length; },
     querySelector(s) { return qsa(this, s)[0] || null; },
     querySelectorAll(s) { return qsa(this, s); },
@@ -950,7 +946,7 @@
       return htmlCollection(names.length ? qsa(this, names.map((n) => '.' + CSS.escape(n)).join('')) : list([]));
     },
     append(...nodes) { for (const n of nodes) insert(this, toNode(n), null); },
-    prepend(...nodes) { const f = nKids(this)[0] || null; for (const n of nodes) insert(this, toNode(n), f); },
+    prepend(...nodes) { const f = wrap(H('firstChild', nid(this))); for (const n of nodes) insert(this, toNode(n), f); },
     replaceChildren(...nodes) { this.textContent = ''; this.append(...nodes); },
   };
   class DocumentFragment extends Node {

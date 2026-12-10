@@ -44,11 +44,13 @@ pub mod fragment;
 mod inline;
 mod positioned;
 mod replaced;
+mod reuse;
 mod table;
 
 pub use block::MarginStrut;
 pub use box_tree::{ImageSizes, LayoutBox, LayoutBoxKind, Marker, MarkerShape, build_box_tree};
 pub use control::{ControlKind, FormControl};
+pub use reuse::LayoutCache;
 pub use fragment::{BoxFragment, BoxKind, Fragment, MarkerFragment, Rect, TextFragment};
 
 use chrominos_css::properties::{FontFamily, FontStyle};
@@ -68,6 +70,9 @@ pub struct LayoutContext<'a> {
     pub viewport_height: f32,
     /// Natural sizes of loaded images (replaced elements).
     pub images: &'a ImageSizes,
+    /// The last pass's layout of this document, to reuse where nothing
+    /// changed ([`LayoutCache`]); `None` lays everything out.
+    pub cache: Option<&'a LayoutCache>,
 }
 
 impl LayoutContext<'_> {
@@ -198,6 +203,9 @@ pub fn layout_document(doc: &Document, styles: &StyleMap, ctx: &LayoutContext<'_
     // Layout caches are keyed by box address: valid for this tree only.
     flex::clear_cache();
     block::clear_cache();
+    if let Some(c) = ctx.cache {
+        c.begin(doc, styles, ctx);
+    }
     let out = block::layout_block(ctx, &root_box, input, &mut float::ExclusionSpace::default());
     flex::clear_cache();
     block::clear_cache();
@@ -212,6 +220,9 @@ pub fn layout_document(doc: &Document, styles: &StyleMap, ctx: &LayoutContext<'_
         let (frag, more) = positioned::layout_absolute(ctx, &c, icb);
         positioned::attach(&mut root, c.parent, frag);
         pending.extend(more);
+    }
+    if let Some(c) = ctx.cache {
+        c.end(styles);
     }
     // Out-of-flow boxes were attached after their parents' in-flow
     // children; among positioned siblings (the ones that stack), restore

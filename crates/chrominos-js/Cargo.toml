@@ -25,6 +25,7 @@ jiff.workspace = true
 chrominos-text.workspace = true
 tiny-skia.workspace = true
 image.workspace = true
+chrominos-gfx.workspace = true
 miniz_oxide.workspace = true
 
 [dev-dependencies]

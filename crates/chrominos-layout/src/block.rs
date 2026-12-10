@@ -33,8 +33,8 @@ use std::sync::Arc;
 /// A set of adjoining vertical margins.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MarginStrut {
-    positive: f32,
-    negative: f32,
+    pub(crate) positive: f32,
+    pub(crate) negative: f32,
 }
 
 impl MarginStrut {
@@ -292,8 +292,13 @@ fn place_floats<'b>(
 /// Lays out a block-level box (CSS 2 §10.3.3, §10.6.3) in the block
 /// formatting context whose floats are `space` (ignored when the box is a
 /// BFC root, which gets its own).
+pub(crate) fn layout_block<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: BlockInput, space: &mut ExclusionSpace) -> BlockOutput<'b> {
+    crate::reuse::layout_block(ctx, b, input, space)
+}
+
+/// [`layout_block`] without the cross-pass cache ([`crate::reuse`]).
 #[allow(clippy::too_many_lines)]
-pub(crate) fn layout_block<'b>(
+pub(crate) fn layout_block_fresh<'b>(
     ctx: &LayoutContext<'_>,
     b: &'b LayoutBox,
     input: BlockInput,
@@ -833,6 +838,10 @@ pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32
     if let Some(s) = SIZES.with(|c| c.borrow().get(&key).copied()) {
         return s;
     }
+    if let Some(s) = ctx.cache.and_then(|c| c.sizes(b)) {
+        SIZES.with(|c| c.borrow_mut().insert(key, s));
+        return s;
+    }
     let mut s = content_sizes_uncached(ctx, b);
     // `aspect-ratio` with a definite height: that height's width is the
     // box's content size both ways (CSS Sizing 4 §5.1).
@@ -849,6 +858,9 @@ pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32
         s = (w, w);
     }
     SIZES.with(|c| c.borrow_mut().insert(key, s));
+    if let Some(c) = ctx.cache {
+        c.keep_sizes(b, s);
+    }
     s
 }
 

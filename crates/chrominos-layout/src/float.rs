@@ -52,6 +52,17 @@ impl ExclusionSpace {
         self.floats.is_empty()
     }
 
+    /// How many floats have been placed.
+    pub(crate) fn len(&self) -> usize {
+        self.floats.len()
+    }
+
+    /// Whether every float ends at or above `y`: nothing from there down
+    /// is next to one.
+    pub(crate) fn all_above(&self, y: f32) -> bool {
+        self.floats.iter().all(|(r, _)| r.bottom() <= y + EPSILON)
+    }
+
     /// Floats intersecting the band `[y, y + height)`. A zero-height band
     /// is treated as a line at `y`.
     fn overlapping(&self, y: f32, height: f32) -> impl Iterator<Item = &(Rect, FloatSide)> {

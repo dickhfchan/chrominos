@@ -1,0 +1,107 @@
+# ADR-0026: Reusing computed styles by fingerprint
+
+Status: accepted (2026-12-09)
+
+## Context
+Every style pass matched every element against the stylesheets and computed
+its style, whatever had changed. A page's scripts ask for layout constantly
+(a geometry read after any change to the document styles and lays it out
+again), and the window restyles after every script task. Measured on a
+signed-in YouTube watch page: 359 script layouts in one load, 27 s in
+total, about 70% of it in the cascade. On the saved Wikipedia article one
+style pass takes 37 ms; an animation that moves one element pays that on
+every frame.
+
+Blink restyles only what changed: a DOM mutation looks up *invalidation
+sets* built from the selectors ("an element gaining class `open` may change
+descendants with class `menu`") and marks those elements dirty
+(`StyleEngine`, `RuleFeatureSet`, `StyleInvalidator`). That needs the
+document to report every mutation to the style engine. Chrominos's document
+is a plain arena that scripts, the parser and the engine edit directly, and
+it is copied between the window and the script thread (NFR-PERF-12): there
+is no one place that sees every change, and two copies have no shared
+history.
+
+## Decision
+A style pass may be given a `StyleCache` (`chrominos_style::
+compute_styles_cached`). It keeps, for each element, the style the last
+pass gave it with fingerprints (64-bit hashes) of everything that style was
+computed from. The next pass walks the whole tree as before, but for each
+element first checks the fingerprints; if they all hold, it takes the kept
+style and matches no selector.
+
+An element's style is reused when all of these are as in the last pass:
+
+* **its own attributes** and whether it is `:empty` (`own_print`);
+* **its parent's style**, as the same allocation: a recomputed style that
+  equals the old one keeps the old `Arc`, so an ancestor that was looked at
+  again but did not change does not disturb its subtree;
+* **its place**: its parent, whether it is the first or last element child
+  and, if any selector has a sibling combinator or counts siblings, the
+  elements before it (and after it, for `:nth-last-child()` and
+  `:last-of-type`);
+* **what its ancestors and earlier siblings show to other elements'
+  selectors**: for each, the hash of the classes, ids and attributes that
+  some selector tests on a compound *other than its subject*
+  (`chrominos_css::ContextFeatures`, collected from the rules once per
+  stylesheet set). A class used only as `.active { … }` is not part of it,
+  so toggling it restyles one element; a class used as `.open .menu`
+  is, and toggling it restyles the subtree.
+
+The whole cache is dropped when what every style depends on changes: the
+stylesheets (by identity), the viewport, quirks mode, the defined custom
+elements or the open popovers. A change of the root's font size makes
+every element stale (`rem`). Documents with shadow trees are styled in
+full, as before: slots are not fingerprinted.
+
+With `@container` rules an entry also holds a print of the element's query
+container ancestors and their sizes, and its own size if it is a container:
+an element is stale when a container above it changed size or stopped
+being one (YouTube's pages are full of container rules, and styling them
+in full made every script layout cost about 70 ms).
+
+The page and the script thread's layout each keep a cache
+(`Page::style_cache`, `script_layout::Inputs::style_cache`).
+
+Separately, a layout made for a script is kept from one task to the next
+while the document's version (`Document::version`, counted by its mutating
+methods) and the provider's generation (viewport, scroll offsets, image
+sizes, fonts) are what they were when the task ended. Before, every task
+began by dropping it, so a timer that reads one size laid the page out on
+every tick.
+
+## Consequences
+* An unchanged Wikipedia article restyles in 1.6 ms instead of 37 ms; a
+  script that changes one element's inline style and reads a size (the
+  layout-thrash benchmark) spends 1.5 ms per read on a 1,000-element page.
+  What remains is layout, which is still done in full.
+* The check is on the *result's inputs*, not on a list of mutations: it
+  does not matter who changed the document or which copy of it this is. The
+  cost is that every pass still visits every element and hashes its
+  attributes (about 1 ms for 4,000 elements).
+* It is conservative where Blink is precise: a change to a context feature
+  restyles the whole subtree and the later siblings' subtrees, not only the
+  elements whose selectors name that feature.
+* Anything new that a style can depend on must be added to a fingerprint or
+  to the cache key, or the cache will serve stale styles. Two guards:
+  `cached_passes_give_the_styles_of_full_passes` applies 1,600 random
+  changes and compares every pass with a full one, and
+  `CHROMINOS_STYLE_CHECK=1` does the same on real pages, logging any
+  element that differs.
+* Dynamic pseudo-classes (`:hover`, `:focus`) can now be added without a
+  full restyle per pointer move: the state becomes part of the element's
+  fingerprints.
+
+## Alternatives considered
+* **Invalidation sets as in Blink**: precise, and no walk over unchanged
+  subtrees, but every mutation path (script host, parser, engine, forms)
+  would have to report to the style engine, and the copies of the document
+  would have to carry dirty bits consistently. Deferred: the fingerprint
+  check removes most of the cost with none of that coupling.
+* **Dirty bits on nodes set by the document's mutating methods**: cheap,
+  but unsound across the document copies the window makes while a script
+  task runs, and public fields (`open_popovers`, adopted sheets) bypass
+  the methods.
+* **Sharing styles between similar elements** (Blink's
+  `MatchedPropertiesCache`): saves computing, not matching, and matching is
+  where the time goes.

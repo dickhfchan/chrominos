@@ -21,6 +21,9 @@ use url::Url;
 
 /// What the page shares with its scripts' layout.
 pub(crate) struct Inputs {
+    /// Counts the changes to what a layout depends on
+    /// ([`chrominos_js::LayoutProvider::generation`]).
+    generation: u64,
     base: Option<Url>,
     viewport: Viewport,
     viewport_scroll: (f32, f32),
@@ -41,6 +44,10 @@ pub(crate) struct Inputs {
     live: bool,
     /// Query containers' sizes from the last script layout (`@container`).
     container_sizes: HashMap<NodeId, (f32, f32)>,
+    /// The last style pass, for the next.
+    style_cache: chrominos_style::StyleCache,
+    /// The last layout pass, for the next.
+    layout_cache: chrominos_layout::LayoutCache,
     /// The styles of the last script layout: the before-change styles of
     /// the next one's transitions.
     styles: Option<Arc<StyleMap>>,
@@ -57,6 +64,7 @@ impl Shared {
             viewport,
             viewport_scroll: (0.0, 0.0),
             scroll_offsets: HashMap::new(),
+            generation: 0,
             images: ImageSizes::new(),
             decoded: Arc::default(),
             web_fonts: Arc::new(WebFonts::new()),
@@ -64,6 +72,8 @@ impl Shared {
             parser_sheets,
             live: false,
             container_sizes: HashMap::new(),
+            style_cache: chrominos_style::StyleCache::default(),
+            layout_cache: chrominos_layout::LayoutCache::default(),
             styles: None,
         })))
     }
@@ -87,6 +97,16 @@ impl Shared {
 impl Inputs {
     /// Takes the page's current state.
     pub(crate) fn set(&mut self, viewport: Viewport, viewport_scroll: (f32, f32), scroll_offsets: &HashMap<NodeId, (f32, f32)>, images: &ImageSizes, web_fonts: &Arc<WebFonts>) {
+        let same = self.live
+            && self.viewport == viewport
+            && self.viewport_scroll == viewport_scroll
+            && self.scroll_offsets == *scroll_offsets
+            && self.images == *images
+            && Arc::ptr_eq(&self.web_fonts, web_fonts);
+        if same {
+            return;
+        }
+        self.generation += 1;
         self.viewport = viewport;
         self.viewport_scroll = viewport_scroll;
         self.scroll_offsets.clone_from(scroll_offsets);
@@ -104,7 +124,13 @@ impl chrominos_js::LayoutProvider for Shared {
         };
         // Not under the lock: the images are fetched here.
         let sizes = crate::images_for_load(doc, base.as_ref(), &decoded);
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).images = sizes;
+        let mut i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        i.images = sizes;
+        i.generation += 1;
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).generation
     }
 
     fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout> {
@@ -128,9 +154,9 @@ impl chrominos_js::LayoutProvider for Shared {
         let mut images = i.images.clone();
         #[allow(clippy::cast_precision_loss)]
         images.extend(doc.images.iter().map(|(&n, px)| (n, (px.width as f32, px.height as f32))));
-        let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(&i.web_fonts), viewport_width: w, viewport_height: h, images: &images };
+        let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(&i.web_fonts), viewport_width: w, viewport_height: h, images: &images, cache: Some(&i.layout_cache) };
         let mut sizes = std::mem::take(&mut i.container_sizes);
-        let (styles, result, _) = crate::style_and_layout(doc, &ctx, &lctx, &mut sizes);
+        let (styles, result, _) = crate::style_and_layout(doc, &ctx, &lctx, &mut sizes, &mut i.style_cache);
         i.container_sizes = sizes;
         // Offsets script set this task, on scroll containers, within range.
         let mut offsets = i.scroll_offsets.clone();
@@ -152,7 +178,7 @@ impl chrominos_js::LayoutProvider for Shared {
         let transition_starts = i.styles.as_ref().map_or_else(Vec::new, |old| crate::transitions::starts(old, &styles, &rendered));
         let wants_transitions = crate::transitions::declared(&sheets) || rendered.iter().any(|&n| styles.get(n).is_some_and(|s| crate::transitions::wanted(s)));
         i.styles = Some(Arc::clone(&styles));
-        Box::new(Laid { result, styles, boxes, scroll_offsets: offsets, viewport: (w, h), viewport_scroll: i.viewport_scroll, transition_starts, wants_transitions })
+        Box::new(Laid { result, styles, boxes, fragments: std::sync::OnceLock::new(), scroll_offsets: offsets, viewport: (w, h), viewport_scroll: i.viewport_scroll, transition_starts, wants_transitions })
     }
 
     fn viewport_scroll(&self) -> (f32, f32) {
@@ -232,12 +258,18 @@ struct Laid {
     transition_starts: Vec<chrominos_js::TransitionStart>,
     wants_transitions: bool,
     boxes: HashMap<NodeId, Vec<Placed>>,
+    /// Where each node's box is in `result`, made at the first lookup.
+    fragments: std::sync::OnceLock<crate::FragmentIndex>,
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
     viewport: (f32, f32),
     viewport_scroll: (f32, f32),
 }
 
 impl Laid {
+    fn index(&self) -> &crate::FragmentIndex {
+        self.fragments.get_or_init(|| self.result.root.as_ref().map(crate::FragmentIndex::new).unwrap_or_default())
+    }
+
     /// The bounding box of an element's boxes where layout put them
     /// (scrolling moves none of the `offset*` values).
     fn bounds(&self, node: NodeId) -> Option<Rect> {
@@ -303,7 +335,7 @@ impl PageLayout for Laid {
 
         // client* and scroll*: the padding box of its (block-level or
         // atomic) box; zero for inline boxes. The root's are the viewport's.
-        let frag = self.result.root.as_ref().and_then(|r| find_fragment(r, node));
+        let frag = self.result.root.as_ref().and_then(|r| self.index().get(r, node));
         let (client, scroll) = if is_root {
             let (sx, sy) = self.viewport_scroll;
             ([0.0, 0.0, self.viewport.0, self.viewport.1], [sx, sy, self.result.document_width, self.result.document_height])
@@ -339,7 +371,7 @@ impl PageLayout for Laid {
     }
 
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>> {
-        crate::computed_style::Resolver { doc, styles: &self.styles, root: self.result.root.as_ref(), viewport: self.viewport }.resolve(node)
+        crate::computed_style::Resolver { doc, styles: &self.styles, root: self.result.root.as_ref(), index: self.index(), viewport: self.viewport }.resolve(node)
     }
 }
 

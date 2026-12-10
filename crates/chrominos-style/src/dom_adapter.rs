@@ -17,6 +17,36 @@ pub struct DomElement<'a> {
     featureless: bool,
     /// The `:scope` element of a DOM query; the root otherwise.
     scope: Option<NodeId>,
+    /// Sibling positions already counted, shared by the elements of one
+    /// matching pass.
+    indices: Option<&'a SiblingIndices>,
+}
+
+/// The position of elements among their element siblings (1-based, and
+/// the number of them), counted once per parent: `:nth-child()` on every
+/// child of a long list is then linear, not quadratic. Valid while the
+/// document does not change.
+#[derive(Default)]
+pub struct SiblingIndices {
+    map: std::cell::RefCell<std::collections::HashMap<NodeId, (u32, u32)>>,
+}
+
+impl SiblingIndices {
+    fn of(&self, doc: &Document, id: NodeId) -> Option<(u32, u32)> {
+        if let Some(v) = self.map.borrow().get(&id) {
+            return Some(*v);
+        }
+        let parent = doc.node(id).parent()?;
+        let kids: Vec<NodeId> = doc.children(parent).filter(|&c| doc.node(c).as_element().is_some()).collect();
+        let mut map = self.map.borrow_mut();
+        #[allow(clippy::cast_possible_truncation)]
+        let n = kids.len() as u32;
+        for (i, k) in kids.into_iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            map.insert(k, (i as u32 + 1, n));
+        }
+        map.get(&id).copied()
+    }
 }
 
 impl<'a> DomElement<'a> {
@@ -24,7 +54,7 @@ impl<'a> DomElement<'a> {
     #[must_use]
     pub fn new(doc: &'a Document, id: NodeId) -> Self {
         debug_assert!(doc.node(id).as_element().is_some());
-        Self { doc, id, featureless: false, scope: None }
+        Self { doc, id, featureless: false, scope: None, indices: None }
     }
 
     /// The same element in a DOM query on `scope`, which `:scope` then
@@ -35,10 +65,18 @@ impl<'a> DomElement<'a> {
         self
     }
 
+    /// The same element, sharing `indices` with the others of a pass over
+    /// an unchanging document.
+    #[must_use]
+    pub fn indexed(mut self, indices: &'a SiblingIndices) -> Self {
+        self.indices = Some(indices);
+        self
+    }
+
     /// A shadow host as seen by the rules of its own shadow tree.
     #[must_use]
     pub fn featureless_host(doc: &'a Document, id: NodeId) -> Self {
-        Self { doc, id, featureless: true, scope: None }
+        Self { doc, id, featureless: true, scope: None, indices: None }
     }
 
     fn data(&self) -> &'a chrominos_dom::ElementData {
@@ -51,10 +89,10 @@ impl<'a> DomElement<'a> {
         let p = self.doc.node(self.id).parent()?;
         let e = self.doc.node(p).as_element()?;
         if !e.local_name.starts_with('#') {
-            return Some(Self { doc: self.doc, id: p, featureless: false, scope: self.scope });
+            return Some(Self { doc: self.doc, id: p, featureless: false, scope: self.scope, indices: self.indices });
         }
         if e.local_name == chrominos_dom::SHADOW_ROOT {
-            return self.doc.shadow_host(p).map(|h| Self { doc: self.doc, id: h, featureless: featureless_host, scope: self.scope });
+            return self.doc.shadow_host(p).map(|h| Self { doc: self.doc, id: h, featureless: featureless_host, scope: self.scope, indices: self.indices });
         }
         None
     }
@@ -79,7 +117,7 @@ impl Element for DomElement<'_> {
         if self.featureless {
             return None;
         }
-        self.doc.prev_element_sibling(self.id).map(|id| Self { doc: self.doc, id, featureless: false, scope: self.scope })
+        self.doc.prev_element_sibling(self.id).map(|id| Self { doc: self.doc, id, featureless: false, scope: self.scope, indices: self.indices })
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
@@ -89,11 +127,18 @@ impl Element for DomElement<'_> {
         let mut cur = self.doc.next_sibling(self.id);
         while let Some(c) = cur {
             if self.doc.node(c).as_element().is_some() {
-                return Some(Self { doc: self.doc, id: c, featureless: false, scope: self.scope });
+                return Some(Self { doc: self.doc, id: c, featureless: false, scope: self.scope, indices: self.indices });
             }
             cur = self.doc.next_sibling(c);
         }
         None
+    }
+
+    fn sibling_position(&self) -> Option<(u32, u32)> {
+        if self.featureless {
+            return None;
+        }
+        self.indices?.of(self.doc, self.id)
     }
 
     fn local_name(&self) -> &str {
@@ -142,4 +187,56 @@ impl Element for DomElement<'_> {
     fn is_popover_open(&self) -> bool {
         self.doc.open_popovers.contains(&self.id)
     }
+
+    fn state(&self) -> u8 {
+        if self.featureless { 0 } else { interaction_state(self.doc, self.id) }
+    }
+}
+
+/// The [`chrominos_css::selectors::state`] bits that hold for `node`, from
+/// the document's [`chrominos_dom::Interaction`].
+pub(crate) fn interaction_state(doc: &Document, node: NodeId) -> u8 {
+    use chrominos_css::selectors::state;
+    let i = doc.interaction;
+    if i == chrominos_dom::Interaction::default() {
+        return 0;
+    }
+    // Whether `node` is `from` or above it (through shadow hosts).
+    let contains = |from: Option<NodeId>| {
+        let mut at = from;
+        while let Some(n) = at {
+            if n == node {
+                return true;
+            }
+            at = doc.node(n).parent().or_else(|| doc.shadow_host(n));
+        }
+        false
+    };
+    let mut bits = 0;
+    if contains(i.hover) {
+        bits |= state::HOVER;
+    }
+    if contains(i.active) {
+        bits |= state::ACTIVE;
+    }
+    if i.focus == Some(node) {
+        bits |= state::FOCUS;
+        // Chrome shows the focus where typing goes, whatever gave it; on
+        // other elements only when the keyboard gave it.
+        let typing = doc.node(node).as_element().is_some_and(|e| {
+            matches!(e.local_name.as_str(), "textarea" | "select")
+                || e.attr("contenteditable").is_some()
+                || (e.local_name == "input" && !matches!(e.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "button" | "submit" | "reset" | "checkbox" | "radio" | "image" | "file" | "range" | "color"))
+        });
+        if typing {
+            bits |= state::FOCUS_VISIBLE;
+        }
+    }
+    if contains(i.focus) {
+        bits |= state::FOCUS_WITHIN;
+    }
+    if i.target == Some(node) {
+        bits |= state::TARGET;
+    }
+    bits
 }

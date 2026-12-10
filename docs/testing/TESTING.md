@@ -378,6 +378,8 @@ All are off by default and write to stderr (or files) only:
 |---|---|
 | `CHROMINOS_JS_LOG=0` | silences the `[js]` console log (on by default in the shell) |
 | `CHROMINOS_JS_STACK=1` | full stacks in script errors |
+| `CHROMINOS_LAYOUT_CHECK=1` | checks every layout that could reuse kept subtrees against a layout from nothing (ADR-0027) and logs `[layout-check] ok: N boxes reused, …` or `MISMATCH: …` with the first differing box |
+| `CHROMINOS_STYLE_CHECK=1` | checks every cached style pass against a full one (ADR-0026) and logs `[style-check] ok: N reused, M computed` or `MISMATCH at node …`; a mismatch is a bug in the cache's fingerprints |
 | `CHROMINOS_SAVE_DIR=<dir>` | where ⌘S (Save page) writes; default `~/Downloads/chrominos/` |
 | `CHROMINOS_SAVE_ON_LOAD=1` | saves every page the active tab finishes loading, as ⌘S does |
 | `CHROMINOS_API_LOG=1` | `[js]` lines naming each member a page looks up that Chrominos lacks (window, DOM objects, `navigator`, `screen`), once per context |

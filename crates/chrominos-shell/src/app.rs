@@ -527,6 +527,42 @@ impl App {
                         self.ui.omnibox.select_all = true;
                         None
                     }
+                    // Copy and cut take the address bar's selection (all
+                    // of its text, the only selection it has).
+                    "c" | "x" if self.ui.omnibox.focused => {
+                        if !event.state.is_pressed() {
+                            return;
+                        }
+                        if self.ui.omnibox.select_all && !self.ui.omnibox.text.is_empty() {
+                            let text = self.ui.omnibox.text.clone();
+                            if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                                eprintln!("[shell] copying failed: {e}");
+                            } else if c.as_str() == "x" {
+                                self.ui.omnibox.backspace();
+                            }
+                        }
+                        None
+                    }
+                    // Paste goes to the address bar or the focused field.
+                    "v" => {
+                        if !event.state.is_pressed() {
+                            return;
+                        }
+                        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                        let line: String = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                        if line.is_empty() {
+                            return;
+                        }
+                        if self.ui.omnibox.focused {
+                            self.ui.omnibox.insert(line.trim());
+                        } else if self.active_page_mut().is_some_and(|p| p.focused_control().is_some())
+                            && let Some(action) = self.active_page_mut().map(|p| p.edit(EditKey::Text(line)))
+                            && self.page_action(action)
+                        {
+                            return;
+                        }
+                        None
+                    }
                     _ => None,
                 },
                 _ => None,

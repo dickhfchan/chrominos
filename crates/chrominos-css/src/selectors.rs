@@ -28,6 +28,12 @@ pub trait Element: Copy {
     fn prev_sibling_element(&self) -> Option<Self>;
     /// The next sibling that is an element.
     fn next_sibling_element(&self) -> Option<Self>;
+    /// The element's 1-based position among its element siblings and
+    /// their number, if the implementation keeps count (else the matcher
+    /// walks the siblings).
+    fn sibling_position(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// Lower-cased local name.
     fn local_name(&self) -> &str;
     /// Attribute value by (lower-cased) name.
@@ -116,6 +122,11 @@ pub trait Element: Copy {
     /// `customElements.define` registered.
     fn is_defined(&self) -> bool {
         true
+    }
+    /// The [`state`] bits that hold for the element (`:hover`, `:focus`,
+    /// …): none on a tree nobody interacts with.
+    fn state(&self) -> u8 {
+        0
     }
     /// `:popover-open` (HTML §6.12): a popover that is showing.
     fn is_popover_open(&self) -> bool {
@@ -210,8 +221,27 @@ pub enum PseudoClass {
     Defined,
     /// `:popover-open`
     PopoverOpen,
-    /// A user-action or form state that is never true on a static page.
+    /// A state the user's actions give an element (Selectors 4 §9): one
+    /// of the [`state`] bits, matched against [`Element::state`].
+    State(u8),
+    /// A form or media state that is never true here.
     Never,
+}
+
+/// The bits of [`PseudoClass::State`] and [`Element::state`].
+pub mod state {
+    /// `:hover`: the pointer is over the element or a descendant.
+    pub const HOVER: u8 = 1;
+    /// `:active`: the primary button is down on it or a descendant.
+    pub const ACTIVE: u8 = 2;
+    /// `:focus`: it has the keyboard focus.
+    pub const FOCUS: u8 = 4;
+    /// `:focus-visible`: it has the focus and shows it (text entry).
+    pub const FOCUS_VISIBLE: u8 = 8;
+    /// `:focus-within`: it or a descendant has the focus.
+    pub const FOCUS_WITHIN: u8 = 16;
+    /// `:target`: the URL's fragment names it.
+    pub const TARGET: u8 = 32;
 }
 
 /// A simple selector.
@@ -312,6 +342,102 @@ impl AncestorFilter {
         for c in class.unwrap_or("").split_ascii_whitespace() {
             self.insert(Self::hash(3, c));
         }
+    }
+}
+
+/// What a match can depend on outside the matched element's own
+/// attributes: the features of the elements around it that some selector
+/// reads (Blink keeps invalidation sets for the same purpose). An element
+/// that changes none of them changes no other element's style.
+#[derive(Clone, Debug, Default)]
+pub struct ContextFeatures {
+    /// Class names tested on an ancestor or sibling of the subject.
+    pub classes: std::collections::HashSet<String>,
+    /// Ids tested there.
+    pub ids: std::collections::HashSet<String>,
+    /// Attribute names (lower case) tested there.
+    pub attrs: std::collections::HashSet<String>,
+    /// A sibling combinator is used.
+    pub siblings: bool,
+    /// Something counts the siblings before an element (`:nth-child()`
+    /// other than `:first-child`, `:first-of-type`).
+    pub nth_forward: bool,
+    /// Something counts the siblings after an element.
+    pub nth_backward: bool,
+    /// `:empty` (or `:placeholder-shown`) is tested on an ancestor or
+    /// sibling.
+    pub empty: bool,
+    /// A [`state`] (`:hover`, …) is tested on an ancestor or sibling.
+    pub states: bool,
+    /// The [`state`] bits tested anywhere: a change of the others
+    /// changes no style.
+    pub dynamic: u8,
+}
+
+impl ContextFeatures {
+    fn compound(&mut self, simple: &[SimpleSelector], subject: bool) {
+        for s in simple {
+            match s {
+                SimpleSelector::Universal | SimpleSelector::Type(_) => {}
+                SimpleSelector::Id(id) if !subject => {
+                    self.ids.insert(id.clone());
+                }
+                SimpleSelector::Class(c) if !subject => {
+                    self.classes.insert(c.clone());
+                }
+                SimpleSelector::Attribute { name, .. } if !subject => {
+                    self.attrs.insert(name.to_ascii_lowercase());
+                }
+                SimpleSelector::Id(_) | SimpleSelector::Class(_) | SimpleSelector::Attribute { .. } => {}
+                SimpleSelector::PseudoClass(p) => self.pseudo(p, subject),
+            }
+        }
+    }
+
+    fn pseudo(&mut self, p: &PseudoClass, subject: bool) {
+        let mut attrs = |names: &[&str]| self.attrs.extend(names.iter().map(|n| (*n).to_owned()));
+        match p {
+            PseudoClass::NthChild(0, 1) | PseudoClass::NthLastChild(0, 1) | PseudoClass::OnlyChild => {}
+            PseudoClass::NthChild(..) | PseudoClass::FirstOfType => self.nth_forward = true,
+            PseudoClass::NthLastChild(..) | PseudoClass::LastOfType => self.nth_backward = true,
+            // A disabled `<fieldset>` disables the controls inside it.
+            PseudoClass::Disabled | PseudoClass::Enabled => attrs(&["disabled"]),
+            PseudoClass::State(bit) => {
+                self.dynamic |= bit;
+                self.states |= !subject;
+            }
+            PseudoClass::Empty if !subject => self.empty = true,
+            PseudoClass::Checked if !subject => attrs(&["checked", "selected", "type"]),
+            PseudoClass::Link if !subject => attrs(&["href"]),
+            PseudoClass::PlaceholderShown if !subject => {
+                attrs(&["placeholder", "value"]);
+                self.empty = true;
+            }
+            // Nested lists: everything in them counts as context.
+            PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::HostContext(list) | PseudoClass::Host(Some(list)) => {
+                for s in list {
+                    self.selector(s, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn selector(&mut self, s: &Selector, subject: bool) {
+        for (i, (combinator, simple)) in s.parts.iter().enumerate() {
+            self.compound(simple, subject && i == 0);
+            if i > 0 && matches!(combinator, Combinator::NextSibling | Combinator::SubsequentSibling) {
+                self.siblings = true;
+            }
+        }
+        for inner in &s.slotted {
+            self.selector(inner, false);
+        }
+    }
+
+    /// Adds what `selector` reads around the element it matches.
+    pub fn add(&mut self, selector: &Selector) {
+        self.selector(selector, true);
     }
 }
 
@@ -511,6 +637,12 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
             PseudoClass::Disabled => el.is_disabled(),
             PseudoClass::Enabled => el.is_enabled(),
             PseudoClass::PlaceholderShown => el.is_placeholder_shown(),
+            PseudoClass::NthChild(a, b) | PseudoClass::NthLastChild(a, b) if el.sibling_position().is_some() => {
+                let (i, n) = el.sibling_position().unwrap_or((1, 1));
+                #[allow(clippy::cast_possible_wrap)]
+                let index = if matches!(pc, PseudoClass::NthChild(..)) { i as i32 } else { (n - i + 1) as i32 };
+                el.parent_element().is_some() && nth_matches(*a, *b, index)
+            }
             PseudoClass::NthChild(a, b) => {
                 let mut index = 1;
                 let mut cur = el.prev_sibling_element();
@@ -553,6 +685,7 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
             PseudoClass::Not(list) => !list.iter().any(|s| s.matches(el)),
             PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| s.matches(el)),
             PseudoClass::Never | PseudoClass::Host(_) | PseudoClass::HostContext(_) => false,
+            PseudoClass::State(bit) => el.state() & bit != 0,
             PseudoClass::Defined => el.is_defined(),
             PseudoClass::PopoverOpen => el.is_popover_open(),
         },
@@ -800,7 +933,13 @@ impl<'a> SelParser<'a> {
                     "disabled" => PseudoClass::Disabled,
                     "enabled" => PseudoClass::Enabled,
                     "placeholder-shown" => PseudoClass::PlaceholderShown,
-                    "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target" | "indeterminate"
+                    "hover" => PseudoClass::State(state::HOVER),
+                    "active" => PseudoClass::State(state::ACTIVE),
+                    "focus" => PseudoClass::State(state::FOCUS),
+                    "focus-visible" => PseudoClass::State(state::FOCUS_VISIBLE),
+                    "focus-within" => PseudoClass::State(state::FOCUS_WITHIN),
+                    "target" => PseudoClass::State(state::TARGET),
+                    "visited" | "indeterminate"
                     | "invalid" | "autofill" | "-webkit-autofill" | "default" | "required" | "read-only" | "fullscreen" | "modal"
                     | "open" => PseudoClass::Never,
                     // `:host` matches only a shadow host, from inside its

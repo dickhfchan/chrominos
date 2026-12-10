@@ -244,6 +244,36 @@ impl Browser {
         tab.loading && tab.pending_url.as_ref() == Some(url)
     }
 
+    /// Navigates within the active tab's document if `url` is that
+    /// document with a fragment: a new history entry and a scroll, no
+    /// load. Returns whether it did.
+    pub fn navigate_fragment(&mut self, url: &Url) -> bool {
+        let tab = &mut self.tabs[self.active];
+        if tab.loading || !tab.page.as_mut().is_some_and(|p| p.navigate_fragment(url)) {
+            return false;
+        }
+        if tab.history.get(tab.index) != Some(url) {
+            tab.history.truncate(tab.index + 1);
+            tab.history.push(url.clone());
+            tab.index = tab.history.len() - 1;
+        }
+        self.apply_scroll_request();
+        true
+    }
+
+    /// Scrolls the active tab where its page asked to be scrolled (a
+    /// navigation to a fragment).
+    pub fn apply_scroll_request(&mut self) {
+        #[allow(clippy::cast_precision_loss)]
+        let vh = self.viewport.height as f32;
+        let tab = &mut self.tabs[self.active];
+        let Some(page) = tab.page.as_mut() else { return };
+        let Some(y) = page.take_scroll_request() else { return };
+        let max = if page.viewport_scrolls() { (page.document_height() - vh).max(0.0) } else { 0.0 };
+        tab.scroll_y = y.clamp(0.0, max);
+        page.set_viewport_scroll(0.0, tab.scroll_y);
+    }
+
     /// Navigates the active tab as the user asked from its page (a link
     /// or a form): the page is the navigation's initiator.
     pub fn navigate_from_page(&mut self, url: Url, post: Option<String>) -> LoadRequest {
@@ -344,7 +374,12 @@ impl Browser {
                 page.adopt_user_state(preview);
                 tab.scroll_y = tab.scroll_y.min((page.document_height() - viewport.height as f32).max(0.0));
             }
-            None => tab.scroll_y = 0.0,
+            None => {
+                // A URL with a fragment starts at its target.
+                page.scroll_to_fragment();
+                let max = if page.viewport_scrolls() { (page.document_height() - viewport.height as f32).max(0.0) } else { 0.0 };
+                tab.scroll_y = page.take_scroll_request().map_or(0.0, |y| y.clamp(0.0, max));
+            }
         }
         page.set_viewport_scroll(0.0, tab.scroll_y);
         tab.previewing = false;

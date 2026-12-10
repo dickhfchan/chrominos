@@ -506,6 +506,12 @@ pub struct ComputedStyle {
     pub column_balance: bool,
     /// `break-inside: avoid` (and its variants).
     pub break_inside_avoid: bool,
+    /// `orphans` and `widows` (inherited).
+    pub orphans_widows: (u16, u16),
+    /// `column-span: all`.
+    pub column_span_all: bool,
+    /// `break-before` / `break-after` force a column break.
+    pub break_column: (bool, bool),
     /// `word-spacing` in px (inherited).
     pub word_spacing: f32,
     /// `letter-spacing` in px (inherited).
@@ -674,9 +680,12 @@ impl ComputedStyle {
             column_width: None,
             column_count: None,
             column_gap_normal: true,
-            column_rule: (0.0, chrominos_css::properties::BorderStyle::None, Rgba::BLACK),
+            column_rule: (3.0, chrominos_css::properties::BorderStyle::None, Rgba::BLACK),
             column_balance: true,
             break_inside_avoid: false,
+            orphans_widows: (2, 2),
+            column_span_all: false,
+            break_column: (false, false),
             word_spacing: 0.0,
             letter_spacing: 0.0,
             content_hidden: false,
@@ -717,6 +726,7 @@ impl ComputedStyle {
             text_align: self.text_align,
             text_transform: self.text_transform,
             small_caps: self.small_caps,
+            orphans_widows: self.orphans_widows,
             word_spacing: self.word_spacing,
             letter_spacing: self.letter_spacing,
             white_space: self.white_space,

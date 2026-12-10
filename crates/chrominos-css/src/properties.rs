@@ -186,6 +186,20 @@ pub enum PropertyId {
     ColumnFill,
     /// `break-inside` (CSS Fragmentation 3 §3.2), and its older names.
     BreakInside,
+    /// `column-rule-width`, `-style`, `-color` (CSS Multi-column 1 §4).
+    ColumnRuleWidth,
+    ColumnRuleStyle,
+    ColumnRuleColor,
+    /// `orphans` and `widows` (CSS Fragmentation 3 §4.3).
+    Orphans,
+    Widows,
+    /// `column-span` (CSS Multi-column 1 §6.1): whether it is `all`.
+    ColumnSpan,
+    /// `break-before` (CSS Fragmentation 3 §3.1) and its older names:
+    /// whether it forces a column break.
+    BreakBefore,
+    /// `break-after`, likewise.
+    BreakAfter,
     /// `word-spacing` (CSS Text 3 §8.1).
     WordSpacing,
     /// `letter-spacing` (CSS Text 3 §8.2).
@@ -231,6 +245,8 @@ impl PropertyId {
                 | PropertyId::TextTransform
                 | PropertyId::FontVariantCaps
                 | PropertyId::WordSpacing
+                | PropertyId::Orphans
+                | PropertyId::Widows
                 | PropertyId::LetterSpacing
                 | PropertyId::WhiteSpace
                 | PropertyId::OverflowWrap
@@ -1356,6 +1372,14 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "text-transform" => P::TextTransform,
         "font-variant" | "font-variant-caps" => P::FontVariantCaps,
         "content-visibility" => P::ContentVisibility,
+        "column-rule-width" | "-webkit-column-rule-width" => P::ColumnRuleWidth,
+        "column-rule-style" | "-webkit-column-rule-style" => P::ColumnRuleStyle,
+        "column-rule-color" | "-webkit-column-rule-color" => P::ColumnRuleColor,
+        "orphans" => P::Orphans,
+        "widows" => P::Widows,
+        "column-span" | "-webkit-column-span" => P::ColumnSpan,
+        "break-before" | "-webkit-column-break-before" => P::BreakBefore,
+        "break-after" | "-webkit-column-break-after" => P::BreakAfter,
         "word-spacing" => P::WordSpacing,
         "letter-spacing" => P::LetterSpacing,
         "content" => P::Content,
@@ -1918,6 +1942,25 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             }
             V::ColumnRule(width.unwrap_or(Length::Px(3.0)), style.unwrap_or(BorderStyle::None), color.unwrap_or(Color::CurrentColor))
         }
+        P::ColumnRuleWidth => V::Length(border_width(p)?),
+        P::ColumnRuleStyle => V::BorderStyle(border_style(p)?),
+        P::ColumnRuleColor => V::Color(parse_color(p)?),
+        P::Orphans | P::Widows => match p.next()? {
+            #[allow(clippy::cast_possible_truncation)]
+            Token::Number { value, is_integer: true } if *value >= 1.0 => V::Integer(*value as i32),
+            _ => return None,
+        },
+        P::ColumnSpan => V::ColumnFill(match p.ident()?.as_str() {
+            "all" => true,
+            "none" => false,
+            _ => return None,
+        }),
+        // As a flag: whether a column break is forced.
+        P::BreakBefore | P::BreakAfter => V::ColumnFill(match p.ident()?.as_str() {
+            "column" | "always" => true,
+            "auto" | "avoid" | "avoid-page" | "avoid-column" | "avoid-region" | "page" | "left" | "right" | "recto" | "verso" | "all" | "region" => false,
+            _ => return None,
+        }),
         // `normal` is zero.
         P::WordSpacing | P::LetterSpacing => {
             if p.keyword("normal") {

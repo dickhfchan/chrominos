@@ -834,6 +834,10 @@ struct Prepared<'b> {
     cols: Vec<Track>,
     row_gap: f32,
     col_gap: f32,
+    /// The explicit grid (rows, columns) and the implicit tracks before
+    /// its first line, for placing absolutely positioned children.
+    explicit: [Explicit; 2],
+    before: [usize; 2],
 }
 
 /// Steps 1–2 and the column-axis track sizing, against `avail_w`.
@@ -899,7 +903,7 @@ fn prepare<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, width: Avail, height: 
         .collect();
     let stretch = matches!(cs.justify_content, ContentAlignment::Normal | ContentAlignment::Stretch);
     size_tracks(&mut cols, &contribs, col_gap, width, stretch, 0.0);
-    Prepared { items, areas, rows, cols, row_gap, col_gap }
+    Prepared { items, areas, rows, cols, row_gap, col_gap, explicit: [ex_rows, ex_cols], before }
 }
 
 /// Runs grid layout for the children of `b`.
@@ -907,9 +911,9 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Grid
     let cs = &b.style;
     let mut oof = Vec::new();
     for c in b.children.iter().filter(|c| c.style.is_absolutely_positioned()) {
-        oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, align: None });
+        oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, align: None, area: None });
     }
-    let Prepared { items, areas, mut rows, cols, row_gap, col_gap } =
+    let Prepared { items, areas, mut rows, cols, row_gap, col_gap, explicit, before } =
         prepare(ctx, b, Avail::Definite(input.width), input.height, input.max_height, input.min_height);
     let col_off = track_offsets(&cols, col_gap, Some(input.width), cs.justify_content);
 
@@ -1014,14 +1018,31 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Grid
     let whole = input.height.unwrap_or(content_height);
     for c in oof.iter_mut().filter(|c| b.children.iter().any(|k| std::ptr::eq(k, c.b))) {
         let s = &c.b.style;
-        if s.grid_placement.iter().any(|l| *l != chrominos_css::grid::GridLine::Auto) {
-            continue;
-        }
         let part = |a: ItemAlignment| match a {
             ItemAlignment::Center => 0.5,
             ItemAlignment::FlexEnd => 1.0,
             _ => 0.0,
         };
+        if s.grid_placement.iter().any(|l| *l != GridLine::Auto) {
+            // With a grid position and the grid as containing block, the
+            // containing block is the grid area; an `auto` line is the
+            // padding edge (§9.2).
+            if !cs.is_positioned() || s.position != chrominos_css::properties::Position::Absolute {
+                continue;
+            }
+            let p = &s.grid_placement;
+            let (y0, y1) = abs_lines(&p[0], &p[2], &explicit[0], before[0], &row_off, &rows);
+            let (x0, x1) = abs_lines(&p[1], &p[3], &explicit[1], before[1], &col_off, &cols);
+            let left = x0.map_or(input.x - pad(3), |v| input.x + v);
+            let right = x1.map_or(input.x + input.width + pad(1), |v| input.x + v);
+            let top = y0.map_or(input.y - pad(0), |v| input.y + v);
+            let bottom = y1.map_or(input.y + whole + pad(2), |v| input.y + v);
+            let area = crate::fragment::Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
+            c.static_pos = (area.x, area.y);
+            c.align = Some([(area.width, part(justify_of(s, cs))), (area.height, part(align_of(s, cs)))]);
+            c.area = Some(area);
+            continue;
+        }
         let (mut w, mut h) = (input.width, whole);
         if cs.is_positioned() {
             c.static_pos = (input.x - pad(3), input.y - pad(0));
@@ -1031,6 +1052,36 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Grid
         c.align = Some([(w, part(justify_of(s, cs))), (h, part(align_of(s, cs)))]);
     }
     GridOutput { fragments, content_height, first_baseline: first_baseline.map(|(_, _, b)| b), oof }
+}
+
+/// Where the lines of an absolutely positioned child's grid position lie
+/// on one axis, from the content box's start; `None` for `auto` and for a
+/// line that does not exist (§9.2).
+fn abs_lines(start: &GridLine, end: &GridLine, ex: &Explicit, before: usize, offsets: &[f32], tracks: &[Track]) -> (Option<f32>, Option<f32>) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let span = |l: &GridLine| if let GridLine::Span(n, _) = l { Some((*n).min(1000) as i32) } else { None };
+    let (mut s, mut e) = (resolve_line(start, true, ex), resolve_line(end, false, ex));
+    if let (Some(n), Some(e)) = (span(start), e) {
+        s = Some(e - n);
+    }
+    if let (Some(n), Some(s)) = (span(end), s) {
+        e = Some(s + n);
+    }
+    let at = |line: Option<i32>, is_end: bool| -> Option<f32> {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let i = usize::try_from(line? - 1 + before as i32).ok()?;
+        if i > tracks.len() {
+            return None;
+        }
+        // A grid without tracks still has its first line.
+        if tracks.is_empty() {
+            return Some(0.0);
+        }
+        // A line has two sides when there is a gap: an area ends before
+        // the gap and starts after it.
+        Some(if (is_end && i > 0) || i == tracks.len() { offsets[i - 1] + tracks[i - 1].base } else { offsets[i] })
+    };
+    (at(s, false), at(e, true))
 }
 
 /// Min-/max-content widths of a grid container's content box (§12.1):

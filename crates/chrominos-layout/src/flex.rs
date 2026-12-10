@@ -192,7 +192,7 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
     let mut children: Vec<&'b LayoutBox> = Vec::new();
     for c in &b.children {
         if c.style.is_absolutely_positioned() {
-            oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, align: None });
+            oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, align: None, area: None });
         } else {
             children.push(c);
         }

@@ -184,6 +184,7 @@ impl App {
         if let Some(tab) = self.browser.tabs.get_mut(active) {
             tab.sync_url_from_page();
         }
+        self.browser.apply_scroll_request();
         self.browser.sync_ui(&mut self.ui);
         if let Some(s) = &self.state {
             s.window.set_title(&format!("{} - Chrominos", self.browser.active_tab().title()));
@@ -329,6 +330,10 @@ impl App {
     fn page_action(&mut self, action: PageAction) -> bool {
         let req = match action {
             PageAction::Navigate(url) if self.browser.already_loading(&url) => return false,
+            PageAction::Navigate(url) if self.browser.navigate_fragment(&url) => {
+                self.refresh();
+                return true;
+            }
             PageAction::Navigate(url) => self.browser.navigate_from_page(url, None),
             PageAction::Post { url, body } => self.browser.navigate_from_page(url, Some(body)),
             PageAction::Ignored | PageAction::Repaint => return false,

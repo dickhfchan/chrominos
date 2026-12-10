@@ -38,6 +38,9 @@ pub(crate) struct OofCandidate<'b> {
     /// y): the rectangle's size, and where the box's margin box goes in
     /// the space left over (0 the start, 0.5 the middle, 1 the end).
     pub align: Option<[(f32, f32); 2]>,
+    /// For a child of a positioned grid container with a grid position
+    /// (CSS Grid 2 §9.2): the grid area, which is its containing block.
+    pub area: Option<Rect>,
 }
 
 /// Attaches the fragment of an out-of-flow box under the fragment of its
@@ -74,6 +77,10 @@ impl OofCandidate<'_> {
     pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
         self.static_pos.0 += dx;
         self.static_pos.1 += dy;
+        if let Some(a) = &mut self.area {
+            a.x += dx;
+            a.y += dy;
+        }
     }
 
     /// Whether `position: fixed` (containing block = viewport).
@@ -184,6 +191,7 @@ fn content_size(style: &ComputedStyle, specified: Option<f32>, bp: f32) -> Optio
 pub(crate) fn layout_absolute<'b>(ctx: &LayoutContext<'_>, c: &OofCandidate<'b>, cb: Rect) -> (BoxFragment, Vec<OofCandidate<'b>>) {
     let b = c.b;
     let s = &b.style;
+    let cb = c.area.unwrap_or(cb);
     let (cbw, cbh) = (cb.width, cb.height);
     let bp_h = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(cbw) + s.padding[3].resolve(cbw);
     let bp_v = s.border_width[0] + s.border_width[2] + s.padding[0].resolve(cbw) + s.padding[2].resolve(cbw);

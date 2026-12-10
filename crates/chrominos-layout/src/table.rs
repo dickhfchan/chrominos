@@ -59,6 +59,8 @@ struct Cell<'b> {
     b: &'b LayoutBox,
     col: usize,
     span: usize,
+    /// Rows spanned (within the row group).
+    rows: usize,
 }
 
 struct Row<'b> {
@@ -83,16 +85,65 @@ fn is_row_group(d: Display) -> bool {
     matches!(d, Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup)
 }
 
-fn row<'b>(b: &'b LayoutBox, cols: &mut usize) -> Row<'b> {
+/// The slots a row's cells take (HTML §4.9.12, "forming a table"):
+/// `carry[c]` is how many more rows a cell from a row above still covers
+/// column `c`. Returns (first column, columns, rows) per cell; a
+/// `rowspan` of 0 is `usize::MAX` rows (to the end of the group).
+pub(crate) fn place(spans: &[(u16, u16)], carry: &mut Vec<usize>) -> Vec<(usize, usize, usize)> {
+    let blocked: Vec<bool> = carry.iter().map(|&n| n > 0).collect();
+    let is_blocked = |c: usize| blocked.get(c).copied().unwrap_or(false);
     let mut col = 0;
-    let mut cells = Vec::new();
-    for c in b.children.iter().filter(|c| c.style.display == Display::TableCell && !c.style.is_out_of_flow()) {
-        let span = usize::from(c.colspan.max(1));
-        cells.push(Cell { b: c, col, span });
+    let mut out = Vec::with_capacity(spans.len());
+    let mut fresh: Vec<(usize, usize)> = Vec::new();
+    for &(colspan, rowspan) in spans {
+        while is_blocked(col) {
+            col += 1;
+        }
+        let span = usize::from(colspan.max(1));
+        let rows = if rowspan == 0 { usize::MAX } else { usize::from(rowspan) };
+        out.push((col, span, rows));
+        for c in col..col + span {
+            fresh.push((c, rows - 1));
+        }
         col += span;
     }
-    *cols = (*cols).max(col);
+    for (c, n) in carry.iter_mut().enumerate() {
+        if blocked[c] {
+            *n -= 1;
+        }
+    }
+    for (c, n) in fresh {
+        if carry.len() <= c {
+            carry.resize(c + 1, 0);
+        }
+        carry[c] = carry[c].max(n);
+    }
+    out
+}
+
+fn is_cell(c: &LayoutBox) -> bool {
+    c.style.display == Display::TableCell && !c.style.is_out_of_flow()
+}
+
+fn row<'b>(b: &'b LayoutBox, cols: &mut usize, carry: &mut Vec<usize>) -> Row<'b> {
+    let boxes: Vec<&LayoutBox> = b.children.iter().filter(|c| is_cell(c)).collect();
+    let spans: Vec<(u16, u16)> = boxes.iter().map(|c| (c.colspan, c.rowspan)).collect();
+    let cells: Vec<Cell<'b>> = boxes.iter().zip(place(&spans, carry)).map(|(c, (col, span, rows))| Cell { b: c, col, span, rows }).collect();
+    *cols = (*cols).max(cells.iter().map(|c| c.col + c.span).max().unwrap_or(0));
     Row { b, cells }
+}
+
+/// A row group's rows; spans end with the group.
+fn group_rows<'b>(boxes: impl Iterator<Item = &'b LayoutBox>, cols: &mut usize) -> Vec<Row<'b>> {
+    let mut carry = Vec::new();
+    let mut rows: Vec<Row<'b>> = boxes.map(|r| row(r, cols, &mut carry)).collect();
+    let n = rows.len();
+    for (i, r) in rows.iter_mut().enumerate() {
+        for c in &mut r.cells {
+            c.rows = c.rows.clamp(1, n - i);
+        }
+    }
+    rows
 }
 
 /// The table's grid. `<thead>` rows go first and `<tfoot>` rows last
@@ -101,15 +152,17 @@ fn grid(t: &LayoutBox) -> Grid<'_> {
     let mut cols = 0;
     let (mut head, mut body, mut foot) = (None, Vec::new(), None);
     let mut captions = Vec::new();
-    for c in &t.children {
+    let relevant = |c: &&LayoutBox| !c.style.is_out_of_flow() && !matches!(c.kind, LayoutBoxKind::Text(_));
+    let kids: Vec<&LayoutBox> = t.children.iter().filter(relevant).collect();
+    let mut i = 0;
+    while i < kids.len() {
+        let c = kids[i];
         let d = c.style.display;
-        if c.style.is_out_of_flow() || matches!(c.kind, LayoutBoxKind::Text(_)) {
-            continue;
-        }
+        i += 1;
         if d == Display::TableCaption {
             captions.push(c);
         } else if is_row_group(d) {
-            let rows: Vec<Row<'_>> = c.children.iter().filter(|r| r.style.display == Display::TableRow).map(|r| row(r, &mut cols)).collect();
+            let rows = group_rows(c.children.iter().filter(|r| r.style.display == Display::TableRow), &mut cols);
             let g = Group { group: Some(c), rows };
             match d {
                 Display::TableHeaderGroup if head.is_none() => head = Some(g),
@@ -117,11 +170,12 @@ fn grid(t: &LayoutBox) -> Grid<'_> {
                 _ => body.push(g),
             }
         } else if d == Display::TableRow {
-            let r = row(c, &mut cols);
-            match body.last_mut() {
-                Some(Group { group: None, rows }) => rows.push(r),
-                _ => body.push(Group { group: None, rows: vec![r] }),
+            // Consecutive rows directly in the table are one group.
+            let start = i - 1;
+            while i < kids.len() && kids[i].style.display == Display::TableRow {
+                i += 1;
             }
+            body.push(Group { group: None, rows: group_rows(kids[start..i].iter().copied(), &mut cols) });
         }
     }
     let groups = head.into_iter().chain(body).chain(foot).collect();
@@ -463,7 +517,7 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, t: &'b LayoutBox, input: &Tabl
             let cells: Vec<LaidCell<'b>> = r.cells.iter().map(|c| layout_cell(ctx, c.b, col_x[c.col], 0.0, span_width(c))).collect();
             let base = cells.iter().filter(|c| c.align == VerticalAlign::Baseline).map(|c| c.baseline).reduce(f32::max);
             let mut h = specified_height(r.b);
-            for c in &cells {
+            for (c, _) in cells.iter().zip(&r.cells).filter(|(_, at)| at.rows == 1) {
                 let need = match (c.align, base) {
                     (VerticalAlign::Baseline, Some(b)) => b - c.baseline + c.height,
                     _ => c.height,
@@ -474,6 +528,29 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, t: &'b LayoutBox, input: &Tabl
             gl.push(cells);
             gh.push(h);
             gb.push(base);
+        }
+        // A cell that spans rows: what those rows (and the gaps between
+        // them) lack is shared among them, in proportion to their
+        // heights; among empty rows, the last takes it.
+        for (ri, r) in gr.rows.iter().enumerate() {
+            for (ci, at) in r.cells.iter().enumerate().filter(|(_, at)| at.rows > 1) {
+                let c = &gl[ri][ci];
+                let span = ri..ri + at.rows;
+                #[allow(clippy::cast_precision_loss)]
+                let have: f32 = gh[span.clone()].iter().sum::<f32>() + sp.gap_v * (at.rows - 1) as f32;
+                let extra = c.height.max(c.min_height) - have;
+                if extra <= 0.0 {
+                    continue;
+                }
+                let total: f32 = gh[span.clone()].iter().sum();
+                if total > 0.0 {
+                    for h in &mut gh[span] {
+                        *h += extra * *h / total;
+                    }
+                } else {
+                    gh[span.end - 1] += extra;
+                }
+            }
         }
         laid.push(gl);
         heights.push(gh);
@@ -505,7 +582,11 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, t: &'b LayoutBox, input: &Tabl
             let h = heights[gi][ri];
             let base = baselines[gi][ri];
             let mut cell_frags = Vec::new();
-            for c in std::mem::take(&mut laid[gi][ri]) {
+            for (c, at) in std::mem::take(&mut laid[gi][ri]).into_iter().zip(&r.cells) {
+                // A spanning cell is as tall as its rows and the gaps
+                // between them.
+                #[allow(clippy::cast_precision_loss)]
+                let h = if at.rows > 1 { heights[gi][ri..ri + at.rows].iter().sum::<f32>() + sp.gap_v * (at.rows - 1) as f32 } else { h };
                 let dy = match c.align {
                     VerticalAlign::Middle => (h - c.height) / 2.0,
                     VerticalAlign::Bottom => h - c.height,

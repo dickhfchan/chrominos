@@ -92,6 +92,9 @@ For each page the harness:
 | 117-collapsed-table-borders | 0.01% | 0.1% |
 | 118-multi-column-layout | 3.20% (text; every box where Chrome has it) | 4.5% |
 | 119-small-caps-spacing-content-visibility | 0.68% (text) | 1.2% |
+| 120-table-rowspan | 0.21% (text) | 0.5% |
+| 121-column-span-and-forced-breaks | 0.06% | 0.2% |
+| 122-tables-and-flex-in-columns | 0.25% (text) | 0.6% |
 
 The remaining text mismatch is glyph-edge anti-aliasing: CoreText versus
 tiny-skia (ADR-0002). Line positions, line breaks and ink bounding boxes match

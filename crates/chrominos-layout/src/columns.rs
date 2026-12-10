@@ -3,9 +3,9 @@
 //! column breaks (CSS Fragmentation 3 §3–4) and each piece is moved into
 //! its column. Breaks fall between lines and between blocks, never inside
 //! a line or a box that cannot be broken (a replaced box, a table row, a
-//! flex or grid container, a scroll container, `break-inside: avoid`),
-//! and leave at least two lines of a paragraph on each side (`orphans`
-//! and `widows`, at their initial 2). With an `auto` height, or
+//! scroll container, `break-inside: avoid`),
+//! and leave `orphans` lines of a paragraph before a break and `widows`
+//! after it (two each, initially). With an `auto` height, or
 //! `column-fill: balance`, the columns are as short as they can be.
 
 use crate::LayoutContext;
@@ -16,8 +16,6 @@ use chrominos_style::ComputedStyle;
 use std::sync::Arc;
 
 const EPS: f32 = 0.01;
-/// `orphans` and `widows` (their initial values).
-const LINES: usize = 2;
 
 /// The used columns of a multi-column container (§3.4).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,8 +62,6 @@ fn breakable(b: &BoxFragment) -> bool {
         && b.replaced_content.is_none()
         && b.control.is_none()
         && !s.break_inside_avoid
-        && !s.is_flex_container()
-        && !s.is_grid_container()
         && !s.clips_overflow()
         && !matches!(s.display, Display::TableRow | Display::TableCell | Display::TableCaption)
 }
@@ -146,6 +142,39 @@ impl Wish {
     }
 }
 
+fn margin(b: &BoxFragment, side: usize) -> f32 {
+    b.style.margin[side].resolve(b.border_box.width).unwrap_or(0.0)
+}
+
+/// The forced breaks among `frags` (`break-before`, and `break-after`
+/// when content follows): where each falls, and the top margin of the
+/// box that starts the next column, which is kept after a forced break
+/// (CSS Fragmentation 3 §5.2).
+fn forced(frags: &[Fragment], last: bool, out: &mut Vec<(f32, f32)>) {
+    let blocks: Vec<&BoxFragment> = frags
+        .iter()
+        .filter_map(|f| match f {
+            Fragment::Box(b) if !is_inline_level(f) && !b.style.is_out_of_flow() => Some(b),
+            _ => None,
+        })
+        .collect();
+    for (i, b) in blocks.iter().enumerate() {
+        let is_last = last && i + 1 == blocks.len();
+        if b.style.break_column.0 && i > 0 {
+            out.push((b.border_box.y, margin(b, 0)));
+        }
+        if b.style.break_column.1 && !is_last {
+            match blocks.get(i + 1) {
+                Some(next) => out.push((next.border_box.y, margin(next, 0))),
+                None => out.push((b.border_box.bottom(), 0.0)),
+            }
+        }
+        if breakable(b) && !has_lines(b) {
+            forced(&b.children, is_last, out);
+        }
+    }
+}
+
 fn wishes(ctx: &LayoutContext<'_>, frags: &[Fragment], start: f32, end: f32, wish: &mut Wish) {
     for f in frags {
         let Fragment::Box(b) = f else { continue };
@@ -166,17 +195,18 @@ fn wishes(ctx: &LayoutContext<'_>, frags: &[Fragment], start: f32, end: f32, wis
             // The first line that does not fit.
             let Some(i) = ls.iter().position(|l| l.1 > end + EPS) else { continue };
             wish.short(ls[i].1 - end);
-            if ls[i].0 >= end - EPS && i >= LINES && ls.len() - i >= LINES {
+            let (orphans, widows) = (usize::from(b.style.orphans_widows.0), usize::from(b.style.orphans_widows.1));
+            if ls[i].0 >= end - EPS && i >= orphans && ls.len() - i >= widows {
                 // A break between two lines, where one is allowed.
                 continue;
             }
             // Orphans and widows: at least two lines on each side, or
             // the paragraph goes whole.
             let mut k = i;
-            if ls.len() - k < LINES {
-                k = ls.len().saturating_sub(LINES);
+            if ls.len() - k < widows {
+                k = ls.len().saturating_sub(widows);
             }
-            if k < LINES {
+            if k < orphans {
                 k = 0;
             }
             // With no room to honour them, the line that does not fit
@@ -191,39 +221,76 @@ fn wishes(ctx: &LayoutContext<'_>, frags: &[Fragment], start: f32, end: f32, wis
     }
 }
 
-/// The top of the first content at or after `y`, when only margins lie
-/// between: margins next to a break are dropped (CSS Fragmentation 3
-/// §5.2), so the column after the break starts with that content.
-fn past_margins(frags: &[Fragment], y: f32) -> f32 {
-    let mut blocks = frags.iter().filter_map(|f| match f {
+/// The top of the first content at or after `y`, when only margins (or
+/// the gaps between a table's rows, or a flex container's lines) lie
+/// between: they are dropped next to a break (CSS Fragmentation 3 §5.2),
+/// so the column after the break starts with that content. `None` when
+/// no content follows.
+fn past_margins(frags: &[Fragment], y: f32) -> Option<f32> {
+    let blocks = frags.iter().filter_map(|f| match f {
         Fragment::Box(b) if !is_inline_level(f) && b.border_box.height > 0.0 => Some(b),
         _ => None,
     });
-    let Some(b) = blocks.find(|b| b.border_box.bottom() > y + EPS) else { return y };
-    let top = b.border_box.y;
-    if top >= y - EPS {
-        return top;
+    for b in blocks {
+        if b.border_box.bottom() <= y + EPS {
+            continue;
+        }
+        let top = b.border_box.y;
+        if top >= y - EPS {
+            return Some(top);
+        }
+        // The break is inside `b`: the same among its children, if some
+        // of them start before it (else its own padding and border lie
+        // between).
+        let inside = breakable(b) && !has_lines(b) && b.children.iter().any(|c| matches!(c, Fragment::Box(k) if k.border_box.y < y - EPS));
+        if !inside {
+            return Some(y);
+        }
+        match past_margins(&b.children, y) {
+            Some(t) => return Some(t),
+            // Only the spacing after a table's last row is left: it
+            // needs no column. Other boxes end with their own padding
+            // and border.
+            None if matches!(b.style.display, Display::Table | Display::InlineTable | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup) => {}
+            None => return Some(y),
+        }
     }
-    // The break is inside `b`: the same among its children, if some of
-    // them end before it (else its own padding and border lie between).
-    if breakable(b) && !has_lines(b) && b.children.iter().any(|c| matches!(c, Fragment::Box(k) if k.border_box.bottom() <= y + EPS)) {
-        return past_margins(&b.children, y);
-    }
-    y
+    None
+}
+
+/// Where a column ends.
+struct Break {
+    y: f32,
+    /// The column's space shortage.
+    shortage: Option<f32>,
+    /// After a forced break: the margin kept at the top of the next
+    /// column.
+    lead: f32,
+    /// By how much the content before a forced break is taller than the
+    /// column.
+    excess: f32,
 }
 
 /// Where the column that starts at `start` and may be `height` tall
-/// ends, and the column's space shortage.
-fn break_at(ctx: &LayoutContext<'_>, frags: &[Fragment], start: f32, height: f32) -> (f32, Option<f32>) {
+/// ends.
+fn break_at(ctx: &LayoutContext<'_>, frags: &[Fragment], start: f32, height: f32) -> Break {
     let end = start + height;
     let mut wish = Wish::default();
     wishes(ctx, frags, start, end, &mut wish);
     let y = match (wish.earlier, wish.later) {
         (Some(y), _) => y,
         (None, Some(y)) => y.max(end),
-        (None, None) => past_margins(frags, end),
+        (None, None) => past_margins(frags, end).unwrap_or(f32::INFINITY),
     };
-    (if y <= start + EPS { end } else { y }, wish.shortage)
+    let y = if y <= start + EPS { end } else { y };
+    // A forced break before that point comes first.
+    let mut all = Vec::new();
+    forced(frags, true, &mut all);
+    let first = all.into_iter().filter(|f| f.0 > start + EPS).min_by(|a, b| a.0.total_cmp(&b.0));
+    match first {
+        Some((f, lead)) if f < y + EPS => Break { y: f, shortage: wish.shortage, lead, excess: (f - end).max(0.0) },
+        _ => Break { y, shortage: wish.shortage, lead: 0.0, excess: 0.0 },
+    }
 }
 
 /// `b` without the border on the side where it is cut
@@ -239,8 +306,9 @@ fn sliced(style: &Arc<ComputedStyle>, side: usize) -> Arc<ComputedStyle> {
 }
 
 /// Cuts `frags` at `y`: what goes before the break, and what after. A
-/// box that is cut reaches to the column's `end` (as in Blink).
-fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32) -> (Vec<Fragment>, Vec<Fragment>) {
+/// box that is cut reaches to the column's `end` (as in Blink); columns
+/// are `height` tall.
+fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32, height: f32) -> (Vec<Fragment>, Vec<Fragment>) {
     let (mut before, mut after) = (Vec::new(), Vec::new());
     for f in frags {
         let b = match f {
@@ -278,18 +346,20 @@ fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32) -> (Ve
                     let marker_top = if let Fragment::Marker(m) = &c { Some(m.rect.y) } else { None };
                     if line_top.or(marker_top).is_some_and(|t| t >= y - EPS) { second.push(c) } else { first.push(c) }
                 }
-                let (bf, af) = split(ctx, blocks, y, end);
+                let (bf, af) = split(ctx, blocks, y, end, height);
                 first.extend(bf);
                 second.extend(af);
                 (first, second)
             } else {
-                split(ctx, b.children, y, end)
+                split(ctx, b.children, y, end, height)
             };
+            let is_table = matches!(b.style.display, Display::Table | Display::InlineTable);
+            let rows_bottom = second.iter().filter_map(|f| if let Fragment::Box(k) = f { Some(k.border_box.bottom()) } else { None }).fold(y, f32::max);
             let head = BoxFragment {
                 node: b.node,
                 style: sliced(&b.style, 2),
                 kind: b.kind,
-                border_box: Rect::new(b.border_box.x, top, b.border_box.width, y.max(end) - top),
+                border_box: Rect::new(b.border_box.x, top, b.border_box.width, (end - top).max(0.0)),
                 children: first,
                 replaced_content: None,
                 control: None,
@@ -298,7 +368,9 @@ fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32) -> (Ve
                 node: b.node,
                 style: sliced(&b.style, 0),
                 kind: b.kind,
-                border_box: Rect::new(b.border_box.x, y, b.border_box.width, bottom - y),
+                // The spacing after a table's last row does not overflow
+                // the next column.
+                border_box: Rect::new(b.border_box.x, y, b.border_box.width, if is_table { (bottom - y).min(height.max(rows_bottom - y)) } else { bottom - y }),
                 children: second,
                 replaced_content: None,
                 control: None,
@@ -310,20 +382,51 @@ fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32) -> (Ve
     (before, after)
 }
 
-/// How many columns `height` gives, and the least space shortage among
-/// them.
-fn measure(ctx: &LayoutContext<'_>, frags: &[Fragment], top: f32, bottom: f32, height: f32) -> (usize, Option<f32>) {
+/// How many columns `height` gives, the least space shortage among them,
+/// and the most by which a forced break's content is too tall.
+fn measure(ctx: &LayoutContext<'_>, frags: &[Fragment], top: f32, bottom: f32, height: f32) -> (usize, Option<f32>, f32) {
     let (mut start, mut n) = (top, 1);
     let mut shortage: Option<f32> = None;
-    while start + height < bottom - EPS && n < 10_000 {
-        let (y, short) = break_at(ctx, frags, start, height);
-        if let Some(s) = short {
+    let mut excess = 0.0f32;
+    while n < 10_000 {
+        let br = break_at(ctx, frags, start, height);
+        if br.y >= bottom - EPS {
+            break;
+        }
+        if let Some(s) = br.shortage {
             shortage = Some(shortage.map_or(s, |v| v.min(s)));
         }
-        start = y;
+        excess = excess.max(br.excess);
+        start = br.y - br.lead;
         n += 1;
     }
-    (n, shortage)
+    (n, shortage, excess)
+}
+
+/// The height balancing starts from (Blink's
+/// `InitialColumnBlockSize`): the content between forced breaks is a
+/// run; every run gets a column, the columns left over go one at a time
+/// to the run whose columns are tallest, and the tallest column is the
+/// answer.
+fn initial_height(frags: &[Fragment], top: f32, flow: f32, count: usize) -> (f32, usize) {
+    let mut breaks = Vec::new();
+    forced(frags, true, &mut breaks);
+    breaks.retain(|b| b.0 > top + EPS && b.0 < top + flow - EPS);
+    breaks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    breaks.dedup_by(|a, b| (a.0 - b.0).abs() < EPS);
+    let mut runs: Vec<(f32, f32)> = Vec::new();
+    let (mut prev, mut lead) = (top, 0.0);
+    for (y, l) in breaks {
+        runs.push((y - prev + lead, 1.0));
+        (prev, lead) = (y, l);
+    }
+    runs.push((top + flow - prev + lead, 1.0));
+    for _ in runs.len()..count {
+        if let Some(r) = runs.iter_mut().max_by(|a, b| (a.0 / a.1).total_cmp(&(b.0 / b.1))) {
+            r.1 += 1.0;
+        }
+    }
+    (runs.iter().map(|r| r.0 / r.1).fold(0.0, f32::max), runs.len())
 }
 
 /// The tallest box that cannot be broken.
@@ -344,6 +447,29 @@ fn tallest_unbreakable(ctx: &LayoutContext<'_>, frags: &[Fragment]) -> f32 {
         }
     }
     out
+}
+
+/// Whether `f` spans all columns (`column-span: all`).
+pub(crate) fn is_spanner(f: &Fragment) -> bool {
+    matches!(f, Fragment::Box(b) if b.style.column_span_all && b.node.is_some() && !b.style.is_out_of_flow())
+}
+
+/// Puts the content between two spanners into columns of its own,
+/// starting at `y`. Returns where the columns end.
+pub(crate) fn row(ctx: &LayoutContext<'_>, style: &ComputedStyle, cols: Columns, segment: &mut Vec<Fragment>, x: f32, y: f32) -> f32 {
+    // The row is a formatting context of its own: the margins at its
+    // start and end are inside it.
+    let extents = segment.iter().filter_map(|f| match f {
+        Fragment::Box(b) if b.style.is_out_of_flow() => None,
+        Fragment::Box(b) => Some((b.border_box.y - margin(b, 0).max(0.0), b.border_box.bottom() + margin(b, 2).max(0.0))),
+        _ => None,
+    });
+    let Some((top, bottom)) = extents.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else { return y };
+    let height = fragment(ctx, style, cols, segment, x, top, bottom - top, None, None);
+    for f in segment.iter_mut() {
+        f.translate(0.0, y - top);
+    }
+    y + height
 }
 
 /// Moves `children`, laid out as one column at (`x`, `top`) and `flow`
@@ -393,12 +519,13 @@ pub(crate) fn fragment(
         // share of the content, and while it needs more columns than
         // there are, grow by the least amount that lets one more piece
         // fit somewhere.
-        #[allow(clippy::cast_precision_loss)]
-        let mut balanced = (flow / cols.count as f32).max(tallest_unbreakable(ctx, children));
+        let (initial, runs) = initial_height(children, top, flow, cols.count);
+        let mut balanced = initial.max(tallest_unbreakable(ctx, children));
         for _ in 0..1000 {
-            let (n, shortage) = measure(ctx, children, top, bottom, balanced);
+            let (n, shortage, excess) = measure(ctx, children, top, bottom, balanced);
             match shortage {
-                Some(s) if n > cols.count => balanced += s,
+                _ if excess > EPS => balanced += excess,
+                Some(s) if n > cols.count.max(runs) => balanced += s,
                 _ => break,
             }
         }
@@ -412,13 +539,15 @@ pub(crate) fn fragment(
     loop {
         #[allow(clippy::cast_precision_loss)]
         let dx = placed as f32 * (cols.width + cols.gap);
-        let last = start + height >= bottom - EPS || placed >= 10_000;
+        let br = break_at(ctx, &rest, start, height);
+        let last = br.y >= bottom - EPS || placed >= 10_000;
         let (mut column, after, next) = if last {
             (std::mem::take(&mut rest), Vec::new(), bottom)
         } else {
-            let (y, _) = break_at(ctx, &rest, start, height);
-            let (c, a) = split(ctx, std::mem::take(&mut rest), y, start + height);
-            (c, a, y)
+            let (c, a) = split(ctx, std::mem::take(&mut rest), br.y, start + height, height);
+            // The margin kept after a forced break pushes the next
+            // column's content down.
+            (c, a, br.y - br.lead)
         };
         for f in &mut column {
             f.translate(dx, top - start);
@@ -433,6 +562,7 @@ pub(crate) fn fragment(
     }
     // The rules, in the middle of the gaps between columns with content.
     let (rule, line, colour) = style.column_rule;
+    let rule = if line.is_visible() { rule.floor().max(1.0) } else { 0.0 };
     if rule > 0.0 && line.is_visible() {
         let mut s = ComputedStyle::initial();
         s.border_width[3] = rule;

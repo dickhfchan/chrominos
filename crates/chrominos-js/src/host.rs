@@ -92,6 +92,8 @@ pub(crate) struct Host {
     pub dirty: bool,
     /// The document's new URL after `history.pushState()` & co.
     pub url_change: Option<Url>,
+    /// A navigation to a fragment happened: the embedder scrolls to it.
+    pub fragment_scroll: bool,
     /// After load: responses are delivered when they arrive, not waited for.
     pub live: bool,
     /// Whether the document is in an `<iframe>`.
@@ -124,7 +126,7 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
     }
 
     /// Drops the cached layout: the document, the viewport or a scroll
@@ -647,6 +649,10 @@ impl Host {
                 if let Ok(u) = Url::parse(&s(0)) {
                     self.navigation = Some(crate::Navigation::Url(u));
                 }
+                HostValue::Undefined
+            }
+            "scrollToFragment" => {
+                self.fragment_scroll = true;
                 HostValue::Undefined
             }
             "setUrl" => {

@@ -515,6 +515,12 @@ pub enum UserInput {
         /// The newly focused element.
         target: NodeId,
     },
+    /// The user followed a link to a fragment of this document: the URL
+    /// changes and `hashchange` fires; no document is loaded.
+    Fragment {
+        /// The new document URL.
+        url: String,
+    },
 }
 
 /// What the page's scripts did with one [`UserInput`].
@@ -532,6 +538,9 @@ pub struct InputOutcome {
     /// The document's URL after `history.pushState()`/`replaceState()` or
     /// a fragment change, if it changed (no new document is loaded).
     pub url: Option<Url>,
+    /// Script or the user navigated to a fragment of the document: its
+    /// target is to be scrolled into view.
+    pub fragment_scroll: bool,
     /// When the page next needs [`ScriptSession::poll`]: a response is in
     /// flight or a timer is due then. `None`: nothing scheduled.
     pub wake_in: Option<Duration>,
@@ -984,6 +993,7 @@ impl Runner {
             focus: h.focus_request.take(),
             dom_changed: std::mem::take(&mut h.dirty),
             url: h.url_change.take(),
+            fragment_scroll: std::mem::take(&mut h.fragment_scroll),
             wake_in,
             messages: std::mem::take(&mut h.outbox),
             scrolls: std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect(),
@@ -1082,6 +1092,10 @@ impl Runner {
             ),
             UserInput::Change { target } => ("change", Some(*target), "{}".to_owned()),
             UserInput::Focus { target } => ("focus", Some(*target), "{}".to_owned()),
+            UserInput::Fragment { url } => {
+                self.eval_hook(&format!("__fragment({})", js_string(url)));
+                return true;
+            }
             UserInput::FrameLoaded { target } => {
                 self.eval_hook(&format!("__scriptDone({}, true)", target.index()));
                 return true;
@@ -2169,6 +2183,45 @@ document.getElementById('o').textContent = out.join(' | ');
 
     fn by_id(doc: &Document, id: &str) -> NodeId {
         doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id))).unwrap()
+    }
+
+    #[test]
+    fn fragment_navigation_stays_in_the_document() {
+        let (mut doc, s) = session(
+            "<p id=out></p><script>
+               const out = document.getElementById('out');
+               addEventListener('hashchange', (e) => out.textContent += 'hash:' + location.hash + ':' + e.oldURL.split('#')[1] + ':' + history.length + ';');
+               setTimeout(() => {}, 10);
+             </script>",
+        );
+        let text = |doc: &Document| doc.text_content(by_id(doc, "out"));
+        let base = s.dispatch(&mut doc, UserInput::Fragment { url: "https://example.test/page".into() }).url;
+        assert_eq!(base, None, "the same URL: nothing changes");
+        // The user follows a link to a fragment.
+        let o = s.dispatch(&mut doc, UserInput::Fragment { url: "https://example.test/page#a".into() });
+        assert_eq!(o.url.as_ref().map(Url::as_str), Some("https://example.test/page#a"));
+        assert!(o.fragment_scroll);
+        assert!(o.navigation.is_none(), "no load");
+        std::thread::sleep(Duration::from_millis(5));
+        s.poll(&mut doc);
+        assert_eq!(text(&doc), "hash:#a:undefined:2;");
+        // Script does the same with `location.hash` and `location.href`.
+        let (mut doc, s) = session(
+            "<button id=b></button><p id=out></p><script>
+               const out = document.getElementById('out');
+               addEventListener('hashchange', () => out.textContent += location.hash + ';');
+               let n = 0;
+               document.getElementById('b').onclick = () => { if (n++) location.href = location.href.split('#')[0] + '#two'; else location.hash = 'one'; };
+             </script>",
+        );
+        let b = by_id(&doc, "b");
+        for want in ["#one;", "#one;#two;"] {
+            let o = s.dispatch(&mut doc, UserInput::Click { target: b, x: 1.0, y: 1.0 });
+            assert!(o.fragment_scroll && o.navigation.is_none() && o.url.is_some(), "{o:?}");
+            std::thread::sleep(Duration::from_millis(5));
+            s.poll(&mut doc);
+            assert_eq!(doc.text_content(by_id(&doc, "out")), want);
+        }
     }
 
     #[test]

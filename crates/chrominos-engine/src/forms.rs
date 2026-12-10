@@ -476,6 +476,9 @@ impl Page {
             self.sync_frames();
             self.dump_if_framing();
         }
+        if outcome.fragment_scroll {
+            self.scroll_to_fragment();
+        }
         // After the relayout, so the new content's scroll ranges apply.
         for &(node, x, y) in &outcome.scrolls {
             self.set_scroll_offset(node, x, y);
@@ -559,7 +562,7 @@ impl Page {
         self.document.node(node).as_element().expect("form controls are elements")
     }
 
-    fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) {
+    pub(crate) fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) {
         if let NodeData::Element(e) = self.document.data_mut(node) {
             match value {
                 Some(v) => e.set_attr(name, v),

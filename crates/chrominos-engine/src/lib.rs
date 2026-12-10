@@ -142,6 +142,9 @@ pub struct Page {
     /// What a task that was waited for asked of the embedder, for the
     /// next [`Page::poll_scripts`] to return.
     deferred_action: Option<PageAction>,
+    /// Where the embedder should scroll the viewport to (a navigation to
+    /// a fragment), for [`Page::take_scroll_request`].
+    scroll_request: Option<f32>,
     /// The last pointer move that came during a task, delivered after it.
     deferred_move: Option<(f32, f32, u16)>,
     /// When to look next whether the task under way is done.
@@ -379,6 +382,7 @@ impl Page {
             script_wake: script.as_ref().map(|_| Instant::now()),
             script_task: None,
             deferred_action: None,
+            scroll_request: None,
             deferred_move: None,
             task_check: Instant::now(),
             script,
@@ -498,6 +502,91 @@ impl Page {
         if viewport != self.viewport {
             self.viewport = viewport;
             self.update_rendering();
+        }
+    }
+
+    /// The document position (y) the embedder should scroll its viewport
+    /// to, if a navigation to a fragment asked for one since the last
+    /// call.
+    pub fn take_scroll_request(&mut self) -> Option<f32> {
+        self.scroll_request.take()
+    }
+
+    /// Navigates to `url` if it is this document with a fragment (HTML
+    /// §7.4.2.3.3): the URL changes, scripts get `hashchange`, the target
+    /// is to be scrolled into view ([`Page::take_scroll_request`]) and no
+    /// document is loaded. Returns `false` for any other URL.
+    pub fn navigate_fragment(&mut self, url: &Url) -> bool {
+        let same = |a: &Url, b: &Url| {
+            let (mut a, mut b) = (a.clone(), b.clone());
+            a.set_fragment(None);
+            b.set_fragment(None);
+            a == b
+        };
+        if url.fragment().is_none() || !self.url.as_ref().is_some_and(|u| same(u, url)) {
+            return false;
+        }
+        if self.script.is_some() {
+            // The scripts' document URL and history change with it.
+            self.script_input(chrominos_js::UserInput::Fragment { url: url.to_string() });
+        } else {
+            self.url = Some(url.clone());
+            self.scroll_to_fragment();
+        }
+        true
+    }
+
+    /// Asks the embedder to scroll to the target of the URL's fragment
+    /// (HTML §7.4.6.4): the element with that id, else the `<a>` with that
+    /// name; the top of the document for none or `top`. Content hidden
+    /// with `hidden=until-found` around the target is revealed first.
+    pub fn scroll_to_fragment(&mut self) {
+        let Some(fragment) = self.url.as_ref().and_then(Url::fragment).map(str::to_owned) else { return };
+        let decoded = percent_decode(&fragment);
+        let doc = &self.document;
+        let find = |want: &str| {
+            let els = || doc.descendants(doc.root()).filter_map(|n| doc.node(n).as_element().map(|e| (n, e)));
+            els().find(|(_, e)| e.attr("id") == Some(want)).or_else(|| els().find(|(_, e)| e.local_name == "a" && e.attr("name") == Some(want))).map(|(n, _)| n)
+        };
+        let target = if fragment.is_empty() { None } else { find(&fragment).or_else(|| find(&decoded)) };
+        let Some(target) = target else {
+            if fragment.is_empty() || fragment.eq_ignore_ascii_case("top") {
+                self.scroll_request = Some(0.0);
+            }
+            return;
+        };
+        // Reveal `hidden=until-found` ancestors (HTML §6.1).
+        let mut hidden = Vec::new();
+        let mut at = Some(target);
+        while let Some(n) = at {
+            if self.document.node(n).as_element().is_some_and(|e| e.attr("hidden").is_some_and(|v| v.eq_ignore_ascii_case("until-found"))) {
+                hidden.push(n);
+            }
+            at = self.document.node(n).parent();
+        }
+        if !hidden.is_empty() {
+            for n in hidden {
+                self.set_attr(n, "hidden", None);
+            }
+            self.update_rendering();
+        }
+        // The target's box, or the nearest ancestor's that has one.
+        fn top(f: &chrominos_layout::BoxFragment, node: NodeId) -> Option<f32> {
+            if f.node == Some(node) {
+                return Some(f.border_box.y);
+            }
+            f.children.iter().find_map(|c| match c {
+                chrominos_layout::Fragment::Box(b) => top(b, node),
+                _ => None,
+            })
+        }
+        let mut at = Some(target);
+        while let Some(n) = at {
+            if let Some(y) = self.layout.root.as_ref().and_then(|r| top(r, n)) {
+                self.scroll_request = Some(y.max(0.0));
+                return;
+            }
+            at = self.document.node(n).parent();
         }
     }
 
@@ -722,6 +811,29 @@ pub(crate) fn find_fragment(f: &BoxFragment, node: NodeId) -> Option<&BoxFragmen
         chrominos_layout::Fragment::Box(b) => find_fragment(b, node),
         _ => None,
     })
+}
+
+/// Percent-decodes a URL fragment (invalid sequences are kept as they
+/// are; invalid UTF-8 is replaced).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The padding box of a fragment (the scrollport of a scroll container).
@@ -1744,6 +1856,46 @@ mod tests {
         assert_eq!(at(50.0, 70.0).as_deref(), Some("/big"), "scaled from its corner: 60px square from y=20");
         assert_eq!(at(295.0, 150.0).as_deref(), Some("/turned"), "a quarter turn: 10px left of the origin, 100px down");
         assert_eq!(at(350.0, 105.0), None);
+    }
+
+    #[test]
+    fn fragments_scroll_without_loading_and_reveal_hidden_targets() {
+        let base = Url::parse("https://example.com/page").unwrap();
+        let mut p = Page::from_html(
+            "<!doctype html><body style='margin:0'><div style='height:1000px'></div><h2 id='sec'>Section</h2>\
+             <div style='height:500px'></div><p><a name='old'>named</a></p><div style='height:500px'></div>\
+             <div id='fold' hidden='until-found'><div style='height:300px'></div><span id='deep'>found</span></div><div style='height:900px'></div>",
+            Some(base.clone()),
+            Viewport::new(800, 600),
+        );
+        assert!(!p.navigate_fragment(&Url::parse("https://example.com/other#sec").unwrap()), "another document loads");
+        assert!(!p.navigate_fragment(&base), "no fragment: a reload");
+        assert_eq!(p.take_scroll_request(), None);
+
+        assert!(p.navigate_fragment(&base.join("#sec").unwrap()));
+        assert_eq!(p.url().and_then(Url::fragment), Some("sec"));
+        let y = p.take_scroll_request().unwrap();
+        assert!((1000.0..1040.0).contains(&y), "the heading, below its margin: {y}");
+        assert_eq!(p.take_scroll_request(), None, "asked once");
+
+        assert!(p.navigate_fragment(&base.join("#old").unwrap()));
+        let y = p.take_scroll_request().unwrap();
+        assert!((1500.0..1600.0).contains(&y), "the <a name> after the heading: {y}");
+
+        assert!(p.navigate_fragment(&base.join("#nothing").unwrap()));
+        assert_eq!(p.take_scroll_request(), None, "no target: stay");
+        assert!(p.navigate_fragment(&base.join("#top").unwrap()));
+        assert_eq!(p.take_scroll_request(), Some(0.0));
+
+        // hidden=until-found: the content takes no room until a fragment
+        // targets something inside it.
+        let before = p.document_height();
+        assert!(p.navigate_fragment(&base.join("#deep").unwrap()));
+        let y = p.take_scroll_request().unwrap();
+        assert!((p.document_height() - before - 300.0) > 0.0, "revealed: {} -> {}", before, p.document_height());
+        assert!(y > 2300.0, "{y}");
+        let fold = p.document().descendants(p.document().root()).find(|&n| p.document().node(n).as_element().is_some_and(|e| e.attr("id") == Some("fold"))).unwrap();
+        assert_eq!(p.document().node(fold).as_element().unwrap().attr("hidden"), None);
     }
 
     #[test]

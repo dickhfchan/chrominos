@@ -58,11 +58,11 @@ fn winner(candidates: &[Border]) -> Border {
 
 /// Where a row is: its group's index among the table's children (if it
 /// is in one), its own index there or in the group, and its cells' child
-/// indices with their first column and span.
+/// indices with their first column, columns and rows spanned.
 struct RowAt {
     group: Option<usize>,
     index: usize,
-    cells: Vec<(usize, usize, usize)>,
+    cells: Vec<(usize, usize, usize, usize)>,
 }
 
 fn is_row_group(d: Display) -> bool {
@@ -70,36 +70,51 @@ fn is_row_group(d: Display) -> bool {
 }
 
 fn rows_of(t: &LayoutBox) -> Vec<RowAt> {
-    let row_at = |group: Option<usize>, index: usize, r: &LayoutBox| {
-        let mut col = 0;
-        let mut cells = Vec::new();
-        for (k, c) in r.children.iter().enumerate() {
-            if c.style.display == Display::TableCell && !c.style.is_out_of_flow() {
-                let span = usize::from(c.colspan.max(1));
-                cells.push((k, col, span));
-                col += span;
-            }
-        }
+    let row_at = |group: Option<usize>, index: usize, r: &LayoutBox, carry: &mut Vec<usize>| {
+        let ks: Vec<usize> = r.children.iter().enumerate().filter(|(_, c)| c.style.display == Display::TableCell && !c.style.is_out_of_flow()).map(|(k, _)| k).collect();
+        let spans: Vec<(u16, u16)> = ks.iter().map(|&k| (r.children[k].colspan, r.children[k].rowspan)).collect();
+        let cells = ks.iter().zip(crate::table::place(&spans, carry)).map(|(&k, (col, span, rows))| (k, col, span, rows)).collect();
         RowAt { group, index, cells }
     };
+    // Spans end with the row group (consecutive rows directly in the
+    // table are one).
+    let clamp = |rows: &mut [RowAt]| {
+        let n = rows.len();
+        for (i, r) in rows.iter_mut().enumerate() {
+            for c in &mut r.cells {
+                c.3 = c.3.clamp(1, n - i);
+            }
+        }
+    };
     let (mut head, mut body, mut foot): (Option<Vec<RowAt>>, Vec<RowAt>, Option<Vec<RowAt>>) = (None, Vec::new(), None);
+    let mut loose: Vec<RowAt> = Vec::new();
+    let mut carry = Vec::new();
     for (gi, c) in t.children.iter().enumerate() {
         let d = c.style.display;
         if c.style.is_out_of_flow() || matches!(c.kind, LayoutBoxKind::Text(_)) {
             continue;
         }
+        if d == Display::TableRow {
+            loose.push(row_at(None, gi, c, &mut carry));
+            continue;
+        }
+        clamp(&mut loose);
+        body.append(&mut loose);
+        carry.clear();
         if is_row_group(d) {
-            let rows: Vec<RowAt> =
-                c.children.iter().enumerate().filter(|(_, r)| r.style.display == Display::TableRow).map(|(ri, r)| row_at(Some(gi), ri, r)).collect();
+            let mut carry = Vec::new();
+            let mut rows: Vec<RowAt> =
+                c.children.iter().enumerate().filter(|(_, r)| r.style.display == Display::TableRow).map(|(ri, r)| row_at(Some(gi), ri, r, &mut carry)).collect();
+            clamp(&mut rows);
             match d {
                 Display::TableHeaderGroup if head.is_none() => head = Some(rows),
                 Display::TableFooterGroup if foot.is_none() => foot = Some(rows),
                 _ => body.extend(rows),
             }
-        } else if d == Display::TableRow {
-            body.push(row_at(None, gi, c));
         }
     }
+    clamp(&mut loose);
+    body.append(&mut loose);
     head.into_iter().flatten().chain(body).chain(foot.into_iter().flatten()).collect()
 }
 
@@ -116,7 +131,7 @@ pub(crate) fn resolve(b: &mut LayoutBox) {
 #[allow(clippy::too_many_lines)]
 fn resolve_table(t: &mut LayoutBox) {
     let rows = rows_of(t);
-    let cols = rows.iter().flat_map(|r| &r.cells).map(|(_, c, s)| c + s).max().unwrap_or(0);
+    let cols = rows.iter().flat_map(|r| &r.cells).map(|(_, c, s, _)| c + s).max().unwrap_or(0);
     if rows.is_empty() || cols == 0 {
         return;
     }
@@ -129,9 +144,10 @@ fn resolve_table(t: &mut LayoutBox) {
     let group_box = |r: &RowAt| r.group.map(|g| &t.children[g]);
     // The cell at each grid position.
     let at = |r: usize, c: usize| -> Option<&LayoutBox> {
-        let row = rows.get(r)?;
-        let (k, _, _) = row.cells.iter().find(|(_, c0, s)| *c0 <= c && c < c0 + s)?;
-        Some(&row_box(row).children[*k])
+        rows.iter().enumerate().take(r + 1).rev().find_map(|(r0, row)| {
+            let (k, ..) = row.cells.iter().find(|(_, c0, s, rs)| *c0 <= c && c < c0 + s && r < r0 + rs)?;
+            Some(&row_box(row).children[*k])
+        })
     };
     let n = rows.len();
     let mut resolved: Vec<Vec<[Border; 4]>> = Vec::with_capacity(n);
@@ -142,16 +158,20 @@ fn resolve_table(t: &mut LayoutBox) {
         // Whether this row starts or ends its group (rows directly in the
         // table: nothing to add).
         let first_in_group = r == 0 || rows[r - 1].group != row.group;
-        let last_in_group = r + 1 == n || rows[r + 1].group != row.group;
         let mut out_row = Vec::with_capacity(row.cells.len());
-        for (i, &(k, c0, span)) in row.cells.iter().enumerate() {
+        for &(k, c0, span, rspan) in &row.cells {
             let cell = &rb.children[k];
             let c1 = c0 + span;
+            // The cell's last row: its bottom edge is that row's.
+            let r_top = r;
+            let r = r + rspan - 1;
+            let last_in_group = r + 1 == n || rows[r + 1].group != row.group;
+            let (rb_top, rb) = (rb, row_box(&rows[r]));
             let mut top = Vec::new();
-            if r > 0 {
+            if r_top > 0 {
                 let mut last: Option<*const LayoutBox> = None;
                 for c in c0..c1 {
-                    if let Some(a) = at(r - 1, c)
+                    if let Some(a) = at(r_top - 1, c)
                         && last != Some(std::ptr::from_ref(a))
                     {
                         top.push(side(&a.style, 2));
@@ -160,13 +180,13 @@ fn resolve_table(t: &mut LayoutBox) {
                 }
             }
             top.push(side(&cell.style, 0));
-            if r > 0 {
-                top.push(side(&row_box(&rows[r - 1]).style, 2));
+            if r_top > 0 {
+                top.push(side(&row_box(&rows[r_top - 1]).style, 2));
             }
-            top.push(side(&rb.style, 0));
+            top.push(side(&rb_top.style, 0));
             if first_in_group {
-                if r > 0
-                    && let Some(g) = group_box(&rows[r - 1])
+                if r_top > 0
+                    && let Some(g) = group_box(&rows[r_top - 1])
                 {
                     top.push(side(&g.style, 2));
                 }
@@ -174,7 +194,7 @@ fn resolve_table(t: &mut LayoutBox) {
                     top.push(side(&g.style, 0));
                 }
             }
-            if r == 0 {
+            if r_top == 0 {
                 top.push(side(&t.style, 0));
             }
 
@@ -209,12 +229,14 @@ fn resolve_table(t: &mut LayoutBox) {
             }
 
             let mut left = Vec::new();
-            if i > 0 {
-                left.push(side(&rb.children[row.cells[i - 1].0].style, 1));
+            if c0 > 0
+                && let Some(a) = at(r_top, c0 - 1)
+            {
+                left.push(side(&a.style, 1));
             }
             left.push(side(&cell.style, 3));
             if c0 == 0 {
-                left.push(side(&rb.style, 3));
+                left.push(side(&rb_top.style, 3));
                 if let Some(g) = gb {
                     left.push(side(&g.style, 3));
                 }
@@ -222,11 +244,12 @@ fn resolve_table(t: &mut LayoutBox) {
             }
 
             let mut right = vec![side(&cell.style, 1)];
-            if let Some(&(k2, _, _)) = row.cells.get(i + 1) {
-                right.push(side(&rb.children[k2].style, 3));
+            let next = if c1 < cols { at(r_top, c1) } else { None };
+            if let Some(a) = next {
+                right.push(side(&a.style, 3));
             }
-            if c1 >= cols || i + 1 == row.cells.len() {
-                right.push(side(&rb.style, 1));
+            if c1 >= cols || next.is_none() {
+                right.push(side(&rb_top.style, 1));
                 if let Some(g) = gb {
                     right.push(side(&g.style, 1));
                 }
@@ -234,7 +257,7 @@ fn resolve_table(t: &mut LayoutBox) {
             }
 
             let edges = [winner(&top), winner(&right), winner(&bottom), winner(&left)];
-            if r == 0 {
+            if r_top == 0 {
                 outer[0] = outer[0].max(edges[0].width);
             }
             if r + 1 == n {
@@ -257,7 +280,7 @@ fn resolve_table(t: &mut LayoutBox) {
             Some(g) => &mut t.children[g].children[row.index],
             None => &mut t.children[row.index],
         };
-        for (&(k, _, _), e) in row.cells.iter().zip(edges) {
+        for (&(k, ..), e) in row.cells.iter().zip(edges) {
             let cell = &mut rb.children[k];
             let mut s = (*cell.style).clone();
             for (i, edge) in e.iter().enumerate() {

@@ -459,7 +459,7 @@ pub(crate) fn layout_block<'b>(
         let block_align = matches!(s.text_align, TextAlign::WebkitCenter | TextAlign::WebkitRight).then_some(s.text_align);
         for child in &b.children {
             if child.style.is_absolutely_positioned() {
-                oof.push(OofCandidate { b: child, static_pos: (child_cb.x, cursor + child_strut.resolve()), parent: None, align: None });
+                oof.push(OofCandidate { b: child, static_pos: (child_cb.x, cursor + child_strut.resolve()), parent: None, align: None, area: None });
                 continue;
             }
             if child.style.is_floating() {
@@ -574,6 +574,44 @@ pub(crate) fn layout_block<'b>(
 
     let natural_h = if collapse_bottom { cursor - content_y } else { cursor + child_strut.resolve() - content_y };
     let (natural_h, float_bottom) = match columns {
+        Some(cols) if children.iter().any(crate::columns::is_spanner) => {
+            // `column-span: all` (CSS Multi-column 1 §6): the content
+            // before a spanner is balanced in columns of its own, the
+            // spanner is laid out across them, and the rest follows.
+            let mut y = content_y;
+            let mut segment: Vec<Fragment> = Vec::new();
+            // The bottom margin of a spanner that the next one's top
+            // margin collapses with.
+            let mut after_spanner: Option<f32> = None;
+            for f in std::mem::take(&mut children) {
+                if !crate::columns::is_spanner(&f) {
+                    segment.push(f);
+                    continue;
+                }
+                let before = y;
+                y = crate::columns::row(ctx, s, cols, &mut segment, content_x, y);
+                children.append(&mut segment);
+                let mt = if let Fragment::Box(k) = &f { k.style.margin[0].resolve(h.content_width).unwrap_or(0.0) } else { 0.0 };
+                if let Some(mb) = after_spanner.filter(|_| y == before) {
+                    y -= mb.min(mt).max(0.0);
+                }
+                let node = if let Fragment::Box(k) = &f { k.node } else { None };
+                let Some(child) = b.children.iter().find(|c| c.node == node) else {
+                    children.push(f);
+                    continue;
+                };
+                let cb = ContainingBlock { x: content_x, width: h.content_width, height: None };
+                let mut out = layout_block(ctx, child, BlockInput { cb, cursor_y: y, bfc_root: true, ..BlockInput::default() }, &mut ExclusionSpace::default());
+                let mb = child.style.margin[2].resolve(h.content_width).unwrap_or(0.0);
+                y = out.fragment.border_box.bottom() + mb;
+                after_spanner = Some(mb);
+                oof.append(&mut out.oof);
+                children.push(Fragment::Box(out.fragment));
+            }
+            y = crate::columns::row(ctx, s, cols, &mut segment, content_x, y);
+            children.append(&mut segment);
+            (y - content_y, None)
+        }
         Some(cols) => {
             // The floats are part of what is cut into columns.
             let flow = float_bottom.map_or(natural_h, |fb| natural_h.max(fb - content_y));

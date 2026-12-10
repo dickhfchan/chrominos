@@ -1684,12 +1684,21 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
             style.column_count = *n;
             style.multicol.1 = n.is_some();
         }
-        (P::ColumnRule, V::ColumnRule(w, line, c)) => {
-            let width = if line.is_visible() { ctx.length(w, fs).floor().max(1.0) } else { 0.0 };
-            style.column_rule = (width, *line, resolve_color(*c, style.color));
-        }
+        // The width is the specified one: the used width is zero when
+        // the style draws nothing (see `layout::columns`).
+        (P::ColumnRule, V::ColumnRule(w, line, c)) => style.column_rule = (ctx.length(w, fs), *line, resolve_color(*c, style.color)),
+        (P::ColumnRuleWidth, V::Length(w)) => style.column_rule.0 = ctx.length(w, fs),
+        (P::ColumnRuleStyle, V::BorderStyle(line)) => style.column_rule.1 = *line,
+        (P::ColumnRuleColor, V::Color(c)) => style.column_rule.2 = resolve_color(*c, style.color),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        (P::Orphans, V::Integer(n)) => style.orphans_widows.0 = (*n).clamp(1, 1000) as u16,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        (P::Widows, V::Integer(n)) => style.orphans_widows.1 = (*n).clamp(1, 1000) as u16,
         (P::ColumnFill, V::ColumnFill(b)) => style.column_balance = *b,
         (P::BreakInside, V::ColumnFill(b)) => style.break_inside_avoid = *b,
+        (P::ColumnSpan, V::ColumnFill(b)) => style.column_span_all = *b,
+        (P::BreakBefore, V::ColumnFill(b)) => style.break_column.0 = *b,
+        (P::BreakAfter, V::ColumnFill(b)) => style.break_column.1 = *b,
         (P::WordSpacing, V::LengthPercentage(l)) => style.word_spacing = ctx.lp(l, fs).resolve(0.0),
         (P::LetterSpacing, V::LengthPercentage(l)) => style.letter_spacing = ctx.lp(l, fs).resolve(0.0),
         (P::ContentVisibility, V::ColumnFill(b)) => style.content_hidden = *b,
@@ -1823,8 +1832,16 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
             style.column_count = from.column_count;
         }
         P::ColumnRule => style.column_rule = from.column_rule,
+        P::ColumnRuleWidth => style.column_rule.0 = from.column_rule.0,
+        P::ColumnRuleStyle => style.column_rule.1 = from.column_rule.1,
+        P::ColumnRuleColor => style.column_rule.2 = from.column_rule.2,
+        P::Orphans => style.orphans_widows.0 = from.orphans_widows.0,
+        P::Widows => style.orphans_widows.1 = from.orphans_widows.1,
         P::ColumnFill => style.column_balance = from.column_balance,
         P::BreakInside => style.break_inside_avoid = from.break_inside_avoid,
+        P::ColumnSpan => style.column_span_all = from.column_span_all,
+        P::BreakBefore => style.break_column.0 = from.break_column.0,
+        P::BreakAfter => style.break_column.1 = from.break_column.1,
         P::WordSpacing => style.word_spacing = from.word_spacing,
         P::LetterSpacing => style.letter_spacing = from.letter_spacing,
         P::ContentVisibility => style.content_hidden = from.content_hidden,

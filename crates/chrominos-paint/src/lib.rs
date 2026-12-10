@@ -644,6 +644,30 @@ impl Painter<'_> {
         let bb = &f.border_box;
         let rect = RectF::new(bb.x, bb.y, bb.width, bb.height).snapped();
         let skip_bg = f.node.is_some() && f.node == self.skip_background;
+        // A row's or row group's background is painted behind each of its
+        // cells, not in the spacing between them, and never over a cell
+        // that spans into the row from above (CSS 2 §17.5.1, as Blink
+        // paints it). They have no borders of their own.
+        let is_row = s.display == Display::TableRow;
+        if is_row || matches!(s.display, Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup) {
+            if !skip_bg && !s.background_color.is_transparent() {
+                let mut cells = Vec::new();
+                fn boxes(f: &BoxFragment) -> impl Iterator<Item = &BoxFragment> {
+                    f.children.iter().filter_map(|c| if let Fragment::Box(b) = c { Some(b) } else { None })
+                }
+                for b in boxes(f) {
+                    if is_row {
+                        cells.push(b.border_box);
+                    } else {
+                        cells.extend(boxes(b).filter(|c| c.style.display == Display::TableCell).map(|c| c.border_box));
+                    }
+                }
+                for c in cells {
+                    self.dl.push(DisplayItem::FillRect { rect: RectF::new(c.x, c.y, c.width, c.height).snapped(), color: color(s.background_color) });
+                }
+            }
+            return;
+        }
         let rounded = border_rrect(f);
         if !skip_bg && !s.background_color.is_transparent() {
             // The colour is clipped like the bottom layer (§3.7).

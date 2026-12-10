@@ -42,18 +42,25 @@ vertical extents overlap are one line.
 ## Consequences
 * Every layout algorithm is untouched, and multi-column works at once for
   whatever they can lay out.
-* A box is cut only where its fragment can be cut. Tables, flex and grid
-  containers move whole; in Blink a table breaks between rows and a flex
-  container between lines. Pages put lists and paragraphs in columns far
-  more often than these.
+* A box is cut only where its fragment can be cut: a table between its
+  rows, a flex or grid container between its items' rows (their gaps are
+  dropped at a break like margins). Blink can also break inside a flex
+  item or a table cell; here those move whole.
 * What depends on the column during layout is wrong after a break: a
   float beside which later lines were shortened may now be in another
   column, and an absolutely positioned box keeps the static position of
   the uncut flow.
-* `column-span`, forced breaks (`break-before`, `break-after`) and nested
-  fragmentation are not done. A spanner needs the content before and after
-  it balanced separately, which this structure allows (cut each part on
-  its own).
+* `column-span: all` is done for children of the container: the fragments
+  before and after a spanner are cut into columns separately, and the
+  spanner is laid out again at the container's width in between. A
+  spanner deeper in the tree would need its ancestors cut around it.
+* Forced breaks (`break-before`, `break-after`) are found in the
+  fragments like any other break point; the margin after one is kept by
+  starting the next column that much earlier. Balancing starts from
+  Blink's initial guess (content runs between forced breaks share the
+  columns), because Blink never shrinks from it.
+* Nested fragmentation is not done: an inner multi-column container is
+  cut as a block.
 * One box now can have two fragments with the same node. Code that looks a
   node's fragment up takes the first; `getClientRects` should return both.
 

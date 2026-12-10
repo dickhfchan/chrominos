@@ -67,6 +67,9 @@ pub struct LayoutBox {
     pub control: Option<Arc<FormControl>>,
     /// For table cells: the number of columns spanned (`<td colspan>`).
     pub colspan: u16,
+    /// For table cells: the number of rows spanned (`<td rowspan>`); 0
+    /// is to the end of the row group.
+    pub rowspan: u16,
 }
 
 /// Natural sizes of the document's loaded images, by element.
@@ -150,7 +153,7 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
             marker: None,
             replaced: None,
             control: None,
-            colspan: 1,
+            colspan: 1, rowspan: 1,
         }];
     }
 
@@ -241,7 +244,7 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
                 marker: None,
                 replaced: None,
                 control: None,
-                colspan: 1,
+                colspan: 1, rowspan: 1,
             }),
             NodeData::Element(_) => {
                 for mut b in build(doc, styles, images, child) {
@@ -276,7 +279,12 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
     } else {
         1
     };
-    let mut b = LayoutBox { kind, style: Arc::clone(style), node: Some(node), children, marker: None, replaced: None, control: None, colspan };
+    let rowspan = if style.display == Display::TableCell {
+        el.attr("rowspan").and_then(|v| v.trim().parse::<u16>().ok()).map_or(1, |n| n.min(65534))
+    } else {
+        1
+    };
+    let mut b = LayoutBox { kind, style: Arc::clone(style), node: Some(node), children, marker: None, replaced: None, control: None, colspan, rowspan };
     if el.local_name == "button" {
         control::button(doc, node, el, &mut b);
     }
@@ -290,7 +298,7 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
 fn generated_box(styles: &StyleMap, node: NodeId, after: bool) -> Option<LayoutBox> {
     let g = styles.generated(node, after)?;
     let style = &g.style;
-    let leaf = |kind, children| LayoutBox { kind, style: Arc::clone(style), node: None, children, marker: None, replaced: None, control: None, colspan: 1 };
+    let leaf = |kind, children| LayoutBox { kind, style: Arc::clone(style), node: None, children, marker: None, replaced: None, control: None, colspan: 1, rowspan: 1 };
     let children = if g.text.is_empty() {
         Vec::new()
     } else {
@@ -334,7 +342,7 @@ fn alt_text_box(alt: &str, style: &Arc<ComputedStyle>, node: NodeId) -> LayoutBo
         marker: None,
         replaced,
         control: None,
-        colspan: 1,
+        colspan: 1, rowspan: 1,
     };
     // The text takes the inherited properties only (it is a child's).
     let text = container.inherit();
@@ -342,7 +350,7 @@ fn alt_text_box(alt: &str, style: &Arc<ComputedStyle>, node: NodeId) -> LayoutBo
         part(LayoutBoxKind::Block, Arc::new(icon), Some(BROKEN_IMAGE_SIZE)),
         part(LayoutBoxKind::Text(alt.to_owned()), Arc::new(text), None),
     ];
-    let mut b = LayoutBox { kind, style: container, node: Some(node), children, marker: None, replaced: None, control: None, colspan: 1 };
+    let mut b = LayoutBox { kind, style: container, node: Some(node), children, marker: None, replaced: None, control: None, colspan: 1, rowspan: 1 };
     fixup_block_children(&mut b);
     b
 }
@@ -365,7 +373,7 @@ fn image_box(el: &chrominos_dom::ElementData, style: &Arc<ComputedStyle>, node: 
         let no_source = el.local_name == "img" && el.attr("src").is_none_or(str::is_empty);
         if el.attr("alt") == Some("") || no_source { (0.0, 0.0) } else { BROKEN_IMAGE_SIZE }
     });
-    LayoutBox { kind, style: Arc::clone(style), node: Some(node), children: Vec::new(), marker: None, replaced: Some(natural), control: None, colspan: 1 }
+    LayoutBox { kind, style: Arc::clone(style), node: Some(node), children: Vec::new(), marker: None, replaced: Some(natural), control: None, colspan: 1, rowspan: 1 }
 }
 
 fn is_collapsible_whitespace_only(b: &LayoutBox) -> bool {
@@ -426,7 +434,7 @@ fn anonymous(parent: &ComputedStyle, display: Display, children: Vec<LayoutBox>)
         marker: None,
         replaced: None,
         control: None,
-        colspan: 1,
+        colspan: 1, rowspan: 1,
     };
     fixup_children(&mut b);
     b
@@ -550,7 +558,7 @@ fn fixup_flex_children(b: &mut LayoutBox) {
                 marker: None,
                 replaced: None,
                 control: None,
-                colspan: 1,
+                colspan: 1, rowspan: 1,
             });
         }
         run.clear();
@@ -603,7 +611,7 @@ fn fixup_block_children(b: &mut LayoutBox) {
             marker: None,
             replaced: None,
             control: None,
-            colspan: 1,
+            colspan: 1, rowspan: 1,
         });
     };
     for child in old {
@@ -648,7 +656,7 @@ fn small_caps_runs(text: &str, style: &Arc<ComputedStyle>, node: Option<NodeId>)
             marker: None,
             replaced: None,
             control: None,
-            colspan: 1,
+            colspan: 1, rowspan: 1,
         });
     };
     for c in text.chars() {

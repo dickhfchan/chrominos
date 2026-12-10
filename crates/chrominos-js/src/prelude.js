@@ -601,6 +601,8 @@
   function navigate(u) {
     const r = H('resolve', String(u));
     if (!r) return;
+    // To the same document with a fragment: no load (HTML §7.4.2.3.3).
+    if (r.includes('#') && r.split('#')[0] === href.split('#')[0]) { fragmentNavigate(r); return; }
     if (H('fullStacks')) H('log', 'info', `navigate to ${r} from ${new Error().stack.replace(/\s+/g, ' ')}`);
     H('navigate', r);
   }
@@ -4377,6 +4379,20 @@
     try { url = new URL(u); } catch (e) { url = null; }
     H('setUrl', u);
   }
+  // Navigates to a fragment of this document: a new history entry, the
+  // target scrolled into view, then `hashchange` (HTML §7.4.2.3.3).
+  function fragmentNavigate(r) {
+    const old = href;
+    if (r !== old) history.pushState(null, '', r);
+    H('scrollToFragment');
+    if (r === old) return;
+    addTimer(() => {
+      const e = new Event('hashchange');
+      e.oldURL = old;
+      e.newURL = r;
+      ET.dispatchEvent.call(g, e);
+    }, 0, [], false);
+  }
   const part = (k, d) => (url ? url[k] : d);
   const location = {
     get href() { return href; },
@@ -4395,20 +4411,13 @@
       const u = new URL(href);
       u.hash = v;
       if (u.href === href) return;
-      const old = href;
-      history.pushState(history.state, '', u.href);
-      addTimer(() => {
-        const e = new Event('hashchange');
-        e.oldURL = old;
-        e.newURL = u.href;
-        ET.dispatchEvent.call(g, e);
-      }, 0, [], false);
+      fragmentNavigate(u.href);
     },
     // Chrome reports "file://" for file: documents (an opaque origin elsewhere).
     get origin() { return this.protocol === 'file:' ? 'file://' : part('origin', 'null'); },
     assign(v) { navigate(v); },
     replace(v) { navigate(v); },
-    reload() { navigate(href); },
+    reload() { H('navigate', href); },
     toString() { return href; },
   };
   // Session history of this document (HTML §7.4.3–7.4.4). Traversal to
@@ -7020,6 +7029,8 @@
           return true;
       }
     },
+    // The user followed a link to a fragment of this document.
+    __fragment(u) { fragmentNavigate(u); },
     // A message from another window (see remoteWindow).
     __message(json, origin, kind, id) {
       let m;

@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="1">
+<title>broken images: the icon, the frame and the alt text</title>
+<style>body{margin:8px;font:16px/20px Helvetica}div{margin:4px 0;background:#eee}</style><body>
+<div>a <img id=i1 src="nope.png" alt="Alt text"> b</div>
+<div>a <img id=i2 src="nope.png"> b</div>
+<div>a <img id=i3 src="nope.png" alt=""> b</div>
+<div>a <img id=i4 src="nope.png" alt="Alt text" width=120 height=50> b</div>
+<div>a <img id=i5 src="nope.png" width=120 height=50> b</div>
+<div>a <img id=i6 src="nope.png" alt="" width=120 height=50> b</div>
+<div>a <img id=i7 alt="No source"> b</div>
+<div>a <img id=i8> b</div>
+<div>a <img id=i9 src="nope.png" alt="A long alternative text that wraps" width=80 height=60> b</div>
+<div>a <img id=i10 src="nope.png" alt="Styled" style="width:100px;border:2px solid red;padding:3px"> b</div>
+<div>a <img id=i11 src="nope.png" alt="Block" style="display:block"> b</div>
+<div>a <img id=i12 src="nope.png" alt="Tall" height=40> b</div>
+<div>a <img id=i13 src="nope.png" alt="W" width=10> b</div>
+<div>a <img id=i14 src="nope.png" title="Title" width=30 height=30> b</div>
+<p><img src=nope.png title="From title"> x <img src=nope.png alt="" title="T2"> y <img src=nope.png alt="Alt" title="T3"></p>

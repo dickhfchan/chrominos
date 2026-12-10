@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.3">
+<title>inset, outset, groove and ridge border shading</title>
+<style>
+  /* The 3-D border styles as Chrome shades them: darker and lighter
+     sides, very dark colours lightened first, very light ones left;
+     groove and ridge in two halves; a fixed grey when the colour is
+     currentcolor, except on tables and cells, which shade the text
+     colour (the border attribute's outset and inset). <hr> is the
+     common case. No text. */
+  body { margin: 8px; color: #336699; }
+  .s { display: inline-block; width: 30px; height: 12px; border-width: 8px; margin: 2px; }
+  hr { margin: 6px 0; }
+</style>
+</head>
+<body>
+<div><span class="s" style="border-style:inset;border-color:#808080"></span><span class="s" style="border-style:inset;border-color:#000000"></span><span class="s" style="border-style:inset;border-color:#ffffff"></span><span class="s" style="border-style:inset;border-color:#ff0000"></span><span class="s" style="border-style:inset;border-color:#336699"></span><span class="s" style="border-style:inset;border-color:#e0e0c0"></span><span class="s" style="border-style:inset;border-color:#202020"></span><span class="s" style="border-style:inset;border-color:#404040"></span><span class="s" style="border-style:inset;border-color:#f0f0f0"></span><span class="s" style="border-style:inset;border-color:#eeeeee"></span></div>
+<div><span class="s" style="border-style:outset;border-color:#808080"></span><span class="s" style="border-style:outset;border-color:#000000"></span><span class="s" style="border-style:outset;border-color:#ffffff"></span><span class="s" style="border-style:outset;border-color:#ff0000"></span><span class="s" style="border-style:outset;border-color:#336699"></span><span class="s" style="border-style:outset;border-color:#e0e0c0"></span><span class="s" style="border-style:outset;border-color:#202020"></span><span class="s" style="border-style:outset;border-color:#404040"></span><span class="s" style="border-style:outset;border-color:#f0f0f0"></span><span class="s" style="border-style:outset;border-color:#eeeeee"></span></div>
+<div><span class="s" style="border-style:groove;border-color:#808080"></span><span class="s" style="border-style:groove;border-color:#000000"></span><span class="s" style="border-style:groove;border-color:#ffffff"></span><span class="s" style="border-style:groove;border-color:#ff0000"></span><span class="s" style="border-style:groove;border-color:#336699"></span><span class="s" style="border-style:groove;border-color:#e0e0c0"></span><span class="s" style="border-style:groove;border-color:#202020"></span><span class="s" style="border-style:groove;border-color:#404040"></span><span class="s" style="border-style:groove;border-color:#f0f0f0"></span><span class="s" style="border-style:groove;border-color:#eeeeee"></span></div>
+<div><span class="s" style="border-style:ridge;border-color:#808080"></span><span class="s" style="border-style:ridge;border-color:#000000"></span><span class="s" style="border-style:ridge;border-color:#ffffff"></span><span class="s" style="border-style:ridge;border-color:#ff0000"></span><span class="s" style="border-style:ridge;border-color:#336699"></span><span class="s" style="border-style:ridge;border-color:#e0e0c0"></span><span class="s" style="border-style:ridge;border-color:#202020"></span><span class="s" style="border-style:ridge;border-color:#404040"></span><span class="s" style="border-style:ridge;border-color:#f0f0f0"></span><span class="s" style="border-style:ridge;border-color:#eeeeee"></span></div>
+<div><span class="s" style="border-style:inset"></span><span class="s" style="border-style:outset"></span><span class="s" style="border-style:groove"></span><span class="s" style="border-style:ridge;border-width:5px"></span><span class="s" style="border-style:solid"></span><span class="s" style="border-style:inset;border-radius:10px;border-color:#808080"></span></div>
+<hr><hr size="8"><hr noshade size="4"><hr color="#cc3333" size="5" width="200" align="left">
+<table border="6" cellspacing="4"><tr><td width="40" height="14"></td><td width="20" bgcolor="#ffcc00"></td></tr></table>
+<table border="1" style="color:#000;margin-top:4px"><tr><td width="40" height="14"></td></tr></table>
+</body>
+</html>

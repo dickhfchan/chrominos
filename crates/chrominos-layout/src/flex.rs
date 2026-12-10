@@ -192,7 +192,7 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
     let mut children: Vec<&'b LayoutBox> = Vec::new();
     for c in &b.children {
         if c.style.is_absolutely_positioned() {
-            oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None });
+            oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, align: None });
         } else {
             children.push(c);
         }
@@ -492,6 +492,27 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
         line_pos += lc + gap_cross + line_between;
     }
 
+    // The container's own positioned children: each where it would be as
+    // the only item (§4.1).
+    for c in oof.iter_mut().filter(|c| b.children.iter().any(|k| std::ptr::eq(k, c.b))) {
+        let main = match cs.justify_content {
+            ContentAlignment::Center | ContentAlignment::SpaceAround | ContentAlignment::SpaceEvenly => 0.5,
+            ContentAlignment::FlexEnd => 1.0,
+            _ => 0.0,
+        };
+        let align = match c.b.style.align_self {
+            ItemAlignment::Auto => cs.align_items,
+            a => a,
+        };
+        let cross = match align {
+            ItemAlignment::Center => 0.5,
+            ItemAlignment::FlexEnd => 1.0,
+            _ => 0.0,
+        };
+        let main = (container_main, if reverse_main { 1.0 - main } else { main });
+        let cross = (container_cross, if reverse_cross { 1.0 - cross } else { cross });
+        c.align = Some(if row { [main, cross] } else { [cross, main] });
+    }
     let content_height = if row { container_cross } else { container_main };
     FlexOutput { fragments, content_height, first_baseline, oof }
 }

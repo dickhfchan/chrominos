@@ -249,6 +249,16 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
     for r in user_agent_stylesheet().style_rules(&media) {
         rules.push((Origin::UserAgent, r, UNLAYERED));
     }
+    if doc.quirks_mode {
+        // The table font inheritance quirk (Blink's `quirks.css`).
+        static QUIRKS: OnceLock<Stylesheet> = OnceLock::new();
+        let sheet = QUIRKS.get_or_init(|| {
+            Stylesheet::parse("table { white-space: normal; line-height: normal; font-weight: normal; font-size: medium; font-variant: normal; font-style: normal; text-align: start }")
+        });
+        for r in sheet.style_rules(&media) {
+            rules.push((Origin::UserAgent, r, UNLAYERED));
+        }
+    }
     if ctx.scripting {
         static SCRIPTING: OnceLock<Stylesheet> = OnceLock::new();
         let sheet = SCRIPTING.get_or_init(|| Stylesheet::parse("noscript { display: none !important }"));
@@ -341,7 +351,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         // Presentational hints (`<img width=…>`): author origin, below every
         // author rule (HTML §15.3.1, Blink's
         // `CollectStyleForPresentationAttribute`).
-        let hints = presentational_hints(el);
+        let hints = presentational_hints(doc, node, el);
         for decl in &hints {
             matched.push(Matched { decl, origin: Origin::Author, inline: false, layer: HINTS_LAYER, specificity: Specificity(0, 0, 0), order: 0, outer: true });
         }
@@ -429,7 +439,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
                 matched.sort_by_key(Matched::key);
                 let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
                 let ps = compute(&winners, Some(&style), root_font_size, &env);
-                let Some(text) = generated_text(&ps.content, el) else { continue };
+                let Some(text) = generated_text(&ps.content, el, None) else { continue };
                 if ps.display == Display::None {
                     continue;
                 }
@@ -438,6 +448,7 @@ pub fn compute_styles(doc: &Document, ctx: &StyleContext<'_>) -> StyleMap {
         }
         children(&mut stack, &mut host_tree, &style, false);
     }
+    resolve_counters(doc, &mut map);
     map
 }
 
@@ -508,8 +519,8 @@ fn shadow_tree_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
 /// Evaluates `content` for a `::before`/`::after` (CSS Generated Content 3
 /// §1.1), or `None` when it generates no box (`normal`, `none`). Quotes
 /// use the outermost level of Chrome's English `quotes: auto` (“ ”);
-/// counters are not evaluated yet and render as nothing.
-fn generated_text(content: &chrominos_css::properties::Content, el: &chrominos_dom::ElementData) -> Option<String> {
+/// counters read `counters`, when given (see [`resolve_counters`]).
+fn generated_text(content: &chrominos_css::properties::Content, el: &chrominos_dom::ElementData, mut counters: Option<&mut Counters>) -> Option<String> {
     use chrominos_css::properties::{Content, ContentItem};
     let Content::Items(items) = content else { return None };
     let mut text = String::new();
@@ -517,12 +528,196 @@ fn generated_text(content: &chrominos_css::properties::Content, el: &chrominos_d
         match item {
             ContentItem::String(s) => text.push_str(s),
             ContentItem::Attr(name) => text.push_str(el.attr(name).unwrap_or_default()),
-            ContentItem::OpenQuote => text.push('\u{201C}'),
-            ContentItem::CloseQuote => text.push('\u{201D}'),
-            ContentItem::NoOpenQuote | ContentItem::NoCloseQuote | ContentItem::Counter(_) | ContentItem::Image => {}
+            // Quotes nest (CSS Generated Content 3 §3.2): the outer pair
+            // is “ ”, those inside it ‘ ’, as Chrome's for English.
+            ContentItem::OpenQuote | ContentItem::NoOpenQuote => {
+                let depth = counters.as_deref_mut().map_or(0, |c| {
+                    c.quote_depth += 1;
+                    c.quote_depth - 1
+                });
+                if *item == ContentItem::OpenQuote {
+                    text.push(if depth == 0 { '\u{201C}' } else { '\u{2018}' });
+                }
+            }
+            ContentItem::CloseQuote | ContentItem::NoCloseQuote => {
+                let depth = counters.as_deref_mut().map_or(0, |c| {
+                    c.quote_depth = c.quote_depth.saturating_sub(1);
+                    c.quote_depth
+                });
+                if *item == ContentItem::CloseQuote {
+                    text.push(if depth == 0 { '\u{201D}' } else { '\u{2019}' });
+                }
+            }
+            ContentItem::Counter { name, separator, style } => {
+                let Some(counters) = counters.as_deref() else { continue };
+                let values = counters.values(name);
+                match separator {
+                    // counter(): the innermost one, or 0 when there is none.
+                    None => text.push_str(&counter_text(values.last().copied().unwrap_or(0), style)),
+                    Some(_) if values.is_empty() => text.push_str(&counter_text(0, style)),
+                    Some(sep) => {
+                        for (i, v) in values.iter().enumerate() {
+                            if i > 0 {
+                                text.push_str(sep);
+                            }
+                            text.push_str(&counter_text(*v, style));
+                        }
+                    }
+                }
+            }
+            ContentItem::Image => {}
         }
     }
     Some(text)
+}
+
+/// The counters in scope at one point of the document (CSS Lists 3 §4.4):
+/// per name, the nested counters with the element whose children they are
+/// in scope for.
+#[derive(Default)]
+struct Counters {
+    scopes: HashMap<String, Vec<(Option<NodeId>, i32)>>,
+    /// How many quotes are open (`open-quote` without its `close-quote`).
+    quote_depth: usize,
+}
+
+impl Counters {
+    fn values(&self, name: &str) -> Vec<i32> {
+        self.scopes.get(name).map(|v| v.iter().map(|(_, n)| *n).collect()).unwrap_or_default()
+    }
+
+    /// `counter-reset`, `counter-increment` and `counter-set` of a box
+    /// whose parent is `parent`.
+    fn apply(&mut self, style: &ComputedStyle, parent: Option<NodeId>) {
+        for (name, value) in &style.counter_reset {
+            let stack = self.scopes.entry(name.clone()).or_default();
+            // A counter an earlier sibling made is replaced; otherwise this
+            // one nests inside those of the ancestors.
+            match stack.last_mut() {
+                Some(top) if top.0 == parent => top.1 = *value,
+                _ => stack.push((parent, *value)),
+            }
+        }
+        for (list, add) in [(&style.counter_increment, true), (&style.counter_set, false)] {
+            for (name, value) in list {
+                let stack = self.scopes.entry(name.clone()).or_default();
+                if stack.is_empty() {
+                    stack.push((parent, 0));
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.1 = if add { top.1.saturating_add(*value) } else { *value };
+                }
+            }
+        }
+    }
+
+    /// Ends the scope of the counters made by `parent`'s children.
+    fn leave(&mut self, parent: NodeId) {
+        for stack in self.scopes.values_mut() {
+            while stack.last().is_some_and(|top| top.0 == Some(parent)) {
+                stack.pop();
+            }
+        }
+    }
+}
+
+/// `value` in the counter style `style` (CSS Counter Styles 3 §6): the
+/// predefined numeric and alphabetic styles; others fall back to decimal.
+fn counter_text(value: i32, style: &str) -> String {
+    let alphabetic = |first: u8| {
+        if value <= 0 {
+            return value.to_string();
+        }
+        let mut n = value;
+        let mut out = Vec::new();
+        while n > 0 {
+            n -= 1;
+            out.push(first + u8::try_from(n % 26).unwrap_or(0));
+            n /= 26;
+        }
+        out.reverse();
+        String::from_utf8(out).unwrap_or_default()
+    };
+    let roman = || {
+        if !(1..4000).contains(&value) {
+            return value.to_string();
+        }
+        const TABLE: [(i32, &str); 13] =
+            [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")];
+        let mut n = value;
+        let mut out = String::new();
+        for (v, s) in TABLE {
+            while n >= v {
+                out.push_str(s);
+                n -= v;
+            }
+        }
+        out
+    };
+    match style {
+        "none" => String::new(),
+        "disc" => "\u{2022}".to_owned(),
+        "circle" => "\u{25E6}".to_owned(),
+        "square" => "\u{25AA}".to_owned(),
+        "lower-alpha" | "lower-latin" => alphabetic(b'a'),
+        "upper-alpha" | "upper-latin" => alphabetic(b'A'),
+        "lower-roman" => roman().to_lowercase(),
+        "upper-roman" => roman(),
+        "decimal-leading-zero" if (-9..=9).contains(&value) => format!("{}0{}", if value < 0 { "-" } else { "" }, value.abs()),
+        _ => value.to_string(),
+    }
+}
+
+/// Evaluates the counters and nested quotes of the generated content (CSS
+/// Lists 3 §4, CSS Generated Content 3 §3.2): one
+/// walk of the styled tree in document order, each element's counter
+/// properties first, then its `::before`, its children and its `::after`.
+/// Does nothing for a document whose generated content has neither.
+fn resolve_counters(doc: &Document, map: &mut StyleMap) {
+    use chrominos_css::properties::{Content, ContentItem};
+    let uses = |g: &Generated| matches!(&g.style.content, Content::Items(items) if items.iter().any(|i| !matches!(i, ContentItem::String(_) | ContentItem::Attr(_) | ContentItem::Image)));
+    if !map.generated.values().any(uses) {
+        return;
+    }
+    let mut counters = Counters::default();
+    // (node, entered): a node is visited again once its subtree is done.
+    let mut stack = vec![(doc.root(), false)];
+    while let Some((node, entered)) = stack.pop() {
+        if entered {
+            if let Some(g) = map.generated.get(&(node, true)) {
+                let style = Arc::clone(&g.style);
+                counters.apply(&style, Some(node));
+                if let Some(text) = doc.node(node).as_element().and_then(|el| generated_text(&style.content, el, Some(&mut counters)))
+                    && let Some(g) = map.generated.get_mut(&(node, true))
+                {
+                    g.text = text;
+                }
+            }
+            counters.leave(node);
+            continue;
+        }
+        let Some(el) = doc.node(node).as_element() else {
+            // The document and shadow roots: only their children count.
+            if doc.node(node).as_text().is_none() {
+                stack.extend(doc.children(node).collect::<Vec<_>>().into_iter().rev().map(|c| (c, false)));
+            }
+            continue;
+        };
+        // An element without a box and its subtree do not touch counters.
+        let Some(style) = map.styles.get(node.index()).and_then(Option::as_ref).filter(|s| s.display != Display::None).cloned() else { continue };
+        counters.apply(&style, doc.parent_element(node));
+        if let Some(g) = map.generated.get(&(node, false)) {
+            let style = Arc::clone(&g.style);
+            counters.apply(&style, Some(node));
+            if let Some(text) = generated_text(&style.content, el, Some(&mut counters))
+                && let Some(g) = map.generated.get_mut(&(node, false))
+            {
+                g.text = text;
+            }
+        }
+        stack.push((node, true));
+        stack.extend(doc.children(node).collect::<Vec<_>>().into_iter().rev().map(|c| (c, false)));
+    }
 }
 
 /// Appends the declarations of every rule whose selectors match `el` (for
@@ -884,6 +1079,7 @@ fn compute(
     for (i, set) in border_color_set.iter().enumerate() {
         if !set {
             style.border_color[i] = style.color;
+            style.border_color_current[i] = true;
         }
     }
     // Used border widths: 0 when not drawn; otherwise Blink snaps
@@ -1027,14 +1223,24 @@ const SVG_ELEMENTS: &[&str] = &[
 ];
 
 /// Declarations implied by presentational attributes.
-fn presentational_hints(el: &chrominos_dom::ElementData) -> Vec<Declaration> {
+fn presentational_hints(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData) -> Vec<Declaration> {
     let mut css = String::new();
+    legacy_hints(doc, node, el, &mut css);
     if matches!(el.local_name.as_str(), "img" | "canvas" | "video" | "iframe" | "embed" | "object") {
         for prop in ["width", "height"] {
             if let Some(v) = el.attr(prop).and_then(parse_dimension_value) {
                 css.push_str(&format!("{prop}:{v};"));
             }
         }
+    }
+    // Both dimension attributes give the ratio a box keeps until its
+    // image arrives (HTML §15.4.3: `aspect-ratio: auto w / h`).
+    if matches!(el.local_name.as_str(), "img" | "canvas" | "video")
+        && let (Some(w), Some(h)) = (el.attr("width").and_then(|v| v.trim().parse::<f32>().ok()), el.attr("height").and_then(|v| v.trim().parse::<f32>().ok()))
+        && w > 0.0
+        && h > 0.0
+    {
+        css.push_str(&format!("aspect-ratio:auto {w}/{h};"));
     }
     // SVG presentation attributes (SVG 2 §6.6) map to their properties;
     // the outer `<svg>`'s `width`/`height` size its box (SVG 2 §8.1).
@@ -1059,6 +1265,245 @@ fn presentational_hints(el: &chrominos_dom::ElementData) -> Vec<Declaration> {
         css.push_str("border-width:0;");
     }
     if css.is_empty() { Vec::new() } else { chrominos_css::parse_declaration_list(&css) }
+}
+
+/// The legacy presentational attributes of HTML §15.3 (`bgcolor`,
+/// `align`, `cellpadding`, `<font size>`, …), as CSS declarations: old
+/// pages (and table-built ones such as Hacker News) are laid out with
+/// them alone.
+fn legacy_hints(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, css: &mut String) {
+    use std::fmt::Write;
+    let name = el.local_name.as_str();
+    let attr = |n: &str| el.attr(n).map(str::trim).filter(|v| !v.is_empty());
+    let pixels = |n: &str| el.attr(n).and_then(|v| v.trim().parse::<u32>().ok());
+    let dimension = |n: &str| el.attr(n).and_then(parse_dimension_value);
+    let color = |n: &str| el.attr(n).and_then(legacy_color);
+    let cell = matches!(name, "td" | "th");
+    let table_part = cell || matches!(name, "table" | "thead" | "tbody" | "tfoot" | "tr");
+    if (table_part || name == "body")
+        && let Some(c) = color("bgcolor")
+    {
+        let _ = write!(css, "background-color:{c};");
+    }
+    if (table_part || name == "body")
+        && let Some(u) = attr("background")
+        && !u.contains(['"', ')', '\\', ';'])
+    {
+        let _ = write!(css, "background-image:url(\"{u}\");");
+    }
+    if name == "body"
+        && let Some(c) = color("text")
+    {
+        let _ = write!(css, "color:{c};");
+    }
+    match name {
+        "table" => {
+            // A zero width is ignored (HTML §15.3.8).
+            if let Some(w) = dimension("width").filter(|w| w != "0px" && w != "0%") {
+                let _ = write!(css, "width:{w};");
+            }
+            if let Some(h) = dimension("height") {
+                let _ = write!(css, "height:{h};");
+            }
+            if let Some(n) = pixels("cellspacing") {
+                let _ = write!(css, "border-spacing:{n}px;");
+            }
+            if let Some(b) = el.attr("border") {
+                let n = b.trim().parse::<u32>().unwrap_or(1);
+                let _ = write!(css, "border-width:{n}px;border-style:outset;");
+            }
+            match attr("align").map(str::to_ascii_lowercase).as_deref() {
+                Some("center") => css.push_str("margin-left:auto;margin-right:auto;"),
+                Some("left") => css.push_str("float:left;"),
+                Some("right") => css.push_str("float:right;"),
+                _ => {}
+            }
+        }
+        "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" => {
+            if cell {
+                // Zero is ignored for cell sizes.
+                for prop in ["width", "height"] {
+                    if let Some(v) = dimension(prop).filter(|v| v != "0px" && v != "0%") {
+                        let _ = write!(css, "{prop}:{v};");
+                    }
+                }
+                if el.attr("nowrap").is_some() {
+                    css.push_str("white-space:nowrap;");
+                }
+                // The table's `cellpadding` and `border` reach its cells.
+                let table = std::iter::successors(doc.node(node).parent(), |&p| doc.node(p).parent())
+                    .take(3)
+                    .find_map(|p| doc.node(p).as_element().filter(|e| e.local_name == "table"));
+                if let Some(t) = table {
+                    if let Some(n) = t.attr("cellpadding").and_then(|v| v.trim().parse::<u32>().ok()) {
+                        let _ = write!(css, "padding:{n}px;");
+                    }
+                    if t.attr("border").is_some_and(|b| b.trim().parse::<u32>().unwrap_or(1) > 0) {
+                        css.push_str("border-width:1px;border-style:inset;");
+                    }
+                }
+            } else if name == "tr"
+                && let Some(h) = dimension("height")
+            {
+                let _ = write!(css, "height:{h};");
+            }
+            match attr("align").map(str::to_ascii_lowercase).as_deref() {
+                Some("center" | "middle") => css.push_str("text-align:-webkit-center;"),
+                Some("left") => css.push_str("text-align:-webkit-left;"),
+                Some("right") => css.push_str("text-align:-webkit-right;"),
+                Some("justify") => css.push_str("text-align:justify;"),
+                _ => {}
+            }
+            if let Some(v @ ("top" | "middle" | "bottom" | "baseline")) = attr("valign").map(str::to_ascii_lowercase).as_deref() {
+                let _ = write!(css, "vertical-align:{v};");
+            }
+        }
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => match attr("align").map(str::to_ascii_lowercase).as_deref() {
+            Some("center" | "middle") => css.push_str(if name == "div" { "text-align:-webkit-center;" } else { "text-align:center;" }),
+            Some("left") => css.push_str(if name == "div" { "text-align:-webkit-left;" } else { "text-align:left;" }),
+            Some("right") => css.push_str(if name == "div" { "text-align:-webkit-right;" } else { "text-align:right;" }),
+            Some("justify") => css.push_str("text-align:justify;"),
+            _ => {}
+        },
+        "font" => {
+            if let Some(c) = color("color") {
+                let _ = write!(css, "color:{c};");
+            }
+            if let Some(f) = attr("face").filter(|f| !f.contains([';', '{', '}'])) {
+                let _ = write!(css, "font-family:{f};");
+            }
+            if let Some(size) = attr("size").and_then(legacy_font_size) {
+                let _ = write!(css, "font-size:{size};");
+            }
+        }
+        "br" => {
+            // HTML §15.3.6: `clear` maps to the property.
+            match attr("clear").map(str::to_ascii_lowercase).as_deref() {
+                Some("left") => css.push_str("clear:left;"),
+                Some("right") => css.push_str("clear:right;"),
+                Some("all" | "both") => css.push_str("clear:both;"),
+                _ => {}
+            }
+        }
+        "img" => {
+            if let Some(n) = pixels("border") {
+                let _ = write!(css, "border-width:{n}px;border-style:solid;");
+            }
+            if let Some(n) = pixels("hspace") {
+                let _ = write!(css, "margin-left:{n}px;margin-right:{n}px;");
+            }
+            if let Some(n) = pixels("vspace") {
+                let _ = write!(css, "margin-top:{n}px;margin-bottom:{n}px;");
+            }
+            match attr("align").map(str::to_ascii_lowercase).as_deref() {
+                Some("left") => css.push_str("float:left;"),
+                Some("right") => css.push_str("float:right;"),
+                Some("top") => css.push_str("vertical-align:top;"),
+                Some("middle" | "absmiddle" | "center") => css.push_str("vertical-align:middle;"),
+                Some("texttop") => css.push_str("vertical-align:text-top;"),
+                Some("bottom" | "baseline") => css.push_str("vertical-align:baseline;"),
+                Some("absbottom") => css.push_str("vertical-align:bottom;"),
+                _ => {}
+            }
+        }
+        "hr" => {
+            if let Some(w) = dimension("width") {
+                let _ = write!(css, "width:{w};");
+            }
+            match attr("align").map(str::to_ascii_lowercase).as_deref() {
+                Some("left") => css.push_str("margin-left:0;margin-right:auto;"),
+                Some("right") => css.push_str("margin-left:auto;margin-right:0;"),
+                _ => {}
+            }
+            if let Some(c) = color("color") {
+                let _ = write!(css, "border-color:{c};background-color:{c};");
+            }
+            // As Blink maps them (`HTMLHRElement`): a `color` or `noshade`
+            // rule is solid, and `size` is its thickness, the height
+            // between the two 1px borders.
+            if el.attr("color").is_some() {
+                css.push_str("border-style:solid;");
+            } else if el.attr("noshade").is_some() {
+                css.push_str("border-style:solid;border-color:gray;background-color:gray;");
+            }
+            if let Some(n) = pixels("size") {
+                if n > 1 {
+                    let _ = write!(css, "height:{}px;", n - 2);
+                } else {
+                    css.push_str("border-bottom-width:0;");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// HTML's "rules for parsing a legacy colour value", as `#rrggbb`.
+fn legacy_color(v: &str) -> Option<String> {
+    let v = v.trim_matches(|c: char| c.is_ascii_whitespace());
+    if v.is_empty() || v.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    if let Some(c) = chrominos_css::named_color(&v.to_ascii_lowercase()) {
+        return Some(format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b));
+    }
+    if v.len() == 4
+        && let Some(h) = v.strip_prefix('#')
+        && h.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some(h.chars().fold(String::from("#"), |mut s, c| {
+            s.push(c);
+            s.push(c);
+            s
+        }));
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    for c in v.chars().take(128) {
+        if c as u32 > 0xFFFF {
+            digits.extend(b"00");
+        } else {
+            digits.push(if c.is_ascii_hexdigit() { c as u8 } else { b'0' });
+        }
+    }
+    if v.starts_with('#') {
+        digits.remove(0);
+    }
+    while digits.is_empty() || !digits.len().is_multiple_of(3) {
+        digits.push(b'0');
+    }
+    let mut len = digits.len() / 3;
+    let mut parts: Vec<&[u8]> = digits.chunks(len).collect();
+    if len > 8 {
+        for p in &mut parts {
+            *p = &p[len - 8..];
+        }
+        len = 8;
+    }
+    while len > 2 && parts.iter().all(|p| p[0] == b'0') {
+        for p in &mut parts {
+            *p = &p[1..];
+        }
+        len -= 1;
+    }
+    let mut out = String::from("#");
+    for p in parts {
+        let two = if len == 1 { vec![b'0', p[0]] } else { p[..2].to_vec() };
+        out.push_str(std::str::from_utf8(&two).ok()?);
+    }
+    Some(out)
+}
+
+/// `<font size>` (HTML §15.3.4): 1 to 7, or relative to 3 with a sign.
+fn legacy_font_size(v: &str) -> Option<&'static str> {
+    let (sign, digits) = match v.as_bytes().first()? {
+        b'+' => (1, &v[1..]),
+        b'-' => (-1, &v[1..]),
+        _ => (0, v),
+    };
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let n: i32 = digits[..end].parse().ok()?;
+    let n = if sign == 0 { n } else { 3 + sign * n };
+    Some(["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"][(n.clamp(1, 7) - 1) as usize])
 }
 
 /// HTML's "rules for parsing dimension values": leading digits (with an
@@ -1127,12 +1572,22 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::MaskRepeat, V::BackgroundRepeats(v)) => style.mask.repeat = Arc::from(v.as_slice()),
         (P::BackgroundClip, V::BackgroundBoxes(b)) => style.background_clip = Arc::from(b.as_slice()),
         (P::BackgroundOrigin, V::BackgroundBoxes(b)) => style.background_origin = Arc::from(b.as_slice()),
-        (P::BorderColor(s), V::Color(c)) => style.border_color[s as usize] = resolve_color(*c, style.color),
+        (P::BorderColor(s), V::Color(c)) => {
+            style.border_color[s as usize] = resolve_color(*c, style.color);
+            style.border_color_current[s as usize] = matches!(c, Color::CurrentColor);
+        }
         (P::Margin(s), V::LengthPercentageAuto(l)) => style.margin[s as usize] = ctx.lpa(l, fs),
         (P::Padding(s), V::LengthPercentage(l)) => style.padding[s as usize] = ctx.non_negative_lp(l, fs),
         (P::BorderWidth(s), V::Length(l)) => style.border_width[s as usize] = ctx.length(l, fs).max(0.0),
         (P::BorderStyle(s), V::BorderStyle(b)) => style.border_style[s as usize] = *b,
-        (P::Width, V::LengthPercentageAuto(l)) => style.width = ctx.non_negative_lpa(l, fs),
+        (P::Width, V::LengthPercentageAuto(l)) => {
+            style.width = ctx.non_negative_lpa(l, fs);
+            style.width_keyword = None;
+        }
+        (P::Width, V::SizeKeyword(k)) => {
+            style.width = LengthPercentageAuto::Auto;
+            style.width_keyword = Some(*k);
+        }
         (P::Height, V::LengthPercentageAuto(l)) => style.height = ctx.non_negative_lpa(l, fs),
         (P::MinWidth, V::LengthPercentageAuto(l)) => style.min_width = ctx.non_negative_lpa(l, fs),
         (P::MinHeight, V::LengthPercentageAuto(l)) => style.min_height = ctx.non_negative_lpa(l, fs),
@@ -1219,6 +1674,35 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
             }
         }
         (P::ContainerName, V::ContainerName(n)) => style.container_name = n.iter().cloned().collect(),
+        (P::CaptionSide, V::CaptionBottom(b)) => style.caption_bottom = *b,
+        (P::AspectRatio, V::AspectRatio(auto, r)) => style.aspect_ratio = r.map(|r| (*auto, r)),
+        (P::ColumnWidth, V::ColumnWidth(w)) => {
+            style.column_width = w.as_ref().map(|l| ctx.length(l, fs));
+            style.multicol.0 = w.is_some();
+        }
+        (P::ColumnCount, V::ColumnCount(n)) => {
+            style.column_count = *n;
+            style.multicol.1 = n.is_some();
+        }
+        (P::ColumnRule, V::ColumnRule(w, line, c)) => {
+            let width = if line.is_visible() { ctx.length(w, fs).floor().max(1.0) } else { 0.0 };
+            style.column_rule = (width, *line, resolve_color(*c, style.color));
+        }
+        (P::ColumnFill, V::ColumnFill(b)) => style.column_balance = *b,
+        (P::BreakInside, V::ColumnFill(b)) => style.break_inside_avoid = *b,
+        (P::WordSpacing, V::LengthPercentage(l)) => style.word_spacing = ctx.lp(l, fs).resolve(0.0),
+        (P::LetterSpacing, V::LengthPercentage(l)) => style.letter_spacing = ctx.lp(l, fs).resolve(0.0),
+        (P::ContentVisibility, V::ColumnFill(b)) => style.content_hidden = *b,
+        (P::FontVariantCaps, V::ColumnFill(b)) => style.small_caps = *b,
+        (P::ColumnGap, V::GapNormal) => {
+            style.column_gap = LengthPercentage::ZERO;
+            style.column_gap_normal = true;
+        }
+        (P::RowGap, V::GapNormal) => style.row_gap = LengthPercentage::ZERO,
+        (P::CounterReset, V::Counters(c)) => style.counter_reset.clone_from(c),
+        (P::CounterIncrement, V::Counters(c)) => style.counter_increment.clone_from(c),
+        (P::CounterSet, V::Counters(c)) => style.counter_set.clone_from(c),
+        (P::ClipPath, V::ClipInset(r)) => style.clip_path = r.as_ref().map(|r| [0, 1, 2, 3].map(|i| ctx.lp(&r[i], fs))),
         (P::Clip, V::ClipRect(r)) => style.clip = r.as_ref().map(|r| r.clone().map(|l| l.map(|l| ctx.length(&l, fs)))),
         (P::FlexDirection, V::FlexDirection(d)) => style.flex_direction = *d,
         (P::FlexWrap, V::FlexWrap(w)) => style.flex_wrap = *w,
@@ -1231,7 +1715,10 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::AlignItems, V::ItemAlignment(a)) => style.align_items = *a,
         (P::AlignSelf, V::ItemAlignment(a)) => style.align_self = *a,
         (P::RowGap, V::LengthPercentage(l)) => style.row_gap = ctx.lp(l, fs),
-        (P::ColumnGap, V::LengthPercentage(l)) => style.column_gap = ctx.lp(l, fs),
+        (P::ColumnGap, V::LengthPercentage(l)) => {
+            style.column_gap = ctx.lp(l, fs);
+            style.column_gap_normal = false;
+        }
         (P::BorderSpacingX, V::LengthPercentage(l)) => style.border_spacing.0 = ctx.lp(l, fs).resolve(0.0),
         (P::BorderSpacingY, V::LengthPercentage(l)) => style.border_spacing.1 = ctx.lp(l, fs).resolve(0.0),
         (P::BorderCollapse, V::BorderCollapse(c)) => style.border_collapse = *c,
@@ -1286,8 +1773,14 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::Padding(s) => style.padding[s as usize] = from.padding[s as usize],
         P::BorderWidth(s) => style.border_width[s as usize] = from.border_width[s as usize],
         P::BorderStyle(s) => style.border_style[s as usize] = from.border_style[s as usize],
-        P::BorderColor(s) => style.border_color[s as usize] = from.border_color[s as usize],
-        P::Width => style.width = from.width,
+        P::BorderColor(s) => {
+            style.border_color[s as usize] = from.border_color[s as usize];
+            style.border_color_current[s as usize] = from.border_color_current[s as usize];
+        }
+        P::Width => {
+            style.width = from.width;
+            style.width_keyword = from.width_keyword;
+        }
         P::Height => style.height = from.height,
         P::MinWidth => style.min_width = from.min_width,
         P::MinHeight => style.min_height = from.min_height,
@@ -1318,6 +1811,27 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::Inset(s) => style.inset[s as usize] = from.inset[s as usize],
         P::ZIndex => style.z_index = from.z_index,
         P::Clip => style.clip = from.clip,
+        P::ClipPath => style.clip_path = from.clip_path,
+        P::CaptionSide => style.caption_bottom = from.caption_bottom,
+        P::AspectRatio => style.aspect_ratio = from.aspect_ratio,
+        P::ColumnWidth => {
+            style.multicol.0 = from.multicol.0;
+            style.column_width = from.column_width;
+        }
+        P::ColumnCount => {
+            style.multicol.1 = from.multicol.1;
+            style.column_count = from.column_count;
+        }
+        P::ColumnRule => style.column_rule = from.column_rule,
+        P::ColumnFill => style.column_balance = from.column_balance,
+        P::BreakInside => style.break_inside_avoid = from.break_inside_avoid,
+        P::WordSpacing => style.word_spacing = from.word_spacing,
+        P::LetterSpacing => style.letter_spacing = from.letter_spacing,
+        P::ContentVisibility => style.content_hidden = from.content_hidden,
+        P::FontVariantCaps => style.small_caps = from.small_caps,
+        P::CounterReset => style.counter_reset.clone_from(&from.counter_reset),
+        P::CounterIncrement => style.counter_increment.clone_from(&from.counter_increment),
+        P::CounterSet => style.counter_set.clone_from(&from.counter_set),
         P::Fill => style.fill = from.fill.clone(),
         P::Stroke => style.stroke = from.stroke.clone(),
         P::StrokeWidth => style.stroke_width = from.stroke_width,
@@ -1353,7 +1867,10 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::AlignItems => style.align_items = from.align_items,
         P::AlignSelf => style.align_self = from.align_self,
         P::RowGap => style.row_gap = from.row_gap,
-        P::ColumnGap => style.column_gap = from.column_gap,
+        P::ColumnGap => {
+            style.column_gap = from.column_gap;
+            style.column_gap_normal = from.column_gap_normal;
+        }
         P::BorderSpacingX => style.border_spacing.0 = from.border_spacing.0,
         P::BorderSpacingY => style.border_spacing.1 = from.border_spacing.1,
         P::BorderCollapse => style.border_collapse = from.border_collapse,
@@ -1678,8 +2195,127 @@ mod tests {
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");
         assert_eq!(before.style.display, Display::Inline, "pseudo-elements are inline by default");
-        assert_eq!(map.generated(id("a"), true).unwrap().text, "\u{201D}", "legacy single-colon syntax; counters render nothing yet");
+        assert_eq!(map.generated(id("a"), true).unwrap().text, "\u{201D}0", "legacy single-colon syntax; a counter nothing set is 0");
         assert!(map.generated(id("p"), false).is_none() && map.generated(id("p"), true).is_none());
         assert!(map.generated(id("i"), false).is_none(), "replaced elements have no ::before");
+    }
+
+    /// The document for `html` (the tests' subset: every element closed,
+    /// attributes in double quotes, no text), styled with `css`.
+    fn styled(html: &str, css: &str, quirks: bool) -> (Document, StyleMap) {
+        let mut doc = chrominos_html_for_tests::parse(&format!("<html><body>{html}</body></html>"));
+        doc.quirks_mode = quirks;
+        let sheets = [Arc::new(Stylesheet::parse(css))];
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
+        let map = compute_styles(&doc, &ctx);
+        (doc, map)
+    }
+
+    fn node(doc: &Document, name: &str) -> NodeId {
+        doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some(name)).unwrap()
+    }
+
+    #[test]
+    fn counters_count_in_document_order_and_nest() {
+        let (doc, map) = styled(
+            "<h3 id=\"h1\"></h3><h4 id=\"s1\"></h4><h4 id=\"s2\"></h4><div class=\"skip\"></div><h3 id=\"h2\"></h3><h4 id=\"s3\"></h4>\
+             <ol><li id=\"l1\"><ol><li id=\"l2\"></li><li id=\"l3\"></li></ol></li><li id=\"l4\"></li></ol>",
+            "body { counter-reset: sec } h3 { counter-reset: sub } h3::before { counter-increment: sec; content: counter(sec, upper-roman) \". \" }\
+             h4::before { counter-increment: sub; content: counter(sec) \".\" counter(sub, lower-alpha) }\
+             .skip { display: none; counter-increment: sec 10 }\
+             ol { counter-reset: item } li::before { counter-increment: item; content: counters(item, \"-\") }",
+            false,
+        );
+        let text = |name: &str| map.generated(node(&doc, name), false).unwrap().text.clone();
+        assert_eq!([text("h1"), text("h2")], ["I. ", "II. "], "an element without a box does not count");
+        assert_eq!([text("s1"), text("s2"), text("s3")], ["1.a", "1.b", "2.a"], "counter-reset starts over");
+        assert_eq!([text("l1"), text("l2"), text("l3"), text("l4")], ["1", "1-1", "1-2", "2"], "counters() joins the nested ones");
+        assert_eq!(counter_text(4, "lower-roman"), "iv");
+        assert_eq!(counter_text(28, "upper-alpha"), "AB");
+        assert_eq!(counter_text(7, "decimal-leading-zero"), "07");
+    }
+
+    #[test]
+    fn quotes_nest() {
+        let (doc, map) = styled("<q id=\"a\"><q id=\"b\"></q></q><q id=\"c\"></q>", "", false);
+        let text = |name: &str, after: bool| map.generated(node(&doc, name), after).unwrap().text.clone();
+        assert_eq!([text("a", false), text("b", false), text("b", true), text("a", true)], ["\u{201C}", "\u{2018}", "\u{2019}", "\u{201D}"]);
+        assert_eq!(text("c", false), "\u{201C}", "back at the outer level");
+    }
+
+    #[test]
+    fn sizing_keywords_ratio_and_columns_compute() {
+        let (doc, map) = styled(
+            "<div id=\"a\"></div><div id=\"b\"></div><img id=\"i\" width=\"250\" height=\"125\"></img><img id=\"j\" width=\"250\"></img><div id=\"m\"></div>",
+            "#a { width: max-content; aspect-ratio: 16 / 9 } #b { width: fit-content; width: 10px; aspect-ratio: auto 2 } #m { column-width: 30em }",
+            false,
+        );
+        let style = |name: &str| map.get(node(&doc, name)).unwrap();
+        assert_eq!(style("a").width_keyword, Some(chrominos_css::properties::SizeKeyword::MaxContent));
+        assert!(style("a").width.is_auto());
+        assert_eq!(style("a").aspect_ratio.map(|(auto, r)| (auto, (r * 1000.0).round())), Some((false, 1778.0)));
+        assert_eq!(style("b").width_keyword, None, "a later length replaces the keyword");
+        assert_eq!(style("b").aspect_ratio, Some((true, 2.0)));
+        assert_eq!(style("i").aspect_ratio, Some((true, 2.0)), "width and height attributes give `auto w / h`");
+        assert_eq!(style("j").aspect_ratio, None);
+        assert_eq!(style("m").multicol, (true, false));
+    }
+
+    #[test]
+    fn columns_spacing_small_caps_and_content_visibility_compute() {
+        let (doc, map) = styled(
+            "<div id=\"m\"><p id=\"p\"></p></div><div id=\"n\"></div><div id=\"h\" hidden=\"until-found\"></div><div id=\"g\" hidden=\"\"></div>",
+            "#m { columns: 3 12em; column-gap: 20px; column-rule: 2px dotted red; column-fill: auto; font: small-caps 10px serif; word-spacing: -0.5em; letter-spacing: 2px } \
+             #p { break-inside: avoid } #n { column-count: 2; font-variant: small-caps; font-variant: normal; letter-spacing: normal }",
+            false,
+        );
+        let style = |name: &str| map.get(node(&doc, name)).unwrap();
+        let m = style("m");
+        assert_eq!((m.column_count, m.column_width, m.column_gap_normal, m.column_balance), (Some(3), Some(120.0), false, false));
+        assert_eq!((m.column_rule.0, m.column_rule.1), (2.0, chrominos_css::properties::BorderStyle::Dotted));
+        assert!(m.small_caps);
+        assert_eq!((m.word_spacing, m.letter_spacing), (-5.0, 2.0));
+        let p = style("p");
+        assert!(p.break_inside_avoid);
+        assert!(p.small_caps, "small capitals inherit");
+        assert_eq!((p.word_spacing, p.letter_spacing), (-5.0, 2.0), "spacing inherits, as a length");
+        assert_eq!(p.column_count, None, "columns do not inherit");
+        let n = style("n");
+        assert_eq!((n.column_count, n.column_width, n.column_gap_normal, n.column_balance), (Some(2), None, true, true));
+        assert!(!n.small_caps);
+        assert!(style("h").content_hidden, "hidden=until-found keeps the box and skips its contents");
+        assert_ne!(style("h").display, chrominos_css::properties::Display::None);
+        assert!(map.get(node(&doc, "g")).is_none_or(|s| s.display == chrominos_css::properties::Display::None), "plain hidden is display: none");
+    }
+
+    #[test]
+    fn legacy_attributes_are_presentational_hints() {
+        let (doc, map) = styled(
+            "<table id=\"t\" width=\"85%\" cellpadding=\"4\" bgcolor=\"#f6f6ef\"><tbody><tr><td id=\"d\" width=\"18\" bgcolor=\"ff6600\" nowrap=\"\" valign=\"top\"></td></tr></tbody></table>\
+             <font id=\"f\" color=\"#828282\" size=\"1\"></font><br id=\"r\" clear=\"all\"></br><p id=\"p\" align=\"right\"></p>",
+            "#p { text-align: left }",
+            false,
+        );
+        let style = |name: &str| map.get(node(&doc, name)).unwrap();
+        assert_eq!(style("t").width, LengthPercentageAuto::Percent(85.0));
+        assert_eq!(style("d").width, LengthPercentageAuto::Px(18.0));
+        assert_eq!(style("d").padding[0].resolve(0.0), 4.0, "cellpadding is the cells' padding");
+        assert_eq!(style("d").background_color, Rgba::rgb(0xff, 0x66, 0), "a colour without `#`");
+        assert!(!style("d").white_space.wraps());
+        assert_eq!(style("f").color, Rgba::rgb(0x82, 0x82, 0x82));
+        assert_eq!(style("f").font_size, 10.0, "size=1 is x-small");
+        assert_eq!(style("r").clear, chrominos_css::properties::Clear::Both);
+        assert_eq!(style("p").text_align, TextAlign::Left, "author rules win over the hints");
+    }
+
+    #[test]
+    fn tables_start_over_in_quirks_mode_only() {
+        let html = "<div style=\"font-size:30px;font-weight:bold\"><table><tbody><tr><td id=\"d\"></td></tr></tbody></table></div>";
+        let (doc, map) = styled(html, "", true);
+        let d = map.get(node(&doc, "d")).unwrap();
+        assert_eq!((d.font_size, d.font_weight), (16.0, 400), "quirks: a table does not inherit the font");
+        let (doc, map) = styled(html, "", false);
+        let d = map.get(node(&doc, "d")).unwrap();
+        assert_eq!((d.font_size, d.font_weight), (30.0, 700));
     }
 }

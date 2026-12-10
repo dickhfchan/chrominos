@@ -38,10 +38,14 @@
 //! below its containing block; a `fixed` one escapes all).
 
 mod background;
+mod border;
+mod broken_icon;
 mod control;
 
+pub use broken_icon::broken_image_icon;
+
 use chrominos_css::Rgba;
-use chrominos_css::properties::{BorderStyle, Visibility};
+use chrominos_css::properties::{BorderStyle, Display, Visibility};
 use chrominos_style::BgBox;
 use chrominos_dom::NodeId;
 use chrominos_gfx::{Bitmap, Color, DisplayItem, DisplayList, PositionedGlyph, RRect, RectF, StickyConstraint};
@@ -104,7 +108,9 @@ pub fn paint_document(
         dl.push(DisplayItem::FillRect { rect: doc_rect, color: color(canvas_bg) });
     }
 
-    let mut painter = Painter { dl, skip_background, images, css_images, scroll, transform_depth: 0 };
+    let icon = broken_image_icon();
+    let broken_images = images.values().any(|b| Arc::ptr_eq(b, &icon));
+    let mut painter = Painter { dl, skip_background, images, css_images, scroll, transform_depth: 0, broken_images };
     let translucent = root.style.opacity < 1.0;
     if translucent {
         painter.dl.push(DisplayItem::PushOpacity(root.style.opacity));
@@ -177,10 +183,37 @@ fn border_rrect(f: &BoxFragment) -> Option<RRect> {
     Some(RRect::new(rect, s.border_radius.map(|(h, v)| (h.resolve(rect.w), v.resolve(rect.h)))))
 }
 
+/// The border box of a table's grid when the table has captions: its box
+/// without them. `None` for other boxes and tables without captions.
+fn table_grid_box(f: &BoxFragment) -> Option<chrominos_layout::Rect> {
+    use chrominos_css::properties::Display;
+    if !matches!(f.style.display, Display::Table | Display::InlineTable) {
+        return None;
+    }
+    let bb = f.border_box;
+    let (mut top, mut bottom) = (bb.y, bb.bottom());
+    let mut found = false;
+    for c in &f.children {
+        let Fragment::Box(c) = c else { continue };
+        if c.style.display != Display::TableCaption {
+            continue;
+        }
+        found = true;
+        let margin = |i: usize| c.style.margin[i].resolve(bb.width).unwrap_or(0.0);
+        if c.style.caption_bottom {
+            bottom = bottom.min(c.border_box.y - margin(0));
+        } else {
+            top = top.max(c.border_box.bottom() + margin(2));
+        }
+    }
+    found.then(|| chrominos_layout::Rect::new(bb.x, top, bb.width, (bottom - top).max(0.0)))
+}
+
 /// The affine matrix `[a, b, c, d, e, f]` of a box's `transform` in
 /// document coordinates, around its `transform-origin` (CSS Transforms 1
 /// §6: `T(origin) · F1 · … · Fn · T(−origin)`).
-fn transform_matrix(f: &BoxFragment) -> [f32; 6] {
+#[must_use]
+pub fn transform_matrix(f: &BoxFragment) -> [f32; 6] {
     let s = &f.style;
     let bb = f.border_box;
     let (w, h) = (bb.width, bb.height);
@@ -222,17 +255,25 @@ fn content_box(f: &BoxFragment) -> RectF {
     RectF::new(bb.x + l, bb.y + t, (bb.width - l - r).max(0.0), (bb.height - t - b).max(0.0))
 }
 
-/// The `clip` rectangle of an absolutely positioned box (CSS 2 §11.1.2):
-/// offsets from its border box's top-left corner, `auto` sides at the
-/// border edges. It clips the box and everything inside it.
+/// The rectangle a box and everything inside it are clipped to by
+/// `clip` (an absolutely positioned box, CSS 2 §11.1.2: offsets from its
+/// border box's top-left corner, `auto` sides at the border edges) and by
+/// `clip-path: inset()` (CSS Masking 1 §5.1: insets from the border box's
+/// edges, percentages of its width and height); both: where they overlap.
 pub fn css_clip(f: &BoxFragment) -> Option<RectF> {
-    let c = f.style.clip?;
-    if !matches!(f.style.position, Position::Absolute | Position::Fixed) {
-        return None;
-    }
     let bb = f.border_box;
-    let (top, right, bottom, left) = (c[0].unwrap_or(0.0), c[1].unwrap_or(bb.width), c[2].unwrap_or(bb.height), c[3].unwrap_or(0.0));
-    Some(RectF::new(bb.x + left, bb.y + top, (right - left).max(0.0), (bottom - top).max(0.0)))
+    let legacy = f.style.clip.filter(|_| matches!(f.style.position, Position::Absolute | Position::Fixed)).map(|c| {
+        let (top, right, bottom, left) = (c[0].unwrap_or(0.0), c[1].unwrap_or(bb.width), c[2].unwrap_or(bb.height), c[3].unwrap_or(0.0));
+        RectF::new(bb.x + left, bb.y + top, (right - left).max(0.0), (bottom - top).max(0.0))
+    });
+    let inset = f.style.clip_path.map(|i| {
+        let (top, right, bottom, left) = (i[0].resolve(bb.height), i[1].resolve(bb.width), i[2].resolve(bb.height), i[3].resolve(bb.width));
+        RectF::new(bb.x + left, bb.y + top, (bb.width - left - right).max(0.0), (bb.height - top - bottom).max(0.0))
+    });
+    match (legacy, inset) {
+        (Some(a), Some(b)) => Some(a.intersect(&b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Positioned descendants belonging to the stacking context of `f`, in tree
@@ -275,6 +316,9 @@ struct Painter<'i> {
     /// Transformed stacking contexts being painted (fixed boxes inside one
     /// are positioned against it and scroll with it).
     transform_depth: u32,
+    /// Whether the images that did not load are known (after the load,
+    /// not while it runs): their icons are drawn.
+    broken_images: bool,
 }
 
 impl Painter<'_> {
@@ -461,10 +505,46 @@ impl Painter<'_> {
         }
     }
 
+    /// An image that did not load and shows no alt text, as Chrome draws
+    /// it (measured): its icon alone at the natural 16px; in a box sized by
+    /// the page a 1px silver frame with the icon 2px inside it, cut off
+    /// where the box is too small, and nothing in a box smaller than the
+    /// icon.
+    fn paint_broken_image(&mut self, f: &BoxFragment, r: chrominos_layout::Rect) {
+        let icon = broken_icon::SIZE;
+        let (x, y) = (r.x.round(), r.y.round());
+        let (w, h) = ((r.x + r.width).round() - x, (r.y + r.height).round() - y);
+        if w < icon || h < icon {
+            return;
+        }
+        if f.style.width.is_auto() && f.style.height.is_auto() {
+            self.dl.push(DisplayItem::Image { rect: RectF::new(x, y, icon, icon), bitmap: broken_image_icon() });
+            return;
+        }
+        let silver = Color::rgba(192, 192, 192, 255);
+        for rect in [RectF::new(x, y, w, 1.0), RectF::new(x, y + h - 1.0, w, 1.0), RectF::new(x, y + 1.0, 1.0, h - 2.0), RectF::new(x + w - 1.0, y + 1.0, 1.0, h - 2.0)] {
+            self.dl.push(DisplayItem::FillRect { rect, color: silver });
+        }
+        self.dl.push(DisplayItem::PushClip(RectF::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0)));
+        self.dl.push(DisplayItem::Image { rect: RectF::new(x + 2.0, y + 2.0, icon, icon), bitmap: broken_image_icon() });
+        self.dl.push(DisplayItem::PopClip);
+    }
+
     /// Replaced content (`ImagePainter`): the image scaled into the content
     /// box (`object-fit: fill`).
     fn paint_replaced(&mut self, f: &BoxFragment) {
-        let (Some(r), Some(node)) = (f.replaced_content, f.node) else { return };
+        let Some(r) = f.replaced_content else { return };
+        let Some(node) = f.node else {
+            // The icon before a broken image's alt text.
+            if self.broken_images {
+                self.dl.push(DisplayItem::Image { rect: RectF::new(r.x.round(), r.y.round(), broken_icon::SIZE, broken_icon::SIZE), bitmap: broken_image_icon() });
+            }
+            return;
+        };
+        if self.images.get(&node).is_some_and(|b| Arc::ptr_eq(b, &broken_image_icon())) {
+            self.paint_broken_image(f, r);
+            return;
+        }
         if !self.images.contains_key(&node) {
             // Content the embedder draws (a frame), here in paint order so
             // boxes stacked above it cover it.
@@ -539,6 +619,13 @@ impl Painter<'_> {
     }
 
     fn paint_background_and_borders(&mut self, f: &BoxFragment) {
+        // A table's captions are in its box but outside its border and
+        // background, which are the grid's (CSS 2 §17.4).
+        if let Some(grid) = table_grid_box(f) {
+            let grid = BoxFragment { node: f.node, style: Arc::clone(&f.style), kind: f.kind, border_box: grid, children: Vec::new(), replaced_content: None, control: None };
+            self.paint_css_background_and_borders(&grid);
+            return;
+        }
         match &f.control {
             Some(c) => {
                 if c.native {
@@ -576,6 +663,17 @@ impl Painter<'_> {
             BoxKind::InlineBox { first, last } => (first, last),
             _ => (true, true),
         };
+        if s.border_collapse == chrominos_css::properties::BorderCollapse::Collapse {
+            match s.display {
+                Display::TableCell => {
+                    self.paint_collapsed_borders(f);
+                    return;
+                }
+                // The table's border is its cells' outer edges.
+                Display::Table | Display::InlineTable => return,
+                _ => {}
+            }
+        }
         let w = |i: usize| s.border_width[i].round();
         let (bt, br, bbm, bl) = (w(0), if last { w(1) } else { 0.0 }, w(2), if first { w(3) } else { 0.0 });
         if let Some(outer) = rounded {
@@ -592,10 +690,91 @@ impl Painter<'_> {
             (2, bbm, [(x, y + h), (x + w, y + h), (x + w - br, y + h - bbm), (x + bl, y + h - bbm)]),
             (3, bl, [(x, y), (x + bl, y + bt), (x + bl, y + h - bbm), (x, y + h)]),
         ];
-        let colors: Vec<Rgba> = (0..4).map(|i| border_side_color(s.border_style[i], i, s.border_color[i])).collect();
+        let colors = side_colors(s);
         let visible = |i: usize, width: f32| width > 0.0 && s.border_style[i].is_visible();
-        let uniform =
-            sides.iter().all(|(i, wd, _)| !visible(*i, *wd) || colors[*i] == colors[0]) && sides.iter().all(|(i, wd, _)| visible(*i, *wd));
+        let split = sides.iter().any(|(i, wd, _)| visible(*i, *wd) && colors[*i].0 != colors[*i].1);
+        let patterned = |i: usize, width: f32| match s.border_style[i] {
+            BorderStyle::Dashed | BorderStyle::Dotted => true,
+            BorderStyle::Double => width >= 3.0,
+            _ => false,
+        };
+        if sides.iter().any(|(i, wd, _)| visible(*i, *wd) && patterned(*i, *wd)) {
+            let widths = [bt, br, bbm, bl];
+            let stripes = widths.map(border::double_stripes);
+            // The trapezoid of side `i` between two insets of the box.
+            let band = |i: usize, a: [f32; 4], b: [f32; 4]| -> Vec<(f32, f32)> {
+                let (ax0, ay0, ax1, ay1) = (x + a[3], y + a[0], x + w - a[1], y + h - a[2]);
+                let (bx0, by0, bx1, by1) = (x + b[3], y + b[0], x + w - b[1], y + h - b[2]);
+                match i {
+                    0 => vec![(ax0, ay0), (ax1, ay0), (bx1, by0), (bx0, by0)],
+                    1 => vec![(ax1, ay0), (ax1, ay1), (bx1, by1), (bx1, by0)],
+                    2 => vec![(ax0, ay1), (ax1, ay1), (bx1, by1), (bx0, by1)],
+                    _ => vec![(ax0, ay0), (bx0, by0), (bx0, by1), (ax0, ay1)],
+                }
+            };
+            for (i, width, quad) in sides {
+                if !visible(i, width) {
+                    continue;
+                }
+                let c = color(colors[i].0);
+                match s.border_style[i] {
+                    BorderStyle::Dashed | BorderStyle::Dotted => {
+                        // At a corner shared with a side of the same
+                        // style, colour and width the two patterns
+                        // coincide: the horizontal side draws the corner
+                        // whole and the vertical one stops short of it,
+                        // which leaves no seam on the mitre.
+                        let like = |j: usize| visible(j, widths[j]) && s.border_style[j] == s.border_style[i] && colors[j] == colors[i] && widths[j] == width;
+                        let mut quad = quad;
+                        let shared = if i == 0 || i == 2 { [like(3), like(1)] } else { [false; 2] };
+                        let (top, bottom) = (y + bt, y + h - bbm);
+                        match i {
+                            0 | 2 => {
+                                let inner = if i == 0 { top } else { bottom };
+                                if like(3) {
+                                    quad[3] = (x, inner);
+                                }
+                                if like(1) {
+                                    quad[2] = (x + w, inner);
+                                }
+                            }
+                            1 => {
+                                if like(0) {
+                                    quad[0] = (x + w, top);
+                                }
+                                if like(2) {
+                                    quad[1] = (x + w, bottom);
+                                }
+                            }
+                            _ => {
+                                if like(0) {
+                                    quad[0] = (x, top);
+                                }
+                                if like(2) {
+                                    quad[3] = (x, bottom);
+                                }
+                            }
+                        }
+                        border::dashed_side(&mut self.dl.items, s.border_style[i] == BorderStyle::Dotted, i, rect, width, &quad, shared, c);
+                    }
+                    BorderStyle::Double if width >= 3.0 => {
+                        self.dl.push(DisplayItem::FillPolygon { points: band(i, [0.0; 4], stripes.map(|s| s.0)), color: c });
+                        self.dl.push(DisplayItem::FillPolygon { points: band(i, stripes.map(|s| s.1), widths), color: c });
+                    }
+                    _ => {
+                        self.dl.push(DisplayItem::FillPolygon { points: quad.to_vec(), color: c });
+                        if colors[i].0 != colors[i].1 {
+                            let outer = widths.map(|w| w - inner_half(w));
+                            self.dl.push(DisplayItem::FillPolygon { points: band(i, outer, widths), color: color(colors[i].1) });
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let uniform = !split
+            && sides.iter().all(|(i, wd, _)| !visible(*i, *wd) || colors[*i] == colors[0])
+            && sides.iter().all(|(i, wd, _)| visible(*i, *wd));
         if uniform {
             // Fast path: one colour all round → four plain rectangles.
             for r in [
@@ -605,16 +784,104 @@ impl Painter<'_> {
                 RectF::new(x + w - br, y + bt, br, h - bt - bbm),
             ] {
                 if !r.is_empty() {
-                    self.dl.push(DisplayItem::FillRect { rect: r, color: color(colors[0]) });
+                    self.dl.push(DisplayItem::FillRect { rect: r, color: color(colors[0].0) });
                 }
             }
             return;
         }
         for (i, width, quad) in sides {
             if visible(i, width) {
-                self.dl.push(DisplayItem::FillPolygon { points: quad.to_vec(), color: color(colors[i]) });
+                self.dl.push(DisplayItem::FillPolygon { points: quad.to_vec(), color: color(colors[i].0) });
             }
         }
+        if split {
+            // Groove and ridge: the inner half in the other shade.
+            let (ht, hr, hb, hl) = (inner_half(bt), inner_half(br), inner_half(bbm), inner_half(bl));
+            let (ot, or, ob, ol) = (bt - ht, br - hr, bbm - hb, bl - hl);
+            let (ix0, iy0, ix1, iy1) = (x + bl, y + bt, x + w - br, y + h - bbm);
+            let (mx0, my0, mx1, my1) = (x + ol, y + ot, x + w - or, y + h - ob);
+            let inner: [BorderTrapezoid; 4] = [
+                (0, bt, [(mx0, my0), (mx1, my0), (ix1, iy0), (ix0, iy0)]),
+                (1, br, [(mx1, my0), (mx1, my1), (ix1, iy1), (ix1, iy0)]),
+                (2, bbm, [(mx0, my1), (mx1, my1), (ix1, iy1), (ix0, iy1)]),
+                (3, bl, [(mx0, my0), (ix0, iy0), (ix0, iy1), (mx0, my1)]),
+            ];
+            for (i, width, quad) in inner {
+                if visible(i, width) && colors[i].0 != colors[i].1 {
+                    self.dl.push(DisplayItem::FillPolygon { points: quad.to_vec(), color: color(colors[i].1) });
+                }
+            }
+        }
+    }
+
+    /// A cell's borders in the collapsing model (CSS 2 §17.6.2): layout
+    /// gave the cell half of each edge's winning border, and the whole
+    /// border is drawn centred on the side of the cell's box, as long as
+    /// the side and the borders that cross its ends. The narrower edges
+    /// first, so the wider cross them. A neighbour draws the shared edge
+    /// again, the same.
+    fn paint_collapsed_borders(&mut self, f: &BoxFragment) {
+        let s = &f.style;
+        let bb = f.border_box;
+        let half = s.border_width;
+        let (x0, y0, x1, y1) = (bb.x, bb.y, bb.x + bb.width, bb.y + bb.height);
+        let mut order = [0usize, 1, 2, 3];
+        order.sort_by(|a, b| half[*a].total_cmp(&half[*b]));
+        for i in order {
+            let h = half[i];
+            if h <= 0.0 || !s.border_style[i].is_visible() {
+                continue;
+            }
+            let (ax, ay, bx, by) = match i {
+                0 => (x0 - half[3], y0 - h, x1 + half[1], y0 + h),
+                1 => (x1 - h, y0 - half[0], x1 + h, y1 + half[2]),
+                2 => (x0 - half[3], y1 - h, x1 + half[1], y1 + h),
+                _ => (x0 - h, y0 - half[0], x0 + h, y1 + half[2]),
+            };
+            let (ax, ay, bx, by) = (ax.round(), ay.round(), bx.round(), by.round());
+            let rect = RectF::new(ax, ay, bx - ax, by - ay);
+            if rect.is_empty() {
+                continue;
+            }
+            let c = color(s.border_color[i]);
+            let width = if i == 0 || i == 2 { rect.h } else { rect.w };
+            match s.border_style[i] {
+                BorderStyle::Dashed | BorderStyle::Dotted => {
+                    let quad = [(ax, ay), (bx, ay), (bx, by), (ax, by)];
+                    border::dashed_side(&mut self.dl.items, s.border_style[i] == BorderStyle::Dotted, i, rect, width, &quad, [false; 2], c);
+                }
+                BorderStyle::Double if width >= 3.0 => {
+                    let (outer, inner) = border::double_stripes(width);
+                    let (first, second) = if i == 0 || i == 2 {
+                        (RectF::new(ax, ay, rect.w, outer), RectF::new(ax, ay + inner, rect.w, width - inner))
+                    } else {
+                        (RectF::new(ax, ay, outer, rect.h), RectF::new(ax + inner, ay, width - inner, rect.h))
+                    };
+                    self.dl.push(DisplayItem::FillRect { rect: first, color: c });
+                    self.dl.push(DisplayItem::FillRect { rect: second, color: c });
+                }
+                _ => self.dl.push(DisplayItem::FillRect { rect, color: c }),
+            }
+        }
+    }
+
+    /// Each side's part of a rounded border: sides meet on each corner's
+    /// mitre line, from the outer corner through the inner one (as
+    /// Blink's `BoxBorderPainter` splits them), extended to the box's
+    /// middle.
+    fn wedges(outer: &RRect, widths: [f32; 4]) -> [[(f32, f32); 4]; 4] {
+        let r = outer.rect;
+        let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
+        let [t, rt, b, l] = widths;
+        let (hw, hh) = (r.w / 2.0, r.h / 2.0);
+        let reach = |num: f32, den: f32| if den > 0.0 { num / den } else { 0.0 };
+        let (kt, kr, kb, kl) = (reach(hh, t), reach(hw, rt), reach(hh, b), reach(hw, l));
+        [
+            [(x0, y0), (x1, y0), (x1 - rt * kt, y0 + t * kt), (x0 + l * kt, y0 + t * kt)],
+            [(x1, y0), (x1, y1), (x1 - rt * kr, y1 - b * kr), (x1 - rt * kr, y0 + t * kr)],
+            [(x1, y1), (x0, y1), (x0 + l * kb, y1 - b * kb), (x1 - rt * kb, y1 - b * kb)],
+            [(x0, y1), (x0, y0), (x0 + l * kl, y0 + t * kl), (x0 + l * kl, y1 - b * kl)],
+        ]
     }
 
     /// A border with rounded corners: the ring between the border box and
@@ -622,7 +889,8 @@ impl Painter<'_> {
     /// the part of the ring in its triangle towards the box centre.
     fn paint_rounded_border(&mut self, f: &BoxFragment, outer: RRect, widths: [f32; 4]) {
         let s = &f.style;
-        let colors: Vec<Rgba> = (0..4).map(|i| border_side_color(s.border_style[i], i, s.border_color[i])).collect();
+        let both = side_colors(s);
+        let colors: Vec<Rgba> = both.iter().map(|c| c.0).collect();
         let visible: Vec<bool> = (0..4).map(|i| widths[i] > 0.0 && s.border_style[i].is_visible()).collect();
         if !visible.iter().any(|v| *v) {
             return;
@@ -631,28 +899,59 @@ impl Painter<'_> {
         let widths: [f32; 4] = std::array::from_fn(|i| if visible[i] { widths[i] } else { 0.0 });
         let inner = outer.inset(widths);
         let first = visible.iter().position(|v| *v).expect("a side is visible");
-        if (0..4).all(|i| !visible[i] || colors[i] == colors[first]) {
+        let split = (0..4).any(|i| visible[i] && both[i].0 != both[i].1);
+        let patterned = |i: usize| match s.border_style[i] {
+            BorderStyle::Dashed | BorderStyle::Dotted => true,
+            BorderStyle::Double => widths[i] >= 3.0,
+            _ => false,
+        };
+        let same = (0..4).all(|i| visible[i] && colors[i] == colors[first] && s.border_style[i] == s.border_style[first] && widths[i] == widths[first]);
+        if (0..4).any(|i| visible[i] && patterned(i)) {
+            let wedges = Self::wedges(&outer, widths);
+            let stripes = widths.map(border::double_stripes);
+            let mid = outer.inset(widths.map(|w| w / 2.0));
+            for i in if same { first..first + 1 } else { 0..4 } {
+                if !visible[i] {
+                    continue;
+                }
+                let wedge = if same { None } else { Some(wedges[i]) };
+                let c = color(colors[i]);
+                match s.border_style[i] {
+                    BorderStyle::Dashed | BorderStyle::Dotted => {
+                        border::dashed_ring(&mut self.dl.items, s.border_style[i] == BorderStyle::Dotted, &mid, widths[i], wedge.as_ref(), c);
+                    }
+                    BorderStyle::Double if widths[i] >= 3.0 => {
+                        self.dl.push(DisplayItem::FillRing { outer, inner: outer.inset(stripes.map(|s| s.0)), color: c, wedge });
+                        self.dl.push(DisplayItem::FillRing { outer: outer.inset(stripes.map(|s| s.1)), inner, color: c, wedge });
+                    }
+                    _ => {
+                        self.dl.push(DisplayItem::FillRing { outer, inner, color: c, wedge });
+                        if both[i].0 != both[i].1 {
+                            let middle = outer.inset(std::array::from_fn(|k| widths[k] - inner_half(widths[k])));
+                            self.dl.push(DisplayItem::FillRing { outer: middle, inner, color: color(both[i].1), wedge });
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if !split && (0..4).all(|i| !visible[i] || colors[i] == colors[first]) {
             self.dl.push(DisplayItem::FillRing { outer, inner, color: color(colors[first]), wedge: None });
             return;
         }
-        // Sides of different colours meet on each corner's mitre line, from
-        // the outer corner through the inner one (as Blink's
-        // `BoxBorderPainter` splits them), extended to the box's middle.
-        let r = outer.rect;
-        let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
-        let [t, rt, b, l] = widths;
-        let (hw, hh) = (r.w / 2.0, r.h / 2.0);
-        let reach = |num: f32, den: f32| if den > 0.0 { num / den } else { 0.0 };
-        let (kt, kr, kb, kl) = (reach(hh, t), reach(hw, rt), reach(hh, b), reach(hw, l));
-        let wedges = [
-            [(x0, y0), (x1, y0), (x1 - rt * kt, y0 + t * kt), (x0 + l * kt, y0 + t * kt)],
-            [(x1, y0), (x1, y1), (x1 - rt * kr, y1 - b * kr), (x1 - rt * kr, y0 + t * kr)],
-            [(x1, y1), (x0, y1), (x0 + l * kb, y1 - b * kb), (x1 - rt * kb, y1 - b * kb)],
-            [(x0, y1), (x0, y0), (x0 + l * kl, y0 + t * kl), (x0 + l * kl, y1 - b * kl)],
-        ];
+        let wedges = Self::wedges(&outer, widths);
         for i in 0..4 {
             if visible[i] {
                 self.dl.push(DisplayItem::FillRing { outer, inner, color: color(colors[i]), wedge: Some(wedges[i]) });
+            }
+        }
+        if split {
+            // Groove and ridge: the inner half in the other shade.
+            let middle = outer.inset(std::array::from_fn(|i| widths[i] - inner_half(widths[i])));
+            for i in 0..4 {
+                if visible[i] && both[i].0 != both[i].1 {
+                    self.dl.push(DisplayItem::FillRing { outer: middle, inner, color: color(both[i].1), wedge: Some(wedges[i]) });
+                }
             }
         }
     }
@@ -717,16 +1016,71 @@ impl Painter<'_> {
     }
 }
 
-/// Shading for 3-D border styles, following Blink's
-/// `BoxBorderPainter::CalculateBorderStyleColor`.
+/// The inner part of a groove or ridge border of `width`: Blink gives
+/// the outer part the odd pixel.
+fn inner_half(width: f32) -> f32 {
+    (width / 2.0).floor()
+}
+
+/// Each side's colours as painted: the outer half's and the inner
+/// half's, which differ only for `groove` and `ridge`.
+fn side_colors(s: &chrominos_style::ComputedStyle) -> [(Rgba, Rgba); 4] {
+    std::array::from_fn(|i| {
+        let style = s.border_style[i];
+        let three_d = matches!(style, BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge);
+        // Chrome paints the 3-D styles in this grey when the colour is
+        // `currentcolor` (Blink's `ComputedStyle::VisitedDependentColor`),
+        // except on tables and their parts, which shade the text colour.
+        let table_part = matches!(
+            s.display,
+            Display::Table
+                | Display::InlineTable
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+        );
+        let c = if three_d && s.border_color_current[i] && !table_part { Rgba::rgb(238, 238, 238) } else { s.border_color[i] };
+        match style {
+            BorderStyle::Groove => (border_side_color(BorderStyle::Inset, i, c), border_side_color(BorderStyle::Outset, i, c)),
+            BorderStyle::Ridge => (border_side_color(BorderStyle::Outset, i, c), border_side_color(BorderStyle::Inset, i, c)),
+            _ => (border_side_color(style, i, c), border_side_color(style, i, c)),
+        }
+    })
+}
+
+/// Shading for the `inset` and `outset` border styles, as Chrome paints
+/// them (`BoxBorderPainter::CalculateBorderStyleColor`): the shadowed
+/// sides darker and the lit ones lighter, except that a very dark colour
+/// is lightened first and a very light one is not lightened further.
 fn border_side_color(style: BorderStyle, side: usize, c: Rgba) -> Rgba {
+    const BASE_DARK: Rgba = Rgba { r: 0x20, g: 0x20, b: 0x20, a: 255 };
+    const BASE_LIGHT: Rgba = Rgba { r: 0xEB, g: 0xEB, b: 0xEB, a: 255 };
     let top_or_left = side == 0 || side == 3;
     let darken = match style {
-        BorderStyle::Inset | BorderStyle::Groove => top_or_left,
-        BorderStyle::Outset | BorderStyle::Ridge => !top_or_left,
+        BorderStyle::Inset => top_or_left,
+        BorderStyle::Outset => !top_or_left,
         _ => return c,
     };
-    if darken { dark(c) } else { light(c) }
+    let is_dark = luminance(c) <= luminance(BASE_DARK);
+    let c = if is_dark { light(c) } else { c };
+    if darken {
+        if is_dark { c } else { dark(c) }
+    } else if luminance(c) < luminance(BASE_LIGHT) {
+        light(c)
+    } else {
+        c
+    }
+}
+
+/// Relative luminance (WCAG), as Blink's `Color::Luminance`.
+fn luminance(c: Rgba) -> f32 {
+    let f = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
 }
 
 /// One border side: (side index, width, quad corners).
@@ -746,7 +1100,7 @@ fn dark(c: Rgba) -> Rgba {
 /// Blink's `Color::Light()`.
 fn light(c: Rgba) -> Rgba {
     if (c.r, c.g, c.b) == (0, 0, 0) {
-        return Rgba { r: 0xD3, g: 0xD3, b: 0xD3, a: c.a };
+        return Rgba { r: 0x54, g: 0x54, b: 0x54, a: c.a };
     }
     let (r, g, b) = (f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0);
     let v = r.max(g).max(b);
@@ -770,5 +1124,26 @@ mod tests {
         assert_eq!(light(Rgba::rgb(128, 128, 128)), Rgba::rgb(212, 212, 212));
         assert_eq!(border_side_color(BorderStyle::Inset, 0, Rgba::rgb(128, 128, 128)), Rgba::rgb(44, 44, 44));
         assert_eq!(border_side_color(BorderStyle::Solid, 0, Rgba::rgb(1, 2, 3)), Rgba::rgb(1, 2, 3));
+        // Measured in Chrome: very dark colours are lightened first, very
+        // light ones are not lightened further.
+        let grey = |v: u8| Rgba::rgb(v, v, v);
+        let inset = |v: u8| (border_side_color(BorderStyle::Inset, 0, grey(v)), border_side_color(BorderStyle::Inset, 2, grey(v)));
+        assert_eq!(inset(0), (grey(84), grey(168)));
+        assert_eq!(inset(0x20), (grey(116), grey(200)));
+        assert_eq!(inset(0x40), (grey(0), grey(148)));
+        assert_eq!(inset(0xee), (grey(154), grey(238)));
+        assert_eq!(inset(0xf0), (grey(156), grey(240)));
+        assert_eq!(border_side_color(BorderStyle::Outset, 0, grey(128)), grey(212));
+        // Groove is inset outside and outset inside; `currentcolor` paints
+        // 3-D styles in Blink's fixed grey.
+        let mut s = chrominos_style::ComputedStyle::initial();
+        s.border_style = [BorderStyle::Groove, BorderStyle::Inset, BorderStyle::Solid, BorderStyle::Ridge];
+        s.border_color = [grey(128); 4];
+        s.border_color_current = [false, true, true, false];
+        let c = side_colors(&s);
+        assert_eq!(c[0], (grey(44), grey(212)));
+        assert_eq!(c[1], (grey(238), grey(238)));
+        assert_eq!(c[2], (grey(128), grey(128)));
+        assert_eq!(c[3], (grey(212), grey(44)));
     }
 }

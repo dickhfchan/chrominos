@@ -120,6 +120,12 @@ struct PieceBuilder<'c, 'b> {
     /// The containing block's height, when definite: atomic inlines
     /// resolve percentage heights against it.
     cb_height: Option<f32>,
+    /// Whether lines wrap in each box around the walk: the container, then
+    /// the open inline boxes.
+    enclosing: Vec<bool>,
+    /// Whether lines wrap somewhere between the last text and here: in
+    /// that text's box, or in a box the walk passed through since.
+    gap_wraps: bool,
 }
 
 fn is_collapsible_ws(c: char) -> bool {
@@ -154,6 +160,8 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                     self.prev_space = true;
                 }
                 LayoutBoxKind::Inline => {
+                    self.gap_wraps |= self.enclosing.last().copied().unwrap_or(true);
+                    self.enclosing.push(child.style.white_space.wraps());
                     self.push(Piece {
                         kind: PieceKind::Open(child),
                         style: Arc::clone(&child.style),
@@ -162,6 +170,8 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                         break_after: false,
                     });
                     self.walk(&child.children);
+                    self.enclosing.pop();
+                    self.gap_wraps |= self.enclosing.last().copied().unwrap_or(true);
                     // A break opportunity after the last word moves past the
                     // close marker so the box's end stays on that line.
                     let moved = self.pieces.last_mut().is_some_and(|p| std::mem::replace(&mut p.break_after, false));
@@ -229,10 +239,44 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
 
     fn text_piece(&self, text: String, style: &Arc<ComputedStyle>, trailing_space: bool, break_after: bool) -> Piece<'b> {
         let font = self.ctx.font_for(style);
-        let run = self.ctx.fonts.shape(&text, font);
+        let mut run = self.ctx.fonts.shape(&text, font);
+        let (ws, ls) = (style.word_spacing, style.letter_spacing);
+        if ws != 0.0 || ls != 0.0 {
+            // `letter-spacing` after every character, `word-spacing` after
+            // every space (CSS Text 3 §8).
+            let mut spaced = (*run).clone();
+            let mut shift = 0.0;
+            for g in &mut spaced.glyphs {
+                g.x += shift;
+                let space = matches!(text.as_bytes().get(g.cluster as usize), Some(b' ')) || text[(g.cluster as usize).min(text.len())..].starts_with('\u{a0}');
+                let add = ls + if space { ws } else { 0.0 };
+                g.advance += add;
+                shift += add;
+            }
+            spaced.width += shift;
+            run = Arc::new(spaced);
+        }
         let metrics = self.ctx.fonts.metrics(font);
-        let trailing = if trailing_space { self.ctx.fonts.shape(" ", font).width } else { 0.0 };
+        // The space is shaped with the text around it in a browser: the
+        // kerning between the word's last character and the space counts
+        // (and the space's with the next word, see `push_word`).
+        let trailing = if trailing_space { self.ctx.fonts.shape(" ", font).width + text.chars().next_back().map_or(0.0, |c| self.pair_kerning(c, ' ', font)) } else { 0.0 };
+        let trailing = if trailing_space { (trailing + ws + ls).max(0.0) } else { trailing };
         Piece { width: run.width, kind: PieceKind::Text { text, run, font, metrics }, style: Arc::clone(style), trailing, break_after }
+    }
+
+    /// The kerning a font applies between `a` and `b` when they are shaped
+    /// together (Latin text only: elsewhere joining and ligatures make the
+    /// difference something else).
+    fn pair_kerning(&self, a: char, b: char, font: chrominos_text::Font) -> f32 {
+        if !(a.is_ascii_graphic() || a == ' ') || !(b.is_ascii_graphic() || b == ' ') {
+            return 0.0;
+        }
+        let fonts = &self.ctx.fonts;
+        let (mut one, mut two) = ([0u8; 4], [0u8; 4]);
+        let pair: String = [a, b].iter().collect();
+        let k = fonts.shape(&pair, font).width - fonts.shape(a.encode_utf8(&mut one), font).width - fonts.shape(b.encode_utf8(&mut two), font).width;
+        if k.abs() < 0.001 { 0.0 } else { k }
     }
 
     fn text(&mut self, text: &str, style: &Arc<ComputedStyle>) {
@@ -273,6 +317,28 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
     /// Pushes a run of non-space text, split at its soft wrap opportunities
     /// (see [`soft_wrap_opportunities`]).
     fn push_segments(&mut self, word: String, style: &Arc<ComputedStyle>, trailing_space: bool, break_after: bool) {
+        // A break between this text and the text right before it in
+        // another element (`browser.<sup>[4]</sup>`): the opportunity is
+        // before the inline boxes this text opens in.
+        // The line may wrap there if it wraps in either text's box or in
+        // one between them (two `nowrap` footnote markers part from each
+        // other and from the sentence before them, as in Blink, whose
+        // line breaker asks at every change of `white-space`).
+        let gap_wraps = std::mem::replace(&mut self.gap_wraps, false) || style.white_space.wraps();
+        if let Some(first) = word.chars().next() {
+            let before = self.pieces.iter().rev().find(|p| !matches!(p.kind, PieceKind::Open(_) | PieceKind::Close(_)));
+            let joined = before.is_some_and(|p| match &p.kind {
+                PieceKind::Text { text, .. } => (gap_wraps || p.style.white_space.wraps()) && p.trailing == 0.0 && !p.break_after && text.chars().next_back().is_some_and(|last| last.is_ascii() && first.is_ascii() && ascii_break(last, first)),
+                _ => false,
+            });
+            if joined {
+                let opens = self.pieces.iter().rev().take_while(|p| matches!(p.kind, PieceKind::Open(_))).count();
+                let at = self.pieces.len() - opens;
+                if let Some(p) = at.checked_sub(1).and_then(|i| self.pieces.get_mut(i)) {
+                    p.break_after = true;
+                }
+            }
+        }
         if !style.white_space.wraps() || word.is_ascii() && word.bytes().all(|b| b.is_ascii_alphanumeric()) {
             self.push_word(word, style, trailing_space, break_after);
             return;
@@ -297,6 +363,31 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
     /// `anywhere` in intrinsic sizing, every character is a break point, so
     /// the min-content width is the widest character.
     fn push_word(&mut self, word: String, style: &Arc<ComputedStyle>, trailing_space: bool, break_after: bool) {
+        // A browser shapes the text of a line as one run per font, across
+        // the edges of inline boxes that take no room (`<a>`, `<span>`):
+        // the kerning between this word (or the space it is) and the text
+        // before it counts, to that text's advance.
+        let font = self.ctx.font_for(style);
+        let before = self.pieces.iter().rposition(|p| !(matches!(p.kind, PieceKind::Open(_) | PieceKind::Close(_)) && p.width == 0.0));
+        if let Some(i) = before
+            && let PieceKind::Text { font: f, text, .. } = &self.pieces[i].kind
+            && *f == font
+        {
+            let last = text.chars().next_back();
+            let spaced = self.pieces[i].trailing > 0.0;
+            let k = match (word.chars().next(), last) {
+                (Some(first), _) if spaced => Some((self.pair_kerning(' ', first, font), true)),
+                (Some(first), Some(last)) => Some((self.pair_kerning(last, first, font), false)),
+                // A space in another element than the word before it.
+                (None, Some(last)) if trailing_space && i + 1 < self.pieces.len() => Some((self.pair_kerning(last, ' ', font), false)),
+                _ => None,
+            };
+            match k {
+                Some((k, true)) => self.pieces[i].trailing += k,
+                Some((k, false)) => self.pieces[i].width += k,
+                None => {}
+            }
+        }
         let p = self.text_piece(word, style, trailing_space, break_after);
         let limit = match (style.overflow_wrap, self.avail) {
             (OverflowWrap::Normal, _) | (OverflowWrap::BreakWord, None) => None,
@@ -373,22 +464,37 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
     }
 }
 
+/// Whether a line may break between the ASCII characters `p` and `n`
+/// with no space between them: Blink's own table (`kAsciiLineBreakTable`
+/// in `text_break_iterator.cc`), not UAX #14. Measured in Chrome 158 for
+/// every pair of printable ASCII characters:
+///
+/// * after `-`: before letters, digits and ``"#%&'(*+<=>@[\^_`{|~``;
+/// * after `?`: before letters, digits and ``#$%&(*+<=>@[\^_`{|~``;
+/// * after any of ``!"#%&)*+,.:;=>\]|}~``: before an opening `(<[{`
+///   (so `word.[4]` and `[2][3]` break before the bracket);
+/// * nowhere else: not after `/`, letters, digits or an opening bracket.
+fn ascii_break(p: char, n: char) -> bool {
+    match p {
+        '-' => n.is_ascii_alphanumeric() || "\"#%&'(*+<=>@[\\^_`{|~".contains(n),
+        '?' => n.is_ascii_alphanumeric() || "#$%&(*+<=>@[\\^_`{|~".contains(n),
+        '!' | '"' | '#' | '%' | '&' | ')' | '*' | '+' | ',' | '.' | ':' | ';' | '=' | '>' | '\\' | ']' | '|' | '}' | '~' => matches!(n, '(' | '<' | '[' | '{'),
+        _ => false,
+    }
+}
+
 /// Byte offsets inside a run of non-space text where a line may break.
 ///
-/// Between two ASCII characters Blink consults its own table
-/// (`kAsciiLineBreakTable` in `text_break_iterator.cc`) rather than ICU;
-/// measured in Chrome (`tests/pages/033-overflow-wrap.html`), letters and
-/// digits break only after `-` and `?`, never after `/`, `!` or brackets.
-/// Elsewhere (CJK, other scripts, mixed pairs) the Unicode line breaking
-/// algorithm (UAX #14) decides.
+/// Between two ASCII characters [`ascii_break`] decides. Elsewhere (CJK,
+/// other scripts, mixed pairs) the Unicode line breaking algorithm
+/// (UAX #14) does.
 fn soft_wrap_opportunities(word: &str) -> Vec<usize> {
     let uax: Vec<usize> = unicode_linebreak::linebreaks(word).map(|(i, _)| i).filter(|&i| i < word.len()).collect();
     let mut out = Vec::new();
     let mut chars = word.char_indices().peekable();
     while let Some((_, p)) = chars.next() {
         let Some(&(i, n)) = chars.peek() else { break };
-        let allowed =
-            if p.is_ascii() && n.is_ascii() { matches!(p, '-' | '?') && n.is_ascii_alphanumeric() } else { uax.binary_search(&i).is_ok() };
+        let allowed = if p.is_ascii() && n.is_ascii() { ascii_break(p, n) } else { uax.binary_search(&i).is_ok() };
         if allowed {
             out.push(i);
         }
@@ -454,6 +560,33 @@ fn atomic_ascent(ctx: &LayoutContext<'_>, a: &AtomicLayout<'_>, parent: &Compute
     })
 }
 
+/// How far the baseline of an inline box with `style` is above its
+/// parent's (`parent`: the inline box around it, or the block container),
+/// per its `vertical-align` (CSS 2 §10.8.1, Blink's
+/// `InlineBoxState::ComputeTextMetrics` and `BaselineShift`). `top` and
+/// `bottom` align to the line box, which is not done for inline boxes:
+/// they stay on the baseline.
+fn inline_box_shift(ctx: &LayoutContext<'_>, style: &ComputedStyle, parent: &ComputedStyle) -> f32 {
+    if style.vertical_align == VerticalAlign::Baseline {
+        return 0.0;
+    }
+    let own = ctx.fonts.metrics(ctx.font_for(style));
+    let pm = || ctx.fonts.metrics(ctx.font_for(parent));
+    let (above, below) = line_extents(ctx, style, &own);
+    match style.vertical_align {
+        VerticalAlign::Baseline | VerticalAlign::Top | VerticalAlign::Bottom => 0.0,
+        // Not floored, as measured in Chrome (a 16px parent raises by
+        // 6.33px and lowers by 4.2px).
+        VerticalAlign::Sub => -(parent.font_size / 5.0 + 1.0),
+        VerticalAlign::Super => parent.font_size / 3.0 + 1.0,
+        VerticalAlign::Shift(lp) => lp.resolve(style.used_line_height(own.line_spacing)),
+        // The box's middle at the parent's baseline plus half its x-height.
+        VerticalAlign::Middle => (pm().x_height / 2.0).floor() + (above + below) / 2.0 - above,
+        VerticalAlign::TextTop => pm().ascent - above,
+        VerticalAlign::TextBottom => below - pm().descent,
+    }
+}
+
 /// The strut: extents of an empty line in a block with `style`.
 pub(crate) fn strut(ctx: &LayoutContext<'_>, style: &ComputedStyle) -> (f32, f32) {
     let metrics = ctx.fonts.metrics(ctx.font_for(style));
@@ -516,7 +649,7 @@ pub(crate) fn layout<'b>(
 ) -> InlineLayout<'b> {
     const EPSILON: f32 = 0.01;
     let mut builder =
-        PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: Some(avail), cb_height };
+        PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: Some(avail), cb_height, enclosing: vec![container.white_space.wraps()], gap_wraps: false };
     builder.walk(children);
     let PieceBuilder { pieces, mut atomics, floats, .. } = builder;
     let placed = vec![false; floats.len()];
@@ -597,7 +730,7 @@ pub(crate) fn layout<'b>(
                     }
                     PieceKind::OutOfFlow(b) => {
                         let x = if b.style.positioned_from_inline { line_left } else { 0.0 };
-                        oof.push(OofCandidate { b, static_pos: (x, y), parent: None });
+                        oof.push(OofCandidate { b, static_pos: (x, y), parent: None, align: None });
                     }
                     _ => {}
                 }
@@ -615,27 +748,53 @@ pub(crate) fn layout<'b>(
             above = above.max(a);
             below = below.max(b);
         };
-        for b in &carried {
+        // How far each inline box's baseline is above the line's
+        // (`vertical-align` on inline boxes, CSS 2 §10.8.1), summed down
+        // the boxes open around each piece.
+        let mut shifts: Vec<f32> = Vec::with_capacity(carried.len());
+        for (k, b) in carried.iter().enumerate() {
+            let parent: &ComputedStyle = if k == 0 { container } else { &carried[k - 1].style };
+            shifts.push(shifts.last().copied().unwrap_or(0.0) + inline_box_shift(ctx, &b.style, parent));
+        }
+        let carried_shifts = shifts.clone();
+        let mut around: Vec<&ComputedStyle> = carried.iter().map(|b| &*b.style).collect();
+        let mut piece_shift = vec![0.0f32; line.len()];
+        for (i, p) in line.iter().enumerate() {
+            match &p.kind {
+                PieceKind::Open(b) => {
+                    let parent = around.last().copied().unwrap_or(container);
+                    shifts.push(shifts.last().copied().unwrap_or(0.0) + inline_box_shift(ctx, &b.style, parent));
+                    around.push(&b.style);
+                    piece_shift[i] = shifts.last().copied().unwrap_or(0.0);
+                }
+                PieceKind::Close(_) => {
+                    shifts.pop();
+                    around.pop();
+                }
+                _ => piece_shift[i] = shifts.last().copied().unwrap_or(0.0),
+            }
+        }
+        for (b, shift) in carried.iter().zip(&carried_shifts) {
             let m = ctx.fonts.metrics(ctx.font_for(&b.style));
             let (a, d) = line_extents(ctx, &b.style, &m);
-            contribute(a, d);
+            contribute(a + shift, d - shift);
         }
-        for p in line {
+        for (p, &shift) in line.iter().zip(&piece_shift) {
             match &p.kind {
                 PieceKind::Text { metrics, .. } => {
                     let (a, d) = line_extents(ctx, &p.style, metrics);
-                    contribute(a, d);
+                    contribute(a + shift, d - shift);
                 }
                 PieceKind::Open(b) => {
                     let m = ctx.fonts.metrics(ctx.font_for(&b.style));
                     let (a, d) = line_extents(ctx, &b.style, &m);
-                    contribute(a, d);
+                    contribute(a + shift, d - shift);
                 }
                 PieceKind::Atomic(i) => {
                     if let Atomic::Laid(a) = &atomics[*i]
                         && let Some(above) = atomic_ascent(ctx, a, container)
                     {
-                        contribute(above, a.height - above);
+                        contribute(above + shift, a.height - above - shift);
                     }
                 }
                 _ => {}
@@ -676,11 +835,12 @@ pub(crate) fn layout<'b>(
         // --- place pieces ---------------------------------------------------
         let mut box_frags: Vec<(usize, BoxFragment)> = Vec::new();
         let mut text_frags: Vec<Fragment> = Vec::new();
-        // (box, start x of border box, has inline-start edge)
-        let mut open: Vec<(&LayoutBox, f32, bool)> = carried.iter().map(|b| (*b, x, false)).collect();
-        let inline_box_rect = |b: &LayoutBox, x0: f32, x1: f32, first: bool, last: bool| {
+        // (box, start x of border box, has inline-start edge, baseline shift)
+        let mut open: Vec<(&LayoutBox, f32, bool, f32)> = carried.iter().zip(&carried_shifts).map(|(b, &shift)| (*b, x, false, shift)).collect();
+        let inline_box_rect = |b: &LayoutBox, x0: f32, x1: f32, first: bool, last: bool, shift: f32| {
             let m = ctx.fonts.metrics(ctx.font_for(&b.style));
             let s = &b.style;
+            let baseline = baseline - shift;
             let top = baseline - m.ascent - s.padding[0].resolve(avail) - s.border_width[0];
             let bottom = baseline + m.descent + s.padding[2].resolve(avail) + s.border_width[2];
             BoxFragment {
@@ -710,33 +870,39 @@ pub(crate) fn layout<'b>(
                         style: Arc::clone(&p.style),
                         font: *font,
                         metrics: *metrics,
-                        origin: (x, baseline),
+                        origin: (x, baseline - piece_shift[i]),
                         run: Arc::clone(run),
                         decoration_width: p.width + if is_last { 0.0 } else { p.trailing },
                         text: text.clone(),
                     }));
-                    x += p.width + p.trailing;
+                    // The space after the line's last word is dropped
+                    // (CSS Text 3 §4.1.2): the inline boxes around it
+                    // end at the word.
+                    x += p.width + if is_last { 0.0 } else { p.trailing };
                 }
                 PieceKind::Open(b) => {
                     let ml = b.style.margin[3].resolve(avail).unwrap_or(0.0);
-                    open.push((b, x + ml, true));
+                    open.push((b, x + ml, true, piece_shift[i]));
                     x += p.width;
                 }
                 PieceKind::Close(b) => {
                     let mr = b.style.margin[1].resolve(avail).unwrap_or(0.0);
                     let x_end = x + p.width - mr;
-                    if let Some((ob, x0, first)) = open.pop() {
+                    if let Some((ob, x0, first, shift)) = open.pop() {
                         debug_assert!(std::ptr::eq(ob, *b));
-                        box_frags.push((open.len(), inline_box_rect(b, x0, x_end, first, true)));
+                        box_frags.push((open.len(), inline_box_rect(b, x0, x_end, first, true, shift)));
                     }
                     x += p.width;
                 }
                 PieceKind::Atomic(idx) => {
                     if let Atomic::Laid(a) = &mut atomics[*idx] {
+                        // A box aligned to the line's top or bottom still
+                        // moves with the inline boxes around it that are
+                        // raised or lowered (as in Blink).
                         let top = match a.fragment.style.vertical_align {
-                            VerticalAlign::Top => line_top,
-                            VerticalAlign::Bottom => line_bottom - a.height,
-                            _ => baseline - atomic_ascent(ctx, a, container).unwrap_or(a.baseline),
+                            VerticalAlign::Top => line_top - piece_shift[i],
+                            VerticalAlign::Bottom => line_bottom - a.height - piece_shift[i],
+                            _ => baseline - piece_shift[i] - atomic_ascent(ctx, a, container).unwrap_or(a.baseline),
                         };
                         let (dx, dy) = (x, top);
                         let mut f = a.fragment.clone();
@@ -751,23 +917,31 @@ pub(crate) fn layout<'b>(
                 // A box that was inline continues the line; one that was
                 // block-level starts at the content box's left, on a line of
                 // its own after any content already on this one (Chrome).
-                PieceKind::OutOfFlow(b) if b.style.positioned_from_inline => oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None }),
+                PieceKind::OutOfFlow(b) if b.style.positioned_from_inline => oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None, align: None }),
                 PieceKind::OutOfFlow(b) => {
                     let after_content = seen_content[i];
-                    oof.push(OofCandidate { b, static_pos: (0.0, if after_content { line_bottom } else { line_top }), parent: None });
+                    oof.push(OofCandidate { b, static_pos: (0.0, if after_content { line_bottom } else { line_top }), parent: None, align: None });
                 }
                 PieceKind::ForcedBreak | PieceKind::Float(_) => {}
             }
         }
         // Boxes still open continue on the next line.
         carried = open.iter().map(|(b, ..)| *b).collect();
-        for (depth, (b, x0, first)) in open.into_iter().enumerate() {
-            box_frags.push((depth, inline_box_rect(b, x0, x, first, false)));
+        for (depth, (b, x0, first, shift)) in open.into_iter().enumerate() {
+            box_frags.push((depth, inline_box_rect(b, x0, x, first, false, shift)));
         }
         box_frags.sort_by_key(|(depth, _)| *depth);
         fragments.extend(box_frags.into_iter().map(|(_, f)| Fragment::Box(f)));
         fragments.extend(text_frags);
         y += above + below;
+        // A `<br>` with `clear` (`<br clear=all>`): the next line starts
+        // below the floats it clears (CSS 2 §9.5.2).
+        if i > start
+            && matches!(pieces[i - 1].kind, PieceKind::ForcedBreak)
+            && let Some(clear) = fp.space.clearance_y(pieces[i - 1].style.clear)
+        {
+            y = y.max(clear - origin.1);
+        }
     }
     for f in deferred {
         fp.place(f, y);
@@ -790,8 +964,8 @@ fn line_has_content(line: &[Piece<'_>]) -> bool {
 }
 
 /// Min-content and max-content widths of inline content.
-pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox]) -> (f32, f32) {
-    let mut b = PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: None, cb_height: None };
+pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox], container: &ComputedStyle) -> (f32, f32) {
+    let mut b = PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: None, cb_height: None, enclosing: vec![container.white_space.wraps()], gap_wraps: false };
     b.walk(children);
     let width_of = |p: &Piece<'_>, min: bool| -> f32 {
         match (&p.kind, min) {

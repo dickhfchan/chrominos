@@ -154,6 +154,33 @@ fn to_content_size(style: &ComputedStyle, specified: Option<f32>, border_padding
     })
 }
 
+/// The content width `width: min-content | max-content | fit-content`
+/// gives `b` (CSS Sizing 3 §3.1), within its `min-width` and `max-width`;
+/// `None` without such a keyword. `avail` is the containing block's width.
+pub(crate) fn keyword_width(ctx: &LayoutContext<'_>, b: &LayoutBox, avail: f32) -> Option<f32> {
+    use chrominos_css::properties::SizeKeyword;
+    let s = &b.style;
+    let keyword = s.width_keyword?;
+    if b.replaced.is_some() {
+        return None;
+    }
+    let bp = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(avail) + s.padding[3].resolve(avail);
+    let margins = s.margin[1].resolve(avail).unwrap_or(0.0) + s.margin[3].resolve(avail).unwrap_or(0.0);
+    let (min, max) = content_sizes(ctx, b);
+    let mut w = match keyword {
+        SizeKeyword::MinContent => min,
+        SizeKeyword::MaxContent => max,
+        SizeKeyword::FitContent => min.max((avail - bp - margins).max(0.0)).min(max),
+    };
+    if let Some(m) = to_content_size(s, s.max_width.resolve(avail), bp) {
+        w = w.min(m);
+    }
+    if let Some(m) = to_content_size(s, s.min_width.resolve(avail), bp) {
+        w = w.max(m);
+    }
+    Some(w)
+}
+
 /// CSS 2 §10.3.3 (+ §10.4 min/max) for block-level, non-replaced boxes.
 fn resolve_horizontal(style: &ComputedStyle, cb_width: f32, width_override: Option<f32>) -> Horizontal {
     let border_left = style.border_width[3];
@@ -220,6 +247,8 @@ fn solve_margins(
 /// and captions, `flow-root`, and flex/grid/table containers.
 pub(crate) fn establishes_bfc(b: &LayoutBox) -> bool {
     b.style.is_out_of_flow()
+        // Multi-column containers (CSS Multi-column 1 §2).
+        || ((b.style.multicol.0 || b.style.multicol.1) && b.kind == LayoutBoxKind::Block)
         // Scroll containers (not `overflow: clip`), CSS Overflow 3 §3.
         || (b.style.is_scroll_container() && b.kind == LayoutBoxKind::Block)
         || matches!(
@@ -276,7 +305,11 @@ pub(crate) fn layout_block<'b>(
     let is_table = matches!(s.display, Display::Table | Display::InlineTable);
     // A block-level table's width comes from its columns (CSS 2
     // §17.5.2.2); its margins are then solved as for a specified width.
-    let table_width = (is_table && input.width_override.is_none()).then(|| table::used_width(ctx, b, cb.width));
+    let table_width = (is_table && input.width_override.is_none())
+        .then(|| table::used_width(ctx, b, cb.width))
+        // A width keyword is a width from the content too: margins are
+        // solved around it (`width: fit-content; margin: auto` centres).
+        .or_else(|| if input.width_override.is_none() && b.control.is_none() { keyword_width(ctx, b, cb.width) } else { None });
     let replaced = b.replaced.map(|n| replaced::used_size(s, n, Some(cb.width), cb.height));
     let h = match (input.width_override, replaced) {
         // Block-level replaced: the used width, then §10.3.4 margins.
@@ -315,6 +348,19 @@ pub(crate) fn layout_block<'b>(
         .or_else(|| control::intrinsic_height(ctx, b));
     let min_h = to_content_size(s, s.min_height.resolve_opt(cb.height), bp_v).unwrap_or(0.0);
     let max_h = to_content_size(s, s.max_height.resolve_opt(cb.height), bp_v);
+    // `aspect-ratio` gives an auto height from the width (CSS Sizing 4
+    // §5.1), of the box `box-sizing` names. The content may still make
+    // the box taller unless it is a scroll container (§5.3, the
+    // automatic minimum size).
+    let ratio_h = match s.aspect_ratio {
+        Some((_, r)) if specified_h.is_none() && b.replaced.is_none() && !is_table && b.control.is_none() && !input.natural_height => Some(match s.box_sizing {
+            BoxSizing::ContentBox => h.content_width / r,
+            BoxSizing::BorderBox => (h.border_box_width() / r - bp_v).max(0.0),
+        }),
+        _ => None,
+    };
+    let ratio_grows = ratio_h.is_some() && !s.is_scroll_container() && s.min_height.is_auto();
+    let specified_h = specified_h.or(ratio_h);
 
     let border_x = cb.x + h.margin_left;
     let content_x = border_x + h.border_left + h.padding_left;
@@ -339,7 +385,15 @@ pub(crate) fn layout_block<'b>(
     }
     let mut cursor = border_y.map_or(cursor_y, |y| y + bt + pt);
 
-    let child_cb = ContainingBlock { x: content_x, width: h.content_width, height: specified_h };
+    // A multi-column container lays its content out one column wide and
+    // then cuts it into columns.
+    let columns = if is_table || s.is_flex_container() || s.is_grid_container() || b.replaced.is_some() || b.control.is_some() {
+        None
+    } else {
+        crate::columns::Columns::of(s, h.content_width)
+    };
+    let flow_width = columns.map_or(h.content_width, |c| c.width);
+    let child_cb = ContainingBlock { x: content_x, width: flow_width, height: if columns.is_some() { None } else { specified_h } };
     let mut children: Vec<Fragment> = Vec::new();
     let mut oof: Vec<OofCandidate<'b>> = Vec::new();
     let mut first_baseline = None;
@@ -350,7 +404,8 @@ pub(crate) fn layout_block<'b>(
         let y = cursor + child_strut.resolve();
         child_strut = MarginStrut::default();
         border_y.get_or_insert(y);
-        let ti = table::TableInput { x: content_x, y, width: h.content_width, height: specified_h, min_height: min_h };
+        let edges = [bt + pt, h.border_right + h.padding_right, bb + pb, h.border_left + h.padding_left];
+        let ti = table::TableInput { x: content_x, y, width: h.content_width, height: specified_h, min_height: min_h, edges };
         let to = table::layout(ctx, b, &ti);
         children.extend(to.fragments);
         oof.extend(to.oof);
@@ -383,7 +438,7 @@ pub(crate) fn layout_block<'b>(
         cursor = y + go.content_height;
     } else if b.has_inline_children() {
         let y = cursor + child_strut.resolve();
-        let il = inline::layout(ctx, &b.children, s, h.content_width, specified_h, (content_x, y), space);
+        let il = inline::layout(ctx, &b.children, s, flow_width, specified_h, (content_x, y), space);
         let has_content = il.has_content();
         for mut f in il.fragments {
             f.translate(content_x, y);
@@ -404,7 +459,7 @@ pub(crate) fn layout_block<'b>(
         let block_align = matches!(s.text_align, TextAlign::WebkitCenter | TextAlign::WebkitRight).then_some(s.text_align);
         for child in &b.children {
             if child.style.is_absolutely_positioned() {
-                oof.push(OofCandidate { b: child, static_pos: (child_cb.x, cursor + child_strut.resolve()), parent: None });
+                oof.push(OofCandidate { b: child, static_pos: (child_cb.x, cursor + child_strut.resolve()), parent: None, align: None });
                 continue;
             }
             if child.style.is_floating() {
@@ -518,7 +573,18 @@ pub(crate) fn layout_block<'b>(
     }
 
     let natural_h = if collapse_bottom { cursor - content_y } else { cursor + child_strut.resolve() - content_y };
+    let (natural_h, float_bottom) = match columns {
+        Some(cols) => {
+            // The floats are part of what is cut into columns.
+            let flow = float_bottom.map_or(natural_h, |fb| natural_h.max(fb - content_y));
+            (crate::columns::fragment(ctx, s, cols, &mut children, content_x, content_y, flow, specified_h, max_h), None)
+        }
+        None => (natural_h, float_bottom),
+    };
     let mut content_h = table_height.or(specified_h).unwrap_or(natural_h);
+    if ratio_grows {
+        content_h = content_h.max(natural_h);
+    }
     // BFC roots with auto height grow to contain their floats (CSS 2 §10.6.7).
     if auto_height && let Some(fb) = float_bottom {
         content_h = content_h.max(fb - content_y);
@@ -657,12 +723,22 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
         Some(replaced::used_size(s, n, Some(avail), None).0)
     } else if s.width.is_auto() && b.control.is_some() {
         control::auto_width(ctx, b, avail)
+    } else if let Some(w) = keyword_width(ctx, b, avail) {
+        Some(w)
     } else if s.width.is_auto() {
         let bp = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(avail) + s.padding[3].resolve(avail);
         let margins = s.margin[1].resolve(avail).unwrap_or(0.0) + s.margin[3].resolve(avail).unwrap_or(0.0);
         let (min, max) = content_sizes(ctx, b);
         let fit = (avail - bp - margins).max(0.0);
-        Some(min.max(fit).min(max))
+        // Shrink-to-fit, then `max-width` and `min-width` (CSS 2 §10.4).
+        let mut w = min.max(fit).min(max);
+        if let Some(m) = to_content_size(s, s.max_width.resolve(avail), bp) {
+            w = w.min(m);
+        }
+        if let Some(m) = to_content_size(s, s.min_width.resolve(avail), bp) {
+            w = w.max(m);
+        }
+        Some(w)
     } else {
         None
     };
@@ -691,7 +767,11 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
     // (CSS 2 §10.8.1).
     let baseline = match b.control.as_ref().map(|c| &c.kind) {
         Some(control::ControlKind::Checkbox | control::ControlKind::Radio) => mt + bb.height,
-        _ if s.is_scroll_container() => height,
+        // Only an inline-block: an inline flex or grid container keeps
+        // its items' baseline whatever its `overflow` (Chrome; a button
+        // styled `display: inline-flex; overflow: hidden` sits on the
+        // line like its neighbours).
+        _ if s.is_scroll_container() && !s.is_flex_container() && !s.is_grid_container() => height,
         _ => out.last_baseline.unwrap_or(height),
     };
     AtomicLayout { baseline, width: (ml + bb.width + mr).max(0.0), height, fragment, oof }
@@ -715,7 +795,21 @@ pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32
     if let Some(s) = SIZES.with(|c| c.borrow().get(&key).copied()) {
         return s;
     }
-    let s = content_sizes_uncached(ctx, b);
+    let mut s = content_sizes_uncached(ctx, b);
+    // `aspect-ratio` with a definite height: that height's width is the
+    // box's content size both ways (CSS Sizing 4 §5.1).
+    if let Some((_, r)) = b.style.aspect_ratio
+        && b.replaced.is_none()
+        && b.style.width.is_auto()
+        && let LengthPercentageAuto::Px(h) = b.style.height
+    {
+        let bp_h = b.style.border_width[1] + b.style.border_width[3] + b.style.padding[1].resolve(0.0) + b.style.padding[3].resolve(0.0);
+        let w = match b.style.box_sizing {
+            BoxSizing::ContentBox => h * r,
+            BoxSizing::BorderBox => (h * r - bp_h).max(0.0),
+        };
+        s = (w, w);
+    }
     SIZES.with(|c| c.borrow_mut().insert(key, s));
     s
 }
@@ -738,7 +832,7 @@ fn content_sizes_uncached(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) 
         return (w, w);
     }
     if b.has_inline_children() {
-        return inline::intrinsic(ctx, &b.children);
+        return inline::intrinsic(ctx, &b.children, &b.style);
     }
     // Adjacent floats sit side by side, so their max-content contributions
     // add up until cleared (as in Blink's `ComputeBlockIntrinsicSizes`).
@@ -769,6 +863,22 @@ fn content_sizes_uncached(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) 
 
 /// Min-/max-content contributions of `b` (margin box), CSS Sizing 3 §5.
 pub(crate) fn contribution(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
+    let (min, max) = contribution_uncompressed(ctx, b);
+    // A replaced element whose width or max-width is a percentage can be
+    // squeezed to nothing: its min-content contribution is zero (CSS
+    // Sizing 3 §5.2.2, Blink's `LayoutReplaced::ComputeIntrinsicLogicalWidths`).
+    // `img { max-width: 100% }` then lets its flex item or table cell shrink.
+    let s = &b.style;
+    let percent = |l: LengthPercentageAuto| matches!(l, LengthPercentageAuto::Percent(_) | LengthPercentageAuto::Calc { .. });
+    if b.replaced.is_some() && (percent(s.width) || percent(s.max_width)) {
+        let fixed = |l: LengthPercentageAuto| if let LengthPercentageAuto::Px(v) = l { v } else { 0.0 };
+        let edges = fixed(s.margin[1]) + fixed(s.margin[3]) + s.border_width[1] + s.border_width[3] + s.padding[1].resolve(0.0) + s.padding[3].resolve(0.0);
+        return (edges.min(min), max);
+    }
+    (min, max)
+}
+
+fn contribution_uncompressed(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
     let s = &b.style;
     let fixed = |l: LengthPercentageAuto| match l {
         LengthPercentageAuto::Px(v) => v,
@@ -783,15 +893,32 @@ pub(crate) fn contribution(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32)
         return (w + mbp, w + mbp);
     }
     let (mut min, mut max) = content_sizes(ctx, b);
+    // In content-box terms: with `box-sizing: border-box` the limits
+    // include the border and padding added below.
     if let LengthPercentageAuto::Px(m) = s.max_width {
+        let m = to_content_size(s, Some(m), bp).unwrap_or(m);
         min = min.min(m);
         max = max.min(m);
     }
     if let LengthPercentageAuto::Px(m) = s.min_width {
+        let m = to_content_size(s, Some(m), bp).unwrap_or(m);
         min = min.max(m);
         max = max.max(m);
     }
     (min + mbp, max + mbp)
+}
+
+/// [`contribution`] for a table cell: a specified width never makes the
+/// cell narrower than its content (CSS Tables 3 §3.8.2: the cell's
+/// min-content width is its content's; the width only raises the
+/// max-content width).
+pub(crate) fn cell_contribution(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
+    let s = &b.style;
+    let LengthPercentageAuto::Px(w) = s.width else { return contribution(ctx, b) };
+    let bp = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(0.0) + s.padding[3].resolve(0.0);
+    let w = to_content_size(s, Some(w), bp).unwrap_or(w);
+    let (min, _) = content_sizes(ctx, b);
+    (min + bp, w.max(min) + bp)
 }
 
 #[cfg(test)]

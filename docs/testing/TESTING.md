@@ -79,6 +79,19 @@ For each page the harness:
 | 104-shadow-dom | 0.32% (declarative shadow roots, scoped styles, slots, custom elements; text anti-aliasing) | 0.4% |
 | 105-css-images | 0.30% (`url()` backgrounds sized, positioned and tiled; image, gradient and tiled masks; scaled SVGs are resampled, Chrome redraws them) | 0.4% |
 | 106-video | 0.14% (first frames of an H.264 High-profile clip with B-frames at natural size, a set width and letterboxed in a fixed box; a poster; an empty 300×150 box; a frame shown after a script seek from `loadedmetadata`; decoded colours within 1 level of Chrome's; the frame videos use `preload="auto"` because headless Chrome paints a `preload="metadata"` video's first frame only when decoding beats the screenshot) | 1.0% |
+| 107-abspos-static-in-line | 0.00% | 0.1% |
+| 108-webkit-center-blocks | 0.00% | 0.1% |
+| 109-legacy-attributes | 0.00% (table, cell, `<hr>`, `<center>`, `<br clear>` hints; no text) | 0.1% |
+| 110-intrinsic-widths-and-aspect-ratio | 0.00% | 0.1% |
+| 111-table-captions-and-column-widths | 0.00% | 0.1% |
+| 112-multicol-root-clip-path-br-clear | 0.00% | 0.1% |
+| 113-3d-border-shading | 0.15% (mitre anti-aliasing) | 0.3% |
+| 114-dashed-dotted-double-borders | 0.11% (dash-end anti-aliasing) | 0.3% |
+| 115-abspos-static-position-in-flex-and-grid | 0.00% | 0.1% |
+| 116-broken-images-and-alt-text | 0.51% (text) | 1% |
+| 117-collapsed-table-borders | 0.01% | 0.1% |
+| 118-multi-column-layout | 3.20% (text; every box where Chrome has it) | 4.5% |
+| 119-small-caps-spacing-content-visibility | 0.68% (text) | 1.2% |
 
 The remaining text mismatch is glyph-edge anti-aliasing: CoreText versus
 tiny-skia (ADR-0002). Line positions, line breaks and ink bounding boxes match
@@ -117,6 +130,27 @@ so the capture is exactly what users see. Calibrate the UI by changing
 2. `chrominos dump page.html` prints the DOM and the fragment tree with absolute geometry. Compare it with Chrome DevTools' box model.
 3. If the cause is vertical, check line heights and margins. If it is horizontal, check font selection (`cargo run -p chrominos-text --example fontinfo`) and shaping widths.
 4. Fix the stage that is wrong, add a unit test reproducing Blink's arithmetic, then tighten the page budget.
+
+### A saved copy of a real page
+
+A live site changes between two loads, and some refuse headless Chrome,
+so a real page is compared from a saved copy:
+
+1. `chrominos render URL --save DIR` writes the page and what it loaded
+   to `DIR` (public pages only; never a signed-in page).
+2. `chrominos-compare --out OUT --width W --height H url file://DIR/page.html`
+   gives the pixel difference.
+3. For *where* the layouts part, run the same script in both browsers
+   after `load`: it prints each element's tag, class and
+   `getBoundingClientRect()`; the first lines that differ by more than a
+   pixel name the element to look at. `getComputedStyle` of that element
+   in both then says whether style or layout is at fault.
+4. Reduce the difference to a few elements, fix it, and keep the reduced
+   case as a `tests/pages` page with a tight budget (no text where the
+   point is geometry).
+
+Colours are compared by reading pixels from the two screenshots, never by
+eye: Chrome's 3-D border shades (FR-PAINT-2) were found this way.
 
 ### JavaScript
 
@@ -376,6 +410,33 @@ every block's height at a fixed x and compare. This method established Blink's
 separate ascent/descent/line-gap rounding, the macOS 15% ascent hack, and that
 generic monospace maps to Menlo (ADR-0007). Raw font tables can be checked
 with `cargo run -p chrominos-text --example rawmetrics -- <family>`.
+
+**Kerning probe.** A page of one `<span>` per letter pair (`AV`, `To`,
+`r.`, …) at several font sizes in one family; read each span's width with
+`getBoundingClientRect()` in both browsers and list the pairs that differ
+by more than 0.02 px. In the system font the kerning changes with the
+size, so the sizes matter: this is what showed the lost device tables in
+`ttf-parser` (ADR-0024), and it is the check to repeat after upgrading
+`rustybuzz` or `ttf-parser` (96 pairs, none off, with the fix).
+
+**Colour probe.** Convert both screenshots to BMP (`sips -s format bmp`)
+and print the pixels at the same points. Rules that no specification
+gives, such as the shades of inset and groove borders by colour, are read
+off a page of swatches this way (`113-3d-border-shading`).
+
+**Dash patterns.** Where a dashed or dotted side starts and how long its
+dashes and gaps are was read from Chrome's screenshot of boxes of many
+lengths: the runs of border colour along the middle of each side, as lists
+of lengths. Blink's formulas (`StyledStrokeData`) gave all of them except
+1px and 2px dotted sides, whose start depends on the length modulo the
+period; those come from the measured table in `paint/src/border.rs`.
+
+**Column breaks.** For multi-column pages the geometry oracle is not
+enough: a paragraph cut by a column break reports one tall rectangle. Wrap
+every word in a `<span id>`, and count the distinct line tops per column in
+Chrome and in Chrominos; the first column whose count differs is where a
+break rule is wrong (orphans and widows, a dropped margin, the balancing
+height).
 
 **Gamma sweep.** Run the text pages with `CHROMINOS_TEXT_GAMMA=1.0|1.3|1.6|2.0
 chrominos-compare --filter text` and pick the minimum mismatch (ADR-0006).

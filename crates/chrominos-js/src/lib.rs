@@ -782,9 +782,11 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
             run.drain_pending();
             run.progress();
         }
-        for event in ["DOMContentLoaded", "load"] {
-            run.eval_hook(&format!("__fire('{event}')"));
+        run.eval_hook("__fire('DOMContentLoaded')");
+        if let Some(layout) = run.opts.layout.clone() {
+            layout.0.before_load(&run.host.borrow().doc);
         }
+        run.eval_hook("__fire('load')");
         run.run_timers();
         // Debugging aid, like a DevTools console: `CHROMINOS_JS_PROBE`
         // runs after the page settles and its value is logged.

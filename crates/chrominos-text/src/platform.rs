@@ -28,6 +28,13 @@ pub(crate) fn configure_generic_families(db: &mut fontdb::Database) {
     }
 }
 
+/// What stands in for `system-ui` when the system font itself cannot be
+/// loaded (see `FontContext::system_face`): on macOS Helvetica Neue, the
+/// closest face that can be matched by name.
+pub(crate) fn system_ui_substitute() -> FamilyName {
+    if cfg!(target_os = "macos") { FamilyName::Named("Helvetica Neue".into()) } else { FamilyName::SystemUi }
+}
+
 /// Families tried, in order, for characters the selected face lacks.
 pub(crate) const FALLBACK_FAMILIES: &[&str] = &[
     "Helvetica",
@@ -47,11 +54,6 @@ pub(crate) const FALLBACK_FAMILIES: &[&str] = &[
 /// `FontCache::GetFamilyNameForCharacter` / alias tables do).
 pub(crate) fn resolve_alias(f: &FamilyName) -> FamilyName {
     match f {
-        FamilyName::SystemUi if cfg!(target_os = "macos") => {
-            // The real system font is private (".AppleSystemUIFont"); Helvetica
-            // Neue is the closest publicly matchable face.
-            FamilyName::Named("Helvetica Neue".into())
-        }
         FamilyName::Named(n) => {
             let lower = n.to_ascii_lowercase();
             match lower.as_str() {

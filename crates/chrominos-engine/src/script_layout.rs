@@ -28,6 +28,9 @@ pub(crate) struct Inputs {
     /// Natural sizes of the images the engine loaded (scripts' own are in
     /// the document).
     images: ImageSizes,
+    /// The images decoded for the `load` event, by URL, for the finished
+    /// page to use without decoding them again.
+    decoded: Arc<crate::InterimImages>,
     web_fonts: Arc<WebFonts>,
     /// Parsed stylesheets, by source.
     sheets: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
@@ -55,6 +58,7 @@ impl Shared {
             viewport_scroll: (0.0, 0.0),
             scroll_offsets: HashMap::new(),
             images: ImageSizes::new(),
+            decoded: Arc::default(),
             web_fonts: Arc::new(WebFonts::new()),
             sheets: HashMap::new(),
             parser_sheets,
@@ -67,6 +71,11 @@ impl Shared {
     /// Changes the shared inputs (between script tasks).
     pub(crate) fn update(&self, f: impl FnOnce(&mut Inputs)) {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The images decoded before the `load` event, by URL.
+    pub(crate) fn decoded(&self) -> Arc<crate::InterimImages> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner).decoded)
     }
 
     /// The handle for [`chrominos_js::ScriptOptions::layout`].
@@ -88,6 +97,16 @@ impl Inputs {
 }
 
 impl chrominos_js::LayoutProvider for Shared {
+    fn before_load(&self, doc: &Document) {
+        let (base, decoded) = {
+            let i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (i.base.clone(), Arc::clone(&i.decoded))
+        };
+        // Not under the lock: the images are fetched here.
+        let sizes = crate::images_for_load(doc, base.as_ref(), &decoded);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).images = sizes;
+    }
+
     fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout> {
         let mut i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let i = &mut *i;
@@ -125,7 +144,7 @@ impl chrominos_js::LayoutProvider for Shared {
         }
         let mut boxes = HashMap::new();
         if let Some(root) = &result.root {
-            index(root, (0.0, 0.0), false, &offsets, &mut boxes);
+            index(root, (0.0, 0.0), false, IDENTITY, &offsets, &mut boxes);
         }
         let styles = Arc::new(styles);
         let mut rendered: Vec<NodeId> = boxes.keys().copied().collect();
@@ -152,15 +171,46 @@ struct Placed {
     fixed: bool,
 }
 
-/// Records every element's boxes, in tree order.
-fn index(f: &BoxFragment, shift: (f32, f32), fixed: bool, offsets: &HashMap<NodeId, (f32, f32)>, out: &mut HashMap<NodeId, Vec<Placed>>) {
+/// The product `a · b` of two affine matrices `[a, b, c, d, e, f]`.
+fn mul(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+/// The bounding box of `r` under the affine matrix `m`.
+fn transformed(r: Rect, m: [f32; 6]) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())] {
+        let (tx, ty) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        x0 = x0.min(tx);
+        y0 = y0.min(ty);
+        x1 = x1.max(tx);
+        y1 = y1.max(ty);
+    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// Records every element's boxes, in tree order. `matrix` is the product
+/// of the transforms of the boxes around `f`: client rectangles are of
+/// the transformed boxes (CSSOM View §6.1).
+fn index(f: &BoxFragment, shift: (f32, f32), fixed: bool, matrix: [f32; 6], offsets: &HashMap<NodeId, (f32, f32)>, out: &mut HashMap<NodeId, Vec<Placed>>) {
     // A fixed box escapes the scrolling of the containers around it.
     let (shift, fixed) = if f.style.position == Position::Fixed { ((0.0, 0.0), true) } else { (shift, fixed) };
+    let matrix = if f.style.has_transform() { mul(matrix, chrominos_paint::transform_matrix(f)) } else { matrix };
     if let Some(n) = f.node
         && f.kind != BoxKind::Anonymous
     {
         let b = f.border_box;
-        out.entry(n).or_default().push(Placed { rect: Rect::new(b.x + shift.0, b.y + shift.1, b.width, b.height), laid: b, fixed });
+        let t = if matrix == IDENTITY { b } else { transformed(b, matrix) };
+        out.entry(n).or_default().push(Placed { rect: Rect::new(t.x + shift.0, t.y + shift.1, t.width, t.height), laid: b, fixed });
     }
     let mut inner = shift;
     if f.style.clips_overflow()
@@ -170,7 +220,7 @@ fn index(f: &BoxFragment, shift: (f32, f32), fixed: bool, offsets: &HashMap<Node
     }
     for c in &f.children {
         if let Fragment::Box(b) = c {
-            index(b, inner, fixed, offsets, out);
+            index(b, inner, fixed, matrix, offsets, out);
         }
     }
 }

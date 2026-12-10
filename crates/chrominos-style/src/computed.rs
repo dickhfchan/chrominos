@@ -382,6 +382,9 @@ pub struct ComputedStyle {
     pub border_style: [BorderStyle; 4],
     /// `border-*-color` with `currentcolor` resolved.
     pub border_color: [Rgba; 4],
+    /// Which sides' colours are `currentcolor` (Blink paints 3-D border
+    /// styles in a fixed colour then).
+    pub border_color_current: [bool; 4],
     /// `width`
     pub width: LengthPercentageAuto,
     /// `height`
@@ -478,6 +481,53 @@ pub struct ComputedStyle {
     /// right, bottom, left; `None` = that border edge), or `None` for
     /// `auto`. Only absolutely positioned boxes are clipped.
     pub clip: Option<[Option<f32>; 4]>,
+    /// `clip-path: inset()`: how far the clip is inside the border box's
+    /// top, right, bottom and left edges; `None` for `none`. The box and
+    /// everything inside it are clipped, and it forms a stacking context.
+    pub clip_path: Option<[LengthPercentage; 4]>,
+    /// `width: min-content | max-content | fit-content`; `width` is then
+    /// `auto` and layout takes the width from the content.
+    pub width_keyword: Option<chrominos_css::properties::SizeKeyword>,
+    /// Whether `column-width` and `column-count` are set: either makes
+    /// the box a multi-column container, which is a block formatting
+    /// context root (CSS Multi-column 1 §2). Its content is laid out in
+    /// one column.
+    pub multicol: (bool, bool),
+    /// `column-width` in px (`None`: `auto`).
+    pub column_width: Option<f32>,
+    /// `column-count` (`None`: `auto`).
+    pub column_count: Option<u32>,
+    /// `column-gap: normal`: 1em in a multi-column container.
+    pub column_gap_normal: bool,
+    /// `column-rule`: width (0 when the style draws nothing), style and
+    /// colour.
+    pub column_rule: (f32, chrominos_css::properties::BorderStyle, Rgba),
+    /// `column-fill: balance` (the initial value).
+    pub column_balance: bool,
+    /// `break-inside: avoid` (and its variants).
+    pub break_inside_avoid: bool,
+    /// `word-spacing` in px (inherited).
+    pub word_spacing: f32,
+    /// `letter-spacing` in px (inherited).
+    pub letter_spacing: f32,
+    /// `content-visibility: hidden`: the box is laid out as if empty.
+    pub content_hidden: bool,
+    /// `font-variant-caps: small-caps` (inherited).
+    pub small_caps: bool,
+    /// `counter-reset`, `counter-increment` and `counter-set` (CSS Lists 3
+    /// §4): counter names and values, in order.
+    pub counter_reset: Vec<(String, i32)>,
+    #[allow(missing_docs)]
+    pub counter_increment: Vec<(String, i32)>,
+    #[allow(missing_docs)]
+    pub counter_set: Vec<(String, i32)>,
+    /// `aspect-ratio`: `(auto, width / height)`; `None` is plain `auto`.
+    /// With the `auto` flag a replaced element that has a natural ratio
+    /// keeps it.
+    pub aspect_ratio: Option<(bool, f32)>,
+    /// `caption-side: bottom` (inherited): a table caption with it is
+    /// placed below the table's rows.
+    pub caption_bottom: bool,
     /// `fill` (inherited; `currentcolor` kept, resolved at use).
     pub fill: chrominos_css::properties::SvgPaint,
     /// `stroke` (inherited).
@@ -570,6 +620,7 @@ impl ComputedStyle {
             border_width: [0.0; 4],
             border_style: [BorderStyle::None; 4],
             border_color: [Rgba::BLACK; 4],
+            border_color_current: [true; 4],
             width: LengthPercentageAuto::Auto,
             height: LengthPercentageAuto::Auto,
             min_width: LengthPercentageAuto::Auto,
@@ -616,6 +667,24 @@ impl ComputedStyle {
             transition_delay: Arc::from([0.0]),
             transition_timing_function: Arc::from([chrominos_css::properties::Easing::EASE]),
             clip: None,
+            clip_path: None,
+            width_keyword: None,
+            aspect_ratio: None,
+            multicol: (false, false),
+            column_width: None,
+            column_count: None,
+            column_gap_normal: true,
+            column_rule: (0.0, chrominos_css::properties::BorderStyle::None, Rgba::BLACK),
+            column_balance: true,
+            break_inside_avoid: false,
+            word_spacing: 0.0,
+            letter_spacing: 0.0,
+            content_hidden: false,
+            small_caps: false,
+            counter_reset: Vec::new(),
+            counter_increment: Vec::new(),
+            counter_set: Vec::new(),
+            caption_bottom: false,
             fill: chrominos_css::properties::SvgPaint::Color(chrominos_css::Color::Rgba(chrominos_css::Rgba { r: 0, g: 0, b: 0, a: 255 })),
             stroke: chrominos_css::properties::SvgPaint::None,
             stroke_width: LengthPercentage::Px(1.0),
@@ -647,6 +716,9 @@ impl ComputedStyle {
             line_height: self.line_height,
             text_align: self.text_align,
             text_transform: self.text_transform,
+            small_caps: self.small_caps,
+            word_spacing: self.word_spacing,
+            letter_spacing: self.letter_spacing,
             white_space: self.white_space,
             overflow_wrap: self.overflow_wrap,
             list_style_type: self.list_style_type,
@@ -654,6 +726,7 @@ impl ComputedStyle {
             pointer_events: self.pointer_events,
             border_spacing: self.border_spacing,
             border_collapse: self.border_collapse,
+            caption_bottom: self.caption_bottom,
             applied_text_decorations: self.applied_text_decorations,
             text_decoration_color: self.text_decoration_color,
             fill: self.fill.clone(),
@@ -699,7 +772,7 @@ impl ComputedStyle {
     /// transform or a mask.
     #[must_use]
     pub fn creates_stacking_context(&self) -> bool {
-        self.used_z_index().is_some() || self.opacity < 1.0 || self.has_transform() || self.mask.any()
+        self.used_z_index().is_some() || self.opacity < 1.0 || self.has_transform() || self.mask.any() || self.clip_path.is_some()
     }
 
     /// Whether `transform` is not `none` (the box then forms a stacking

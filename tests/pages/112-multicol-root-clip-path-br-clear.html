@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>multi-column roots, clip-path: inset(), br clear, sub and sup</title>
+<style>
+  /* A multi-column container is a block formatting context root (CSS
+     Multi-column 1 section 2): margins do not collapse through it.
+     clip-path: inset() clips the box and what is in it (CSS Masking 1).
+     A <br> with clear starts the next line below the floats. vertical-
+     align on inline boxes (sub, super, lengths) moves their content.
+     No text. */
+  body { margin: 8px; font: 20px/20px monospace; color: transparent; }
+  .b { display: block; background: #c33; }
+  .i { display: inline-block; background: #36c; vertical-align: top; }
+</style>
+</head>
+<body>
+<div style="background:#ddd"><div style="column-width:500px;background:#cce"><div class="b" style="height:14px;margin:9px 0"></div></div></div>
+<div class="b" style="height:8px;background:#393"></div>
+<div style="width:120px;height:60px;background:#36c;clip-path:inset(10px 20px 5px 15px);margin-top:4px"><div class="b" style="width:120px;height:20px"></div></div>
+<div style="width:120px;height:40px;background:#393;-webkit-clip-path:inset(25% 10%);margin-top:4px"></div>
+<div style="margin-top:4px"><div class="b" style="float:left;width:50px;height:50px"></div><span class="i" style="width:30px;height:10px"></span><br clear="left"><span class="i" style="width:30px;height:10px;background:#393"></span></div>
+<div style="margin-top:4px"><div class="b" style="float:right;width:40px;height:44px"></div><div class="b" style="float:left;width:40px;height:22px;background:#c93"></div><span class="i" style="width:20px;height:10px"></span><br clear="all"><span class="i" style="width:20px;height:10px;background:#393"></span></div>
+<div style="margin-top:6px;background:#eee"><span class="i" style="width:20px;height:20px"></span><sub><span class="i" style="width:14px;height:14px;background:#c33"></span></sub><sup><span class="i" style="width:14px;height:14px;background:#393"></span></sup><span style="vertical-align:9px"><span class="i" style="width:14px;height:14px;background:#c93"></span></span><span style="vertical-align:-7px"><span class="i" style="width:14px;height:14px;background:#939"></span></span></div>
+</body>
+</html>

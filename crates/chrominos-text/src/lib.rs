@@ -109,6 +109,9 @@ struct LoadedFace {
     /// Whether Blink's macOS ascent adjustment applies (Times, Helvetica,
     /// Courier): see [`FontContext::metrics`].
     mac_ascent_hack: bool,
+    /// The macOS system font (SF): its optical-size axis and its tracking
+    /// table follow the font size, as Core Text applies them for Chrome.
+    optical: bool,
 }
 
 impl LoadedFace {
@@ -129,6 +132,11 @@ struct Inner {
     /// Downloaded faces by content hash, so re-loads share one face.
     web_faces: HashMap<u64, FaceId>,
     shape_cache: HashMap<(FaceId, u32, String), Arc<ShapedRun>>,
+    /// The system font's instances by weight and italic (`None`: the
+    /// font file is not there).
+    system_faces: HashMap<(u16, bool), Option<FaceId>>,
+    /// An optical face at a size (bits of the px size).
+    sized: HashMap<(FaceId, u32), Arc<rustybuzz::Face<'static>>>,
     fallback_cache: HashMap<(FaceId, char), FaceId>,
 }
 
@@ -207,7 +215,7 @@ impl FontContext {
         let hb = rustybuzz::Face::from_slice(data, index)?;
         let mac_ascent_hack = cfg!(target_os = "macos") && matches!(family.as_str(), "Times" | "Helvetica" | "Courier");
         let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
-        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack }));
+        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack, optical: false }));
         inner.by_db_id.insert(db_id, id);
         Some(id)
     }
@@ -243,6 +251,13 @@ impl FontContext {
                 break;
             }
             let resolved = platform::resolve_alias(fam);
+            if resolved == FamilyName::SystemUi
+                && let Some(found) = self.system_face(weight, italic)
+            {
+                id = Some(found);
+                break;
+            }
+            let resolved = if resolved == FamilyName::SystemUi { platform::system_ui_substitute() } else { resolved };
             let q_fam = match &resolved {
                 FamilyName::Named(n) => fontdb::Family::Name(n),
                 FamilyName::Serif => fontdb::Family::Serif,
@@ -260,6 +275,63 @@ impl FontContext {
         let id = id.or_else(|| self.db.faces().find_map(|f| self.load(f.id))).expect("no usable fonts installed");
         self.inner.write().expect("font cache poisoned").query_cache.insert(key, id);
         id
+    }
+
+    /// The macOS system font at `weight`: an instance of the variable SF
+    /// font Chrome gets from Core Text for `system-ui`, `-apple-system`
+    /// and `BlinkMacSystemFont`. `None` elsewhere, or if the file is gone.
+    fn system_face(&self, weight: u16, italic: bool) -> Option<FaceId> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        if let Some(&id) = self.inner.read().ok()?.system_faces.get(&(weight, italic)) {
+            return id;
+        }
+        let path = PathBuf::from(if italic { "/System/Library/Fonts/SFNSItalic.ttf" } else { "/System/Library/Fonts/SFNS.ttf" });
+        let mut inner = self.inner.write().ok()?;
+        if let Some(&id) = inner.system_faces.get(&(weight, italic)) {
+            return id;
+        }
+        let data: Option<&'static [u8]> = match inner.data_by_path.get(&path) {
+            Some(d) => Some(d),
+            None => std::fs::read(&path).ok().map(|bytes| {
+                // Interned for the process lifetime (ADR-0004).
+                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                inner.data_by_path.insert(path, leaked);
+                leaked
+            }),
+        };
+        let id = data.and_then(|d| rustybuzz::Face::from_slice(d, 0)).and_then(|mut hb| {
+            hb.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
+            let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
+            inner.faces.push(Arc::new(LoadedFace { family: "system-ui".to_owned(), hb, mac_ascent_hack: false, optical: true }));
+            Some(id)
+        });
+        inner.system_faces.insert((weight, italic), id);
+        id
+    }
+
+    /// `face` as it is at `size`: itself, or for the system font the
+    /// instance with the optical size and tracking of that size.
+    fn sized(&self, id: FaceId, size: f32) -> Arc<rustybuzz::Face<'static>> {
+        let f = self.face(id);
+        if !f.optical {
+            return Arc::new(f.hb.clone());
+        }
+        let key = (id, size.to_bits());
+        if let Some(hb) = self.inner.read().expect("font cache poisoned").sized.get(&key) {
+            return Arc::clone(hb);
+        }
+        let mut hb = f.hb.clone();
+        hb.set_variation(ttf_parser::Tag::from_bytes(b"opsz"), size);
+        hb.set_points_per_em(Some(size));
+        let hb = Arc::new(hb);
+        let mut inner = self.inner.write().expect("font cache poisoned");
+        if inner.sized.len() > 512 {
+            inner.sized.clear();
+        }
+        inner.sized.insert(key, Arc::clone(&hb));
+        hb
     }
 
     /// Loads a downloaded font file (TrueType, OpenType or WOFF) for
@@ -291,7 +363,7 @@ impl FontContext {
         let leaked: &'static [u8] = Box::leak(sfnt.into_boxed_slice());
         let hb = rustybuzz::Face::from_slice(leaked, 0)?;
         let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
-        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack: false }));
+        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack: false, optical: false }));
         inner.web_faces.insert(hash, id);
         Some(id)
     }
@@ -399,7 +471,7 @@ impl FontContext {
         let mut buf = rustybuzz::UnicodeBuffer::new();
         buf.push_str(text);
         buf.guess_segment_properties();
-        let out = rustybuzz::shape(&f.hb, &[], buf);
+        let out = if f.optical { rustybuzz::shape(&self.sized(face_id, size), &[], buf) } else { rustybuzz::shape(&f.hb, &[], buf) };
         let scale = size / f32::from(f.upem());
         for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
             #[allow(clippy::cast_precision_loss)]
@@ -419,8 +491,14 @@ impl FontContext {
 
     /// Feeds the outline of `glyph_id` (in font units, y up) to `builder`.
     /// Returns `false` for glyphs without an outline (spaces, bitmap emoji).
-    pub fn outline_glyph(&self, face: FaceId, glyph_id: u16, builder: &mut dyn OutlineBuilder) -> bool {
-        self.face(face).hb.outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some()
+    /// `size` is the px size the glyph is for: the system font's outlines
+    /// change with it (optical size).
+    pub fn outline_glyph(&self, face: FaceId, glyph_id: u16, size: f32, builder: &mut dyn OutlineBuilder) -> bool {
+        let f = self.face(face);
+        if f.optical {
+            return self.sized(face, size).outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some();
+        }
+        f.hb.outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some()
     }
 }
 

@@ -125,7 +125,14 @@ render ended with, so an unchanged page takes one pass. Per-stage timings are in
 * **Rounded corners and transforms**: gfx's `RRect` (radii constrained per CSS Backgrounds §5.5) backs `FillRRect`, `FillRing` (borders) and `PushClipRRect`; the clip stack keeps a running rectangle plus shapes, intersected into one mask. A translation-only `transform` is a `PushOffset`; any other transform draws its stacking context into an offscreen layer that `PopTransform` composites through the device-space matrix, outside the clips that were active before the layer.
 * **Sticky and opacity** ([ADR-0009](../adr/0009-paint-tree-follows-dom-ancestry.md)): sticky offsets are computed in paint for scroll containers and in the rasteriser (`PushSticky`) for the viewport; `opacity` < 1 paints its stacking context into an offscreen layer (`PushOpacity`) composited by gfx.
 * **Positioning**: absolutely positioned boxes become `OofCandidate`s carrying their static position and bubble up the layout recursion to the nearest positioned ancestor (`fixed`: to the viewport), which lays them out against its padding box (≈ `NGOutOfFlowLayoutPart`). Relative offsets are applied to a placed fragment without affecting flow.
-* **Fragments** carry absolute positions after layout and are the only input to paint and hit testing.
+* **Sizing keywords and ratios**: `block::keyword_width` answers `min-content` / `max-content` / `fit-content` for block-level, atomic and absolutely positioned boxes from the same intrinsic sizes shrink-to-fit uses; `aspect-ratio` supplies the missing dimension wherever a size would be `auto` (and the natural ratio of replaced boxes).
+* **Counters and quotes** are resolved in style, not layout: after the cascade one walk in document order (`cascade::resolve_counters`) carries the counter scopes and the quote depth, and fills in the text of `::before` / `::after`, so layout sees plain generated text.
+* **Tables**: captions are laid out in the table's wrapper, outside its border and height; column widths are shared out as Blink's `TableLayoutAlgorithmAuto` does (percentages, then specified widths, then the rest).
+* **Collapsed table borders** (`collapse.rs`, ≈ `NGTableBorders`): a pass at the end of box-tree construction resolves every edge of a `border-collapse: collapse` table and writes the result into the styles of the cells (half of each edge) and the table (half of its widest outer edge, no padding, no spacing). Table layout then needs no special case; paint draws a cell's edges at full width, centred on the cell's sides.
+* **Multi-column** (`columns.rs`, [ADR-0025](../adr/0025-multicol-by-fragmenting-laid-out-content.md)): a multi-column container lays its content out once, one column wide, and then cuts the fragments into columns: `break_at` finds where a column can end (between lines, between blocks, honouring unbreakable boxes and two-line orphans and widows), `split` divides the fragment tree there, and each piece is translated into its column. Balancing repeats `break_at` only; nothing is laid out twice.
+* **Broken images**: the box tree turns an `<img>` that has alt text and no bitmap into an inline box with a floated icon and the text (Blink's fallback content); the engine gives every other bitmap-less image the shared broken-image icon, which paint recognises by pointer and draws unscaled inside a frame.
+* **Small capitals, word and letter spacing**: small capitals are made in the box tree (a text node becomes runs, the lowercase ones uppercased in a style with the smaller font); spacing is added to the shaped run's glyph positions when a word is measured, so line breaking, painting and hit-testing all see it.
+* **Fragments** carry absolute positions after layout and are the only input to paint and hit testing. Hit-testing maps the point through the inverse of each transformed box it enters.
 
 ### 4.2 Text and raster fidelity
 
@@ -136,7 +143,9 @@ test or a comparison page that guards it:
 * Generic family mapping as Chrome on macOS does it (Times / Helvetica / Menlo; [ADR-0007](../adr/0007-menlo-for-generic-monospace.md)).
 * Glyph positioning at 1/4-pixel horizontal phase, with baselines snapped to whole pixels.
 * Coverage gamma 1.3 for text on macOS ([ADR-0006](../adr/0006-text-coverage-gamma.md)).
-* Pixel-snapped boxes and mitred border joins.
+* Pixel-snapped boxes and mitred border joins; 3-D border styles in Chrome's shades (FR-PAINT-2).
+* The macOS system font as Core Text gives it to Chrome: optical size and tracking by font size, and its size-dependent kerning, which needs a fix carried in a vendored `ttf-parser` ([ADR-0024](../adr/0024-system-font-and-vendored-ttf-parser.md)).
+* Kerning across spaces and across empty inline box edges; a line's trailing space kept out of its inline boxes.
 
 ## 5. Runtime view: the browser shell
 
@@ -179,5 +188,6 @@ test, and the Chrome comparison suite with per-page budgets run with
 | QuickJS has no `Intl` | Pages formatting numbers, dates and lists | `Intl` in JavaScript with English data and `jiff` for time zones, loaded on first use (ADR-0012) |
 | Simplified tree builder | Misnested markup differs from Chrome | Adopt html5lib-tests and implement the full insertion modes |
 | Full relayout on every change | Fine for static pages; too slow for dynamic content | Introduce dirty bits once scripting lands |
+| `ttf-parser` is vendored with one fix (ADR-0024) | A dependency upgrade can silently drop the fix | Cargo warns when the patch is unused; the kerning probe in TESTING §5 shows it |
 | Pixel expectations tied to the platform's fonts | Comparison numbers differ per OS | Budgets are per page; CI runs the comparison on macOS only |
 | UI metrics are approximations of Chrome's | The UI comparison shows larger diffs than content | Calibrate `chrominos-ui::metrics` with `scripts/compare-ui.sh` |

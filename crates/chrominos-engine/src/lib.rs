@@ -316,7 +316,7 @@ impl Page {
         // images do.
         let (stylesheets, web_fonts, images) = std::thread::scope(|scope| {
             let images = scope.spawn(|| {
-                let mut images = load_images(&document, base_url.as_ref());
+                let mut images = load_images(&document, base_url.as_ref(), &shared.decoded());
                 images.posters = media::load_posters(&document, base_url.as_ref());
                 images
             });
@@ -873,6 +873,18 @@ pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Op
     hit_context(f, x, y, offsets)
 }
 
+/// The point that `f`'s transform moves to `(x, y)`; `None` when the
+/// transform flattens the box to nothing.
+fn untransformed(f: &BoxFragment, x: f32, y: f32) -> Option<(f32, f32)> {
+    let [a, b, c, d, e, g] = chrominos_paint::transform_matrix(f);
+    let det = a * d - b * c;
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let (px, py) = (x - e, y - g);
+    Some(((d * px - c * py) / det, (a * py - b * px) / det))
+}
+
 fn in_rect(r: chrominos_layout::Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
@@ -912,6 +924,9 @@ struct HitLayer<'f> {
 
 /// Hit tests the stacking context `f` at `(x, y)` (in `f`'s coordinates).
 fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
+    // A transformed box (always a stacking context) is hit where it is
+    // drawn: the point goes back through its transform.
+    let (x, y) = if f.style.has_transform() { untransformed(f, x, y)? } else { (x, y) };
     if !inside_css_clip(f, x, y) {
         return None;
     }
@@ -1241,16 +1256,27 @@ type CssInbox = Arc<std::sync::Mutex<Vec<(Arc<str>, Option<chrominos_paint::CssI
 /// three times its intrinsic size.
 fn load_css_image(url: &Url) -> Option<chrominos_paint::CssImage> {
     let res = chrominos_net::fetch(url).ok()?;
+    let (bitmap, (width, height)) = decode_image(&res)?;
+    Some(chrominos_paint::CssImage { bitmap, width, height })
+}
+
+/// A decoded image with its natural size.
+type Decoded = (Arc<Bitmap>, (f32, f32));
+
+/// Decodes a fetched image: a raster format, or an SVG document (as an
+/// `<img>` or a CSS image) drawn at three times its intrinsic size, which
+/// stays its natural size.
+fn decode_image(res: &chrominos_net::Resource) -> Option<Decoded> {
     let head = res.body.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
     let svg = res.mime_type.contains("svg") || head.starts_with(b"<svg") || head.starts_with(b"<?xml") || head.starts_with(b"<!--");
     if svg {
         let (b, w, h) = Bitmap::from_svg_intrinsic(&res.body, 3.0).ok()?;
-        return Some(chrominos_paint::CssImage { bitmap: Arc::new(b), width: w, height: h });
+        return Some((Arc::new(b), (w, h)));
     }
     let b = Bitmap::decode(&res.body).ok()?;
     #[allow(clippy::cast_precision_loss)]
-    let (w, h) = (b.width() as f32, b.height() as f32);
-    Some(chrominos_paint::CssImage { bitmap: Arc::new(b), width: w, height: h })
+    let size = (b.width() as f32, b.height() as f32);
+    Some((Arc::new(b), size))
 }
 
 impl Images {
@@ -1406,32 +1432,71 @@ impl Images {
 
 /// Fetches and decodes every `<img src>` concurrently (Blink's
 /// `ImageLoader` + `ImageResource`). Failures leave the element broken.
-fn load_images(doc: &Document, base: Option<&Url>) -> Images {
+/// `decoded` holds the images the `load` event already waited for.
+fn load_images(doc: &Document, base: Option<&Url>, decoded: &InterimImages) -> Images {
+    let mut images = images_from(doc, base, &|u: &Url| {
+        if let Some(b) = decoded.lock().ok()?.get(u.as_str()) {
+            return Some(b.clone());
+        }
+        decode_image(&chrominos_net::fetch(u).ok()?)
+    });
+    // The rest are broken, now that every image has been tried: paint
+    // knows them by this bitmap. They keep no natural size.
+    for n in doc.shadow_including_descendants(doc.root()) {
+        if doc.node(n).as_element().is_some_and(|el| el.local_name == "img") {
+            images.bitmaps.entry(n).or_insert_with(chrominos_paint::broken_image_icon);
+        }
+    }
+    images
+}
+
+/// The natural sizes of the document's images for its `load` event, which
+/// they delay (HTML §8.4): each is fetched and decoded into `decoded`,
+/// except a `loading=lazy` image from the network, which does not hold
+/// the event back and counts only if it has arrived.
+fn images_for_load(doc: &Document, base: Option<&Url>, decoded: &InterimImages) -> chrominos_layout::ImageSizes {
+    let lazy: std::collections::HashSet<String> = {
+        let base = doc_base(doc, base);
+        doc.shadow_including_descendants(doc.root())
+            .into_iter()
+            .filter_map(|n| {
+                let el = doc.node(n).as_element()?;
+                (el.local_name == "img" && el.attr("loading").is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"))).then_some(())?;
+                Some(resolve(base.as_ref(), el.attr("src")?.trim())?.as_str().to_owned())
+            })
+            .collect()
+    };
     images_from(doc, base, &|u: &Url| {
-        let res = chrominos_net::fetch(u).ok()?;
-        Bitmap::decode(&res.body).ok().map(Arc::new)
+        if let Some(b) = decoded.lock().ok()?.get(u.as_str()) {
+            return Some(b.clone());
+        }
+        let waits = !lazy.contains(u.as_str()) || !matches!(u.scheme(), "http" | "https");
+        let res = if waits { chrominos_net::fetch(u).ok()? } else { chrominos_net::cached(u)? };
+        let b = decode_image(&res)?;
+        decoded.lock().ok()?.insert(u.as_str().to_owned(), b.clone());
+        Some(b)
     })
+    .sizes
 }
 
 /// Decoded images by URL for a load's interim previews: an image is
 /// decoded once, when its response has arrived.
-type InterimImages = std::sync::Mutex<HashMap<String, Arc<Bitmap>>>;
+type InterimImages = std::sync::Mutex<HashMap<String, Decoded>>;
 
 /// The `<img>` bitmaps whose responses have already arrived, without
 /// waiting or fetching (interim previews during a load).
 fn arrived_images(doc: &Document, base: Option<&Url>, decoded: &InterimImages) -> Images {
     images_from(doc, base, &|u: &Url| {
         if let Some(b) = decoded.lock().ok()?.get(u.as_str()) {
-            return Some(Arc::clone(b));
+            return Some(b.clone());
         }
-        let res = chrominos_net::cached(u)?;
-        let b = Arc::new(Bitmap::decode(&res.body).ok()?);
-        decoded.lock().ok()?.insert(u.as_str().to_owned(), Arc::clone(&b));
+        let b = decode_image(&chrominos_net::cached(u)?)?;
+        decoded.lock().ok()?.insert(u.as_str().to_owned(), b.clone());
         Some(b)
     })
 }
 
-fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option<Arc<Bitmap>> + Sync)) -> Images {
+fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option<Decoded> + Sync)) -> Images {
     let base = doc_base(doc, base);
     let base = base.as_ref();
     let requests: Vec<(NodeId, Url)> = doc
@@ -1451,7 +1516,7 @@ fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option
     let mut unique: Vec<&Url> = requests.iter().map(|(_, u)| u).collect();
     unique.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     unique.dedup();
-    let decoded: HashMap<&str, Arc<Bitmap>> = std::thread::scope(|scope| {
+    let decoded: HashMap<&str, Decoded> = std::thread::scope(|scope| {
         let handles: Vec<_> = unique
             .iter()
             .map(|u| {
@@ -1462,9 +1527,8 @@ fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option
     });
     let mut images = Images::default();
     for (node, url) in &requests {
-        if let Some(b) = decoded.get(url.as_str()) {
-            #[allow(clippy::cast_precision_loss)]
-            images.sizes.insert(*node, (b.width() as f32, b.height() as f32));
+        if let Some((b, size)) = decoded.get(url.as_str()) {
+            images.sizes.insert(*node, *size);
             images.bitmaps.insert(*node, Arc::clone(b));
         }
     }
@@ -1662,6 +1726,24 @@ mod tests {
         );
         assert_eq!(p.link_at(5.0, 5.0).unwrap().as_str(), "https://example.com/next");
         assert!(p.link_at(5.0, 50.0).is_none());
+    }
+
+    #[test]
+    fn links_are_hit_where_transforms_draw_them() {
+        let p = Page::from_html(
+            "<!doctype html><body style='margin:0'>\
+             <a href='/moved' style='display:block;width:20px;height:20px;transform:translate(100px,50px)'></a>\
+             <a href='/big' style='display:block;width:20px;height:20px;transform-origin:0 0;transform:scale(3)'></a>\
+             <div style='transform:rotate(90deg);transform-origin:0 0;position:absolute;left:300px;top:100px'><a href='/turned' style='display:block;width:100px;height:10px'></a></div>",
+            Some(Url::parse("https://example.com/").unwrap()),
+            Viewport::new(800, 600),
+        );
+        let at = |x: f32, y: f32| p.link_at(x, y).map(|u| u.path().to_owned());
+        assert_eq!(at(110.0, 60.0).as_deref(), Some("/moved"));
+        assert_eq!(at(10.0, 10.0), None, "not where it was laid out");
+        assert_eq!(at(50.0, 70.0).as_deref(), Some("/big"), "scaled from its corner: 60px square from y=20");
+        assert_eq!(at(295.0, 150.0).as_deref(), Some("/turned"), "a quarter turn: 10px left of the origin, 100px down");
+        assert_eq!(at(350.0, 105.0), None);
     }
 
     #[test]

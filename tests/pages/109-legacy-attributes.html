@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>legacy presentational attributes</title>
+<style>
+  /* HTML 15.3: the attributes old pages lay out with map to CSS. Table
+     width, cellpadding, cellspacing, bgcolor, align; cell width, height,
+     bgcolor, valign and align; <center>, <font>, <hr> and <br clear>.
+     No text: pure geometry. */
+  body { margin: 8px; font: 20px/20px monospace; color: transparent; }
+  .b { display: block; background: #c33; }
+  .i { display: inline-block; background: #36c; vertical-align: top; }
+</style>
+</head>
+<body>
+<table width="60%" cellpadding="6" cellspacing="4" bgcolor="#e0e0c0" border="2">
+  <tr><td width="40" bgcolor="ff6600" height="30"></td><td bgcolor="#99cc99" valign="bottom"><div class="b" style="width:30px;height:10px"></div></td><td width="25%" bgcolor="silver" align="right"><div class="i" style="width:20px;height:20px"></div></td></tr>
+  <tr><td colspan="3" bgcolor="#336699" height="12" align="center"><div class="b" style="width:50px;height:8px"></div></td></tr>
+</table>
+<table align="right" width="120" bgcolor="#ccccff" cellpadding="0" cellspacing="0"><tr><td height="40"></td></tr></table>
+<div class="b" style="width:90px;height:20px;float:left"></div><br clear="all">
+<div class="b" style="width:200px;height:10px;background:#393"></div>
+<hr width="50%" align="left" color="#663399" size="6">
+<hr width="120" align="right">
+<center><table width="100" bgcolor="#ffcc00" cellspacing="0"><tr><td height="16"></td></tr></table><div class="b" style="width:60px;height:10px"></div></center>
+<div align="right"><div class="i" style="width:40px;height:14px"></div></div>
+</body>
+</html>

@@ -907,7 +907,7 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Grid
     let cs = &b.style;
     let mut oof = Vec::new();
     for c in b.children.iter().filter(|c| c.style.is_absolutely_positioned()) {
-        oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None });
+        oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, align: None });
     }
     let Prepared { items, areas, mut rows, cols, row_gap, col_gap } =
         prepare(ctx, b, Avail::Definite(input.width), input.height, input.max_height, input.min_height);
@@ -1005,6 +1005,30 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Grid
         }
         oof.append(&mut out.oof);
         fragments.push(Fragment::Box(out.fragment));
+    }
+    // The container's own positioned children (CSS Grid 1 §9.2, as Blink
+    // places them): aligned by their self-alignment in the container's
+    // padding box when it is their containing block, else in its content
+    // box. One with a grid position keeps the content box's start.
+    let pad = |i: usize| cs.padding[i].resolve(input.width);
+    let whole = input.height.unwrap_or(content_height);
+    for c in oof.iter_mut().filter(|c| b.children.iter().any(|k| std::ptr::eq(k, c.b))) {
+        let s = &c.b.style;
+        if s.grid_placement.iter().any(|l| *l != chrominos_css::grid::GridLine::Auto) {
+            continue;
+        }
+        let part = |a: ItemAlignment| match a {
+            ItemAlignment::Center => 0.5,
+            ItemAlignment::FlexEnd => 1.0,
+            _ => 0.0,
+        };
+        let (mut w, mut h) = (input.width, whole);
+        if cs.is_positioned() {
+            c.static_pos = (input.x - pad(3), input.y - pad(0));
+            w += pad(1) + pad(3);
+            h += pad(0) + pad(2);
+        }
+        c.align = Some([(w, part(justify_of(s, cs))), (h, part(align_of(s, cs)))]);
     }
     GridOutput { fragments, content_height, first_baseline: first_baseline.map(|(_, _, b)| b), oof }
 }

@@ -33,6 +33,8 @@
 //! `vertical-align`, bidi, overflow/scroll containers.
 
 mod block;
+mod collapse;
+mod columns;
 pub mod box_tree;
 mod control;
 mod flex;

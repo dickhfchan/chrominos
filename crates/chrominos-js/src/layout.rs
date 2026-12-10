@@ -24,6 +24,10 @@ pub trait LayoutProvider: Send + Sync {
     fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout>;
     /// The viewport's scroll position (`window.scrollX`/`scrollY`).
     fn viewport_scroll(&self) -> (f32, f32);
+    /// Called once, before the window's `load` event: the event waits for
+    /// the document's images (HTML §8.4 "delay the load event"), so the
+    /// layouts its listeners ask for are of the page with its images.
+    fn before_load(&self, _doc: &Document) {}
 }
 
 /// One layout of a document, queried by element.

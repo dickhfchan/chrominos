@@ -467,7 +467,7 @@ fn lay_out_text(s: &str, x: f32, y: f32, font: &str, align: &str, baseline: &str
     let mut pb = PathBuilder::new();
     for g in &run.glyphs {
         let mut sink = Sink(PathBuilder::new());
-        if !fonts.outline_glyph(g.face, g.glyph_id, &mut sink) {
+        if !fonts.outline_glyph(g.face, g.glyph_id, font.size, &mut sink) {
             continue;
         }
         let Some(glyph) = sink.0.finish() else { continue };

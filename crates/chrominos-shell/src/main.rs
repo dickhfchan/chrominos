@@ -48,6 +48,10 @@ enum Cmd {
         /// Print per-stage timings.
         #[arg(long)]
         timings: bool,
+        /// Also save the page as it is after its scripts to this directory
+        /// (`page.html` and `res/`), to render in Chrome from the file.
+        #[arg(long)]
+        save: Option<PathBuf>,
     },
     /// Render the full browser window (UI + content) offscreen, for
     /// comparison with a Chrome window capture.
@@ -106,7 +110,7 @@ fn main() -> ExitCode {
             chrominos_net::save_cookies();
             r
         }
-        Some(Cmd::Render { url, output, width, height, full_page, timings }) => render(&url, &output, width, height, full_page, timings),
+        Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
         Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu }) => screenshot_ui(&url, &output, width, height, scale, menu),
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
@@ -119,7 +123,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_page: bool, timings: bool) -> Result<(), String> {
+fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_page: bool, timings: bool, save: Option<&std::path::Path>) -> Result<(), String> {
     let url = parse_url(url)?;
     let start = std::time::Instant::now();
     let first_paint = std::sync::Mutex::new(None);
@@ -145,6 +149,10 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
         let first = first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map_or_else(|| "none (no scripts)".to_owned(), |d| format!("{:.2}s", d.as_secs_f32()));
         eprintln!("first paint {first}  loaded {:.2}s", loaded.as_secs_f32());
         eprintln!("parse {:?}  style {:?}  layout {:?}  paint {:?}", t.parse, t.style, t.layout, t.paint);
+    }
+    if let Some(dir) = save {
+        let path = chrominos_engine::save::save_page(&page, dir).map_err(|e| e.to_string())?;
+        eprintln!("saved {}", path.display());
     }
     eprintln!("wrote {}", output.display());
     Ok(())

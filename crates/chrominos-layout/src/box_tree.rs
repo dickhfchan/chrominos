@@ -131,6 +131,7 @@ pub fn build_box_tree(doc: &Document, styles: &StyleMap, images: &ImageSizes) ->
     let mut root_box = boxes.pop()?;
     root_box.kind = LayoutBoxKind::Block;
     fixup_block_children(&mut root_box);
+    crate::collapse::resolve(&mut root_box);
     Some(root_box)
 }
 
@@ -154,6 +155,18 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
     }
 
     if el.local_name == "img" {
+        if !images.contains_key(&node)
+            // Without an `alt` attribute the `title` stands in for it
+            // (Blink's `HTMLImageElement::AltText`).
+            && let Some(alt) = el.attr("alt").or_else(|| el.attr("title")).filter(|a| !a.is_empty())
+        {
+            // In quirks mode a sized image keeps its box; so does one
+            // that has only a title, in any mode.
+            let sized = !style.width.is_auto() && !style.height.is_auto();
+            if !(sized && (doc.quirks_mode || el.attr("alt").is_none())) {
+                return vec![alt_text_box(alt, style, node)];
+            }
+        }
         return vec![image_box(el, style, node, images)];
     }
     if el.local_name == "iframe" {
@@ -191,9 +204,35 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
     let mut list_ordinal = el.attr("start").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(1);
     // The flat tree (CSS Scoping 1 §2.2): a host's shadow tree, a slot's
     // assigned nodes.
-    let kids: Vec<NodeId> = if doc.has_shadow_trees() { doc.flat_children(node) } else { doc.children(node).collect() };
+    // `content-visibility: hidden` skips the contents (CSS Containment 2
+    // §4): the box is laid out as if it were empty. It has no effect
+    // where size containment has none (§3.1): inline boxes and the
+    // parts of a table.
+    let skips = style.content_hidden
+        && !matches!(
+            style.display,
+            Display::Inline
+                | Display::Contents
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+                | Display::TableRow
+                | Display::TableCell
+                | Display::TableColumnGroup
+                | Display::TableColumn
+        );
+    let kids: Vec<NodeId> = if skips {
+        Vec::new()
+    } else if doc.has_shadow_trees() {
+        doc.flat_children(node)
+    } else {
+        doc.children(node).collect()
+    };
     for child in kids {
         match &doc.node(child).data {
+            NodeData::Text(t) if style.small_caps => {
+                children.extend(small_caps_runs(&apply_text_transform(t, style.text_transform), style, Some(child)));
+            }
             NodeData::Text(t) => children.push(LayoutBox {
                 kind: LayoutBoxKind::Text(apply_text_transform(t, style.text_transform)),
                 style: Arc::clone(style),
@@ -267,56 +306,66 @@ fn generated_box(styles: &StyleMap, node: NodeId, after: bool) -> Option<LayoutB
     Some(b)
 }
 
+/// The box of an image that has not loaded and has `alt` text, as Blink
+/// builds it (`HTMLImageFallbackHelper`): not a replaced box but a
+/// container as wide as its content (an inline one becomes inline-block;
+/// `width` and `height` do not apply), with the 16px broken-image icon
+/// floated left and the text after it.
+fn alt_text_box(alt: &str, style: &Arc<ComputedStyle>, node: NodeId) -> LayoutBox {
+    let mut container = (**style).clone();
+    container.width = chrominos_style::LengthPercentageAuto::Auto;
+    container.height = chrominos_style::LengthPercentageAuto::Auto;
+    container.width_keyword = None;
+    container.aspect_ratio = None;
+    if container.display == Display::Inline {
+        container.display = Display::InlineBlock;
+    }
+    let kind = if container.display == Display::InlineBlock { LayoutBoxKind::AtomicInline } else { LayoutBoxKind::Block };
+    let container = Arc::new(container);
+    let mut icon = ComputedStyle::initial();
+    icon.display = Display::Block;
+    icon.float = chrominos_css::properties::Float::Left;
+    icon.visibility = container.visibility;
+    let part = |kind: LayoutBoxKind, style: Arc<ComputedStyle>, replaced: Option<(f32, f32)>| LayoutBox {
+        kind,
+        style,
+        node: None,
+        children: Vec::new(),
+        marker: None,
+        replaced,
+        control: None,
+        colspan: 1,
+    };
+    // The text takes the inherited properties only (it is a child's).
+    let text = container.inherit();
+    let children = vec![
+        part(LayoutBoxKind::Block, Arc::new(icon), Some(BROKEN_IMAGE_SIZE)),
+        part(LayoutBoxKind::Text(alt.to_owned()), Arc::new(text), None),
+    ];
+    let mut b = LayoutBox { kind, style: container, node: Some(node), children, marker: None, replaced: None, control: None, colspan: 1 };
+    fixup_block_children(&mut b);
+    b
+}
+
 /// The box for an `<img>` (HTML §15.4.1): a replaced box with the image's
-/// natural size; a broken image with non-empty `alt` and no specified size
-/// renders its alt text inline (Chrome also draws an icon before it).
+/// natural size. One that has not loaded and has no `alt` text (see
+/// [`alt_text_box`] for one that has) is Chrome's 16px broken-image icon;
+/// with `alt=""`, or without a `src` at all, it takes no room.
 fn image_box(el: &chrominos_dom::ElementData, style: &Arc<ComputedStyle>, node: NodeId, images: &ImageSizes) -> LayoutBox {
     let kind = if style.display == Display::Inline || style.display == Display::InlineBlock {
         LayoutBoxKind::AtomicInline
     } else {
         LayoutBoxKind::Block
     };
-    let natural = images.get(&node).copied().or_else(|| {
-        let alt = el.attr("alt");
-        match alt {
-            Some("") => Some((0.0, 0.0)),
-            None => Some(BROKEN_IMAGE_SIZE),
-            Some(_) if !style.width.is_auto() || !style.height.is_auto() => Some(BROKEN_IMAGE_SIZE),
-            Some(_) => None,
+    let natural = images.get(&node).copied().unwrap_or_else(|| {
+        // Sized from one dimension and its ratio: no natural size at all.
+        if style.aspect_ratio.is_some() && (!style.width.is_auto() || !style.height.is_auto()) {
+            return (0.0, 0.0);
         }
+        let no_source = el.local_name == "img" && el.attr("src").is_none_or(str::is_empty);
+        if el.attr("alt") == Some("") || no_source { (0.0, 0.0) } else { BROKEN_IMAGE_SIZE }
     });
-    if natural.is_none() && kind == LayoutBoxKind::AtomicInline {
-        let text = LayoutBox {
-            kind: LayoutBoxKind::Text(el.attr("alt").unwrap_or_default().to_owned()),
-            style: Arc::clone(style),
-            node: None,
-            children: Vec::new(),
-            marker: None,
-            replaced: None,
-            control: None,
-            colspan: 1,
-        };
-        return LayoutBox {
-            kind: LayoutBoxKind::Inline,
-            style: Arc::clone(style),
-            node: Some(node),
-            children: vec![text],
-            marker: None,
-            replaced: None,
-            control: None,
-            colspan: 1,
-        };
-    }
-    LayoutBox {
-        kind,
-        style: Arc::clone(style),
-        node: Some(node),
-        children: Vec::new(),
-        marker: None,
-        replaced: Some(natural.unwrap_or(BROKEN_IMAGE_SIZE)),
-        control: None,
-        colspan: 1,
-    }
+    LayoutBox { kind, style: Arc::clone(style), node: Some(node), children: Vec::new(), marker: None, replaced: Some(natural), control: None, colspan: 1 }
 }
 
 fn is_collapsible_whitespace_only(b: &LayoutBox) -> bool {
@@ -568,6 +617,50 @@ fn fixup_block_children(b: &mut LayoutBox) {
         }
     }
     flush(&mut run, &mut b.children);
+}
+
+/// Small capitals as Chrome synthesizes them for a font without any
+/// (`font-variant-caps: small-caps`): lowercase letters become capitals
+/// at 0.7 of the font size; the rest, spaces too, is unchanged. One text
+/// box per run.
+fn small_caps_runs(text: &str, style: &Arc<ComputedStyle>, node: Option<NodeId>) -> Vec<LayoutBox> {
+    const SCALE: f32 = 0.7;
+    let mut small = (**style).clone();
+    // Chrome uses a whole px size (measured: 16px gives 11px capitals).
+    small.font_size = (small.font_size * SCALE).round();
+    // The line is the full-size font's: the capitals add nothing to it.
+    small.line_height = chrominos_style::LineHeight::Px(0.0);
+    let small = Arc::new(small);
+    let mut out: Vec<LayoutBox> = Vec::new();
+    let mut run = String::new();
+    let mut run_small = false;
+    let mut flush = |run: &mut String, is_small: bool| {
+        if run.is_empty() {
+            return;
+        }
+        let text = if is_small { run.to_uppercase() } else { std::mem::take(run) };
+        run.clear();
+        out.push(LayoutBox {
+            kind: LayoutBoxKind::Text(text),
+            style: Arc::clone(if is_small { &small } else { style }),
+            node,
+            children: Vec::new(),
+            marker: None,
+            replaced: None,
+            control: None,
+            colspan: 1,
+        });
+    };
+    for c in text.chars() {
+        let is_small = c.is_lowercase();
+        if is_small != run_small {
+            flush(&mut run, run_small);
+            run_small = is_small;
+        }
+        run.push(c);
+    }
+    flush(&mut run, run_small);
+    out
 }
 
 fn apply_text_transform(text: &str, t: TextTransform) -> String {

@@ -1,0 +1,6 @@
+<!DOCTYPE html>
+<meta name="chrominos-max-mismatch" content="1.2">
+<title>small capitals, word and letter spacing, content-visibility and hidden=until-found</title>
+<body style="font:16px/20px Helvetica"><p><span id=a style="font-variant:small-caps">Hello World 42 mixed CASE text</span> <abbr id=b style="font-variant:small-caps">t</abbr> <span id=c style="font:small-caps bold 20px Times">Small Caps</span> <span id=d style="font-variant-caps:small-caps;text-transform:uppercase">upper</span></p>
+<p><span id=a style="word-spacing:-2px">one two three four</span> <span id=b style="letter-spacing:3px">spaced out text</span> <span id=c style="word-spacing:1em;letter-spacing:-0.5px">wide words here</span></p><p id=d style="width:120px;letter-spacing:2px;word-spacing:4px">wrapping text with spacing applied across several lines</p><pre id=e style="word-spacing:5px;font:13px Courier">a b  c</pre>
+<div id=a hidden="until-found" style="background:red;padding:3px">hidden text<p>more</p></div><div id=b>after</div><div id=c hidden>x</div><table><tr id=r1><td>a</td></tr><tr id=r2 hidden="until-found"><td id=d>b</td></tr></table><span id=s hidden=until-found>inline</span><div id=e style="content-visibility:hidden;height:30px;background:#36c">zzz</div><div id=f>end</div>

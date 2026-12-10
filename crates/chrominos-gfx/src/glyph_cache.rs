@@ -77,7 +77,7 @@ impl OutlineBuilder for PathSink {
 
 fn rasterize(fonts: &FontContext, face: FaceId, glyph: u16, size: f32, phase: u8) -> Option<GlyphMask> {
     let mut sink = PathSink(tiny_skia::PathBuilder::new());
-    if !fonts.outline_glyph(face, glyph, &mut sink) {
+    if !fonts.outline_glyph(face, glyph, size, &mut sink) {
         return None;
     }
     let path = sink.0.finish()?;

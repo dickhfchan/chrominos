@@ -17,10 +17,9 @@
 //!    (`baseline`, `top`, `middle`, `bottom`) placing each cell's content.
 //!    A specified table height larger than the rows is shared among them.
 //!
-//! Not yet: `rowspan`, `<col>` widths, percentage column widths,
-//! `table-layout: fixed` (laid out as `auto`), the collapsing border model
+//! Not yet: `rowspan`, `<col>` widths, `table-layout: fixed` (laid out as `auto`), the collapsing border model
 //! (`border-collapse: collapse` only drops the spacing), `visibility:
-//! collapse` and `caption-side: bottom`.
+//! collapse`.
 
 use crate::LayoutContext;
 use crate::block::{self, BlockInput, ContainingBlock};
@@ -42,6 +41,10 @@ pub(crate) struct TableInput {
     /// Specified content-box height, if any: rows grow to fill it.
     pub height: Option<f32>,
     pub min_height: f32,
+    /// The table's border plus padding on each side (top, right, bottom,
+    /// left): captions lie outside them, in the table wrapper box
+    /// (CSS 2 §17.4).
+    pub edges: [f32; 4],
 }
 
 pub(crate) struct TableOutput<'b> {
@@ -134,21 +137,15 @@ struct Spacing {
     gap_v: f32,
 }
 
-/// `border-spacing`; in the collapsing model (§17.6.2) no spacing, and
-/// neighbouring cells overlap so that their shared border is drawn once
-/// (exact when the cells' borders are uniform).
-fn spacing(t: &LayoutBox, g: &Grid<'_>) -> Spacing {
+/// `border-spacing`; none in the collapsing model (§17.6.2), where the
+/// cells already carry half of each shared border (`collapse`).
+fn spacing(t: &LayoutBox, _g: &Grid<'_>) -> Spacing {
     match t.style.border_collapse {
         BorderCollapse::Separate => {
             let (h, v) = t.style.border_spacing;
             Spacing { edge_h: h, gap_h: h, edge_v: v, gap_v: v }
         }
-        BorderCollapse::Collapse => {
-            let cells = || g.groups.iter().flat_map(|gr| &gr.rows).flat_map(|r| &r.cells);
-            let h = cells().map(|c| c.b.style.border_width[3]).fold(0.0f32, f32::max);
-            let v = cells().map(|c| c.b.style.border_width[0]).fold(0.0f32, f32::max);
-            Spacing { edge_h: 0.0, gap_h: -h, edge_v: 0.0, gap_v: -v }
-        }
+        BorderCollapse::Collapse => Spacing { edge_h: 0.0, gap_h: 0.0, edge_v: 0.0, gap_v: 0.0 },
     }
 }
 
@@ -161,13 +158,41 @@ fn spacing_total(n: usize, edge: f32, gap: f32) -> f32 {
 
 /// Min- and max-content widths of each column (cell border boxes).
 fn column_widths(ctx: &LayoutContext<'_>, g: &Grid<'_>, gap: f32) -> (Vec<f32>, Vec<f32>) {
+    let (min, max, _) = columns(ctx, g, gap);
+    (min, max)
+}
+
+/// How a column's width was asked for (CSS Tables 3 §3.8.3): by a cell's
+/// percentage `width`, by a cell's length, or not at all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColumnKind {
+    Auto,
+    Fixed,
+    Percent(f32),
+}
+
+/// [`column_widths`] with each column's kind.
+fn columns(ctx: &LayoutContext<'_>, g: &Grid<'_>, gap: f32) -> (Vec<f32>, Vec<f32>, Vec<ColumnKind>) {
     let mut min = vec![0.0f32; g.cols];
     let mut max = vec![0.0f32; g.cols];
+    let mut kinds = vec![ColumnKind::Auto; g.cols];
     let cells = || g.groups.iter().flat_map(|gr| &gr.rows).flat_map(|r| &r.cells);
     for c in cells().filter(|c| c.span == 1) {
-        let (cmin, cmax) = block::contribution(ctx, c.b);
+        let (cmin, cmax) = block::cell_contribution(ctx, c.b);
         min[c.col] = min[c.col].max(cmin);
         max[c.col] = max[c.col].max(cmax.max(cmin));
+        // A percentage beats a length; the largest percentage counts.
+        match c.b.style.width {
+            LengthPercentageAuto::Percent(_) => {
+                let p = c.b.style.width.resolve(100.0).unwrap_or(0.0);
+                kinds[c.col] = match kinds[c.col] {
+                    ColumnKind::Percent(q) => ColumnKind::Percent(q.max(p)),
+                    _ => ColumnKind::Percent(p),
+                };
+            }
+            LengthPercentageAuto::Px(_) if kinds[c.col] == ColumnKind::Auto => kinds[c.col] = ColumnKind::Fixed,
+            _ => {}
+        }
     }
     // Spanning cells, narrowest span first: what the spanned columns
     // (with the gaps between them) lack is spread over them in proportion
@@ -175,7 +200,7 @@ fn column_widths(ctx: &LayoutContext<'_>, g: &Grid<'_>, gap: f32) -> (Vec<f32>, 
     let mut spanning: Vec<&Cell<'_>> = cells().filter(|c| c.span > 1).collect();
     spanning.sort_by_key(|c| c.span);
     for c in spanning {
-        let (cmin, cmax) = block::contribution(ctx, c.b);
+        let (cmin, cmax) = block::cell_contribution(ctx, c.b);
         let cols = c.col..(c.col + c.span).min(g.cols);
         #[allow(clippy::cast_precision_loss)]
         let (n, gaps) = (cols.len().max(1) as f32, cols.len().saturating_sub(1) as f32 * gap);
@@ -193,7 +218,7 @@ fn column_widths(ctx: &LayoutContext<'_>, g: &Grid<'_>, gap: f32) -> (Vec<f32>, 
     for (mx, mn) in max.iter_mut().zip(&min) {
         *mx = mx.max(*mn);
     }
-    (min, max)
+    (min, max, kinds)
 }
 
 /// Min-/max-content widths of a table's content box.
@@ -203,10 +228,13 @@ pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, t: &LayoutBox) -> (f32, f32) {
     let (min, max) = column_widths(ctx, &g, sp.gap_h);
     let gaps = spacing_total(g.cols, sp.edge_h, sp.gap_h);
     let (mut lo, mut hi) = (min.iter().sum::<f32>() + gaps, max.iter().sum::<f32>() + gaps);
+    // A caption spans the table's border box, not its content box.
+    let st = &t.style;
+    let edges = st.border_width[1] + st.border_width[3] + st.padding[1].resolve(0.0) + st.padding[3].resolve(0.0);
     for c in &g.captions {
         let (cmin, _) = block::contribution(ctx, c);
-        lo = lo.max(cmin);
-        hi = hi.max(cmin);
+        lo = lo.max(cmin - edges);
+        hi = hi.max(cmin - edges);
     }
     (lo, hi)
 }
@@ -225,24 +253,93 @@ pub(crate) fn used_width(ctx: &LayoutContext<'_>, t: &LayoutBox, avail: f32) -> 
     };
     match specified {
         Some(w) => w.max(min),
-        None => (avail - bp - margins).min(max).max(min),
+        None => (avail - bp - margins).min(max.max(percent_width(ctx, t))).max(min),
     }
 }
 
-/// Shares `avail` (the width left for columns) out among the columns.
-fn distribute(min: &[f32], max: &[f32], avail: f32) -> Vec<f32> {
-    let (tmin, tmax): (f32, f32) = (min.iter().sum(), max.iter().sum());
+/// The content width an auto-width table needs for its percentage
+/// columns to be their share of it (CSS Tables 3 §3.9.2; Blink's
+/// `ComputeMaxWithPercent`): each as wide as its content, and the other
+/// columns fitting in what the percentages leave. Zero without any.
+fn percent_width(ctx: &LayoutContext<'_>, t: &LayoutBox) -> f32 {
+    // Blink's `kTableMaxWidth`: percentages that leave no room for the
+    // other columns ask for as much as there is.
+    const UNBOUNDED: f32 = 1_000_000.0;
+    let g = grid(t);
+    let sp = spacing(t, &g);
+    let (_, max, kinds) = columns(ctx, &g, sp.gap_h);
+    let (mut total, mut need, mut others) = (0.0f32, 0.0f32, 0.0f32);
+    for (m, k) in max.iter().zip(&kinds) {
+        match k {
+            ColumnKind::Percent(p) if *p > 0.0 => {
+                total += p;
+                need = need.max(m * 100.0 / p);
+            }
+            _ => others += m,
+        }
+    }
+    if total <= 0.0 {
+        return 0.0;
+    }
+    if others > 0.0 {
+        need = need.max(if total < 100.0 { others * 100.0 / (100.0 - total) } else { UNBOUNDED });
+    }
+    need + spacing_total(g.cols, sp.edge_h, sp.gap_h)
+}
+
+/// Shares `avail` (the width left for columns) out among the columns
+/// (CSS Tables 3 §3.9.3, Blink's `TableLayoutAlgorithmAuto`): percentage
+/// columns take their share of the width; then columns with a specified
+/// width grow to it before the others grow towards their max-content
+/// width; what is left over goes to the columns that asked for no width,
+/// in proportion to their max-content widths (to the others only when
+/// there are none).
+fn distribute(min: &[f32], max: &[f32], kinds: &[ColumnKind], avail: f32) -> Vec<f32> {
+    let tmin: f32 = min.iter().sum();
     if avail <= tmin {
         return min.to_vec();
     }
-    if avail <= tmax {
-        let f = if tmax > tmin { (avail - tmin) / (tmax - tmin) } else { 0.0 };
-        return min.iter().zip(max).map(|(a, b)| a + (b - a) * f).collect();
+    let n = min.len();
+    let mut w = min.to_vec();
+    let mut left = avail - tmin;
+    // Grows the columns `pick` chooses from their minimum towards
+    // `target`, all by the same fraction if `left` is not enough.
+    let grow = |w: &mut Vec<f32>, left: &mut f32, target: &dyn Fn(usize) -> Option<f32>| {
+        let wants: Vec<f32> = (0..n).map(|i| target(i).map_or(0.0, |t| (t - w[i]).max(0.0))).collect();
+        let total: f32 = wants.iter().sum();
+        if total <= 0.0 {
+            return;
+        }
+        let f = (*left / total).min(1.0);
+        for (wi, want) in w.iter_mut().zip(&wants) {
+            *wi += want * f;
+        }
+        *left -= total * f;
+    };
+    grow(&mut w, &mut left, &|i| match kinds[i] {
+        ColumnKind::Percent(p) => Some(avail * p.min(100.0) / 100.0),
+        _ => None,
+    });
+    grow(&mut w, &mut left, &|i| (kinds[i] == ColumnKind::Fixed).then_some(max[i]));
+    grow(&mut w, &mut left, &|i| (kinds[i] == ColumnKind::Auto).then_some(max[i]));
+    if left <= 0.01 {
+        return w;
     }
-    let extra = avail - tmax;
+    // The excess.
+    let share = |pick: &dyn Fn(usize) -> f32| -> Option<Vec<f32>> {
+        let weights: Vec<f32> = (0..n).map(pick).collect();
+        let total: f32 = weights.iter().sum();
+        (total > 0.0).then(|| weights.iter().map(|x| x / total).collect())
+    };
     #[allow(clippy::cast_precision_loss)]
-    let n = max.len().max(1) as f32;
-    max.iter().map(|m| m + if tmax > 0.0 { extra * m / tmax } else { extra / n }).collect()
+    let shares = share(&|i| if kinds[i] == ColumnKind::Auto { max[i] } else { 0.0 })
+        .or_else(|| share(&|i| if kinds[i] == ColumnKind::Fixed { max[i] } else { 0.0 }))
+        .or_else(|| share(&|i| if let ColumnKind::Percent(p) = kinds[i] { p } else { 0.0 }))
+        .unwrap_or_else(|| vec![1.0 / n.max(1) as f32; n]);
+    for (wi, sh) in w.iter_mut().zip(&shares) {
+        *wi += left * sh;
+    }
+    w
 }
 
 /// A cell laid out at its column width, before row alignment.
@@ -318,18 +415,31 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, t: &'b LayoutBox, input: &Tabl
     let mut oof = Vec::new();
     let mut y = input.y;
 
-    // Captions above the grid, as wide as the table.
-    for c in &g.captions {
-        let bi = BlockInput { cb: ContainingBlock { x: input.x, width: input.width, height: None }, cursor_y: y, bfc_root: true, ..BlockInput::default() };
+    // Captions are as wide as the table's border box and outside its
+    // border: above the grid, or below it with `caption-side: bottom`
+    // (CSS 2 §17.4, §17.4.1).
+    let [edge_top, edge_right, edge_bottom, edge_left] = input.edges;
+    let caption = |c: &'b LayoutBox, y: f32, fragments: &mut Vec<Fragment>, oof: &mut Vec<OofCandidate<'b>>| -> f32 {
+        let cb = ContainingBlock { x: input.x - edge_left, width: input.width + edge_left + edge_right, height: None };
+        let bi = BlockInput { cb, cursor_y: y, bfc_root: true, ..BlockInput::default() };
         let out = block::layout_block(ctx, c, bi, &mut ExclusionSpace::default());
-        y = out.fragment.border_box.bottom() + c.style.margin[2].resolve(input.width).unwrap_or(0.0);
+        let bottom = out.fragment.border_box.bottom() + c.style.margin[2].resolve(input.width).unwrap_or(0.0);
         oof.extend(out.oof);
         fragments.push(Fragment::Box(out.fragment));
+        bottom
+    };
+    let has_top = g.captions.iter().any(|c| !c.style.caption_bottom);
+    if has_top {
+        y -= edge_top;
+        for c in g.captions.iter().filter(|c| !c.style.caption_bottom) {
+            y = caption(c, y, &mut fragments, &mut oof);
+        }
+        y += edge_top;
     }
     let grid_top = y;
 
-    let (min, max) = column_widths(ctx, &g, sp.gap_h);
-    let widths = distribute(&min, &max, (input.width - spacing_total(g.cols, sp.edge_h, sp.gap_h)).max(0.0));
+    let (min, max, kinds) = columns(ctx, &g, sp.gap_h);
+    let widths = distribute(&min, &max, &kinds, (input.width - spacing_total(g.cols, sp.edge_h, sp.gap_h)).max(0.0));
     let mut col_x = Vec::with_capacity(g.cols + 1);
     let mut x = input.x + sp.edge_h;
     for w in &widths {
@@ -373,7 +483,8 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, t: &'b LayoutBox, input: &Tabl
     let natural = heights.iter().flatten().sum::<f32>() + spacing_total(rows, sp.edge_v, sp.gap_v);
     // A taller specified table height is shared among the rows, in
     // proportion to their heights (equally if they are all empty).
-    let target = input.height.unwrap_or(0.0).max(input.min_height) - (grid_top - input.y);
+    // The height is the grid's: captions are outside it (CSS 2 §17.4).
+    let target = input.height.unwrap_or(0.0).max(input.min_height);
     if target > natural && rows > 0 {
         let extra = target - natural;
         let total: f32 = heights.iter().flatten().sum();
@@ -431,6 +542,9 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, t: &'b LayoutBox, input: &Tabl
     if rows > 0 {
         cursor += sp.edge_v - sp.gap_v;
     }
-    let content_height = (cursor - input.y).max(target.max(0.0) + (grid_top - input.y));
+    let mut content_height = (cursor - input.y).max(target.max(0.0) + (grid_top - input.y));
+    for c in g.captions.iter().filter(|c| c.style.caption_bottom) {
+        content_height = caption(c, input.y + content_height + edge_bottom, &mut fragments, &mut oof) - edge_bottom - input.y;
+    }
     TableOutput { fragments, content_height, first_baseline, oof }
 }

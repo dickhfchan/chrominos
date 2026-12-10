@@ -6,6 +6,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/ttf-parser"]
 
 [workspace.package]
 version = "0.1.0"
@@ -50,7 +51,7 @@ softbuffer = "0.4"
 tiny-skia = "0.12"
 resvg = { version = "0.50", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
-ttf-parser = "0.25"
+ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
 unicode-linebreak = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "zstd"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
@@ -75,3 +76,9 @@ cpal = "0.15"
 [profile.dev.package."*"]
 # Font rasterisation and PNG encoding are painfully slow unoptimised.
 opt-level = 2
+
+# ttf-parser 0.25.1 with one fix (ADR-0024): the device tables of
+# PairPosFormat1 value records, which carry the system font's
+# size-dependent kerning.
+[patch.crates-io]
+ttf-parser = { path = "vendor/ttf-parser" }

@@ -30,6 +30,18 @@ impl Side {
     pub const ALL: [Side; 4] = [Side::Top, Side::Right, Side::Bottom, Side::Left];
 }
 
+/// An intrinsic sizing keyword of `width` (CSS Sizing 3 §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SizeKeyword {
+    /// The narrowest the content can be without overflowing.
+    MinContent,
+    /// The content's width without wrapping.
+    MaxContent,
+    /// Shrink-to-fit: `max-content`, but no wider than the space there
+    /// is and no narrower than `min-content`.
+    FitContent,
+}
+
 /// A longhand property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
@@ -158,6 +170,38 @@ pub enum PropertyId {
     /// `clip` (CSS 2 §11.1.2, deprecated but used to hide content
     /// visually: `rect(1px, 1px, 1px, 1px)`).
     Clip,
+    /// `clip-path` (CSS Masking 1 §5.1): `inset()` only.
+    ClipPath,
+    /// `caption-side` (CSS 2 §17.4.1).
+    CaptionSide,
+    /// `aspect-ratio` (CSS Sizing 4 §5.1).
+    AspectRatio,
+    /// `column-width` (CSS Multi-column 1 §3.1).
+    ColumnWidth,
+    /// `column-count` (CSS Multi-column 1 §3.2).
+    ColumnCount,
+    /// `column-rule` (§4.5), kept as one property: width, style, colour.
+    ColumnRule,
+    /// `column-fill` (§7.1).
+    ColumnFill,
+    /// `break-inside` (CSS Fragmentation 3 §3.2), and its older names.
+    BreakInside,
+    /// `word-spacing` (CSS Text 3 §8.1).
+    WordSpacing,
+    /// `letter-spacing` (CSS Text 3 §8.2).
+    LetterSpacing,
+    /// `content-visibility` (CSS Containment 2 §4): only whether it is
+    /// `hidden`.
+    ContentVisibility,
+    /// `font-variant-caps` (CSS Fonts 4 §6.7), also set by `font-variant`:
+    /// only whether it asks for small capitals.
+    FontVariantCaps,
+    /// `counter-reset` (CSS Lists 3 §4.1).
+    CounterReset,
+    /// `counter-increment` (CSS Lists 3 §4.2).
+    CounterIncrement,
+    /// `counter-set` (CSS Lists 3 §4.3).
+    CounterSet,
     Transform,
     TransformOrigin,
     Appearance,
@@ -185,6 +229,9 @@ impl PropertyId {
                 | PropertyId::LineHeight
                 | PropertyId::TextAlign
                 | PropertyId::TextTransform
+                | PropertyId::FontVariantCaps
+                | PropertyId::WordSpacing
+                | PropertyId::LetterSpacing
                 | PropertyId::WhiteSpace
                 | PropertyId::OverflowWrap
                 | PropertyId::ListStyleType
@@ -193,6 +240,7 @@ impl PropertyId {
                 | PropertyId::BorderSpacingX
                 | PropertyId::BorderSpacingY
                 | PropertyId::BorderCollapse
+                | PropertyId::CaptionSide
                 | PropertyId::Fill
                 | PropertyId::Stroke
                 | PropertyId::StrokeWidth
@@ -239,9 +287,17 @@ pub enum ContentItem {
     NoOpenQuote,
     /// `no-close-quote`.
     NoCloseQuote,
-    /// `counter(name)` / `counters(name, …)`: not evaluated yet (renders
-    /// nothing).
-    Counter(String),
+    /// `counter(name, style)` or, with a separator, `counters(name,
+    /// separator, style)` (CSS Lists 3 §4.6); `style` is a counter style
+    /// name, `decimal` by default.
+    Counter {
+        /// The counter's name.
+        name: String,
+        /// `counters()`: what joins the values of the nested counters.
+        separator: Option<String>,
+        /// The counter style's name, lower-case.
+        style: String,
+    },
     /// An image (`url()`, gradients): not rendered yet.
     Image,
 }
@@ -942,6 +998,33 @@ pub enum PropertyValue {
     /// `clip`: `None` for `auto`, else `rect()`'s top, right, bottom and
     /// left (`None` = `auto`).
     ClipRect(Option<[Option<Length>; 4]>),
+    /// `clip-path`: `None` for `none`, else `inset()`'s top, right, bottom
+    /// and left.
+    ClipInset(Option<[LengthPercentage; 4]>),
+    /// `caption-side`: whether the caption is below the table (`bottom`).
+    CaptionBottom(bool),
+    /// `aspect-ratio`: whether `auto` is given (a replaced element's own
+    /// ratio wins), and the ratio (width / height), if any and not
+    /// degenerate.
+    AspectRatio(bool, Option<f32>),
+    /// `column-width`: a length, or `auto`.
+    ColumnWidth(Option<Length>),
+    /// `column-count`: a number, or `auto`.
+    ColumnCount(Option<u32>),
+    /// `column-rule`.
+    ColumnRule(Length, BorderStyle, Color),
+    /// A flag. `column-fill`: whether columns are balanced (not `auto`);
+    /// `break-inside`: whether a break is avoided; `font-variant-caps`:
+    /// whether it is small capitals.
+    ColumnFill(bool),
+    /// `column-gap: normal` / `row-gap: normal`: 1em between columns of a
+    /// multi-column container, nothing elsewhere.
+    GapNormal,
+    /// `counter-reset`, `counter-increment`, `counter-set`: counter names
+    /// with their values (`none` is the empty list).
+    Counters(Vec<(String, i32)>),
+    /// `width: min-content | max-content | fit-content` (CSS Sizing 3 §3).
+    SizeKeyword(SizeKeyword),
     ContainerType(ContainerType),
     SvgPaint(SvgPaint),
     TrackList(crate::grid::TrackList<LengthPercentage>),
@@ -1177,6 +1260,7 @@ fn longhands_of(name: &str) -> Vec<PropertyId> {
         "flex" => vec![PropertyId::FlexGrow, PropertyId::FlexShrink, PropertyId::FlexBasis],
         "flex-flow" => vec![PropertyId::FlexDirection, PropertyId::FlexWrap],
         "gap" | "grid-gap" => vec![PropertyId::RowGap, PropertyId::ColumnGap],
+        "columns" | "-webkit-columns" => vec![PropertyId::ColumnWidth, PropertyId::ColumnCount],
         "border-spacing" => vec![PropertyId::BorderSpacingX, PropertyId::BorderSpacingY],
         "overflow" => vec![PropertyId::OverflowX, PropertyId::OverflowY],
         "transition" | "-webkit-transition" => vec![PropertyId::TransitionProperty, PropertyId::TransitionDuration, PropertyId::TransitionDelay, PropertyId::TransitionTimingFunction],
@@ -1270,6 +1354,10 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "text-align" => P::TextAlign,
         "text-decoration-line" => P::TextDecorationLine,
         "text-transform" => P::TextTransform,
+        "font-variant" | "font-variant-caps" => P::FontVariantCaps,
+        "content-visibility" => P::ContentVisibility,
+        "word-spacing" => P::WordSpacing,
+        "letter-spacing" => P::LetterSpacing,
         "content" => P::Content,
         "white-space" => P::WhiteSpace,
         "overflow-wrap" | "word-wrap" => P::OverflowWrap,
@@ -1306,6 +1394,17 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "transition-delay" | "-webkit-transition-delay" => P::TransitionDelay,
         "transition-timing-function" | "-webkit-transition-timing-function" => P::TransitionTimingFunction,
         "clip" => P::Clip,
+        "clip-path" | "-webkit-clip-path" => P::ClipPath,
+        "caption-side" => P::CaptionSide,
+        "aspect-ratio" => P::AspectRatio,
+        "column-width" | "-webkit-column-width" => P::ColumnWidth,
+        "column-count" | "-webkit-column-count" => P::ColumnCount,
+        "column-rule" | "-webkit-column-rule" => P::ColumnRule,
+        "column-fill" => P::ColumnFill,
+        "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => P::BreakInside,
+        "counter-reset" => P::CounterReset,
+        "counter-increment" => P::CounterIncrement,
+        "counter-set" => P::CounterSet,
         "grid-template-columns" => P::GridTemplateColumns,
         "grid-template-rows" => P::GridTemplateRows,
         "grid-template-areas" => P::GridTemplateAreas,
@@ -1361,6 +1460,22 @@ fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
         "background" => background(p),
         "mask" | "-webkit-mask" => mask_shorthand(p),
         "inset" => four_sides(p, P::Inset, |p| parse_length_percentage_auto(p).map(V::LengthPercentageAuto)),
+        "columns" | "-webkit-columns" => {
+            // `columns: <column-width> || <column-count>` (Multi-column 1 §3.3).
+            let (mut width, mut count, mut n) = (None, None, 0);
+            while !p.is_exhausted() && n < 2 {
+                n += 1;
+                if p.keyword("auto") {
+                    continue;
+                }
+                if let Some(c) = p.try_parse(column_count) {
+                    count = Some(c);
+                } else {
+                    width = Some(parse_length(p)?);
+                }
+            }
+            (n > 0).then(|| vec![(P::ColumnWidth, V::ColumnWidth(width)), (P::ColumnCount, V::ColumnCount(count))])
+        }
         "font" => font_shorthand(p),
         "flex" => flex_shorthand(p),
         "border-radius" | "-webkit-border-radius" => border_radius_shorthand(p),
@@ -1780,6 +1895,137 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         })?),
         P::ContainerType => V::ContainerType(container_type(&p.ident()?)?),
         P::ContainerName => V::ContainerName(container_names(p)?),
+        P::ColumnWidth => V::ColumnWidth(if p.keyword("auto") { None } else { Some(parse_length(p)?) }),
+        P::ColumnCount => V::ColumnCount(if p.keyword("auto") { None } else { Some(column_count(p)?) }),
+        P::ColumnRule => {
+            let (mut width, mut style, mut color) = (None, None, None);
+            while !p.is_exhausted() {
+                if width.is_none()
+                    && let Some(w) = p.try_parse(border_width)
+                {
+                    width = Some(w);
+                } else if style.is_none()
+                    && let Some(s) = p.try_parse(border_style)
+                {
+                    style = Some(s);
+                } else if color.is_none()
+                    && let Some(c) = parse_color(p)
+                {
+                    color = Some(c);
+                } else {
+                    return None;
+                }
+            }
+            V::ColumnRule(width.unwrap_or(Length::Px(3.0)), style.unwrap_or(BorderStyle::None), color.unwrap_or(Color::CurrentColor))
+        }
+        // `normal` is zero.
+        P::WordSpacing | P::LetterSpacing => {
+            if p.keyword("normal") {
+                V::LengthPercentage(LengthPercentage::Length(Length::ZERO))
+            } else {
+                match parse_length_percentage(p)? {
+                    l @ LengthPercentage::Length(_) => V::LengthPercentage(l),
+                    _ => return None,
+                }
+            }
+        }
+        // As a flag: whether the contents are skipped.
+        P::ContentVisibility => V::ColumnFill(match p.ident()?.as_str() {
+            "hidden" => true,
+            "visible" | "auto" => false,
+            _ => return None,
+        }),
+        // As a flag: small capitals or not. The other values of
+        // `font-variant` are accepted and change nothing.
+        P::FontVariantCaps => {
+            let mut small = false;
+            while !p.is_exhausted() {
+                small |= matches!(p.ident()?.as_str(), "small-caps" | "all-small-caps");
+            }
+            V::ColumnFill(small)
+        }
+        // As a flag: whether a break inside is avoided.
+        P::BreakInside => V::ColumnFill(match p.ident()?.as_str() {
+            "auto" => false,
+            "avoid" | "avoid-page" | "avoid-column" | "avoid-region" => true,
+            _ => return None,
+        }),
+        P::ColumnFill => V::ColumnFill(match p.ident()?.as_str() {
+            "auto" => false,
+            "balance" | "balance-all" => true,
+            _ => return None,
+        }),
+        P::CounterReset | P::CounterIncrement | P::CounterSet => {
+            if p.keyword("none") {
+                return Some(V::Counters(Vec::new()));
+            }
+            // What a name alone stands for: reset and set to 0, increment by 1.
+            let default = i32::from(id == P::CounterIncrement);
+            let mut list = Vec::new();
+            while let Some(name) = p.ident() {
+                if matches!(name.to_ascii_lowercase().as_str(), "none" | "initial" | "inherit" | "unset") {
+                    return None;
+                }
+                let value = p.try_parse(|p| match p.next()? {
+                    #[allow(clippy::cast_possible_truncation)]
+                    Token::Number { value, is_integer: true } => Some(*value as i32),
+                    _ => None,
+                });
+                list.push((name, value.unwrap_or(default)));
+            }
+            if list.is_empty() {
+                return None;
+            }
+            V::Counters(list)
+        }
+        P::AspectRatio => {
+            let mut auto = p.keyword("auto");
+            let ratio = p.try_parse(|p| {
+                let w = crate::values::parse_number(p).filter(|v| *v >= 0.0)?;
+                let h = if p.try_parse(|p| matches!(p.next()?, Token::Delim('/')).then_some(())).is_some() { crate::values::parse_number(p).filter(|v| *v >= 0.0)? } else { 1.0 };
+                Some((w, h))
+            });
+            if !auto {
+                auto = p.keyword("auto");
+            }
+            match ratio {
+                // A degenerate ratio behaves as `auto` (§5.1).
+                Some((w, h)) => V::AspectRatio(auto, (w > 0.0 && h > 0.0 && (w / h).is_finite()).then(|| w / h)),
+                None if auto => V::AspectRatio(true, None),
+                None => return None,
+            }
+        }
+        P::CaptionSide => V::CaptionBottom(match p.ident()?.as_str() {
+            "top" | "block-start" => false,
+            "bottom" | "block-end" => true,
+            _ => return None,
+        }),
+        P::ClipPath => {
+            if p.keyword("none") {
+                V::ClipInset(None)
+            } else {
+                // `inset(<length-percentage>{1,4} [round …]?)`; the other
+                // shapes are not supported (the declaration is dropped).
+                let Token::Function(name) = p.next()? else { return None };
+                if !name.eq_ignore_ascii_case("inset") {
+                    return None;
+                }
+                let mut args = crate::values::Parser::new(p.function_args());
+                let mut given = Vec::new();
+                loop {
+                    args.skip_ws();
+                    if args.is_exhausted() || args.keyword("round") || given.len() == 4 {
+                        break;
+                    }
+                    given.push(crate::values::parse_length_percentage(&mut args)?);
+                }
+                let side = |i: usize| -> Option<LengthPercentage> {
+                    // As margins: top, right (= top), bottom (= top), left (= right).
+                    given.get(i).or_else(|| given.get(if i == 3 { 1 } else { 0 })).or_else(|| given.first()).cloned()
+                };
+                V::ClipInset(Some([side(0)?, side(1)?, side(2)?, side(3)?]))
+            }
+        }
         P::Clip => {
             if p.keyword("auto") {
                 V::ClipRect(None)
@@ -1822,6 +2068,19 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             }
         }
         P::Width | P::Height | P::MinWidth | P::MinHeight => {
+            if id == P::Width {
+                let mut ahead = p.clone();
+                let keyword = match ahead.ident().as_deref() {
+                    Some("min-content" | "-webkit-min-content") => Some(SizeKeyword::MinContent),
+                    Some("max-content" | "-webkit-max-content") => Some(SizeKeyword::MaxContent),
+                    Some("fit-content" | "-webkit-fit-content") => Some(SizeKeyword::FitContent),
+                    _ => None,
+                };
+                if let Some(k) = keyword {
+                    *p = ahead;
+                    return Some(V::SizeKeyword(k));
+                }
+            }
             let v = parse_length_percentage_auto(p)?;
             if let LengthPercentageAuto::LengthPercentage(lp) = &v
                 && lp_is_negative(lp)
@@ -1981,9 +2240,18 @@ fn item_alignment(p: &mut Parser<'_>) -> Option<ItemAlignment> {
 }
 
 /// `normal | <length-percentage [0,∞]>` (`normal` = 0 in flex layout).
+/// A whole `column-count`.
+fn column_count(p: &mut Parser<'_>) -> Option<u32> {
+    match p.next()? {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Token::Number { value, is_integer: true } if *value >= 1.0 => Some(*value as u32),
+        _ => None,
+    }
+}
+
 fn gap_value(p: &mut Parser<'_>) -> Option<PropertyValue> {
     if p.keyword("normal") {
-        return Some(PropertyValue::LengthPercentage(LengthPercentage::Length(Length::Px(0.0))));
+        return Some(PropertyValue::GapNormal);
     }
     non_negative_lp(p).map(PropertyValue::LengthPercentage)
 }
@@ -2279,8 +2547,13 @@ fn font_shorthand(p: &mut Parser<'_>) -> Parsed {
     use PropertyId as P;
     use PropertyValue as V;
     let (mut style, mut weight) = (FontStyle::Normal, FontWeight::Absolute(400));
+    let mut small_caps = false;
     for _ in 0..4 {
-        if p.keyword("normal") || p.keyword("small-caps") {
+        if p.keyword("normal") {
+            continue;
+        }
+        if p.keyword("small-caps") {
+            small_caps = true;
             continue;
         }
         if let Some(s) = p.try_parse(font_style) {
@@ -2304,6 +2577,7 @@ fn font_shorthand(p: &mut Parser<'_>) -> Parsed {
         (P::FontSize, V::FontSize(size)),
         (P::LineHeight, V::LineHeight(lh)),
         (P::FontFamily, V::FontFamily(family)),
+        (P::FontVariantCaps, V::ColumnFill(small_caps)),
     ])
 }
 
@@ -2400,7 +2674,23 @@ fn content(p: &mut Parser<'_>) -> Option<Content> {
                 });
                 match f.as_str() {
                     "attr" => ContentItem::Attr(first?.to_ascii_lowercase()),
-                    "counter" | "counters" => ContentItem::Counter(first?),
+                    "counter" | "counters" => {
+                        // counter(name [, style]); counters(name, string [, style]).
+                        let mut parts = args.split(|t| matches!(t, Token::Comma)).map(|part| part.iter().find(|t| !matches!(t, Token::Whitespace)));
+                        let Some(Some(Token::Ident(name))) = parts.next() else { return None };
+                        let separator = if f == "counters" {
+                            let Some(Some(Token::String(sep))) = parts.next() else { return None };
+                            Some(sep.clone())
+                        } else {
+                            None
+                        };
+                        let style = match parts.next() {
+                            Some(Some(Token::Ident(style))) => style.to_ascii_lowercase(),
+                            Some(_) => return None,
+                            None => "decimal".to_owned(),
+                        };
+                        ContentItem::Counter { name: name.clone(), separator, style }
+                    }
                     "url" | "image-set" | "-webkit-image-set" | "linear-gradient" | "radial-gradient" => ContentItem::Image,
                     _ => return None,
                 }

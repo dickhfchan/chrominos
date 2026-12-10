@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>width keywords, aspect-ratio and min-width on inline boxes</title>
+<style>
+  /* CSS Sizing 3 section 3.1 and Sizing 4 section 5.1: width: min-content,
+     max-content and fit-content; aspect-ratio on blocks, inline-blocks,
+     floats, flex and grid items and absolutely positioned boxes; and
+     min-width / max-width on shrink-to-fit inline boxes. No text. */
+  body { margin: 8px; font: 20px/20px monospace; color: transparent; }
+  .b { display: block; background: #c33; }
+  .i { display: inline-block; background: #36c; vertical-align: top; }
+  .w > span { display: inline-block; width: 50px; height: 10px; background: #36c; }
+  .r { background: #393; }
+</style>
+</head>
+<body>
+<div style="width:300px">
+<div class="b w" style="width:max-content"><span></span> <span></span> <span></span></div>
+<div class="b w" style="width:min-content;margin-top:4px"><span></span> <span></span></div>
+<div class="b w" style="width:fit-content;margin:4px auto;padding:3px"><span></span> <span></span></div>
+<div class="b w" style="width:fit-content;margin-top:4px"><span></span> <span></span> <span></span> <span></span> <span></span> <span></span> <span></span> <span></span></div>
+</div>
+<div class="r" style="aspect-ratio:8/1;width:240px;margin-top:6px"></div>
+<div class="r" style="aspect-ratio:4/1;width:120px;padding:5px;border:3px solid #000;box-sizing:border-box;margin-top:4px"></div>
+<div class="r" style="aspect-ratio:2/1;width:60px;margin-top:4px"><div class="b" style="height:50px;width:10px"></div></div>
+<div class="r" style="aspect-ratio:2/1;width:60px;overflow:hidden;margin-top:4px"><div class="b" style="height:50px;width:10px"></div></div>
+<div class="r" style="aspect-ratio:3/1;height:20px;float:left;margin-top:4px"></div><br clear="all">
+<div style="margin-top:4px"><span class="i r" style="aspect-ratio:2;height:24px"></span> <span class="i" style="min-width:70px;height:12px"></span> <span style="display:inline-flex;min-width:40px;min-height:30px;background:#c93;box-sizing:border-box;border:2px solid #000;vertical-align:top"><span class="b" style="width:10px;height:10px"></span></span> <span class="i w" style="max-width:60px;height:auto"><span></span><span></span></span></div>
+<div style="position:relative;height:50px;margin-top:4px"><div class="r" style="position:absolute;aspect-ratio:1;height:40px"></div><div class="r" style="position:absolute;left:80px;aspect-ratio:3;width:90px"></div><div class="r" style="position:absolute;left:200px;top:5px;height:min(30px,90%);aspect-ratio:2/1"></div></div>
+<div style="display:flex;width:240px;gap:6px"><div class="r" style="flex:1;aspect-ratio:1"></div><div class="b" style="flex:2;aspect-ratio:auto 4/1"></div></div>
+<div style="display:grid;grid-template-columns:1fr 2fr;width:240px;gap:6px;margin-top:4px"><div class="r" style="aspect-ratio:16/9"></div><div class="b"></div></div>
+</body>
+</html>

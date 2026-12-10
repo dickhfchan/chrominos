@@ -39,7 +39,15 @@ pub(crate) fn used_size(style: &ComputedStyle, natural: (f32, f32), cb_width: Op
         nw = cb_width.map_or(300.0, |cb| (cb - margins - bp_h).max(0.0));
         nh = nw / r;
     }
-    let ratio = (nw > 0.0 && nh > 0.0).then(|| nw / nh);
+    // `aspect-ratio` (CSS Sizing 4 §5.1): a bare ratio replaces the
+    // natural one; with `auto` it serves only when there is none (an
+    // image that has not loaded keeps the room its attributes ask for).
+    let natural_ratio = (nw > 0.0 && nh > 0.0).then(|| nw / nh);
+    let ratio = match style.aspect_ratio {
+        Some((false, r)) => Some(r),
+        Some((true, r)) => natural_ratio.or(Some(r)),
+        None => natural_ratio,
+    };
     match (w, h) {
         (Some(w), Some(h)) => (clamp_w(w), clamp_h(h)),
         (Some(w), None) => {

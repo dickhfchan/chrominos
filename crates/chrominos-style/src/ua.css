@@ -15,7 +15,7 @@ fieldset, optgroup {
   display: block;
 }
 
-[hidden], area, base, basefont, datalist, head, link, meta, noembed, noframes,
+[hidden]:not([hidden="until-found" i]), area, base, basefont, datalist, head, link, meta, noembed, noframes,
 param, rp, script, style, template, title {
   display: none;
 }
@@ -99,12 +99,14 @@ s, strike, del { text-decoration: line-through; }
 
 big { font-size: larger; }
 small, sub, sup { font-size: smaller; }
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
 
 mark { background-color: yellow; color: black; }
 
 a:link { color: #0000EE; text-decoration: underline; }
 
-table { display: table; box-sizing: border-box; border-collapse: separate; border-spacing: 2px; border-color: gray; }
+table { display: table; box-sizing: border-box; border-collapse: separate; border-spacing: 2px; }
 thead { display: table-header-group; vertical-align: middle; border-color: inherit; }
 tbody { display: table-row-group; vertical-align: middle; border-color: inherit; }
 tfoot { display: table-footer-group; vertical-align: middle; border-color: inherit; }
@@ -209,3 +211,11 @@ button:disabled, input[type="button" i]:disabled, input[type="submit" i]:disable
    shown popover's top-layer placement (fixed, centred, fit-content) is not
    modelled yet. */
 [popover]:not(:popover-open):not(dialog[open]) { display: none; }
+
+/* HTML §15.3.9: quotes. */
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+
+/* hidden=until-found (HTML §6.1): the box stays, its contents are skipped
+   until find-in-page or a fragment reveals them. */
+[hidden="until-found" i] { content-visibility: hidden; }

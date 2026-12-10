@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.1">
+<title>table captions and column width distribution</title>
+<style>
+  /* CSS 2 section 17.4: captions lie outside the table's border, above or
+     below it (caption-side), as wide as its border box, and outside its
+     height. CSS Tables 3: percentage, fixed and auto columns share the
+     table's width. No text. */
+  body { margin: 8px; font: 20px/20px monospace; color: transparent; }
+  .b { display: block; background: #c33; }
+  .i { display: inline-block; background: #36c; vertical-align: top; }
+  table { border-collapse: separate; }
+  td { padding: 0; }
+  td > div { height: 12px; background: #36c; }
+</style>
+</head>
+<body>
+<table style="border:5px solid #c33;background:#eef;padding:4px"><caption style="background:#fc3;height:14px"></caption><tr><td><div style="width:80px"></div></td><td><div style="width:40px"></div></td></tr></table>
+<table style="border:3px solid #393;background:#fee;margin-top:6px"><caption style="caption-side:bottom;background:#3cc;margin:3px 0"><div class="i" style="width:60px;height:10px"></div> <div class="i" style="width:60px;height:10px"></div> <div class="i" style="width:60px;height:10px"></div></caption><tr><td><div style="width:90px"></div></td></tr></table>
+<table style="border:2px solid #000;height:70px;margin-top:6px"><caption style="height:8px;background:#fc3"></caption><caption style="caption-side:bottom;height:8px;background:#3cc"></caption><tr><td style="background:#ccc"><div style="width:30px"></div></td></tr></table>
+<table style="width:400px;margin-top:6px;border-spacing:2px;background:#ddd"><tr><td style="width:25%;background:#fcc"><div style="width:10px"></div></td><td style="width:60px;background:#cfc"><div style="width:10px"></div></td><td style="background:#ccf"><div style="width:10px"></div></td><td style="background:#ffc"><div style="width:50px"></div></td></tr></table>
+<table style="width:400px;margin-top:4px;border-spacing:2px;background:#ddd"><tr><td style="width:50%;background:#fcc"><div style="width:10px"></div></td><td style="width:30%;background:#cfc"><div style="width:10px"></div></td><td style="width:80px;background:#ccf"><div style="width:10px"></div></td></tr></table>
+<table style="width:400px;margin-top:4px;border-spacing:2px;background:#ddd"><tr><td style="width:60px;background:#fcc"><div style="width:10px"></div></td><td style="width:90px;background:#cfc"><div style="width:10px"></div></td></tr></table>
+<table style="margin-top:4px;border-spacing:2px;background:#ddd"><tr><td style="width:60px;background:#fcc"><div style="width:100px"></div></td><td style="background:#cfc"><div style="width:20px"></div></td><td style="width:10%;background:#ccf"><div style="width:20px"></div></td></tr></table>
+</body>
+</html>

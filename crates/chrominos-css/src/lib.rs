@@ -25,6 +25,7 @@ pub mod calc;
 pub mod container;
 pub mod grid;
 mod color_names;
+pub use color_names::lookup as named_color;
 pub mod custom;
 pub mod font_face;
 pub mod media;

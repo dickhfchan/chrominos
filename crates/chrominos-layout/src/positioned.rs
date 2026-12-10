@@ -32,6 +32,12 @@ pub(crate) struct OofCandidate<'b> {
     /// so paint sees it inside its DOM ancestors' stacking contexts and
     /// opacity groups (Blink's paint layers follow the layout tree too).
     pub parent: Option<chrominos_dom::NodeId>,
+    /// For a child of a flex container (CSS Flexbox 1 §4.1): its static
+    /// position is where it would be as the only flex item, so it is
+    /// aligned in a rectangle that starts at `static_pos`. Per axis (x,
+    /// y): the rectangle's size, and where the box's margin box goes in
+    /// the space left over (0 the start, 0.5 the middle, 1 the end).
+    pub align: Option<[(f32, f32); 2]>,
 }
 
 /// Attaches the fragment of an out-of-flow box under the fragment of its
@@ -189,9 +195,23 @@ pub(crate) fn layout_absolute<'b>(ctx: &LayoutContext<'_>, c: &OofCandidate<'b>,
     };
     // Replaced boxes: both sizes come from §10.3.8 / §10.6.5.
     let replaced = b.replaced.map(|n| crate::replaced::used_size(s, n, Some(cbw), Some(cbh)));
+    // `aspect-ratio` with a definite height and an auto width: the width
+    // follows the height (CSS Sizing 4 §5.1).
+    let ratio_width = || {
+        let (_, r) = s.aspect_ratio?;
+        let hc = content_size(s, s.height.resolve(cbh), bp_v)?;
+        Some(match s.box_sizing {
+            chrominos_css::properties::BoxSizing::ContentBox => hc * r,
+            chrominos_css::properties::BoxSizing::BorderBox => ((hc + bp_v) * r - bp_h).max(0.0),
+        })
+    };
     let h_axis = Axis {
         start: s.inset[3].resolve(cbw),
-        size: replaced.map(|r| r.0).or_else(|| content_size(s, s.width.resolve(cbw), bp_h)),
+        size: replaced
+            .map(|r| r.0)
+            .or_else(|| content_size(s, s.width.resolve(cbw), bp_h))
+            .or_else(|| block::keyword_width(ctx, b, cbw))
+            .or_else(ratio_width),
         end: s.inset[1].resolve(cbw),
         margin_start: s.margin[3].resolve(cbw),
         margin_end: s.margin[1].resolve(cbw),
@@ -205,6 +225,10 @@ pub(crate) fn layout_absolute<'b>(ctx: &LayoutContext<'_>, c: &OofCandidate<'b>,
     });
     let width = clamp_w(h.size.unwrap_or(0.0));
     let mut h_start = h.start;
+    if let (Some([(area, part), _]), None, None) = (c.align, h_axis.start, h_axis.end) {
+        let margin_box = width + bp_h + h.margin_start + h_axis.margin_end.unwrap_or(0.0);
+        h_start += (area - margin_box) * part;
+    }
     if h_start.is_nan() {
         h_start = cbw - h_axis.end.unwrap_or(0.0) - h_axis.margin_end.unwrap_or(0.0) - width - bp_h - h.margin_start;
     }
@@ -235,6 +259,8 @@ pub(crate) fn layout_absolute<'b>(ctx: &LayoutContext<'_>, c: &OofCandidate<'b>,
     let v_start = if v.start.is_nan() {
         let mt = v.margin_start;
         cbh - v_axis.end.unwrap_or(0.0) - v_axis.margin_end.unwrap_or(0.0) - border_h - mt
+    } else if let (Some([_, (area, part)]), None, None) = (c.align, v_axis.start, v_axis.end) {
+        v.start + (area - border_h - v.margin_start - v_axis.margin_end.unwrap_or(0.0)) * part
     } else {
         v.start
     };

@@ -26,6 +26,11 @@ GPU work happens in three stages, each usable alone:
      analytic coverage in a shader.
    * Images as textures: the same snapped, pre-scaled copy the CPU path
      draws (`Bitmap::scaled`), so their pixels match.
+   * Paths (polygons, stroke outlines from the CPU path's stroker, ring
+     sides cut by a wedge) as edges in a storage buffer: each pixel's
+     coverage is the share of 4×4 samples inside by the fill rule, as
+     tiny-skia supersamples. Strokes of 1 px or less stay CPU patches
+     (tiny-skia draws them as hairlines).
    * Clips as scissor rectangles, plus a rounded clip in the shader.
    * Opacity and transform groups in offscreen textures, composited as
      the CPU composites them.
@@ -38,10 +43,14 @@ GPU work happens in three stages, each usable alone:
    * Embedded videos and frames are painted by the engine into patches;
      a video shown through a layer of its own (ADR-0034) leaves a hole,
      erased with destination-out, as the CPU path punches one.
-   * In the window (macOS, `CHROMINOS_GPU=1`), frames are drawn whole
-     straight into the presenter's IOSurfaces (ADR-0032), wrapped as Metal
-     textures: nothing is read back or copied. The window falls back to
-     the CPU path if the GPU fails.
+   * The rasteriser keeps its frame and draws again only the damaged
+     rectangles the window finds (as for the CPU path, NFR-PERF-20), each
+     cleared and everything in it drawn scissored to it, so its pixels are
+     those of a whole frame. A scroll or resize draws it whole.
+   * In the window (macOS, `CHROMINOS_GPU=1`), the kept frame is copied on
+     the GPU into the presenter's IOSurfaces (ADR-0032), wrapped as Metal
+     textures: each surface gets only what it lacks, nothing is read back
+     to the CPU. The window falls back to the CPU path if the GPU fails.
    * The CPU rasteriser stays, as the default for now, the fallback where
      there is no GPU, and for comparison.
 2. **Layers and tiles**: fixed, transformed, scrolling and video content
@@ -59,8 +68,8 @@ control over how each kind of item is drawn.
   kind at a time.
 * \+ The window shows the GPU's frame without a copy, through the
   IOSurface presentation (ADR-0032).
-* − Each GPU frame is drawn whole (the CPU path repaints only what
-  changed), and waits for the GPU before it is shown.
+* − A GPU frame waits for the GPU before it is shown, on the window's
+  thread.
 * − A renderer of our own: shaders, an atlas, offscreen layers. Its
   anti-aliasing differs slightly from tiny-skia's and must stay within the
   comparison's tolerances.

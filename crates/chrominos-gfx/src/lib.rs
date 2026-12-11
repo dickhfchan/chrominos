@@ -1091,6 +1091,20 @@ pub struct VideoHole {
     pub clip: RectF,
 }
 
+/// A filled path ([`Canvas::item_fill`]): device px.
+#[derive(Clone, Debug)]
+pub struct PathFill {
+    /// The path.
+    pub path: tiny_skia::Path,
+    /// Even-odd rather than non-zero winding.
+    pub even_odd: bool,
+    /// Its colour.
+    pub color: Color,
+    /// A polygon (non-zero) the fill is further limited to: the fill's
+    /// coverage times the wedge's.
+    pub wedge: Option<tiny_skia::Path>,
+}
+
 impl std::fmt::Debug for Canvas {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Canvas({}x{})", self.width(), self.height())
@@ -1466,6 +1480,40 @@ impl Canvas {
         let use_mask = self.prepare_mask(Some(path_bounds(path)));
         let paint = tiny_skia::Paint { shader, anti_alias: true, ..Default::default() };
         self.pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
+    }
+
+    /// The path the CPU fills for `item` drawn at `(dx, dy)` and scale `k`,
+    /// for items drawn as a filled path that another rasteriser fills the
+    /// same way (ADR-0036): polygons, strokes (as their outlines, round
+    /// capped and joined) and ring sides cut by a wedge. `None` for other
+    /// items, and for strokes 1 px or thinner, which are drawn as hairlines.
+    #[must_use]
+    pub fn item_fill(item: &DisplayItem, dx: f32, dy: f32, k: f32) -> Option<PathFill> {
+        let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
+        let pt = |x: f32, y: f32| ((x + dx) * k, (y + dy) * k);
+        let stroke = |p: &tiny_skia::Path, width: f32| {
+            let s = tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+            p.stroke(&s, 1.0)
+        };
+        let fill = |path, color| Some(PathFill { path, even_odd: false, color, wedge: None });
+        match item {
+            DisplayItem::FillPolygon { points, color } => fill(polyline_path(points.iter().map(|&(x, y)| pt(x, y)), true)?, *color),
+            DisplayItem::StrokePolyline { points, width, color } if width * k > 1.0 => fill(stroke(&polyline_path(points.iter().map(|&(x, y)| pt(x, y)), false)?, width * k)?, *color),
+            DisplayItem::StrokeRoundedRect { rect, radius, width, color } if width * k > 1.0 => fill(stroke(&rounded_rect_path(off(rect), radius * k)?, width * k)?, *color),
+            DisplayItem::FillRing { outer, inner, color, wedge: Some(q) } => {
+                let (o, i) = (outer.to_device(dx, dy, k), inner.to_device(dx, dy, k));
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.push_path(&o.path()?);
+                if i.rect.w > 0.0
+                    && i.rect.h > 0.0
+                    && let Some(p) = i.path()
+                {
+                    pb.push_path(&p);
+                }
+                Some(PathFill { path: pb.finish()?, even_odd: true, color: *color, wedge: Some(polyline_path(q.iter().map(|&(x, y)| pt(x, y)), true)?) })
+            }
+            _ => None,
+        }
     }
 
     fn fill_path(&mut self, path: &tiny_skia::Path, color: Color) {

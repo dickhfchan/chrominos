@@ -103,13 +103,38 @@ impl Scene<'_> {
     }
 }
 
-/// Draws a whole window frame with the GPU into `target` (ADR-0036): the
-/// page below the chrome, scrolled and zoomed as [`Retained::compose`]
-/// draws it, then the chrome. With `video_holes`, playing videos are left
-/// transparent; returns where (device px).
+/// What the GPU's last window frame drew (ADR-0036): the next draws again
+/// only where its display lists draw differently.
+#[cfg(target_os = "macos")]
+pub struct GpuKept {
+    page: DisplayList,
+    ui: DisplayList,
+    /// Size, device scale, zoom and scroll offset it was drawn at.
+    key: [f32; 5],
+    /// Videos left as holes for layers.
+    videos: Vec<usize>,
+}
+
+/// A window frame drawn with the GPU into the frame it keeps (ADR-0036).
+#[cfg(target_os = "macos")]
+pub struct GpuFrame {
+    /// Device size.
+    pub width: u32,
+    pub height: u32,
+    /// The device rectangles drawn again; `None` for all of it.
+    pub damage: Option<Vec<[u32; 4]>>,
+    /// Where videos were left as holes (device px).
+    pub holes: Vec<VideoHole>,
+}
+
+/// Draws a window frame with the GPU: the page below the chrome, scrolled
+/// and zoomed as [`Retained::compose`] draws it, then the chrome; only
+/// where it differs from the frame `kept` describes, unless the size,
+/// scale, zoom or scroll changed. With `video_holes`, playing videos are
+/// left transparent.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
-pub fn render_gpu(gpu: &mut chrominos_gpu::GpuRaster, target: &chrominos_gpu::SurfaceTarget, browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32, video_holes: bool) -> Vec<VideoHole> {
+pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32, video_holes: bool) -> GpuFrame {
     let top = BrowserUi::top_height();
     let fonts = FontContext::global();
     let tab = browser.tabs.get(browser.active);
@@ -117,7 +142,43 @@ pub fn render_gpu(gpu: &mut chrominos_gpu::GpuRaster, target: &chrominos_gpu::Su
     let zoom = browser.zoom;
     let px_per_css = scale * zoom;
     let scroll_y = tab.map_or(0.0, |t| (t.scroll_y * px_per_css).round() / px_per_css);
+    let key = [width, height, scale, zoom, scroll_y];
     let ui_list = ui.paint(width, fonts);
+    let empty = DisplayList::default();
+    let page_list = page.map_or(&empty, |p| p.display_list());
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (pw, ph) = ((width * scale).round().max(1.0) as u32, (height * scale).round().max(1.0) as u32);
+
+    // Damage, as `Retained::compose` finds it; a video shown through a
+    // layer needs no repaint for a new frame of it.
+    let damage = kept.as_ref().filter(|k| k.key == key).and_then(|k| {
+        let still: Vec<usize> = match page {
+            Some(p) if video_holes => k.videos.iter().copied().filter(|id| p.video_frame(*id).is_some()).collect(),
+            _ => Vec::new(),
+        };
+        let page_area = RectF::new(0.0, top, width, height - top);
+        let view = (width / zoom, height / zoom);
+        let mut rects: Vec<RectF> = chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, top / zoom, scroll_y, scroll_y, view, &still)?
+            .into_iter()
+            .map(|r| RectF::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom).intersect(&page_area))
+            .collect();
+        rects.extend(chrominos_gfx::damage(&k.ui, &ui_list, 0.0, 0.0, 0.0, (width, height))?);
+        rects.retain(|r| !r.is_empty());
+        merge_rects(&mut rects, 2.0 / scale);
+        let area: f32 = rects.iter().map(|r| r.w * r.h).sum();
+        (rects.len() <= 8 && area < WHOLE * width * height).then(|| {
+            rects
+                .iter()
+                .map(|r| {
+                    // Whole device pixels, a pixel beyond what changed.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let px = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
+                    [px((r.x * scale).floor() - 1.0, pw), px((r.y * scale).floor() - 1.0, ph), px(((r.x + r.w) * scale).ceil() + 1.0, pw), px(((r.y + r.h) * scale).ceil() + 1.0, ph)]
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+
     let painter = page.map(chrominos_engine::Page::painter);
     let embed = |c: &mut Canvas, id: usize, area: RectF| {
         if let Some(p) = &painter {
@@ -138,8 +199,13 @@ pub fn render_gpu(gpu: &mut chrominos_gpu::GpuRaster, target: &chrominos_gpu::Su
         });
     }
     passes.push(chrominos_gpu::Pass { list: &ui_list, scale, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false });
-    gpu.render_into(&passes, fonts, target, Color::WHITE);
-    gpu.video_holes().to_vec()
+    // Nothing changed: nothing to draw.
+    if damage.as_ref().is_none_or(|d| !d.is_empty()) {
+        gpu.draw(&passes, fonts, pw, ph, Color::WHITE, damage.as_deref());
+    }
+    let holes = gpu.video_holes().to_vec();
+    *kept = Some(GpuKept { page: page_list.clone(), ui: ui_list, key, videos: holes.iter().map(|h| h.id).collect() });
+    GpuFrame { width: pw, height: ph, damage, holes }
 }
 
 /// Threads that rasterise a large repaint, this one included: one a

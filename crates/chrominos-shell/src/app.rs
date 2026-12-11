@@ -73,6 +73,9 @@ struct WindowState {
     /// into the presenter's surfaces (ADR-0036).
     #[cfg(target_os = "macos")]
     gpu: Option<chrominos_gpu::GpuRaster>,
+    /// What the GPU's last frame drew.
+    #[cfg(target_os = "macos")]
+    gpu_kept: Option<frame::GpuKept>,
     // Must outlive the surface.
     _context: softbuffer::Context<Rc<Window>>,
 }
@@ -216,24 +219,26 @@ impl App {
         let video_holes = false;
         #[cfg(target_os = "macos")]
         if let (Some(p), Some(g)) = (state.presenter.as_mut(), state.gpu.as_mut()) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let (pw, ph) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
             let (browser, ui) = (&self.browser, &self.ui);
-            let shown = p.present_gpu(g, pw, ph, |g, target| {
-                let holes = frame::render_gpu(g, target, browser, ui, w, h, scale, true);
-                videos(browser, &holes)
+            let f = frame::draw_gpu(g, &mut state.gpu_kept, browser, ui, w, h, scale, true);
+            let (pw, ph) = (f.width, f.height);
+            let shown = p.present_gpu(g, pw, ph, f.damage.as_deref(), |g, target, rects| {
+                g.copy_into(target, rects);
+                videos(browser, &f.holes)
             });
             if shown {
                 // A CPU frame after this one starts from scratch.
                 state.frame = None;
                 static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 if started.elapsed().as_millis() >= 12 && *LOG.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some()) {
-                    eprintln!("[paint] {} ms on the GPU; {pw}x{ph} px; {:?}", started.elapsed().as_millis(), g.stats());
+                    let rects = f.damage.as_ref().map_or_else(|| "whole".to_owned(), |d| format!("{} rects {:?}", d.len(), d));
+                    eprintln!("[paint] {} ms on the GPU; {pw}x{ph} px; {rects}; {:?}", started.elapsed().as_millis(), g.stats());
                 }
                 return;
             }
             eprintln!("GPU rasterisation failed; drawing on the CPU");
             state.gpu = None;
+            state.gpu_kept = None;
         }
         if frame::Retained::compose(&mut state.frame, &self.browser, &self.ui, w, h, scale, video_holes).is_err() {
             return;
@@ -776,6 +781,8 @@ impl ApplicationHandler<UserEvent> for App {
             presenter,
             #[cfg(target_os = "macos")]
             gpu,
+            #[cfg(target_os = "macos")]
+            gpu_kept: None,
             _context: context,
         });
         self.update_viewport();

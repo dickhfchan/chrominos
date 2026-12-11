@@ -1,11 +1,13 @@
 // GPU rasterisation of the display list (ADR-0036).
 //
-// Two pipelines share the coverage functions below:
+// Three pipelines share the coverage functions below:
 // * `shape`: rectangles, rounded rectangles and rings with analytic
 //   coverage (the area of each pixel a rectangle covers; an estimated
 //   distance to an elliptical corner);
 // * `tex`: textured quads, either premultiplied colour (images, patches the
-//   CPU drew, layers) or a coverage mask tinted with a colour (glyphs).
+//   CPU drew, layers) or a coverage mask tinted with a colour (glyphs);
+// * `path`: paths (polygons, stroke outlines) as edges, each pixel's
+//   coverage the share of 4×4 samples inside by the fill rule.
 // Both are clipped by an optional rounded rectangle; rectangular clips are
 // scissor rectangles.
 
@@ -180,4 +182,81 @@ fn tex_fs(o: QuadOut) -> @location(0) vec4f {
         c = t * o.color.a;
     }
     return c * clip_cov(p, o.flags.y, o.clip, o.clip_rx, o.clip_ry);
+}
+
+// ---- paths -----------------------------------------------------------
+
+// Line segments (x0, y0, x1, y1) of the frame's paths, each path a range.
+@group(1) @binding(0) var<storage, read> edges: array<vec4f>;
+
+struct Path {
+    @location(0) bounds: vec4f,
+    @location(1) color: vec4f,
+    @location(2) clip: vec4f,
+    @location(3) clip_rx: vec4f,
+    @location(4) clip_ry: vec4f,
+    // The path's edges (first, count), the wedge's (first, count).
+    @location(5) range: vec4f,
+    // x: even-odd, y: has a rounded clip, z: has a wedge.
+    @location(6) flags: vec4f,
+};
+
+struct PathOut {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) color: vec4f,
+    @location(1) @interpolate(flat) clip: vec4f,
+    @location(2) @interpolate(flat) clip_rx: vec4f,
+    @location(3) @interpolate(flat) clip_ry: vec4f,
+    @location(4) @interpolate(flat) range: vec4f,
+    @location(5) @interpolate(flat) flags: vec4f,
+};
+
+@vertex
+fn path_vs(@builtin(vertex_index) v: u32, s: Path) -> PathOut {
+    let p = mix(s.bounds.xy, s.bounds.zw, CORNERS[v]);
+    var o: PathOut;
+    o.pos = to_clip(p);
+    o.color = s.color;
+    o.clip = s.clip; o.clip_rx = s.clip_rx; o.clip_ry = s.clip_ry;
+    o.range = s.range;
+    o.flags = s.flags;
+    return o;
+}
+
+// The share of the pixel centred at `p` inside edges [first, first + n):
+// 4×4 samples, each inside by its winding number, as the CPU rasteriser
+// supersamples four times in each direction.
+fn path_cov(p: vec2f, first: u32, n: u32, even_odd: bool) -> f32 {
+    let xs = p.x - 0.5 + (vec4f(0.0, 1.0, 2.0, 3.0) + 0.5) * 0.25;
+    var inside = 0.0;
+    for (var row = 0u; row < 4u; row++) {
+        let y = p.y - 0.5 + (f32(row) + 0.5) * 0.25;
+        var w = vec4i(0);
+        for (var i = first; i < first + n; i++) {
+            let e = edges[i];
+            if ((y >= e.y && y < e.w) || (y >= e.w && y < e.y)) {
+                let x = e.x + (y - e.y) / (e.w - e.y) * (e.z - e.x);
+                let d = select(-1, 1, e.w > e.y);
+                w += select(vec4i(0), vec4i(d), xs > vec4f(x));
+            }
+        }
+        var on: vec4<bool>;
+        if (even_odd) {
+            on = (w & vec4i(1)) != vec4i(0);
+        } else {
+            on = w != vec4i(0);
+        }
+        inside += dot(select(vec4f(0.0), vec4f(1.0), on), vec4f(1.0));
+    }
+    return inside / 16.0;
+}
+
+@fragment
+fn path_fs(o: PathOut) -> @location(0) vec4f {
+    let p = o.pos.xy + target_info.origin;
+    var cov = path_cov(p, u32(o.range.x), u32(o.range.y), o.flags.x > 0.5);
+    if (o.flags.z > 0.5) {
+        cov = cov * path_cov(p, u32(o.range.z), u32(o.range.w), false);
+    }
+    return o.color * cov * clip_cov(p, o.flags.y, o.clip, o.clip_rx, o.clip_ry);
 }

@@ -128,18 +128,19 @@ impl Presenter {
         true
     }
 
-    /// Shows a frame the GPU draws, whole, straight into a surface
-    /// (ADR-0036): `draw` draws it into the target it is given and returns
-    /// the videos to show through it, whose layers are set before the frame
-    /// is shown. Returns whether it was shown.
-    pub fn present_gpu(&mut self, gpu: &mut chrominos_gpu::GpuRaster, width: u32, height: u32, draw: impl FnOnce(&mut chrominos_gpu::GpuRaster, &chrominos_gpu::SurfaceTarget) -> Vec<Video>) -> bool {
-        let Some(at) = self.slot(width, height, None) else { return false };
+    /// Shows the frame the GPU keeps (ADR-0036), `damage` what changed
+    /// since the frame before (`None`: all): `draw` copies what the
+    /// surface it is given lacks (`None`: all of it) into its target and
+    /// returns the videos to show through it, whose layers are set before
+    /// the frame is shown. Returns whether it was shown.
+    pub fn present_gpu(&mut self, gpu: &mut chrominos_gpu::GpuRaster, width: u32, height: u32, damage: Option<&[Rect]>, draw: impl FnOnce(&mut chrominos_gpu::GpuRaster, &chrominos_gpu::SurfaceTarget, Option<&[Rect]>) -> Vec<Video>) -> bool {
+        let Some(at) = self.slot(width, height, damage) else { return false };
         let surface = &mut self.surfaces[at];
         if surface.gpu.is_none() {
             surface.gpu = gpu.iosurface_target(&surface.io);
         }
         let Some(target) = &surface.gpu else { return false };
-        let videos = draw(gpu, target);
+        let videos = draw(gpu, target, surface.stale.as_deref());
         surface.stale = Some(Vec::new());
         self.set_videos(&videos);
         self.show(at);

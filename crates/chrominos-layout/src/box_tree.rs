@@ -376,6 +376,15 @@ fn image_box(el: &chrominos_dom::ElementData, style: &Arc<ComputedStyle>, node: 
     LayoutBox { kind, style: Arc::clone(style), node: Some(node), children: Vec::new(), marker: None, replaced: Some(natural), control: None, colspan: 1, rowspan: 1 }
 }
 
+/// Text of white-space characters only (those `white-space` affects),
+/// collapsible or not.
+fn is_whitespace_only(b: &LayoutBox) -> bool {
+    match &b.kind {
+        LayoutBoxKind::Text(t) => t.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')),
+        _ => false,
+    }
+}
+
 fn is_collapsible_whitespace_only(b: &LayoutBox) -> bool {
     match &b.kind {
         LayoutBoxKind::Text(t) => {
@@ -549,7 +558,11 @@ fn fixup_flex_children(b: &mut LayoutBox) {
     let old = std::mem::take(&mut b.children);
     let mut run: Vec<LayoutBox> = Vec::new();
     let flush = |run: &mut Vec<LayoutBox>, out: &mut Vec<LayoutBox>| {
-        if !run.is_empty() && !run.iter().all(is_collapsible_whitespace_only) {
+        // A run of text that is only white space is not rendered, whatever
+        // `white-space` says (CSS Flexbox §4, CSS Grid §6.1): YouTube's
+        // `#view-count { display: inline-flex; white-space: pre }` holds
+        // only template indentation, which Chrome lays out as nothing.
+        if !run.is_empty() && !run.iter().all(is_whitespace_only) {
             out.push(LayoutBox {
                 kind: LayoutBoxKind::AnonymousBlock,
                 style: Arc::clone(&anon_style),

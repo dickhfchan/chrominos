@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<meta name="chrominos-max-mismatch" content="2">
+<meta name="chrominos-max-mismatch" content="0.9">
 <title>Flexbox: text content, nav bar, cards, baseline alignment, inline-flex</title>
 <style>
   body { margin: 8px; font-family: sans-serif; font-size: 15px; }
@@ -14,6 +14,11 @@
   .big { font-size: 30px; } .small { font-size: 11px; }
   .inl { display: inline-flex; gap: 4px; background: #fce8e6; padding: 4px; }
   .inl span { background: #f28b82; padding: 2px 6px; }
+  /* White space alone is not a flex item even when preserved (Flexbox §4):
+     YouTube's view count, an inline-flex with white-space: pre holding
+     only template indentation. */
+  .pre { display: inline-flex; white-space: pre; background: #c6dafc; }
+  .pre b { background: #fbbc04; }
 </style>
 <nav><span class="logo">Chrominos</span><a>Home</a><a>Docs</a><span class="spacer"></span><span>Sign in</span></nav>
 <div class="cards">
@@ -23,3 +28,8 @@
 </div>
 <div class="base"><span class="big">Big</span><span>normal text</span><span class="small">small</span></div>
 <p>Text before <span class="inl"><span>one</span><span>two</span></span> and after.</p>
+<div><span class="pre">
+    <b>views</b>
+  </span><span class="pre">
+    
+  </span>after empty</div>

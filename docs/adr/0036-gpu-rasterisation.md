@@ -63,11 +63,16 @@ GPU work happens in three stages, each usable alone:
      draws only the tiles it brings into view; a change draws again the
      tiles its damage (`damage_scrolled` at equal offsets, in page
      coordinates) touches. Tiles two views beyond the visible ones go.
+     Each frame draws at most one missing row ahead of the view, in the
+     direction of the last scroll.
+   * A transformed group's layer covers what the transform maps into its
+     parent's view (the preimage of that view, so content held by a
+     neighbouring tile, or off the frame, still lands), with signed
+     device coordinates.
    * Only where that keeps paint order (`can_tile`): nothing that scrolls
-     paints after fixed or sticky content, and no transforms (a
-     transformed group's layer is bounded by its target, so content a
-     neighbouring tile holds could land in a tile). Other pages are drawn
-     as one list, as in stage 1.
+     paints after fixed or sticky content, and no mask inside a transform
+     (a mask is drawn in its target's pixels). Other pages are drawn as
+     one list, as in stage 1.
    * Video layers are already composited by Core Animation (ADR-0034).
 3. **A compositor thread** scrolls tiles and runs simple animations apart
    from the page's scripts.

@@ -44,7 +44,8 @@ const WHOLE: f32 = 0.6;
 
 /// What a frame shows: the page and the browser's chrome, as drawn.
 struct Scene<'a> {
-    painter: Option<&'a chrominos_engine::Painter<'a>>,
+    /// The page's display list and what its embeds paint.
+    page: Option<(&'a DisplayList, &'a chrominos_engine::EmbedSnapshot)>,
     ui: &'a DisplayList,
     /// Window size in CSS px.
     width: f32,
@@ -77,12 +78,12 @@ impl Scene<'_> {
         // Window CSS px of the canvas's top left.
         #[allow(clippy::cast_precision_loss)]
         let (ox, oy) = (ex0 as f32 / self.scale, ey0 as f32 / self.scale);
-        if let Some(p) = self.painter {
+        if let Some((list, embeds)) = self.page {
             // Clipped to the viewport below the chrome; the page draws
             // `zoom` times larger.
             canvas.push_clip(RectF::new(-ox, self.top - oy, self.width, self.height - self.top));
             canvas.set_scale(self.scale * self.zoom);
-            p.paint_into(&mut canvas, -ox / self.zoom, (self.top - oy) / self.zoom, self.scroll_y);
+            canvas.draw_scrolled_with(list, FontContext::global(), -ox / self.zoom, (self.top - oy) / self.zoom, self.scroll_y, &mut |c, id, area| embeds.paint_embed(c, id, area));
             canvas.set_scale(self.scale);
             canvas.pop_clip();
         }
@@ -111,7 +112,7 @@ pub struct Commit {
     /// The active page's display list.
     pub page: Option<std::sync::Arc<DisplayList>>,
     /// What its embeds paint.
-    pub embeds: chrominos_engine::EmbedSnapshot,
+    pub embeds: std::sync::Arc<chrominos_engine::EmbedSnapshot>,
     /// The chrome's display list.
     pub ui: DisplayList,
     /// Window size (CSS px), device scale, zoom and scroll offset.
@@ -129,32 +130,19 @@ impl Commit {
     /// The browser's current frame.
     pub fn new(browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32) -> Self {
         let tab = browser.tabs.get(browser.active);
-        let page = tab.and_then(|t| t.page.as_ref());
+        let view = tab.and_then(|t| t.page.as_ref()).map(crate::renderer::PageHost::view);
         Self {
-            page: page.map(chrominos_engine::Page::shared_display_list),
-            embeds: page.map(|p| p.painter().snapshot()).unwrap_or_default(),
+            page: view.as_ref().map(|v| std::sync::Arc::clone(&v.list)),
+            embeds: view.as_ref().map(|v| std::sync::Arc::clone(&v.embeds)).unwrap_or_default(),
             ui: ui.paint(width, FontContext::global()),
             width,
             height,
             scale,
             zoom: browser.zoom,
             scroll_y: tab.map_or(0.0, |t| t.scroll_y),
-            videos: page.map(page_videos).unwrap_or_default(),
+            videos: view.map(|v| v.videos.clone()).unwrap_or_default(),
         }
     }
-}
-
-/// The frames `page`'s videos show now: id, presentation time, frame.
-#[cfg(target_os = "macos")]
-pub fn page_videos(page: &chrominos_engine::Page) -> Vec<(usize, i64, std::sync::Arc<chrominos_engine::VideoFrame>)> {
-    page.display_list()
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            chrominos_gfx::DisplayItem::Embed { id, .. } => page.video_frame(*id).map(|(t, f)| (*id, t, f)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// What the GPU's last window frame drew (ADR-0036): the next draws again
@@ -429,7 +417,8 @@ impl Retained {
         let top = BrowserUi::top_height();
         let fonts = FontContext::global();
         let tab = browser.tabs.get(browser.active);
-        let page = tab.and_then(|t| t.page.as_ref());
+        let view = tab.and_then(|t| t.page.as_ref()).map(crate::renderer::PageHost::view);
+        let page = view.as_deref();
         // Drawn at whole device pixels, as Chrome's compositor scrolls:
         // a scroll then moves pixels already drawn by a whole number of
         // rows.
@@ -438,7 +427,7 @@ impl Retained {
         let key = [width, height, scale, browser.zoom, scroll_y];
         let ui_list = ui.paint(width, fonts);
         let empty = DisplayList::default();
-        let page_list = page.map_or(&empty, |p| p.display_list());
+        let page_list = page.map_or(&empty, |v| &*v.list);
         let zoom = browser.zoom;
 
         // Damage in window CSS px: the page's (drawn `zoom` times larger,
@@ -452,7 +441,7 @@ impl Retained {
         // Videos shown through layers with a frame to show: a new frame
         // or a scroll needs no repaint of them (ADR-0034).
         let still: Vec<usize> = match (kept.as_ref(), page) {
-            (Some(k), Some(p)) if video_holes => k.holes.iter().map(|h| h.id).filter(|id| p.video_frame(*id).is_some()).collect(),
+            (Some(k), Some(v)) if video_holes => k.holes.iter().map(|h| h.id).filter(|id| v.videos.iter().any(|f| f.0 == *id)).collect(),
             _ => Vec::new(),
         };
         let damage = kept.as_ref().filter(|k| k.key[..4] == key[..4]).and_then(|k| {
@@ -486,8 +475,7 @@ impl Retained {
         // Only when the rest is repainted from the moved pixels.
         let shift = if damage.is_some() { shift } else { 0 };
 
-        let painter = page.map(chrominos_engine::Page::painter);
-        let scene = Scene { painter: painter.as_ref(), ui: &ui_list, width, height, top, zoom, scale, scroll_y, video_holes };
+        let scene = Scene { page: page.map(|v| (&*v.list, &*v.embeds)), ui: &ui_list, width, height, top, zoom, scale, scroll_y, video_holes };
         if let (Some(k), Some(rects)) = (kept.as_mut(), damage) {
             k.canvas.set_scale(scale);
             k.canvas.set_video_holes(video_holes);
@@ -632,9 +620,13 @@ mod tests {
         let page = Page::from_html(html, Some(req.url.clone()), req.viewport);
         assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
         assert_eq!(b.wheel(300.0, 50.0, 0.0, -40.0), crate::browser::Scrolled::Nothing, "at the top already");
-        assert_eq!(b.wheel(50.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Element, "the scrollable box under the pointer");
-        assert_eq!(b.wheel(300.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Viewport);
+        let before = b.active_page().unwrap().view().list.clone();
+        assert_eq!(b.wheel(50.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Page, "the scrollable box under the pointer: the page decides");
+        assert_eq!(b.wheel(300.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Viewport, "elsewhere the viewport scrolls at once");
         assert!((b.active_tab().scroll_y - 40.0).abs() < 0.01);
+        // The box scrolled on the page's thread: the view shows it.
+        b.active_page().unwrap().sync();
+        assert!(!std::sync::Arc::ptr_eq(&before, &b.active_page().unwrap().view().list));
     }
 
     #[test]

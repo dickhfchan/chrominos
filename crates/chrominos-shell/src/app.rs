@@ -2,13 +2,16 @@
 //! routing and background page loading (≈ Chromium's `BrowserView` +
 //! `RenderWidgetHostViewMac` input plumbing, radically simplified).
 //!
-//! Threading: the UI thread owns all state. Each navigation runs
+//! Threading: the UI thread owns the browser's state. Each navigation runs
 //! fetch→parse→style→layout→paint on a short-lived loader thread and posts
 //! the finished `Page` back as a [`UserEvent`], so the UI never blocks on the
-//! network.
+//! network. A loaded page then lives on a thread of its own
+//! ([`crate::renderer`], ADR-0037): input goes to it as messages, and what
+//! it asks for comes back as [`UserEvent::Page`].
 
 use crate::browser::{self, Browser, LoadRequest};
 use crate::frame;
+use crate::renderer::{PageEvent, PageHost};
 use chrominos_engine::{EditKey, Page, PageAction, Viewport};
 use chrominos_net::Url;
 use chrominos_ui::{BrowserUi, MenuCommand, UiAction};
@@ -17,7 +20,7 @@ use std::rc::Rc;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -51,9 +54,13 @@ pub enum UserEvent {
     /// repaint.
     #[cfg(target_os = "macos")]
     VideoLayers(Vec<usize>),
-    /// Mail arrived for a page's or frame's scripts (from a worker or
-    /// another frame): the event loop wakes so `about_to_wait` polls it.
-    Wake,
+    /// A page's thread tells the browser something (ADR-0037).
+    Page {
+        /// Its host ([`PageHost::id`]).
+        host: u64,
+        /// What.
+        event: PageEvent,
+    },
     /// A page's `<meta http-equiv=refresh>` delay ran out.
     Refresh {
         /// The tab.
@@ -97,6 +104,8 @@ struct App {
     page_pressed: bool,
     /// The pointer is over the page (it was told when it left).
     page_hovered: bool,
+    /// The cursor the page last asked for where the pointer is.
+    page_cursor: CursorIcon,
 }
 
 /// Runs the browser until the window closes, with a tab for each of
@@ -106,20 +115,24 @@ struct App {
 /// Fails if the event loop cannot be created.
 pub fn run(start_urls: Vec<Url>) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    let waker = event_loop.create_proxy();
-    chrominos_engine::set_script_waker(move || {
-        let _ = waker.send_event(UserEvent::Wake);
-    });
+    // Mail for scripts wakes the pages' threads, not the browser's.
+    chrominos_engine::set_script_waker(crate::renderer::wake_all);
+    let mut browser = Browser::new(Viewport::new(1200, 800));
+    let pages = event_loop.create_proxy();
+    browser.set_sink(std::sync::Arc::new(move |host, event| {
+        let _ = pages.send_event(UserEvent::Page { host, event });
+    }));
     let mut app = App {
         proxy: event_loop.create_proxy(),
         state: None,
-        browser: Browser::new(Viewport::new(1200, 800)),
+        browser,
         ui: BrowserUi::default(),
         start_urls,
         modifiers: ModifiersState::empty(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         page_pressed: false,
         page_hovered: false,
+        page_cursor: CursorIcon::Default,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -170,7 +183,7 @@ impl App {
     /// undecodable icon leaves the globe.
     fn fetch_favicon(&self, tab_id: u64, nav_id: u64) {
         let Some(tab) = self.browser.tabs.iter().find(|t| t.id == tab_id) else { return };
-        let Some(url) = tab.page.as_ref().and_then(Page::favicon_url) else { return };
+        let Some(url) = tab.page.as_ref().and_then(|h| h.view().favicon_url.clone()) else { return };
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let Ok(res) = chrominos_net::fetch(&url) else { return };
@@ -188,7 +201,7 @@ impl App {
     /// Starts the timer for the loaded page's declarative refresh, if any.
     fn schedule_meta_refresh(&self, tab_id: u64, nav_id: u64) {
         let Some(tab) = self.browser.tabs.iter().find(|t| t.id == tab_id) else { return };
-        let Some((delay, url)) = tab.page.as_ref().and_then(Page::meta_refresh) else { return };
+        let Some((delay, url)) = tab.page.as_ref().and_then(|h| h.view().meta_refresh.clone()) else { return };
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs_f32(delay.min(86_400.0)));
@@ -214,7 +227,6 @@ impl App {
         if let Some(tab) = self.browser.tabs.get_mut(active) {
             tab.sync_url_from_page();
         }
-        self.browser.apply_scroll_request();
         self.browser.sync_ui(&mut self.ui);
         if let Some(s) = &self.state {
             s.window.set_title(&format!("{} - Chrominos", self.browser.active_tab().title()));
@@ -289,7 +301,7 @@ impl App {
             UiAction::Forward => self.browser.forward(),
             UiAction::Reload => self.browser.reload(),
             UiAction::FocusOmnibox => {
-                self.active_page_mut().map(Page::blur);
+                self.blur_page();
                 self.ui.omnibox.focused = true;
                 self.ui.omnibox.select_all = true;
                 None
@@ -394,10 +406,66 @@ impl App {
         self.refresh();
     }
 
-    /// The active tab's page, if loaded.
-    fn active_page_mut(&mut self) -> Option<&mut Page> {
-        let i = self.browser.active;
-        self.browser.tabs.get_mut(i).and_then(|t| t.page.as_mut())
+    /// Sends `job` to the active tab's page thread, if it has a page.
+    fn to_active_page(&self, job: impl FnOnce(&mut Page, &crate::renderer::Ctx) -> PageAction + Send + 'static) {
+        if let Some(h) = self.browser.active_page() {
+            h.send(job);
+        }
+    }
+
+    /// Takes the keyboard focus from the page's field.
+    fn blur_page(&self) {
+        self.to_active_page(|p, _| if p.blur() { PageAction::Repaint } else { PageAction::Ignored });
+    }
+
+    /// What a page's thread told the browser.
+    fn page_event(&mut self, host: u64, event: PageEvent) {
+        // A scroll the page asked for applies to its tab, active or not.
+        if let PageEvent::ScrollTo(y) = event {
+            if self.browser.scroll_page_to(host, y) {
+                self.viewport_scrolled();
+            }
+            return;
+        }
+        // Otherwise only the active tab's page is listened to (an old
+        // document's, or a background tab's, is not).
+        if self.browser.active_page().map(PageHost::id) != Some(host) {
+            return;
+        }
+        match event {
+            PageEvent::Action(PageAction::Repaint) => self.refresh(),
+            PageEvent::Action(a) => {
+                self.page_action(a);
+            }
+            PageEvent::ScrollViewport(dy) => {
+                if self.browser.scroll_by(dy) {
+                    self.viewport_scrolled();
+                }
+            }
+            PageEvent::Cursor { link, field } => {
+                self.page_cursor = if field {
+                    CursorIcon::Text
+                } else if link {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                };
+                self.hover();
+            }
+            PageEvent::VideoFrames(frames) => {
+                #[cfg(target_os = "macos")]
+                if let Some(state) = self.state.as_mut() {
+                    if let Some(c) = &state.compositor {
+                        c.videos(frames);
+                    } else if let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref()) {
+                        p.set_videos(&videos(&self.browser, f.video_holes()));
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = frames;
+            }
+            PageEvent::ScrollTo(_) => {}
+        }
     }
 
     /// Starts the navigation a form submission asked for. Returns whether
@@ -423,7 +491,7 @@ impl App {
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
         let (w, _) = self.css_size();
         if let Some(action) = self.ui.hit_test(w, x, y) {
-            self.active_page_mut().map(Page::blur);
+            self.blur_page();
             self.ui_action(action, event_loop);
             return;
         }
@@ -446,11 +514,7 @@ impl App {
             // The press reaches the page's scripts now; the release (in
             // `release`) brings the click and its default action.
             self.page_pressed = true;
-            if let Some(action) = self.active_page_mut().map(|p| p.pointer_down(x, doc_y))
-                && self.page_action(action)
-            {
-                return;
-            }
+            self.to_active_page(move |p, _| p.pointer_down(x, doc_y));
         }
         self.refresh();
     }
@@ -480,33 +544,24 @@ impl App {
             return;
         }
         let (x, doc_y, _) = self.page_point();
-        if let Some(action) = self.active_page_mut().map(|p| p.pointer_up(x, doc_y))
-            && (self.page_action(action.clone()) || matches!(action, PageAction::Ignored))
-        {
-            return;
-        }
-        self.refresh();
+        self.to_active_page(move |p, _| p.pointer_up(x, doc_y));
     }
 
     /// Tells the page where the pointer is: moves over it (or anywhere
     /// during a drag that began in it), or that it left.
     fn pointer_to_page(&mut self) {
         let (x, doc_y, over_page) = self.page_point();
-        let action = if over_page || self.page_pressed {
+        if over_page || self.page_pressed {
             self.page_hovered = true;
             let buttons = u16::from(self.page_pressed);
-            self.active_page_mut().map(|p| p.pointer_move(x, doc_y, buttons))
+            // The cursor for what is under the pointer comes back with it.
+            self.to_active_page(move |p, ctx| {
+                let action = p.pointer_move(x, doc_y, buttons);
+                ctx.post(PageEvent::Cursor { link: p.link_at(x, doc_y).is_some(), field: p.is_text_control_at(x, doc_y) });
+                action
+            });
         } else if std::mem::take(&mut self.page_hovered) {
-            self.active_page_mut().map(Page::pointer_leave)
-        } else {
-            None
-        };
-        match action {
-            Some(PageAction::Repaint) => self.refresh(),
-            Some(a @ (PageAction::Navigate(_) | PageAction::Post { .. })) => {
-                self.page_action(a);
-            }
-            _ => {}
+            self.to_active_page(|p, _| p.pointer_leave());
         }
     }
 
@@ -517,16 +572,12 @@ impl App {
         let (w, _) = self.css_size();
         let hovered = self.ui.hit_test(w, x, y);
         let top = BrowserUi::top_height();
-        let tab = self.browser.active_tab();
-        let (px, py) = self.to_page(x, y);
-        let in_page = y >= top && !self.ui.menu_open;
-        let over_link = in_page && tab.page.as_ref().and_then(|p| p.link_at(px, py)).is_some();
-        let over_field = in_page && tab.page.as_ref().is_some_and(|p| p.is_text_control_at(px, py));
+        let in_page = y >= top && !self.ui.menu_open && self.browser.active_page().is_some();
         if let Some(s) = &self.state {
             s.window.set_cursor(match hovered {
                 Some(UiAction::FocusOmnibox) => CursorIcon::Text,
-                _ if over_field => CursorIcon::Text,
-                _ if over_link => CursorIcon::Pointer,
+                // What the page last said is under the pointer.
+                None if in_page => self.page_cursor,
                 _ => CursorIcon::Default,
             });
         }
@@ -542,19 +593,22 @@ impl App {
     /// resources the cache holds, for offline debugging (TESTING §4), to
     /// `$CHROMINOS_SAVE_DIR` or `~/Downloads/chrominos/<host>-<time>/`.
     fn save_page(&self) {
-        let Some(page) = self.browser.active_tab().page.as_ref() else {
+        let Some(page) = self.browser.active_page() else {
             eprintln!("[shell] nothing to save: the tab has no page yet");
             return;
         };
-        let host = page.url().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| "page".to_owned());
+        let host = page.view().url.as_ref().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| "page".to_owned());
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let dir = std::env::var_os("CHROMINOS_SAVE_DIR").map_or_else(
             || std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads").join("chrominos"),
             std::path::PathBuf::from,
         );
-        match chrominos_engine::save::save_page(page, &dir.join(format!("{host}-{secs}"))) {
-            Ok(path) => eprintln!("[shell] saved page to {}", path.display()),
-            Err(e) => eprintln!("[shell] saving the page failed: {e}"),
+        // The browser waits for the page's thread: a save is rare.
+        let to = dir.join(format!("{host}-{secs}"));
+        match page.call(move |p| chrominos_engine::save::save_page(p, &to).map_err(|e| e.to_string())) {
+            Some(Ok(path)) => eprintln!("[shell] saved page to {}", path.display()),
+            Some(Err(e)) => eprintln!("[shell] saving the page failed: {e}"),
+            None => eprintln!("[shell] saving the page failed: its thread is gone"),
         }
     }
 
@@ -630,11 +684,9 @@ impl App {
                         }
                         if self.ui.omnibox.focused {
                             self.ui.omnibox.insert(line.trim());
-                        } else if self.active_page_mut().is_some_and(|p| p.focused_control().is_some())
-                            && let Some(action) = self.active_page_mut().map(|p| p.edit(EditKey::Text(line)))
-                            && self.page_action(action)
-                        {
-                            return;
+                        } else {
+                            // Into the page's focused field, if it has one.
+                            self.to_active_page(move |p, _| if p.focused_control().is_some() { p.edit(EditKey::Text(line)) } else { PageAction::Ignored });
                         }
                         None
                     }
@@ -687,31 +739,27 @@ impl App {
             return;
         }
 
-        // A focused form field takes the keyboard (FR-FORM-4).
-        if self.active_page_mut().is_some_and(|p| p.focused_control().is_some()) {
-            let edit = match &event.logical_key {
-                Key::Named(NamedKey::Backspace) => Some(EditKey::Backspace),
-                Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
-                Key::Named(NamedKey::ArrowLeft) => Some(EditKey::Left),
-                Key::Named(NamedKey::ArrowRight) => Some(EditKey::Right),
-                Key::Named(NamedKey::Home | NamedKey::ArrowUp) => Some(EditKey::Home),
-                Key::Named(NamedKey::End | NamedKey::ArrowDown) => Some(EditKey::End),
-                Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
-                Key::Named(NamedKey::Escape | NamedKey::Tab) => {
-                    self.active_page_mut().map(Page::blur);
-                    None
-                }
-                _ => event.text.as_ref().filter(|t| !t.chars().any(char::is_control)).map(|t| EditKey::Text(t.to_string())),
-            };
-            if let Some(action) = edit.and_then(|e| self.active_page_mut().map(|p| p.edit(e)))
-                && self.page_action(action)
-            {
-                return;
+        if event.logical_key == Key::Named(NamedKey::F5) {
+            if let Some(r) = self.browser.reload() {
+                self.start(r);
             }
-            self.refresh();
             return;
         }
-
+        // The page's thread decides, in order with the clicks before (a
+        // click may have focused a field): a focused form field takes the
+        // keyboard (FR-FORM-4); otherwise the keys that scroll scroll the
+        // viewport.
+        let edit = match &event.logical_key {
+            Key::Named(NamedKey::Backspace) => Some(EditKey::Backspace),
+            Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
+            Key::Named(NamedKey::ArrowLeft) => Some(EditKey::Left),
+            Key::Named(NamedKey::ArrowRight) => Some(EditKey::Right),
+            Key::Named(NamedKey::Home | NamedKey::ArrowUp) => Some(EditKey::Home),
+            Key::Named(NamedKey::End | NamedKey::ArrowDown) => Some(EditKey::End),
+            Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
+            _ => event.text.as_ref().filter(|t| !t.chars().any(char::is_control)).map(|t| EditKey::Text(t.to_string())),
+        };
+        let blur = matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Tab));
         let scroll = match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => Some(40.0),
             Key::Named(NamedKey::ArrowUp) => Some(-40.0),
@@ -719,19 +767,28 @@ impl App {
             Key::Named(NamedKey::PageUp) => Some(-page_step),
             Key::Named(NamedKey::Home) => Some(f32::MIN),
             Key::Named(NamedKey::End) => Some(f32::MAX),
-            Key::Named(NamedKey::F5) => {
-                if let Some(r) = self.browser.reload() {
-                    self.start(r);
-                }
-                None
-            }
             _ => None,
         };
-        if let Some(dy) = scroll
-            && self.browser.scroll_by(dy)
-        {
-            self.viewport_scrolled();
+        if self.browser.active_page().is_none() {
+            if let Some(dy) = scroll
+                && self.browser.scroll_by(dy)
+            {
+                self.viewport_scrolled();
+            }
+            return;
         }
+        self.to_active_page(move |p, ctx| {
+            if p.focused_control().is_some() {
+                if blur {
+                    return if p.blur() { PageAction::Repaint } else { PageAction::Ignored };
+                }
+                return edit.map_or(PageAction::Ignored, |e| p.edit(e));
+            }
+            if let Some(dy) = scroll {
+                ctx.post(PageEvent::ScrollViewport(dy));
+            }
+            PageAction::Ignored
+        });
     }
 }
 
@@ -796,64 +853,15 @@ impl ApplicationHandler<UserEvent> for App {
         self.browser.select(0);
     }
 
-    /// The page event loop between inputs: runs the timers and response
-    /// handlers of pages whose scripts are due, then sleeps until the next
-    /// one is (FR-JS-9).
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let now = std::time::Instant::now();
-        let active = self.browser.active;
-        let mut actions = Vec::new();
-        for (i, tab) in self.browser.tabs.iter_mut().enumerate() {
-            if tab.loading {
-                continue; // a preview has no scripts; the final page is coming
-            }
-            if let Some(page) = tab.page.as_mut()
-                && page.script_wake().is_some_and(|t| t <= now)
-            {
-                let action = page.poll_scripts();
-                if i == active {
-                    actions.push(action);
-                }
-            }
-        }
-        // A new frame of a video shown through a layer: only the layer
-        // changes.
-        #[cfg(target_os = "macos")]
-        if let Some(page) = self.browser.tabs.get_mut(active).and_then(|t| t.page.as_mut())
-            && page.take_video_frames()
-            && let Some(state) = self.state.as_mut()
-        {
-            if let Some(c) = &state.compositor {
-                c.videos(self.browser.tabs.get(active).and_then(|t| t.page.as_ref()).map(frame::page_videos).unwrap_or_default());
-            } else if let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref()) {
-                p.set_videos(&videos(&self.browser, f.video_holes()));
-            }
-        }
-        let mut repaint = false;
-        for action in actions {
-            match action {
-                PageAction::Repaint => repaint = true,
-                PageAction::Ignored => {}
-                other => {
-                    self.page_action(other);
-                }
-            }
-        }
-        if repaint {
-            self.refresh();
-        }
-        let next = self.browser.tabs.iter().filter(|t| !t.loading).filter_map(|t| t.page.as_ref()?.script_wake()).min();
-        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
-    }
-
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Wake => {} // about_to_wait polls the pages next
+            UserEvent::Page { host, event } => self.page_event(host, event),
             #[cfg(target_os = "macos")]
             UserEvent::VideoLayers(ids) => {
-                if let Some(page) = self.browser.tabs.get(self.browser.active).and_then(|t| t.page.as_ref()) {
-                    page.set_video_layers(&ids);
-                }
+                self.to_active_page(move |p, _| {
+                    p.set_video_layers(&ids);
+                    PageAction::Ignored
+                });
             }
             UserEvent::Preview { req, page } => {
                 if self.browser.preview(req.tab_id, req.nav_id, *page) {
@@ -904,10 +912,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.pointer_to_page();
             }
             WindowEvent::CursorLeft { .. } if !self.page_pressed => {
-                if std::mem::take(&mut self.page_hovered)
-                    && let Some(PageAction::Repaint) = self.active_page_mut().map(Page::pointer_leave)
-                {
-                    self.refresh();
+                if std::mem::take(&mut self.page_hovered) {
+                    self.to_active_page(|p, _| p.pointer_leave());
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
@@ -933,8 +939,8 @@ impl ApplicationHandler<UserEvent> for App {
                     let (px, py) = self.to_page(x, y);
                     match self.browser.wheel(px, py - self.browser.active_tab().scroll_y, dx / z, dy / z) {
                         crate::browser::Scrolled::Viewport => self.viewport_scrolled(),
-                        crate::browser::Scrolled::Element => self.refresh(),
-                        crate::browser::Scrolled::Nothing => {}
+                        // The page's thread scrolls it and says so.
+                        crate::browser::Scrolled::Page | crate::browser::Scrolled::Nothing => {}
                     }
                 } else {
                     self.refresh();
@@ -953,14 +959,19 @@ impl ApplicationHandler<UserEvent> for App {
 /// The page is told which they are, so their new frames need no repaint.
 #[cfg(target_os = "macos")]
 fn videos(browser: &Browser, holes: &[chrominos_engine::VideoHole]) -> Vec<crate::present::Video> {
-    let Some(page) = browser.tabs.get(browser.active).and_then(|t| t.page.as_ref()) else { return Vec::new() };
+    let Some(page) = browser.active_page() else { return Vec::new() };
+    let view = page.view();
     let out: Vec<crate::present::Video> = holes
         .iter()
         .filter_map(|h| {
-            let (time, picture) = page.video_frame(h.id)?;
-            Some(crate::present::Video { id: h.id, frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h], clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h], time, picture })
+            let (_, time, picture) = view.videos.iter().find(|f| f.0 == h.id)?;
+            Some(crate::present::Video { id: h.id, frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h], clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h], time: *time, picture: std::sync::Arc::clone(picture) })
         })
         .collect();
-    page.set_video_layers(&out.iter().map(|v| v.id).collect::<Vec<_>>());
+    let ids: Vec<usize> = out.iter().map(|v| v.id).collect();
+    page.send(move |p, _| {
+        p.set_video_layers(&ids);
+        PageAction::Ignored
+    });
     out
 }

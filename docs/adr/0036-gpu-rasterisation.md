@@ -92,9 +92,9 @@ control over how each kind of item is drawn.
 * − A renderer of our own: shaders, an atlas, offscreen layers. Its
   anti-aliasing differs slightly from tiny-skia's and must stay within the
   comparison's tolerances.
-* − Input still arrives on the main thread (the window's event loop), so
-  a scroll waits while the main thread lays out or paints; Chrome's
-  browser process forwards input to the compositor thread directly.
+* − Input arrives on the main thread (the window's event loop); since
+  ADR-0037 the main thread no longer lays out or paints pages, so it is
+  free to take it.
 
 ## Stage 3, first step: the compositor thread
 The GPU rasteriser, its tiles and the window's presenter move to a
@@ -120,7 +120,7 @@ again only if it paints differently. Scrolling a scrollable element
 (`Scrolled::Element`) changes the display list and goes through a commit,
 as Chrome's main-thread scrolling does for scrollers without a layer.
 
-Not done: input handled off the main thread (the remaining main-thread
-wait), scrollable elements as layers of their own, and animations on the
+Pages' layout and paint left the main thread with ADR-0037. Not done:
+scrollable elements as layers of their own, and animations on the
 compositor (the engine starts transitions as events but does not yet
 interpolate values, so there is nothing to animate).

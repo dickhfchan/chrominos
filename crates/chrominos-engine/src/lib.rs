@@ -537,6 +537,21 @@ impl Page {
         false
     }
 
+    /// Where a wheel turn may scroll an element rather than the viewport
+    /// (Chrome's non-fast scrollable regions): the scrollports of the
+    /// containers the user can scroll, as they are drawn. Elsewhere the
+    /// browser scrolls the viewport without asking the page. A container
+    /// inside a transform or a sticky box may be drawn anywhere: its
+    /// region is everything.
+    #[must_use]
+    pub fn scroll_regions(&self) -> Vec<ScrollRegion> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.layout.root {
+            scroll_regions_in(root, (0.0, 0.0), false, false, &self.scroll_offsets, &mut out);
+        }
+        out
+    }
+
     /// The scroll offset of an element's scroll container.
     #[must_use]
     pub fn scroll_offset(&self, node: NodeId) -> (f32, f32) {
@@ -1187,6 +1202,55 @@ fn scroll_containers_at(f: &BoxFragment, x: f32, y: f32, offsets: &HashMap<NodeI
 }
 
 type Offsets = HashMap<NodeId, (f32, f32)>;
+
+/// A scrollport the user can scroll ([`Page::scroll_regions`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollRegion {
+    /// In document coordinates, or in the viewport's when `fixed`.
+    pub rect: chrominos_gfx::RectF,
+    /// Inside a fixed box: it does not move with the viewport's scroll.
+    pub fixed: bool,
+}
+
+impl ScrollRegion {
+    /// Whether the point (document coordinates, `scroll_y` the viewport's
+    /// offset) is inside.
+    #[must_use]
+    pub fn contains(&self, x: f32, y: f32, scroll_y: f32) -> bool {
+        let y = if self.fixed { y - scroll_y } else { y };
+        let r = self.rect;
+        x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    }
+}
+
+fn scroll_regions_in(f: &BoxFragment, shift: (f32, f32), fixed: bool, anywhere: bool, offsets: &Offsets, out: &mut Vec<ScrollRegion>) {
+    use chrominos_style::{Overflow, Position};
+    let fixed = fixed || f.style.position == Position::Fixed;
+    let anywhere = anywhere || !f.style.transform.is_empty() || f.style.position == Position::Sticky;
+    let mut shift = shift;
+    if f.style.is_scroll_container()
+        && let Some(node) = f.node
+    {
+        let user = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
+        let (mx, my) = scroll_range(f);
+        if (user(f.style.overflow_x) && mx > 0.0) || (user(f.style.overflow_y) && my > 0.0) {
+            let rect = if anywhere {
+                chrominos_gfx::RectF::new(-1.0e9, -1.0e9, 2.0e9, 2.0e9)
+            } else {
+                let p = padding_box(f);
+                chrominos_gfx::RectF::new(p.x - shift.0, p.y - shift.1, p.width, p.height)
+            };
+            out.push(ScrollRegion { rect, fixed: fixed && !anywhere });
+        }
+        let (sx, sy) = offsets.get(&node).copied().unwrap_or((0.0, 0.0));
+        shift = (shift.0 + sx, shift.1 + sy);
+    }
+    for c in &f.children {
+        if let chrominos_layout::Fragment::Box(b) = c {
+            scroll_regions_in(b, shift, fixed, anywhere, offsets, out);
+        }
+    }
+}
 
 /// Hit testing that honours clipping, scroll offsets and stacking (CSS 2
 /// Appendix E, as [`chrominos_paint`] paints): within each stacking
@@ -3322,6 +3386,23 @@ mod tests {
         assert_eq!(pixel_at(&p, 0.0, 50, 150), [0, 0, 255, 255], "a positioned box later in the tree covers a frame");
         assert_eq!(pixel_at(&p, 0.0, 150, 150), [0, 128, 0, 255], "the frame shows where uncovered");
         assert_eq!(pixel_at(&p, 0.0, 100, 250), [255, 255, 255, 255], "overflow: hidden clips a frame");
+    }
+
+    #[test]
+    fn scroll_regions_are_where_the_user_can_scroll_elements() {
+        let html = "<!doctype html><body style='margin:0'>\
+            <div style='overflow:auto;width:200px;height:100px'><div style='height:500px'></div></div>\
+            <div style='overflow:hidden;width:200px;height:100px'><div style='height:500px'></div></div>\
+            <div style='overflow:auto;width:200px;height:100px'>short</div>\
+            <div style='position:fixed;top:10px;left:300px;overflow:auto;width:50px;height:50px'><div style='height:500px'></div></div>\
+            <div style='height:2000px'></div>";
+        let p = Page::from_html(html, None, Viewport::new(400, 300));
+        let r = p.scroll_regions();
+        assert_eq!(r.len(), 2, "{r:?}: overflow: hidden and a box with nothing to scroll are not");
+        assert_eq!((r[0].rect.x, r[0].rect.y, r[0].rect.w, r[0].rect.h, r[0].fixed), (0.0, 0.0, 200.0, 100.0, false));
+        assert!(r[1].fixed);
+        assert!(r[0].contains(50.0, 50.0, 0.0) && !r[0].contains(50.0, 150.0, 0.0));
+        assert!(r[1].contains(310.0, 520.0, 500.0), "a fixed region moves with the viewport");
     }
 
     /// Painted from a snapshot of its embedded content (on the compositor

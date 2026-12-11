@@ -5,7 +5,8 @@
 //! thread); results come back through [`Browser::complete`], tagged with a
 //! navigation id so stale results from superseded navigations are dropped.
 
-use chrominos_engine::{Page, Viewport};
+use crate::renderer::{PageHost, Sink};
+use chrominos_engine::{Page, PageAction, Viewport};
 use chrominos_net::Url;
 use chrominos_ui::{BrowserUi, TabModel};
 
@@ -78,8 +79,8 @@ p{{color:#5f6368}} code{{color:#202124;overflow-wrap:anywhere}}</style>
 pub struct Tab {
     /// Stable id.
     pub id: u64,
-    /// The rendered page, once loaded.
-    pub page: Option<Page>,
+    /// The rendered page, once loaded, on a thread of its own (ADR-0037).
+    pub page: Option<PageHost>,
     /// Session history.
     history: Vec<Url>,
     /// Index of the current entry.
@@ -110,7 +111,7 @@ impl Tab {
     /// (`history.pushState()`): the current entry is updated in place, so
     /// the address bar follows the page.
     pub fn sync_url_from_page(&mut self) {
-        let Some(u) = self.page.as_ref().and_then(Page::url).cloned() else { return };
+        let Some(u) = self.page.as_ref().and_then(|h| h.view().url.clone()) else { return };
         if self.loading {
             return; // the page is a preview or about to be replaced
         }
@@ -124,7 +125,7 @@ impl Tab {
     /// The title shown in the tab strip.
     #[must_use]
     pub fn title(&self) -> String {
-        let t = self.page.as_ref().map(Page::title).unwrap_or_default();
+        let t = self.page.as_ref().map(|h| h.view().title.clone()).unwrap_or_default();
         if !t.is_empty() {
             return t;
         }
@@ -157,6 +158,8 @@ pub struct Browser {
     /// levels, `zoom::ZOOM_LEVELS`).
     pub zoom: f32,
     next_id: u64,
+    /// Where pages' threads send their events.
+    sink: Sink,
 }
 
 /// Chrome's zoom levels (`kPresetZoomFactors`).
@@ -166,7 +169,24 @@ impl Browser {
     /// Creates a browser with no tabs; call [`Browser::new_tab`].
     #[must_use]
     pub fn new(viewport: Viewport) -> Self {
-        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, next_id: 1 }
+        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink() }
+    }
+
+    /// Sends pages' events (from their threads) to `sink`, for pages
+    /// loaded from now on.
+    pub fn set_sink(&mut self, sink: Sink) {
+        self.sink = sink;
+    }
+
+    /// The tab whose page is on host `id`.
+    pub fn tab_of_host(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.page.as_ref().is_some_and(|h| h.id() == id))
+    }
+
+    /// The active tab's page, if loaded.
+    #[must_use]
+    pub fn active_page(&self) -> Option<&PageHost> {
+        self.tabs.get(self.active).and_then(|t| t.page.as_ref())
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -224,7 +244,7 @@ impl Browser {
     /// the active tab.
     pub fn follow_refresh(&mut self, tab_id: u64, nav_id: u64, url: Url) -> Option<LoadRequest> {
         let tab = self.tabs.get_mut(self.active).filter(|t| t.id == tab_id && t.pending_nav == nav_id && !t.loading)?;
-        let initiator = tab.page.as_ref().and_then(|p| p.url().cloned());
+        let initiator = tab.page.as_ref().and_then(|h| h.view().url.clone());
         match tab.history.get_mut(tab.index) {
             Some(entry) => *entry = url.clone(),
             None => tab.history.push(url.clone()),
@@ -249,36 +269,52 @@ impl Browser {
     /// load. Returns whether it did.
     pub fn navigate_fragment(&mut self, url: &Url) -> bool {
         let tab = &mut self.tabs[self.active];
-        if tab.loading || !tab.page.as_mut().is_some_and(|p| p.navigate_fragment(url)) {
+        if tab.loading {
             return false;
         }
+        // Rare, and the answer decides what loads: the browser waits for
+        // the page here.
+        let u = url.clone();
+        let Some((true, scroll)) = tab.page.as_ref().and_then(|h| h.call(move |p| (p.navigate_fragment(&u), p.take_scroll_request()))) else {
+            return false;
+        };
         if tab.history.get(tab.index) != Some(url) {
             tab.history.truncate(tab.index + 1);
             tab.history.push(url.clone());
             tab.index = tab.history.len() - 1;
         }
-        self.apply_scroll_request();
+        if let Some(y) = scroll {
+            let id = self.tabs[self.active].page.as_ref().map_or(0, PageHost::id);
+            self.scroll_page_to(id, y);
+        }
         true
     }
 
-    /// Scrolls the active tab where its page asked to be scrolled (a
-    /// navigation to a fragment).
-    pub fn apply_scroll_request(&mut self) {
+    /// Scrolls the tab whose page is on host `id` where its page asked
+    /// (a fragment, `scrollTo`), clamped to the document. Returns whether
+    /// it is the active tab and its offset changed.
+    pub fn scroll_page_to(&mut self, id: u64, y: f32) -> bool {
         #[allow(clippy::cast_precision_loss)]
         let vh = self.viewport.height as f32;
-        // No tab at all once the last one is closed.
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let Some(page) = tab.page.as_mut() else { return };
-        let Some(y) = page.take_scroll_request() else { return };
-        let max = if page.viewport_scrolls() { (page.document_height() - vh).max(0.0) } else { 0.0 };
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        let Some(tab) = self.tab_of_host(id) else { return false };
+        let Some(host) = tab.page.as_ref() else { return false };
+        let v = host.view();
+        let max = if v.viewport_scrolls { (v.document_height - vh).max(0.0) } else { 0.0 };
+        let before = tab.scroll_y;
         tab.scroll_y = y.clamp(0.0, max);
-        page.set_viewport_scroll(0.0, tab.scroll_y);
+        let sy = tab.scroll_y;
+        host.send(move |p, _| {
+            p.set_viewport_scroll(0.0, sy);
+            PageAction::Ignored
+        });
+        active == Some(tab.id) && sy != before
     }
 
     /// Navigates the active tab as the user asked from its page (a link
     /// or a form): the page is the navigation's initiator.
     pub fn navigate_from_page(&mut self, url: Url, post: Option<String>) -> LoadRequest {
-        let initiator = self.tabs[self.active].page.as_ref().and_then(|p| p.url().cloned());
+        let initiator = self.tabs[self.active].page.as_ref().and_then(|h| h.view().url.clone());
         let mut req = match post {
             Some(body) => self.navigate_post(url, body),
             None => self.navigate(url),
@@ -346,14 +382,16 @@ impl Browser {
         page.set_viewport(viewport);
         // A later preview of the same load keeps what the user did on the
         // one before (typing, focus, scrolling), as the finished page does.
-        match tab.page.as_ref().filter(|_| tab.previewing) {
+        // (A preview has no scripts: its thread hands it back at once.)
+        let before = if tab.previewing { tab.page.take().and_then(PageHost::into_page) } else { None };
+        match before {
             Some(before) => {
-                page.adopt_user_state(before);
+                page.adopt_user_state(&before);
                 page.set_viewport_scroll(0.0, tab.scroll_y);
             }
             None => tab.scroll_y = 0.0,
         }
-        tab.page = Some(page);
+        tab.page = Some(PageHost::new(page, self.sink.clone()));
         tab.previewing = true;
         true
     }
@@ -370,9 +408,10 @@ impl Browser {
         page.set_viewport(viewport);
         // What the user did on the preview carries over: typing, focus,
         // scrolling (in Chrome the two are one document).
-        match tab.page.as_ref().filter(|_| tab.previewing) {
+        let preview = if tab.previewing { tab.page.take().and_then(PageHost::into_page) } else { None };
+        match preview {
             Some(preview) => {
-                page.adopt_user_state(preview);
+                page.adopt_user_state(&preview);
                 tab.scroll_y = tab.scroll_y.min((page.document_height() - viewport.height as f32).max(0.0));
             }
             None => {
@@ -389,7 +428,7 @@ impl Browser {
         if let (Some(final_url), Some(entry)) = (page.url(), tab.history.get_mut(tab.index)) {
             final_url.clone_into(entry);
         }
-        tab.page = Some(page);
+        tab.page = Some(PageHost::new(page, self.sink.clone()));
         if tab.favicon_nav != nav_id {
             tab.favicon = None;
         }
@@ -420,8 +459,11 @@ impl Browser {
     /// the active one now, others when activated).
     pub fn set_viewport(&mut self, viewport: Viewport) {
         self.viewport = viewport;
-        if let Some(p) = self.tabs.get_mut(self.active).and_then(|t| t.page.as_mut()) {
-            p.set_viewport(viewport);
+        if let Some(h) = self.active_page() {
+            h.send(move |p, _| {
+                p.set_viewport(viewport);
+                PageAction::Ignored
+            });
         }
     }
 
@@ -430,22 +472,35 @@ impl Browser {
         if i < self.tabs.len() {
             self.active = i;
             let vp = self.viewport;
-            if let Some(p) = self.tabs[i].page.as_mut() {
-                p.set_viewport(vp);
+            if let Some(h) = self.tabs[i].page.as_ref() {
+                h.send(move |p, _| {
+                    p.set_viewport(vp);
+                    PageAction::Ignored
+                });
             }
         }
     }
 
     /// Wheel scrolling at viewport position `(x, y)`: the innermost scroll
     /// container under the pointer that can move takes it, otherwise the
-    /// viewport scrolls (Chrome's scroll chaining).
+    /// viewport scrolls (Chrome's scroll chaining). Outside the page's
+    /// scroll regions the viewport scrolls at once; inside, the page's
+    /// thread decides, and scrolls the viewport through
+    /// [`crate::renderer::PageEvent::ScrollViewport`] if no element moves.
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> Scrolled {
         let tab = &mut self.tabs[self.active];
-        let doc_y = y + tab.scroll_y;
-        if let Some(page) = tab.page.as_mut()
-            && page.scroll_at(x, doc_y, dx, dy)
+        let (scroll_y, doc_y) = (tab.scroll_y, y + tab.scroll_y);
+        if let Some(h) = tab.page.as_ref()
+            && h.view().may_scroll_element(x, doc_y, scroll_y)
         {
-            return Scrolled::Element;
+            h.send(move |p, ctx| {
+                if p.scroll_at(x, doc_y, dx, dy) {
+                    return PageAction::Repaint;
+                }
+                ctx.post(crate::renderer::PageEvent::ScrollViewport(dy));
+                PageAction::Ignored
+            });
+            return Scrolled::Page;
         }
         if self.scroll_by(dy) { Scrolled::Viewport } else { Scrolled::Nothing }
     }
@@ -456,14 +511,20 @@ impl Browser {
         #[allow(clippy::cast_precision_loss)]
         let vh = self.viewport.height as f32;
         let tab = &mut self.tabs[self.active];
-        let max = tab.page.as_ref().filter(|p| p.viewport_scrolls()).map_or(0.0, |p| (p.document_height() - vh).max(0.0));
+        let max = tab.page.as_ref().map(PageHost::view).filter(|v| v.viewport_scrolls).map_or(0.0, |v| (v.document_height - vh).max(0.0));
         let before = tab.scroll_y;
         tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
         // Scripts measure against the viewport (`scrollY`, client rects).
-        if let Some(p) = tab.page.as_mut() {
-            p.set_viewport_scroll(0.0, tab.scroll_y);
+        let sy = tab.scroll_y;
+        if let Some(h) = tab.page.as_ref()
+            && sy != before
+        {
+            h.send(move |p, _| {
+                p.set_viewport_scroll(0.0, sy);
+                PageAction::Ignored
+            });
         }
-        tab.scroll_y != before
+        sy != before
     }
 
     /// Synchronises the UI model with browser state (keeps omnibox edits
@@ -500,8 +561,9 @@ pub enum Scrolled {
     /// The viewport: the page's display list is unchanged, and a
     /// compositor can move what it drew (ADR-0036).
     Viewport,
-    /// A scrollable element: the page painted again.
-    Element,
+    /// Over a scrollable element: handed to the page's thread, which
+    /// scrolls the element or, at its end, the viewport (ADR-0037).
+    Page,
 }
 
 #[cfg(test)]
@@ -590,7 +652,7 @@ mod tests {
         let mut b = Browser::new(Viewport::new(800, 600));
         let r = b.new_tab(url("https://invalid.example/"));
         assert!(b.complete(r.tab_id, r.nav_id, Err("boom".into()), &r.url));
-        let title = b.active_tab().page.as_ref().unwrap().title();
+        let title = b.active_tab().page.as_ref().unwrap().view().title.clone();
         assert_eq!(title, "https://invalid.example/");
     }
 

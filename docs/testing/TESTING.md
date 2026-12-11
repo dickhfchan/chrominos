@@ -221,7 +221,10 @@ Two switches help locate a site's script problems:
 Script interaction (FR-JS-9) is tested in `chrominos-js` against a local
 HTTP server (`input_does_not_wait_for_the_network` uses a deliberately slow
 endpoint); on live sites, drive a `Page` with `click`, `edit` and
-`poll_scripts` the way the shell does, timing each call.
+`poll_scripts` the way the shell's page threads do (`renderer.rs`), timing
+each call. The page thread itself is tested in `chrominos-shell`
+(`scripts_run_and_publish_on_the_page_thread`,
+`input_reaches_the_page_and_its_actions_the_browser`).
 
 Live sites vary between requests (Google serves different experiments, and
 CDNs drop connections), so judge a site change on several runs, never on one

@@ -74,7 +74,7 @@ layer 0   chrominos-css  chrominos-dom   chrominos-text (fontdb, rustybuzz)   ch
 | `chrominos-js` | Script execution: classic scripts, DOM bindings (one `__host` function plus `prelude.js`), events, virtual-time timers, behind the `ScriptEngine` trait (plus `__markHTMLDDA`, once, for `document.all`: [ADR-0020](../adr/0020-document-all-and-one-unsafe-call.md)); WHATWG Streams in the prelude, with `compression.rs` (gzip/zlib/raw deflate for Compression Streams); after load a live `ScriptSession` on its own thread receives user input and is polled for timers and responses ([ADR-0010](../adr/0010-javascript-engine.md)); dedicated workers (`worker.rs`, one session each, owned by the creating context) and a process-wide mail registry for worker messages and transferred `MessagePort`s (`mail.rs`, [ADR-0011](../adr/0011-cross-context-messaging.md)), which wakes the embedder's event loop when mail arrives (`set_mail_waker`, re-exported by the engine as `set_script_waker`); `Intl` in `intl.js`, loaded on first use by `intl-stub.js`, with time zones from `jiff` ([ADR-0012](../adr/0012-intl-in-javascript.md)); Canvas 2D: state and paths in `canvas.js` (loaded on first use), one host operation per draw into tiny-skia pixmaps in `canvas.rs`, handed to the engine as `Document.canvases` ([ADR-0013](../adr/0013-canvas-2d.md)), and the `<img>` images scripts load, decoded once and handed over as `Document.images` (FR-JS-15); CSSOM (sheets and rule lists read from source text) and media elements in `prelude.js` (with the embedder's `chrominos_media::Media` players, `mediaOpen`/`mediaStatus`/`mediaPlay`/`mediaPause`/`mediaSeek` host operations and a watcher that turns player state into media events; without, every source fails); geometry reads (CSSOM View) and `getComputedStyle` through a `LayoutProvider` the embedder supplies (`layout.rs`, [ADR-0016](../adr/0016-layout-for-scripts.md)); interfaces laid out as Web IDL places them and Web Crypto's byte operations in `crypto.rs` with `ring` and `aes` ([ADR-0014](../adr/0014-web-idl-layout-and-web-crypto.md)) | `bindings/core/v8`, `core/script`, V8 |
 | `chrominos-engine` | `Page` facade that orchestrates the pipeline, stylesheet loading, viewport, links; `<iframe>` browsing contexts (`frames`: each a nested `Page` loaded on its own thread, painted into the frame's content box at a `DisplayItem::Embed` the painter leaves where the `<iframe>` paints (`Canvas::draw_scrolled_with` calls back there, under the clips and layers in effect), with input, navigation and `postMessage` routed by the parent); the mouse pointer (`pointer`: moves, presses and releases as they happen, routed into frames, a press keeping its document until the release; [ADR-0015](../adr/0015-pointer-input-as-separate-events.md)); layout for the page's scripts (`script_layout`: the `LayoutProvider` over inputs shared before each task; `computed_style`: resolved values serialised for `getComputedStyle`; [ADR-0016](../adr/0016-layout-for-scripts.md)); "Save page" (`save`: the post-script DOM with its stylesheets and cached resources, for offline debugging); preload scanner (`preload`); progressive loading (`Page::load_progressive` hands a pre-script preview to the shell); CSS `url()` images (`background-image`, `mask-image`) fetched when a laid-out box uses them, off the UI thread in the window, decoded (SVG rasterized above its intrinsic size) and handed to paint by URL | `content/renderer`, `LocalFrameView` |
 | `chrominos-ui` | Browser chrome model, layout and hit testing (`lib`), painting (`paint`), the app menu (`menu`), vector icons (`icons`), tab icons (page favicons, fetched by the shell), URL display (`url_display`), calibrated `metrics` and `theme` | `chrome/browser/ui/views`, `components/url_formatter` |
-| `chrominos-shell` | `chrominos` binary: window, input, threads (with `CHROMINOS_GPU=1`, a compositor thread that draws and presents on the GPU), headless commands | `chrome/browser`, `BrowserView` |
+| `chrominos-shell` | `chrominos` binary: window, input, threads (a page thread per tab, `renderer.rs`, [ADR-0037](../adr/0037-page-threads.md); with `CHROMINOS_GPU=1`, a compositor thread that draws and presents on the GPU), headless commands | `chrome/browser`, `BrowserView` |
 | `chrominos-compare` | Chrome oracle harness and report | (Chromium's web tests / `run_web_tests.py`, pixel mode) |
 
 ## 4. Runtime view: the rendering pipeline
@@ -86,7 +86,12 @@ bytes ─net─▶ String ─html::parse_with_scripting─▶ Document ─js::ru
    ─paint::paint_document─▶ DisplayList ─gfx::Canvas::draw_display_list─▶ pixels
 ```
 
-In the window a script task does not hold the page (SRS NFR-PERF-12):
+In the window each tab's page lives on a page thread of its own
+([ADR-0037](../adr/0037-page-threads.md), `renderer.rs`): it runs scripts
+when due and the input the browser sends it, and publishes a `PageView`
+(display list, embed snapshot, title, scroll regions) the browser draws
+and reads from. Within that thread a script task does not hold the page
+(SRS NFR-PERF-12):
 `Page::poll_scripts` sends the document to the script thread and keeps a
 copy, which is painted, scrolled and hit-tested until the task's document
 and outcome come back; inputs that scripts see wait for the task under way
@@ -195,7 +200,12 @@ test or a comparison page that guards it:
        ─▶ Browser (tabs, history) ─▶ LoadRequest{tab_id, nav_id, url, viewport} ──▶ execute():
                                                                                     net + full pipeline
  UserEvent::Loaded ◀──────────────────────────────────────────────────────────── EventLoopProxy
-       ─▶ Browser::complete (drops stale nav_id) ─▶ request_redraw
+       ─▶ Browser::complete (drops stale nav_id; the page moves to its     page thread (one per tab, ADR-0037)
+          own thread) ─▶ request_redraw                                   ────────────────────────────────
+ input ─▶ PageHost::send(job) ──────────────────────────────────────────▶ pointer, keys, edits, scroll_at;
+                                                                           scripts when due; then publishes
+ UserEvent::Page{Action, ScrollViewport, ScrollTo, Cursor, VideoFrames} ◀─ a PageView (list, embeds, regions)
+ wheel outside PageView::scroll_regions ─▶ scroll the viewport at once
  RedrawRequested ─▶ frame::Retained::compose(page @ scroll, UI; a scroll moves the drawn pixels, ADR-0035; large repaints rasterised in bands on the performance cores through Page::painter) ─▶ present (macOS: damaged rectangles into an IOSurface, ADR-0032, videos as layers behind holes in it, ADR-0034; else softbuffer)
                     (the last frame is kept; only where the display lists
                      draw differently is repainted, NFR-PERF-20)

@@ -14,6 +14,7 @@ mod compositor;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
+mod renderer;
 
 use chrominos_engine::{Page, Viewport};
 use chrominos_layout::{BoxFragment, Fragment};

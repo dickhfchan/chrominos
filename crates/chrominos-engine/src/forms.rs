@@ -569,7 +569,7 @@ impl Page {
             return false;
         }
         let (top, bottom) = (top.max(clip.y), bottom.min(clip.bottom()));
-        self.display_list.push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
+        std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
         false
     }
 

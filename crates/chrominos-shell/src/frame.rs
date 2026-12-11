@@ -103,11 +103,65 @@ impl Scene<'_> {
     }
 }
 
+/// One window frame as the main thread hands it to the compositor thread
+/// (ADR-0036, stage 3): what the page and the chrome paint, and where,
+/// detached from the browser.
+#[cfg(target_os = "macos")]
+pub struct Commit {
+    /// The active page's display list.
+    pub page: Option<std::sync::Arc<DisplayList>>,
+    /// What its embeds paint.
+    pub embeds: chrominos_engine::EmbedSnapshot,
+    /// The chrome's display list.
+    pub ui: DisplayList,
+    /// Window size (CSS px), device scale, zoom and scroll offset.
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    pub zoom: f32,
+    pub scroll_y: f32,
+    /// The frames the page's videos show now: id, time, frame.
+    pub videos: Vec<(usize, i64, std::sync::Arc<chrominos_engine::VideoFrame>)>,
+}
+
+#[cfg(target_os = "macos")]
+impl Commit {
+    /// The browser's current frame.
+    pub fn new(browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32) -> Self {
+        let tab = browser.tabs.get(browser.active);
+        let page = tab.and_then(|t| t.page.as_ref());
+        Self {
+            page: page.map(chrominos_engine::Page::shared_display_list),
+            embeds: page.map(|p| p.painter().snapshot()).unwrap_or_default(),
+            ui: ui.paint(width, FontContext::global()),
+            width,
+            height,
+            scale,
+            zoom: browser.zoom,
+            scroll_y: tab.map_or(0.0, |t| t.scroll_y),
+            videos: page.map(page_videos).unwrap_or_default(),
+        }
+    }
+}
+
+/// The frames `page`'s videos show now: id, presentation time, frame.
+#[cfg(target_os = "macos")]
+pub fn page_videos(page: &chrominos_engine::Page) -> Vec<(usize, i64, std::sync::Arc<chrominos_engine::VideoFrame>)> {
+    page.display_list()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            chrominos_gfx::DisplayItem::Embed { id, .. } => page.video_frame(*id).map(|(t, f)| (*id, t, f)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// What the GPU's last window frame drew (ADR-0036): the next draws again
 /// only where its display lists draw differently.
 #[cfg(target_os = "macos")]
 pub struct GpuKept {
-    page: DisplayList,
+    page: std::sync::Arc<DisplayList>,
     ui: DisplayList,
     /// Size, device scale, zoom and scroll offset it was drawn at.
     key: [f32; 5],
@@ -130,42 +184,65 @@ pub struct GpuFrame {
     pub holes: Vec<VideoHole>,
 }
 
-/// Draws a window frame with the GPU: the page below the chrome, scrolled
-/// and zoomed as [`Retained::compose`] draws it, then the chrome; only
-/// where it differs from the frame `kept` describes, unless the size,
-/// scale, zoom or scroll changed. With `video_holes`, playing videos are
-/// left transparent.
+/// Draws the window frame `c` with the GPU: the page below the chrome,
+/// scrolled and zoomed as [`Retained::compose`] draws it, then the chrome;
+/// only where it differs from the frame `kept` describes. The page's
+/// scrolling content is kept in tiles where it can be (stage 2). With
+/// `video_holes`, playing videos are left transparent.
 #[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32, video_holes: bool) -> GpuFrame {
+pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, c: &Commit, video_holes: bool) -> GpuFrame {
     let top = BrowserUi::top_height();
     let fonts = FontContext::global();
-    let tab = browser.tabs.get(browser.active);
-    let page = tab.and_then(|t| t.page.as_ref());
-    let zoom = browser.zoom;
+    let (width, height, scale, zoom) = (c.width, c.height, c.scale, c.zoom);
     let px_per_css = scale * zoom;
-    let scroll_y = tab.map_or(0.0, |t| (t.scroll_y * px_per_css).round() / px_per_css);
+    let scroll_y = (c.scroll_y * px_per_css).round() / px_per_css;
     let key = [width, height, scale, zoom, scroll_y];
-    let ui_list = ui.paint(width, fonts);
-    let empty = DisplayList::default();
-    let page_list = page.map_or(&empty, |p| p.display_list());
+    let ui_list = &c.ui;
+    let page_list = c.page.clone().unwrap_or_default();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let (pw, ph) = ((width * scale).round().max(1.0) as u32, (height * scale).round().max(1.0) as u32);
+    let playing = |id: &usize| c.videos.iter().any(|v| v.0 == *id);
+    let embed = |canvas: &mut Canvas, id: usize, area: RectF| c.embeds.paint_embed(canvas, id, area);
+    let page_clip = RectF::new(0.0, top * scale, width * scale, (height - top) * scale);
+    let ui_pass = chrominos_gpu::Pass { list: ui_list, scale, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: chrominos_gpu::Layering::All };
+
+    // The page's scrolling content in tiles, its fixed and sticky content
+    // and the chrome over them (stage 2): a scroll draws only the tiles it
+    // brings into view.
+    if c.page.is_some() && chrominos_gpu::can_tile(&page_list) {
+        // What changed on the page, from its origin: the tiles there are
+        // drawn again (all of them after a frame drawn otherwise, or at
+        // another size, scale or zoom).
+        let same = kept.as_ref().filter(|k| k.tiled && k.key[..4] == key[..4]);
+        let still: Vec<usize> = match same {
+            Some(k) if video_holes => k.videos.iter().copied().filter(playing).collect(),
+            _ => Vec::new(),
+        };
+        let invalid = same.and_then(|k| chrominos_gfx::damage_scrolled(&k.page, &page_list, 0.0, 0.0, 0.0, 0.0, (width / zoom, 1.0e7), &still));
+        let ui_same = same.and_then(|k| chrominos_gfx::damage(&k.ui, ui_list, 0.0, 0.0, 0.0, (width, height))).is_some_and(|d| d.is_empty());
+        // Nothing changed or moved: nothing to draw.
+        let idle = ui_same && invalid.as_ref().is_some_and(Vec::is_empty) && same.is_some_and(|k| k.key[4] == scroll_y);
+        if !idle {
+            let tiled = chrominos_gpu::TiledPage { list: &page_list, scale: px_per_css, origin: (0.0, top * scale), scroll_y, clip: page_clip, embed: Some(&embed), video_holes, invalid: invalid.as_deref() };
+            let overlay = chrominos_gpu::Pass { list: &page_list, scale: px_per_css, dx: 0.0, dy: top / zoom, scroll_y, clip: Some(page_clip), embed: Some(&embed), video_holes, layer: chrominos_gpu::Layering::Overlay };
+            gpu.draw_tiled(&tiled, &[overlay, ui_pass], fonts, pw, ph, Color::WHITE);
+        }
+        let holes = gpu.video_holes().to_vec();
+        *kept = Some(GpuKept { page: page_list, ui: c.ui.clone(), key, videos: holes.iter().map(|h| h.id).collect(), tiled: true });
+        return GpuFrame { width: pw, height: ph, damage: if idle { Some(Vec::new()) } else { None }, holes };
+    }
 
     // Damage, as `Retained::compose` finds it; a video shown through a
     // layer needs no repaint for a new frame of it.
     let damage = kept.as_ref().filter(|k| k.key == key && !k.tiled).and_then(|k| {
-        let still: Vec<usize> = match page {
-            Some(p) if video_holes => k.videos.iter().copied().filter(|id| p.video_frame(*id).is_some()).collect(),
-            _ => Vec::new(),
-        };
+        let still: Vec<usize> = if video_holes { k.videos.iter().copied().filter(playing).collect() } else { Vec::new() };
         let page_area = RectF::new(0.0, top, width, height - top);
         let view = (width / zoom, height / zoom);
-        let mut rects: Vec<RectF> = chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, top / zoom, scroll_y, scroll_y, view, &still)?
+        let mut rects: Vec<RectF> = chrominos_gfx::damage_scrolled(&k.page, &page_list, 0.0, top / zoom, scroll_y, scroll_y, view, &still)?
             .into_iter()
             .map(|r| RectF::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom).intersect(&page_area))
             .collect();
-        rects.extend(chrominos_gfx::damage(&k.ui, &ui_list, 0.0, 0.0, 0.0, (width, height))?);
+        rects.extend(chrominos_gfx::damage(&k.ui, ui_list, 0.0, 0.0, 0.0, (width, height))?);
         rects.retain(|r| !r.is_empty());
         merge_rects(&mut rects, 2.0 / scale);
         let area: f32 = rects.iter().map(|r| r.w * r.h).sum();
@@ -182,63 +259,9 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
         })
     });
 
-    let painter = page.map(chrominos_engine::Page::painter);
-    let embed = |c: &mut Canvas, id: usize, area: RectF| {
-        if let Some(p) = &painter {
-            p.paint_embed(c, id, area);
-        }
-    };
-    let page_clip = RectF::new(0.0, top * scale, width * scale, (height - top) * scale);
-    let ui_pass = chrominos_gpu::Pass { list: &ui_list, scale, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: chrominos_gpu::Layering::All };
-
-    // The page's scrolling content in tiles, its fixed and sticky content
-    // and the chrome over them (stage 2): a scroll draws only the tiles it
-    // brings into view.
-    if let Some(p) = painter.as_ref().filter(|p| chrominos_gpu::can_tile(p.list())) {
-        // What changed on the page, from its origin: the tiles there are
-        // drawn again (all of them after a frame drawn otherwise, or at
-        // another size, scale or zoom).
-        let same = kept.as_ref().filter(|k| k.tiled && k.key[..4] == key[..4]);
-        let still: Vec<usize> = match (same, page) {
-            (Some(k), Some(pg)) if video_holes => k.videos.iter().copied().filter(|id| pg.video_frame(*id).is_some()).collect(),
-            _ => Vec::new(),
-        };
-        let invalid = same.and_then(|k| chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, 0.0, 0.0, 0.0, (width / zoom, 1.0e7), &still));
-        let ui_same = same.and_then(|k| chrominos_gfx::damage(&k.ui, &ui_list, 0.0, 0.0, 0.0, (width, height))).is_some_and(|d| d.is_empty());
-        // Nothing changed or moved: nothing to draw.
-        let idle = ui_same && invalid.as_ref().is_some_and(Vec::is_empty) && same.is_some_and(|k| k.key[4] == scroll_y);
-        if !idle {
-            let tiled = chrominos_gpu::TiledPage {
-                list: p.list(),
-                scale: px_per_css,
-                origin: (0.0, top * scale),
-                scroll_y,
-                clip: page_clip,
-                embed: Some(&embed),
-                video_holes,
-                invalid: invalid.as_deref(),
-            };
-            let overlay = chrominos_gpu::Pass { list: p.list(), scale: px_per_css, dx: 0.0, dy: top / zoom, scroll_y, clip: Some(page_clip), embed: Some(&embed), video_holes, layer: chrominos_gpu::Layering::Overlay };
-            gpu.draw_tiled(&tiled, &[overlay, ui_pass], fonts, pw, ph, Color::WHITE);
-        }
-        let holes = gpu.video_holes().to_vec();
-        *kept = Some(GpuKept { page: page_list.clone(), ui: ui_list, key, videos: holes.iter().map(|h| h.id).collect(), tiled: true });
-        return GpuFrame { width: pw, height: ph, damage: if idle { Some(Vec::new()) } else { None }, holes };
-    }
-
     let mut passes = Vec::with_capacity(2);
-    if let Some(p) = &painter {
-        passes.push(chrominos_gpu::Pass {
-            list: p.list(),
-            scale: px_per_css,
-            dx: 0.0,
-            dy: top / zoom,
-            scroll_y,
-            clip: Some(page_clip),
-            embed: Some(&embed),
-            video_holes,
-            layer: chrominos_gpu::Layering::All,
-        });
+    if c.page.is_some() {
+        passes.push(chrominos_gpu::Pass { list: &page_list, scale: px_per_css, dx: 0.0, dy: top / zoom, scroll_y, clip: Some(page_clip), embed: Some(&embed), video_holes, layer: chrominos_gpu::Layering::All });
     }
     passes.push(ui_pass);
     // Nothing changed: nothing to draw.
@@ -246,7 +269,7 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
         gpu.draw(&passes, fonts, pw, ph, Color::WHITE, damage.as_deref());
     }
     let holes = gpu.video_holes().to_vec();
-    *kept = Some(GpuKept { page: page_list.clone(), ui: ui_list, key, videos: holes.iter().map(|h| h.id).collect(), tiled: false });
+    *kept = Some(GpuKept { page: page_list, ui: c.ui.clone(), key, videos: holes.iter().map(|h| h.id).collect(), tiled: false });
     GpuFrame { width: pw, height: ph, damage, holes }
 }
 

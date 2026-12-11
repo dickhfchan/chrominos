@@ -1,6 +1,6 @@
 # ADR-0036: GPU rasterisation of the display list
 
-* Status: accepted (stage 1 done behind `CHROMINOS_GPU=1`; stage 2 in progress)
+* Status: accepted (stages 1 and 2 done behind `CHROMINOS_GPU=1`; stage 3 in progress)
 * Date: 2026-12-10
 
 ## Context
@@ -92,4 +92,23 @@ control over how each kind of item is drawn.
 * − A renderer of our own: shaders, an atlas, offscreen layers. Its
   anti-aliasing differs slightly from tiny-skia's and must stay within the
   comparison's tolerances.
-* − Until stage 3, the window's thread still drives rasterisation.
+* − Until stage 3 is done, scrolling waits for the main thread: the
+  wheel reaches the compositor as a commit, after the main thread's
+  layout and paint.
+
+## Stage 3, first step: the compositor thread
+The GPU rasteriser, its tiles and the window's presenter move to a
+thread of their own. The main thread lays out and paints (scripts already
+run on their own thread, ADR-0010), then hands each frame over as a
+`Commit`: the page's display list (kept by the page in an `Arc`, so a
+commit shares it), the chrome's, size, scale, zoom and scroll offset, the
+frames its videos show, and an `EmbedSnapshot`, what embedded content
+paints, detached from the page (videos' current frames and posters,
+frames' display lists and their own embeds). The compositor draws the
+newest commit waiting, waits for the GPU and shows it, and reports which
+videos it shows through layers, so the page stops asking for repaints for
+their new frames. Core Animation layers are changed there in explicit
+transactions, flushed. Next: the wheel and scroll offset handled on the
+compositor thread from the last commit, with the main thread told after
+(Chrome's threaded scrolling), and animations of opacity and transform
+run there.

@@ -9,6 +9,8 @@
 
 mod app;
 mod browser;
+#[cfg(target_os = "macos")]
+mod compositor;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;

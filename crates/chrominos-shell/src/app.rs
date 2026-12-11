@@ -46,6 +46,11 @@ pub enum UserEvent {
         /// The icon, at 32×32 or its own size.
         icon: std::sync::Arc<chrominos_gfx::Bitmap>,
     },
+    /// The compositor thread shows these videos of the active page
+    /// through layers (ADR-0034, ADR-0036): their new frames need no
+    /// repaint.
+    #[cfg(target_os = "macos")]
+    VideoLayers(Vec<usize>),
     /// Mail arrived for a page's or frame's scripts (from a worker or
     /// another frame): the event loop wakes so `about_to_wait` polls it.
     Wake,
@@ -69,13 +74,11 @@ struct WindowState {
     /// (ADR-0032); softbuffer is what is left if that fails.
     #[cfg(target_os = "macos")]
     presenter: Option<crate::present::Presenter>,
-    /// macOS, with `CHROMINOS_GPU=1`: frames drawn by the GPU straight
-    /// into the presenter's surfaces (ADR-0036).
+    /// macOS, with `CHROMINOS_GPU=1`: the compositor thread, which draws
+    /// frames on the GPU and presents them (ADR-0036); it then holds the
+    /// presenter.
     #[cfg(target_os = "macos")]
-    gpu: Option<chrominos_gpu::GpuRaster>,
-    /// What the GPU's last frame drew.
-    #[cfg(target_os = "macos")]
-    gpu_kept: Option<frame::GpuKept>,
+    compositor: Option<crate::compositor::Compositor>,
     // Must outlive the surface.
     _context: softbuffer::Context<Rc<Window>>,
 }
@@ -217,28 +220,12 @@ impl App {
         let video_holes = state.presenter.is_some();
         #[cfg(not(target_os = "macos"))]
         let video_holes = false;
+        // The compositor thread draws and shows it (ADR-0036).
         #[cfg(target_os = "macos")]
-        if let (Some(p), Some(g)) = (state.presenter.as_mut(), state.gpu.as_mut()) {
-            let (browser, ui) = (&self.browser, &self.ui);
-            let f = frame::draw_gpu(g, &mut state.gpu_kept, browser, ui, w, h, scale, true);
-            let (pw, ph) = (f.width, f.height);
-            let shown = p.present_gpu(g, pw, ph, f.damage.as_deref(), |g, target, rects| {
-                g.copy_into(target, rects);
-                videos(browser, &f.holes)
-            });
-            if shown {
-                // A CPU frame after this one starts from scratch.
-                state.frame = None;
-                static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if started.elapsed().as_millis() >= 12 && *LOG.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some()) {
-                    let rects = f.damage.as_ref().map_or_else(|| "whole".to_owned(), |d| format!("{} rects {:?}", d.len(), d));
-                    eprintln!("[paint] {} ms on the GPU; {pw}x{ph} px; {rects}; {:?}", started.elapsed().as_millis(), g.stats());
-                }
-                return;
-            }
-            eprintln!("GPU rasterisation failed; drawing on the CPU");
-            state.gpu = None;
-            state.gpu_kept = None;
+        if let Some(c) = &state.compositor {
+            c.commit(frame::Commit::new(&self.browser, &self.ui, w, h, scale));
+            state.frame = None;
+            return;
         }
         if frame::Retained::compose(&mut state.frame, &self.browser, &self.ui, w, h, scale, video_holes).is_err() {
             return;
@@ -761,15 +748,19 @@ impl ApplicationHandler<UserEvent> for App {
         let context = softbuffer::Context::new(Rc::clone(&window)).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&context, Rc::clone(&window)).expect("softbuffer surface");
         #[cfg(target_os = "macos")]
-        let presenter = crate::present::Presenter::new(&window);
+        let mut presenter = crate::present::Presenter::new(&window);
         #[cfg(target_os = "macos")]
-        let gpu = if presenter.is_some() && std::env::var("CHROMINOS_GPU").is_ok_and(|v| v != "0") {
-            let gpu = chrominos_gpu::GpuRaster::new();
-            match &gpu {
-                Some(g) => eprintln!("GPU rasterisation: {}", g.adapter()),
-                None => eprintln!("GPU rasterisation: no adapter; drawing on the CPU"),
+        let compositor = if presenter.is_some() && std::env::var("CHROMINOS_GPU").is_ok_and(|v| v != "0") {
+            match chrominos_gpu::GpuRaster::new() {
+                Some(g) => {
+                    eprintln!("GPU rasterisation on the compositor thread: {}", g.adapter());
+                    presenter.take().map(|p| crate::compositor::Compositor::start(p, g, self.proxy.clone()))
+                }
+                None => {
+                    eprintln!("GPU rasterisation: no adapter; drawing on the CPU");
+                    None
+                }
             }
-            gpu
         } else {
             None
         };
@@ -780,9 +771,7 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "macos")]
             presenter,
             #[cfg(target_os = "macos")]
-            gpu,
-            #[cfg(target_os = "macos")]
-            gpu_kept: None,
+            compositor,
             _context: context,
         });
         self.update_viewport();
@@ -819,9 +808,12 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(page) = self.browser.tabs.get_mut(active).and_then(|t| t.page.as_mut())
             && page.take_video_frames()
             && let Some(state) = self.state.as_mut()
-            && let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref())
         {
-            p.set_videos(&videos(&self.browser, f.video_holes()));
+            if let Some(c) = &state.compositor {
+                c.videos(self.browser.tabs.get(active).and_then(|t| t.page.as_ref()).map(frame::page_videos).unwrap_or_default());
+            } else if let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref()) {
+                p.set_videos(&videos(&self.browser, f.video_holes()));
+            }
         }
         let mut repaint = false;
         for action in actions {
@@ -843,6 +835,12 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wake => {} // about_to_wait polls the pages next
+            #[cfg(target_os = "macos")]
+            UserEvent::VideoLayers(ids) => {
+                if let Some(page) = self.browser.tabs.get(self.browser.active).and_then(|t| t.page.as_ref()) {
+                    page.set_video_layers(&ids);
+                }
+            }
             UserEvent::Preview { req, page } => {
                 if self.browser.preview(req.tab_id, req.nav_id, *page) {
                     self.update_viewport();

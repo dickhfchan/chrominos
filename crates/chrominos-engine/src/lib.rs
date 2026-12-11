@@ -126,7 +126,8 @@ pub struct Page {
     /// Scroll offsets of scroll containers (Blink's `PaintLayerScrollableArea`).
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
     layout: LayoutResult,
-    display_list: DisplayList,
+    /// Shared: a commit to the compositor thread (ADR-0036) holds it.
+    display_list: Arc<DisplayList>,
     timings: Timings,
     /// The focused text control (FR-FORM-4).
     focus: Option<forms::Focus>,
@@ -394,7 +395,7 @@ impl Page {
             images,
             scroll_offsets: HashMap::new(),
             layout: LayoutResult::empty(0.0, 0.0),
-            display_list: DisplayList::default(),
+            display_list: Arc::default(),
             timings: Timings { parse, ..Timings::default() },
             focus: None,
             user_edited: Vec::new(),
@@ -501,11 +502,11 @@ impl Page {
     fn repaint(&mut self) {
         let t = Instant::now();
         self.images.sync_canvases(&self.document);
-        self.display_list = chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets);
+        self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets));
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.
             self.display_list =
-                chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets);
+                Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets));
             self.paint_caret();
         }
         self.timings.paint = t.elapsed();
@@ -715,6 +716,13 @@ impl Page {
     #[must_use]
     pub fn display_list(&self) -> &DisplayList {
         &self.display_list
+    }
+
+    /// The painted display list, shared: the same `Arc` until the page
+    /// paints again.
+    #[must_use]
+    pub fn shared_display_list(&self) -> Arc<DisplayList> {
+        Arc::clone(&self.display_list)
     }
 
     /// Per-stage timings of the last update.
@@ -1550,7 +1558,7 @@ struct Subresources {
 /// what its embedded content (videos, frames) paints from. Unlike a
 /// [`Page`], it can be shared between threads.
 pub struct Painter<'a> {
-    list: &'a DisplayList,
+    list: &'a Arc<DisplayList>,
     media: &'a chrominos_media::Media,
     posters: &'a HashMap<NodeId, Arc<Bitmap>>,
     frames: Vec<(usize, Painter<'a>)>,
@@ -1569,6 +1577,25 @@ impl Painter<'_> {
         self.list
     }
 
+    /// The page's embedded content as it paints now, detached from the
+    /// page: what another thread paints embeds from (ADR-0036, stage 3).
+    #[must_use]
+    pub fn snapshot(&self) -> EmbedSnapshot {
+        let mut out = EmbedSnapshot::default();
+        for item in &self.list.items {
+            let chrominos_gfx::DisplayItem::Embed { id, .. } = item else { continue };
+            let id = *id;
+            if let Some((_, frame)) = self.frames.iter().find(|(n, _)| *n == id) {
+                out.frames.insert(id, (Arc::clone(frame.list), frame.snapshot()));
+            } else {
+                let poster = self.posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
+                let video = media::VideoSnapshot { playing: self.media.video_frame(id).map(|(_, f)| f), poster, known: self.media.has(id) };
+                out.videos.insert(id, video);
+            }
+        }
+        out
+    }
+
     /// Paints the content embedded at `id` (a video, an `<iframe>`'s
     /// document) into `area` of `canvas` (CSS px): what the display list's
     /// [`chrominos_gfx::DisplayItem::Embed`] stands for.
@@ -1578,6 +1605,30 @@ impl Painter<'_> {
         {
             canvas.push_clip(area);
             frame.paint_into(canvas, area.x, area.y, 0.0);
+            canvas.pop_clip();
+        }
+    }
+}
+
+/// A page's embedded content (videos, frames' documents) as it painted
+/// when taken, detached from the page ([`Painter::snapshot`]): sent with a
+/// frame to the compositor thread, which paints embeds from it
+/// (ADR-0036, stage 3).
+#[derive(Clone, Default)]
+pub struct EmbedSnapshot {
+    videos: HashMap<usize, media::VideoSnapshot>,
+    frames: HashMap<usize, (Arc<DisplayList>, EmbedSnapshot)>,
+}
+
+impl EmbedSnapshot {
+    /// Paints the content embedded at `id` into `area` of `canvas`, as
+    /// [`Painter::paint_embed`] painted it when the snapshot was taken.
+    pub fn paint_embed(&self, canvas: &mut Canvas, id: usize, area: chrominos_gfx::RectF) {
+        if let Some(v) = self.videos.get(&id) {
+            media::paint_video_snapshot(v, canvas, id, area);
+        } else if let Some((list, inner)) = self.frames.get(&id) {
+            canvas.push_clip(area);
+            canvas.draw_scrolled_with(list, FontContext::global(), area.x, area.y, 0.0, &mut |c, id, a| inner.paint_embed(c, id, a));
             canvas.pop_clip();
         }
     }
@@ -3271,6 +3322,35 @@ mod tests {
         assert_eq!(pixel_at(&p, 0.0, 50, 150), [0, 0, 255, 255], "a positioned box later in the tree covers a frame");
         assert_eq!(pixel_at(&p, 0.0, 150, 150), [0, 128, 0, 255], "the frame shows where uncovered");
         assert_eq!(pixel_at(&p, 0.0, 100, 250), [255, 255, 255, 255], "overflow: hidden clips a frame");
+    }
+
+    /// Painted from a snapshot of its embedded content (on the compositor
+    /// thread, ADR-0036), a page with frames has the pixels it has
+    /// painted from itself, and keeps them after the page moves on.
+    #[test]
+    fn embeds_paint_the_same_from_a_snapshot() {
+        let frame = |color: &str| format!("data:text/html,<body style='margin:0;background:{color}'><div style='margin:10px;width:30px;height:30px;background:rgb(0,0,255)'></div>");
+        let html = format!(
+            "<!doctype html><body style='margin:0'><iframe frameborder=0 width=120 height=80 src=\"{}\"></iframe>\
+             <div style='overflow:hidden;width:60px;height:60px'><iframe frameborder=0 width=200 height=100 src=\"{}\"></iframe></div>",
+            frame("rgb(255,0,0)"),
+            frame("rgb(0,128,0)")
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(300, 200));
+        poll_until(&mut p, |p| pixel_at(p, 0.0, 100, 10) == [255, 0, 0, 255] && pixel_at(p, 0.0, 50, 100) == [0, 128, 0, 255]);
+        let draw = |paint: &dyn Fn(&mut Canvas, usize, chrominos_gfx::RectF), list: &DisplayList| {
+            let mut c = Canvas::new(300, 200).unwrap();
+            c.clear(chrominos_gfx::Color::WHITE);
+            c.draw_scrolled_with(list, FontContext::global(), 0.0, 0.0, 0.0, &mut |c, id, a| paint(c, id, a));
+            c.data().to_vec()
+        };
+        let painter = p.painter();
+        let live = draw(&|c, id, a| painter.paint_embed(c, id, a), p.display_list());
+        let snapshot = painter.snapshot();
+        let list = p.shared_display_list();
+        drop(painter);
+        assert_eq!(draw(&|c, id, a| snapshot.paint_embed(c, id, a), &list), live);
+        assert_eq!(&live[(15 * 300 + 15) * 4..][..4], &[0, 0, 255, 255], "a frame's own content");
     }
 
     #[test]

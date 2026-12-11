@@ -191,6 +191,9 @@ impl Presenter {
         // SAFETY: an `IOSurface` is a valid value for a layer's `contents`.
         unsafe { self.layer.setContents(Some(surface_object(&surface.io))) };
         CATransaction::commit();
+        // Shown now, also from a thread without a run loop to commit it
+        // (the compositor thread).
+        CATransaction::flush();
         self.shown = Some(at);
     }
 }
@@ -254,6 +257,7 @@ impl Presenter {
         // The page is see-through only where it left holes.
         self.layer.setOpaque(videos.is_empty());
         CATransaction::commit();
+        CATransaction::flush();
     }
 }
 

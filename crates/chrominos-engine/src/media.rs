@@ -150,11 +150,28 @@ pub(crate) fn load_posters(doc: &Document, base: Option<&Url>) -> std::collectio
     })
 }
 
+/// A video's frame and poster as they were, for painting it apart from
+/// the page ([`crate::EmbedSnapshot`]).
+#[derive(Clone)]
+pub(crate) struct VideoSnapshot {
+    /// The frame shown then.
+    pub playing: Option<Arc<chrominos_media::Frame>>,
+    pub poster: Option<Arc<Bitmap>>,
+    /// Whether the element had a player.
+    pub known: bool,
+}
+
 /// Paints the video element with node index `id` into `area` (its
 /// content box on the canvas): the current frame, else the poster,
 /// scaled to fit and centred (`object-fit: contain`, the video
 /// default). Returns false when `id` is not a video with either.
 pub(crate) fn paint_video(media: &chrominos_media::Media, posters: &std::collections::HashMap<NodeId, Arc<Bitmap>>, canvas: &mut Canvas, id: usize, area: RectF) -> bool {
+    let poster = posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
+    paint_video_snapshot(&VideoSnapshot { playing: media.video_frame(id).map(|(_, f)| f), poster, known: media.has(id) }, canvas, id, area)
+}
+
+/// [`paint_video`] from what a video showed when `video` was taken.
+pub(crate) fn paint_video_snapshot(video: &VideoSnapshot, canvas: &mut Canvas, id: usize, area: RectF) -> bool {
     // Scaled to fit and centred (`object-fit: contain`).
     let fit = |bw: f32, bh: f32| {
         let k = (area.w / bw).min(area.h / bh);
@@ -163,7 +180,7 @@ pub(crate) fn paint_video(media: &chrominos_media::Media, posters: &std::collect
     };
     // The window shows a playing frame through a layer of its own,
     // behind the page: the page leaves a hole there (ADR-0034).
-    if let Some((_, frame)) = media.video_frame(id) {
+    if let Some(frame) = &video.playing {
         #[allow(clippy::cast_precision_loss)]
         let (bw, bh) = (frame.size().0 as f32, frame.size().1 as f32);
         if bw > 0.0 && bh > 0.0 && area.w > 0.0 && area.h > 0.0 {
@@ -175,8 +192,7 @@ pub(crate) fn paint_video(media: &chrominos_media::Media, posters: &std::collect
             }
         }
     }
-    let poster = || posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
-    let Some(bitmap) = media.frame(id).or_else(poster) else { return media.has(id) };
+    let Some(bitmap) = video.playing.as_ref().and_then(|f| f.bitmap()).or_else(|| video.poster.clone()) else { return video.known };
     #[allow(clippy::cast_precision_loss)]
     let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
     if bw <= 0.0 || bh <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {

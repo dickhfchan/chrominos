@@ -2130,6 +2130,14 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::TransitionDuration, V::Times(v)) => style.transition_duration = v.as_slice().into(),
         (P::TransitionDelay, V::Times(v)) => style.transition_delay = v.as_slice().into(),
         (P::TransitionTimingFunction, V::Easings(v)) => style.transition_timing_function = v.as_slice().into(),
+        (P::AnimationName, V::Names(v)) => style.animation_name = v.as_slice().into(),
+        (P::AnimationDuration, V::Times(v)) => style.animation_duration = v.as_slice().into(),
+        (P::AnimationDelay, V::Times(v)) => style.animation_delay = v.as_slice().into(),
+        (P::AnimationTimingFunction, V::Easings(v)) => style.animation_timing_function = v.as_slice().into(),
+        (P::AnimationIterationCount, V::Numbers(v)) => style.animation_iteration_count = v.as_slice().into(),
+        (P::AnimationDirection, V::Names(v)) => style.animation_direction = v.as_slice().into(),
+        (P::AnimationFillMode, V::Names(v)) => style.animation_fill_mode = v.as_slice().into(),
+        (P::AnimationPlayState, V::Names(v)) => style.animation_play_state = v.as_slice().into(),
         (P::Appearance, V::Appearance(a)) => style.appearance = *a,
         (P::Resize, V::Resize(r)) => style.resizable = *r,
         (P::Transform, V::Transform(list)) => {
@@ -2151,6 +2159,48 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         }
         (id, v) => debug_assert!(false, "type mismatch: {id:?} = {v:?}"),
     }
+}
+
+/// `base` with a keyframe's declarations applied (CSS Animations 1 §4): the
+/// computed values an animation interpolates between. `var()` resolves
+/// against the element's custom properties; animation properties in a
+/// keyframe are ignored.
+#[must_use]
+pub fn keyframe_style(base: &ComputedStyle, parent: &ComputedStyle, declarations: &[chrominos_css::properties::Declaration], root_font_size: f32, env: &MediaEnvironment) -> ComputedStyle {
+    let mut style = base.clone();
+    let ctx = Ctx { parent, root_font_size, env };
+    let customs = base.custom_properties.clone();
+    let mut lookup = |name: &str| customs.get(&custom_property_id(name)).cloned();
+    let initial = ComputedStyle::initial();
+    for d in declarations {
+        let id = d.property;
+        if matches!(
+            id,
+            PropertyId::Custom(_)
+                | PropertyId::AnimationName
+                | PropertyId::AnimationDuration
+                | PropertyId::AnimationTimingFunction
+                | PropertyId::AnimationIterationCount
+                | PropertyId::AnimationDirection
+                | PropertyId::AnimationPlayState
+                | PropertyId::AnimationDelay
+                | PropertyId::AnimationFillMode
+        ) {
+            continue;
+        }
+        let value = match &d.value {
+            DeclaredValue::Unparsed { property, tokens } => Cow::Owned(resolve_unparsed(id, property, tokens, &mut lookup)),
+            other => Cow::Borrowed(other),
+        };
+        match &*value {
+            DeclaredValue::Value(v) => apply(&mut style, id, v, &ctx),
+            DeclaredValue::Inherit => copy_property(&mut style, id, parent),
+            DeclaredValue::Initial => copy_property(&mut style, id, &initial),
+            DeclaredValue::Unset => copy_property(&mut style, id, if id.is_inherited() { parent } else { &initial }),
+            DeclaredValue::Custom(_) | DeclaredValue::Unparsed { .. } => {}
+        }
+    }
+    style
 }
 
 /// Copies one longhand's computed value (for `inherit` / `initial` / `unset`).
@@ -2290,6 +2340,14 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::TransitionDuration => style.transition_duration = Arc::clone(&from.transition_duration),
         P::TransitionDelay => style.transition_delay = Arc::clone(&from.transition_delay),
         P::TransitionTimingFunction => style.transition_timing_function = Arc::clone(&from.transition_timing_function),
+        P::AnimationName => style.animation_name = Arc::clone(&from.animation_name),
+        P::AnimationDuration => style.animation_duration = Arc::clone(&from.animation_duration),
+        P::AnimationDelay => style.animation_delay = Arc::clone(&from.animation_delay),
+        P::AnimationTimingFunction => style.animation_timing_function = Arc::clone(&from.animation_timing_function),
+        P::AnimationIterationCount => style.animation_iteration_count = Arc::clone(&from.animation_iteration_count),
+        P::AnimationDirection => style.animation_direction = Arc::clone(&from.animation_direction),
+        P::AnimationFillMode => style.animation_fill_mode = Arc::clone(&from.animation_fill_mode),
+        P::AnimationPlayState => style.animation_play_state = Arc::clone(&from.animation_play_state),
         P::Appearance => style.appearance = from.appearance,
         P::Resize => style.resizable = from.resizable,
         P::Transform => style.transform = Arc::clone(&from.transform),

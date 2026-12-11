@@ -62,6 +62,7 @@ pub use chrominos_js::set_mail_waker as set_script_waker;
 /// `ss.mmm` wall-clock time for trace lines (as `[msg]` lines show it).
 pub use chrominos_js::clock as log_clock;
 
+mod animations;
 mod preload;
 mod script;
 mod fonts;
@@ -123,6 +124,8 @@ pub struct Page {
     script_layout: Option<script_layout::Shared>,
     viewport: Viewport,
     styles: StyleMap,
+    /// CSS animations running on the rendered elements.
+    animations: animations::Animations,
     images: Images,
     /// Scroll offsets of scroll containers (Blink's `PaintLayerScrollableArea`).
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
@@ -393,6 +396,7 @@ impl Page {
             script_layout: None,
             viewport,
             styles: StyleMap::default(),
+            animations: animations::Animations::default(),
             images,
             scroll_offsets: HashMap::new(),
             layout: LayoutResult::empty(0.0, 0.0),
@@ -496,7 +500,30 @@ impl Page {
             });
         }
         self.scroll_offsets = offsets;
+        // Animations follow the new styles, and draw where they are now.
+        let now = Instant::now();
+        self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h }, now);
+        self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
         self.repaint();
+    }
+
+    /// Advances the CSS animations to now, if a frame of theirs is due.
+    /// Returns whether the page painted differently.
+    pub(crate) fn tick_animations(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.animations.next_wake(now).is_some_and(|t| t <= now) {
+            return false;
+        }
+        if self.animations.apply(self.layout.root.as_mut(), &self.styles, now) {
+            self.repaint();
+            return true;
+        }
+        false
+    }
+
+    /// When the CSS animations next change what is drawn.
+    pub(crate) fn animation_wake(&self) -> Option<Instant> {
+        self.animations.next_wake(Instant::now())
     }
 
     /// Rebuilds the display list (after a scroll offset change).
@@ -2906,6 +2933,46 @@ mod tests {
         let (x, y) = centre(&p, "b");
         p.click(x, y);
         assert_eq!(rect(&p, "t").2, 123.0, "the new sheet applies after the click");
+    }
+
+    #[test]
+    fn css_animations_run_and_stop() {
+        use std::time::{Duration, Instant};
+        // A spinner, as loading indicators are drawn, on a page without
+        // scripts: it asks for frames, and each one paints it turned on.
+        let mut p = Page::from_html(
+            "<!doctype html><style>@keyframes spin { to { transform: rotate(360deg) } }\
+             #s { width: 50px; height: 20px; background: red; animation: spin 1s linear infinite }</style><div id=s></div>",
+            None,
+            Viewport::new(800, 600),
+        );
+        let wake = p.script_wake().expect("a running animation wants frames");
+        assert!(wake <= Instant::now() + Duration::from_millis(20), "the next frame is a frame away");
+        let before = p.display_list().clone();
+        std::thread::sleep(Duration::from_millis(120));
+        p.poll_scripts();
+        assert_ne!(*p.display_list(), before, "the spinner turned");
+        let turned = p.display_list().clone();
+        std::thread::sleep(Duration::from_millis(120));
+        p.poll_scripts();
+        assert_ne!(*p.display_list(), turned, "and keeps turning");
+
+        // A finite one ends: its element shows its own style again, and the
+        // page stops asking for frames.
+        let mut p = Page::from_html(
+            "<!doctype html><style>@keyframes spin { to { transform: rotate(90deg) } }\
+             #s { width: 50px; height: 20px; background: red; animation: spin 0.1s }</style><div id=s></div>",
+            None,
+            Viewport::new(800, 600),
+        );
+        let still = Page::from_html("<!doctype html><style>#s { width: 50px; height: 20px; background: red }</style><div id=s></div>", None, Viewport::new(800, 600));
+        let end = Instant::now() + Duration::from_secs(2);
+        while p.script_wake().is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            p.poll_scripts();
+        }
+        assert!(p.script_wake().is_none(), "no frames wanted once it has ended");
+        assert_eq!(p.display_list(), still.display_list(), "the element is back to its own transform");
     }
 
     /// Polls `p` until `done(p)` or 10 s pass (frames load on threads).

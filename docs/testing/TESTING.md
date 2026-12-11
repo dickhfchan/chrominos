@@ -102,6 +102,7 @@ For each page the harness:
 | 120-table-rowspan | 0.21% (text) | 0.5% |
 | 121-column-span-and-forced-breaks | 0.06% | 0.2% |
 | 122-tables-and-flex-in-columns | 0.25% (text) | 0.6% |
+| 123-css-animations | 0.01% (paused at a negative delay, so both screenshots show the same moment) | 5% |
 
 The remaining text mismatch is glyph-edge anti-aliasing: CoreText versus
 tiny-skia (ADR-0002). Line positions, line breaks and ink bounding boxes match

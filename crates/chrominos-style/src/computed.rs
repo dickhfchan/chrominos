@@ -477,6 +477,22 @@ pub struct ComputedStyle {
     pub transition_delay: Arc<[f32]>,
     /// `transition-timing-function`.
     pub transition_timing_function: Arc<[chrominos_css::properties::Easing]>,
+    /// `animation-name`: names as written, or `none` (CSS Animations 1).
+    pub animation_name: Arc<[String]>,
+    /// `animation-duration`, in seconds.
+    pub animation_duration: Arc<[f32]>,
+    /// `animation-delay`, in seconds.
+    pub animation_delay: Arc<[f32]>,
+    /// `animation-timing-function`.
+    pub animation_timing_function: Arc<[chrominos_css::properties::Easing]>,
+    /// `animation-iteration-count` (`infinite` is `f32::INFINITY`).
+    pub animation_iteration_count: Arc<[f32]>,
+    /// `animation-direction` keywords.
+    pub animation_direction: Arc<[String]>,
+    /// `animation-fill-mode` keywords.
+    pub animation_fill_mode: Arc<[String]>,
+    /// `animation-play-state` keywords.
+    pub animation_play_state: Arc<[String]>,
     /// `clip`: `rect()` offsets from the border box's top-left corner (top,
     /// right, bottom, left; `None` = that border edge), or `None` for
     /// `auto`. Only absolutely positioned boxes are clipped.
@@ -699,6 +715,14 @@ impl ComputedStyle {
             transition_duration: Arc::from([0.0]),
             transition_delay: Arc::from([0.0]),
             transition_timing_function: Arc::from([chrominos_css::properties::Easing::EASE]),
+            animation_name: Arc::from(["none".to_owned()]),
+            animation_duration: Arc::from([0.0]),
+            animation_delay: Arc::from([0.0]),
+            animation_timing_function: Arc::from([chrominos_css::properties::Easing::EASE]),
+            animation_iteration_count: Arc::from([1.0]),
+            animation_direction: Arc::from(["normal".to_owned()]),
+            animation_fill_mode: Arc::from(["none".to_owned()]),
+            animation_play_state: Arc::from(["running".to_owned()]),
             clip: None,
             clip_path: None,
             width_keyword: None,

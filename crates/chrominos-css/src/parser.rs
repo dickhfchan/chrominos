@@ -40,6 +40,8 @@ pub enum CssRule {
     /// (whose rules follow in a [`CssRule::Media`] group that always
     /// applies). Names are full dotted paths (`outer.inner`).
     LayerOrder(Vec<Arc<str>>),
+    /// `@keyframes name { … }` (CSS Animations 1 §4).
+    Keyframes(Keyframes),
     /// `@import url(...) media;` — recorded so the engine can fetch it.
     Import {
         /// The URL as written.
@@ -105,10 +107,27 @@ impl Stylesheet {
                             stack.push(rules.iter());
                         }
                     }
-                    Some(CssRule::Import { .. } | CssRule::FontFace(_) | CssRule::LayerOrder(_)) => {}
+                    Some(CssRule::Import { .. } | CssRule::FontFace(_) | CssRule::LayerOrder(_) | CssRule::Keyframes(_)) => {}
                 }
             }
         })
+    }
+
+    /// The `@keyframes` rules whose media conditions hold, in order (a
+    /// later one of a name replaces an earlier, §4).
+    pub fn keyframes<'a>(&'a self, matches_media: &'a dyn Fn(&MediaQueryList) -> bool) -> Vec<&'a Keyframes> {
+        fn walk<'a>(rules: &'a [CssRule], m: &dyn Fn(&MediaQueryList) -> bool, out: &mut Vec<&'a Keyframes>) {
+            for r in rules {
+                match r {
+                    CssRule::Keyframes(k) => out.push(k),
+                    CssRule::Media { query, rules } if m(query) => walk(rules, m, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.rules, matches_media, &mut out);
+        out
     }
 
     /// Iterates over the `@font-face` rules whose media conditions hold,
@@ -254,7 +273,8 @@ impl<'a> RuleParser<'a> {
                             Some(CssRule::Media { query: MediaQueryList::all(), rules: inner.rule_list(false) })
                         }
                         "font-face" => crate::font_face::parse_font_face(body).map(CssRule::FontFace),
-                        _ => None, // @keyframes, @page …
+                        "keyframes" | "-webkit-keyframes" => keyframes_rule(prelude, body).map(CssRule::Keyframes),
+                        _ => None, // @page …
                     };
                 }
                 _ => self.pos += 1,
@@ -341,6 +361,61 @@ fn import_rule(prelude: &[Token]) -> Option<CssRule> {
     Some(CssRule::Import { url, query: MediaQueryList::parse(trim_ws(rest)) })
 }
 
+/// An `@keyframes` rule: its name and keyframes, in source order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframes {
+    /// The name, as written (case-sensitive).
+    pub name: String,
+    /// The keyframe blocks.
+    pub frames: Vec<Keyframe>,
+}
+
+/// One keyframe block: where it applies and what it declares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframe {
+    /// Its offsets, 0–1 (`from` 0, `to` 1).
+    pub offsets: Vec<f32>,
+    /// What it declares (`!important` ones are ignored, §4).
+    pub declarations: Vec<Declaration>,
+}
+
+/// `@keyframes <name> { <keyframe-selector># { declarations } … }`. A
+/// block with an invalid selector is dropped.
+fn keyframes_rule(prelude: &[Token], body: &[Token]) -> Option<Keyframes> {
+    let name = match trim_ws(prelude) {
+        [Token::Ident(n)] if !["none", "initial", "inherit", "unset", "default"].contains(&n.to_ascii_lowercase().as_str()) => n.clone(),
+        [Token::String(n)] => n.clone(),
+        _ => return None,
+    };
+    let mut frames = Vec::new();
+    let mut p = RuleParser { t: body, pos: 0, layer: None, containers: Arc::from([]) };
+    while p.pos < body.len() {
+        let start = p.pos;
+        while p.peek().is_some_and(|t| *t != Token::LeftBrace) {
+            p.pos += 1;
+        }
+        if p.peek().is_none() {
+            break;
+        }
+        let selector = &body[start..p.pos];
+        p.pos += 1;
+        let block = p.block();
+        let offsets: Option<Vec<f32>> = selector
+            .split(|t| *t == Token::Comma)
+            .map(|part| match trim_ws(part) {
+                [Token::Ident(w)] if w.eq_ignore_ascii_case("from") => Some(0.0),
+                [Token::Ident(w)] if w.eq_ignore_ascii_case("to") => Some(1.0),
+                [Token::Percentage(v)] if (0.0..=100.0).contains(v) => Some(v / 100.0),
+                _ => None,
+            })
+            .collect();
+        if let Some(offsets) = offsets {
+            frames.push(Keyframe { offsets, declarations: declarations(block).into_iter().filter(|d| !d.important).collect() });
+        }
+    }
+    Some(Keyframes { name, frames })
+}
+
 fn trim_ws(t: &[Token]) -> &[Token] {
     let start = t.iter().position(|x| *x != Token::Whitespace).unwrap_or(t.len());
     let end = t.iter().rposition(|x| *x != Token::Whitespace).map_or(start, |e| e + 1);
@@ -393,6 +468,36 @@ mod tests {
     use super::*;
     use crate::media::MediaEnvironment;
     use crate::properties::{PropertyId, Side};
+
+    #[test]
+    fn keyframes_rules_parse() {
+        let sheet = Stylesheet::parse(
+            "@keyframes Spin { from { opacity: 0 } 50%, 75% { opacity: .5 !important; transform: none } to { opacity: 1 } 120% { opacity: 9 } }\
+             @-webkit-keyframes \"q\" { to { opacity: 1 } } @keyframes none { to { opacity: 1 } }",
+        );
+        let all = |_: &MediaQueryList| true;
+        let k = sheet.keyframes(&all);
+        assert_eq!(k.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Spin", "q"], "names keep their case; `none` is not a name");
+        let offsets: Vec<Vec<f32>> = k[0].frames.iter().map(|f| f.offsets.clone()).collect();
+        assert_eq!(offsets, [vec![0.0], vec![0.5, 0.75], vec![1.0]], "a block with an offset past 100% is dropped");
+        assert_eq!(k[0].frames[1].declarations.len(), 1, "!important declarations are ignored");
+        assert_eq!(k[0].frames[1].declarations[0].property, PropertyId::Transform);
+    }
+
+    #[test]
+    fn the_animation_shorthand_sets_every_longhand() {
+        use crate::properties::{DeclaredValue, Easing, PropertyValue as V};
+        let tokens = crate::tokenizer::tokenize("spin 2s infinite linear 0.5s alternate both, Fade 1s");
+        let d = crate::properties::parse_declaration("animation", &tokens, false);
+        let get = |id| d.iter().find(|d| d.property == id).map(|d| d.value.clone());
+        assert_eq!(get(PropertyId::AnimationName), Some(DeclaredValue::Value(V::Names(vec!["spin".into(), "Fade".into()]))));
+        assert_eq!(get(PropertyId::AnimationDuration), Some(DeclaredValue::Value(V::Times(vec![2.0, 1.0]))));
+        assert_eq!(get(PropertyId::AnimationDelay), Some(DeclaredValue::Value(V::Times(vec![0.5, 0.0]))));
+        assert_eq!(get(PropertyId::AnimationIterationCount), Some(DeclaredValue::Value(V::Numbers(vec![f32::INFINITY, 1.0]))));
+        assert_eq!(get(PropertyId::AnimationTimingFunction), Some(DeclaredValue::Value(V::Easings(vec![Easing::Linear, Easing::EASE]))));
+        assert_eq!(get(PropertyId::AnimationDirection), Some(DeclaredValue::Value(V::Names(vec!["alternate".into(), "normal".into()]))));
+        assert_eq!(get(PropertyId::AnimationFillMode), Some(DeclaredValue::Value(V::Names(vec!["both".into(), "none".into()]))));
+    }
 
     #[test]
     fn parses_rules_and_skips_invalid() {

@@ -347,7 +347,7 @@ impl Page {
         let messages = (!self.outbox.is_empty() || mail || self.deferred_action.is_some()).then(due);
         // A task under way is looked at again shortly.
         let task = self.script_task.as_ref().map(|_| self.task_check);
-        [task, self.script_wake, self.frames_wake(), messages, self.media_wake()].into_iter().flatten().min()
+        [task, self.script_wake, self.frames_wake(), messages, self.media_wake(), self.animation_wake()].into_iter().flatten().min()
     }
 
     /// Runs the page's timers that have come due and the handlers of
@@ -362,7 +362,7 @@ impl Page {
         if self.script_task.is_some() {
             let Some(action) = self.take_task(false) else {
                 // Still running: frames, media and images go on meanwhile.
-                let mut frames = self.poll_frames() | self.poll_media();
+                let mut frames = self.poll_frames() | self.poll_media() | self.tick_animations();
                 if self.images.take_css() {
                     self.repaint();
                     frames = true;
@@ -377,6 +377,10 @@ impl Page {
         let mut frames_changed = self.poll_frames();
         // Video frames and sizes the players produced.
         if self.poll_media() {
+            frames_changed = true;
+        }
+        // CSS animations' next frame.
+        if self.tick_animations() {
             frames_changed = true;
         }
         // CSS images that finished loading.

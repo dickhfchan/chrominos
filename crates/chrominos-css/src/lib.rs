@@ -38,7 +38,7 @@ pub mod values;
 pub use font_face::{FontFaceRule, FontFaceSource};
 pub use media::{MediaEnvironment, MediaQueryList};
 pub use container::{ContainerCondition, ContainerSize};
-pub use parser::{CssRule, StyleRule, Stylesheet, parse_declaration_list};
+pub use parser::{CssRule, Keyframe, Keyframes, StyleRule, Stylesheet, parse_declaration_list};
 pub use properties::{Declaration, DeclaredValue, PropertyId, PropertyValue, Side};
 pub use selectors::{AncestorFilter, BucketKey, ContextFeatures, Element, Selector, Specificity};
 pub use values::{Color, Length, LengthPercentage, LengthPercentageAuto, Rgba};

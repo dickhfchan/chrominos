@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>CSS animations: keyframes, easing, direction, fill, delays</title>
+<style>
+  /* Each animation is paused with a negative delay: it shows the point of
+     its timeline the delay names, in Chrome's screenshot and in ours. */
+  body { margin: 10px; font: 12px sans-serif; }
+  .row { display: flex; gap: 18px; margin-bottom: 18px; align-items: center; }
+  .b { width: 60px; height: 60px; background: #2a6; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes fade { 0% { opacity: 1; } 100% { opacity: 0; } }
+  @keyframes slide { 0% { transform: translateX(0); } 50% { transform: translateX(40px) scale(1, 1); } 100% { transform: translateX(80px); } }
+  @keyframes grow { to { transform: scale(2); } }
+  @keyframes "quoted" { from { opacity: 0.2; } to { opacity: 0.8; } }
+  @keyframes stepped { from { transform: translateY(0); } to { transform: translateY(40px); } }
+  @keyframes eased { 0% { transform: translateX(0); animation-timing-function: ease-in; } 100% { transform: translateX(60px); } }
+  .spin1 { animation: spin 10s linear -1s paused; }
+  .spin2 { animation: spin 4s linear -0.7s infinite reverse paused; }
+  .spin3 { animation: spin 4s linear -4.3s 3 alternate paused; }
+  .fade1 { animation: fade 2s linear -0.5s paused; }
+  .slide1 { animation: slide 2s linear -0.5s paused; }
+  .grow1 { animation: grow 4s ease-in-out -1s paused; transform-origin: 0 0; }
+  .quoted1 { animation: "quoted" 1s linear -0.5s paused; }
+  .steps1 { animation: stepped 1s steps(4) -0.6s paused; }
+  .eased1 { animation: eased 2s linear -1s paused; }
+  .before { animation: fade 2s linear 5s paused backwards; }
+  .after { animation: fade 1s linear -3s paused forwards; }
+  .none { animation: fade 1s linear -3s paused; }
+  .unknown { animation: nosuch 1s linear -0.5s paused; transform: rotate(10deg); }
+  .two { animation: spin 8s linear -1s paused, fade 4s linear -1s paused; }
+  .longhands { animation-name: spin; animation-duration: 8s; animation-delay: -1.5s; animation-timing-function: linear; animation-play-state: paused; }
+</style>
+</head>
+<body>
+<div class="row"><div class="b spin1"></div><div class="b spin2"></div><div class="b spin3"></div><div class="b fade1"></div><div class="b slide1"></div></div>
+<div class="row"><div class="b grow1"></div><div style="width:60px"></div><div class="b quoted1"></div><div class="b steps1"></div><div class="b eased1"></div></div>
+<div class="row"><div class="b before"></div><div class="b after"></div><div class="b none"></div><div class="b unknown"></div><div class="b two"></div><div class="b longhands"></div></div>
+</body>
+</html>

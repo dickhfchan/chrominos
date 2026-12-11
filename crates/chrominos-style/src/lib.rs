@@ -28,7 +28,7 @@ pub mod cascade;
 pub mod computed;
 mod dom_adapter;
 
-pub use cascade::{Generated, StyleCache, StyleContext, StyleMap, compute_styles, compute_styles_cached, user_agent_stylesheet};
+pub use cascade::{Generated, StyleCache, StyleContext, StyleMap, compute_styles, compute_styles_cached, keyframe_style, user_agent_stylesheet};
 pub use computed::{
     Appearance, BgBox, BgSize, CalcExpr, ComputedGradient, ComputedImage, ImageLayers, ComputedStyle, GridTrackList, GridTrackSize, GradientShape, LinearDirection, RadialExtent, ContentAlignment, FlexDirection, FlexWrap, ItemAlignment, LengthPercentage, LengthPercentageAuto,
     LineHeight, Overflow, OverflowWrap, Position, TransformOp, VerticalAlign,

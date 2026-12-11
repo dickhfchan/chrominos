@@ -106,6 +106,22 @@ pub enum PropertyId {
     TransitionDelay,
     /// `transition-timing-function` (§2.3).
     TransitionTimingFunction,
+    /// `animation-name` (CSS Animations 1 §3.1).
+    AnimationName,
+    /// `animation-duration` (§3.2).
+    AnimationDuration,
+    /// `animation-timing-function` (§3.3).
+    AnimationTimingFunction,
+    /// `animation-iteration-count` (§3.4).
+    AnimationIterationCount,
+    /// `animation-direction` (§3.5).
+    AnimationDirection,
+    /// `animation-play-state` (§3.6).
+    AnimationPlayState,
+    /// `animation-delay` (§3.7).
+    AnimationDelay,
+    /// `animation-fill-mode` (§3.8).
+    AnimationFillMode,
     Float,
     Clear,
     VerticalAlign,
@@ -1061,6 +1077,9 @@ pub enum PropertyValue {
     ItemAlignment(ItemAlignment),
     /// A `<number>` (`flex-grow`, `flex-shrink`).
     Number(f32),
+    /// A list of `<number>`s (`animation-iteration-count`; `infinite` is
+    /// `f32::INFINITY`).
+    Numbers(Vec<f32>),
     /// An `<integer>` (`order`).
     Integer(i32),
     /// `overflow-x`, `overflow-y`.
@@ -1280,6 +1299,7 @@ fn longhands_of(name: &str) -> Vec<PropertyId> {
         "border-spacing" => vec![PropertyId::BorderSpacingX, PropertyId::BorderSpacingY],
         "overflow" => vec![PropertyId::OverflowX, PropertyId::OverflowY],
         "transition" | "-webkit-transition" => vec![PropertyId::TransitionProperty, PropertyId::TransitionDuration, PropertyId::TransitionDelay, PropertyId::TransitionTimingFunction],
+        "animation" | "-webkit-animation" => ANIMATION_LONGHANDS.to_vec(),
         "container" => vec![PropertyId::ContainerName, PropertyId::ContainerType],
         "grid-row" => vec![PropertyId::GridRowStart, PropertyId::GridRowEnd],
         "grid-column" => vec![PropertyId::GridColumnStart, PropertyId::GridColumnEnd],
@@ -1417,6 +1437,14 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "transition-duration" | "-webkit-transition-duration" => P::TransitionDuration,
         "transition-delay" | "-webkit-transition-delay" => P::TransitionDelay,
         "transition-timing-function" | "-webkit-transition-timing-function" => P::TransitionTimingFunction,
+        "animation-name" | "-webkit-animation-name" => P::AnimationName,
+        "animation-duration" | "-webkit-animation-duration" => P::AnimationDuration,
+        "animation-timing-function" | "-webkit-animation-timing-function" => P::AnimationTimingFunction,
+        "animation-iteration-count" | "-webkit-animation-iteration-count" => P::AnimationIterationCount,
+        "animation-direction" | "-webkit-animation-direction" => P::AnimationDirection,
+        "animation-play-state" | "-webkit-animation-play-state" => P::AnimationPlayState,
+        "animation-delay" | "-webkit-animation-delay" => P::AnimationDelay,
+        "animation-fill-mode" | "-webkit-animation-fill-mode" => P::AnimationFillMode,
         "clip" => P::Clip,
         "clip-path" | "-webkit-clip-path" => P::ClipPath,
         "caption-side" => P::CaptionSide,
@@ -1628,6 +1656,7 @@ fn parse_value(name: &str, p: &mut Parser<'_>) -> Parsed {
             any.then(|| vec![(P::TextDecorationLine, V::TextDecorationLine(line))])
         }
         "transition" | "-webkit-transition" => transition_shorthand(p),
+        "animation" | "-webkit-animation" => animation_shorthand(p),
         other => {
             if let Some(side) = side_of_border_shorthand(other) {
                 return border_side(p, side);
@@ -1713,6 +1742,114 @@ fn easing(p: &mut Parser<'_>) -> Option<Easing> {
         }
         _ => None,
     })
+}
+
+/// The longhands of `animation`, in the order its parser returns them.
+const ANIMATION_LONGHANDS: [PropertyId; 8] = [
+    PropertyId::AnimationName,
+    PropertyId::AnimationDuration,
+    PropertyId::AnimationTimingFunction,
+    PropertyId::AnimationIterationCount,
+    PropertyId::AnimationDirection,
+    PropertyId::AnimationPlayState,
+    PropertyId::AnimationDelay,
+    PropertyId::AnimationFillMode,
+];
+
+/// An `<keyframes-name>` or `none`, as written (names are case-sensitive).
+fn animation_name(p: &mut Parser<'_>) -> Option<String> {
+    p.try_parse(|p| match p.next()? {
+        Token::Ident(s) if s.eq_ignore_ascii_case("none") => Some("none".to_owned()),
+        Token::Ident(s) if !["initial", "inherit", "unset", "default"].contains(&s.to_ascii_lowercase().as_str()) => Some(s.clone()),
+        Token::String(s) => Some(s.clone()),
+        _ => None,
+    })
+}
+
+/// `infinite` or a non-negative `<number>`.
+fn iteration_count(p: &mut Parser<'_>) -> Option<f32> {
+    if p.keyword("infinite") {
+        return Some(f32::INFINITY);
+    }
+    p.try_parse(|p| match p.next()? {
+        Token::Number { value, .. } if *value >= 0.0 => Some(*value),
+        _ => None,
+    })
+}
+
+/// One of `words`.
+fn keyword_of(p: &mut Parser<'_>, words: &[&str]) -> Option<String> {
+    p.try_parse(|p| p.ident().filter(|w| words.contains(&w.as_str())))
+}
+
+/// `animation: <single-animation>#` (CSS Animations 1 §3.9): in each, up
+/// to two times (duration, then delay), an easing function, an iteration
+/// count, a direction, a fill mode, a play state and a name, in any order.
+/// A keyword is the other longhands' first, so a name is what is left.
+fn animation_shorthand(p: &mut Parser<'_>) -> Parsed {
+    let mut lists: [Vec<PropertyValue>; 8] = Default::default();
+    loop {
+        let (mut times, mut eased, mut count, mut direction, mut fill, mut play, mut name) = (Vec::new(), None, None, None, None, None, None);
+        let mut any = false;
+        while !p.is_exhausted() && !matches!(p.peek(), Some(Token::Comma)) {
+            if times.len() < 2
+                && let Some(t) = time(p)
+            {
+                times.push(t);
+            } else if eased.is_none()
+                && let Some(e) = easing(p)
+            {
+                eased = Some(e);
+            } else if count.is_none()
+                && let Some(c) = iteration_count(p)
+            {
+                count = Some(c);
+            } else if direction.is_none()
+                && let Some(d) = keyword_of(p, &["normal", "reverse", "alternate", "alternate-reverse"])
+            {
+                direction = Some(d);
+            } else if fill.is_none()
+                && let Some(f) = keyword_of(p, &["none", "forwards", "backwards", "both"])
+            {
+                fill = Some(f);
+            } else if play.is_none()
+                && let Some(s) = keyword_of(p, &["running", "paused"])
+            {
+                play = Some(s);
+            } else if name.is_none()
+                && let Some(n) = animation_name(p)
+            {
+                name = Some(n);
+            } else {
+                return None;
+            }
+            any = true;
+        }
+        if !any || times.first().is_some_and(|d| *d < 0.0) {
+            return None;
+        }
+        lists[0].push(PropertyValue::Names(vec![name.unwrap_or_else(|| "none".to_owned())]));
+        lists[1].push(PropertyValue::Times(vec![times.first().copied().unwrap_or(0.0)]));
+        lists[2].push(PropertyValue::Easings(vec![eased.unwrap_or(Easing::EASE)]));
+        lists[3].push(PropertyValue::Numbers(vec![count.unwrap_or(1.0)]));
+        lists[4].push(PropertyValue::Names(vec![direction.unwrap_or_else(|| "normal".to_owned())]));
+        lists[5].push(PropertyValue::Names(vec![play.unwrap_or_else(|| "running".to_owned())]));
+        lists[6].push(PropertyValue::Times(vec![times.get(1).copied().unwrap_or(0.0)]));
+        lists[7].push(PropertyValue::Names(vec![fill.unwrap_or_else(|| "none".to_owned())]));
+        if p.next().is_none() {
+            break;
+        }
+    }
+    // Each longhand's list: the layers' values in order.
+    let joined = |items: Vec<PropertyValue>| -> PropertyValue {
+        match items.first() {
+            Some(PropertyValue::Names(_)) => PropertyValue::Names(items.into_iter().flat_map(|v| if let PropertyValue::Names(n) = v { n } else { Vec::new() }).collect()),
+            Some(PropertyValue::Times(_)) => PropertyValue::Times(items.into_iter().flat_map(|v| if let PropertyValue::Times(n) = v { n } else { Vec::new() }).collect()),
+            Some(PropertyValue::Easings(_)) => PropertyValue::Easings(items.into_iter().flat_map(|v| if let PropertyValue::Easings(n) = v { n } else { Vec::new() }).collect()),
+            _ => PropertyValue::Numbers(items.into_iter().flat_map(|v| if let PropertyValue::Numbers(n) = v { n } else { Vec::new() }).collect()),
+        }
+    };
+    Some(ANIMATION_LONGHANDS.iter().copied().zip(lists.into_iter().map(joined)).collect())
 }
 
 /// `transition: <single-transition>#` (CSS Transitions 1 §2.5): in each,
@@ -1828,6 +1965,14 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::TransitionDuration => V::Times(comma_list(p, |p| time(p).filter(|t| *t >= 0.0))?),
         P::TransitionDelay => V::Times(comma_list(p, time)?),
         P::TransitionTimingFunction => V::Easings(comma_list(p, easing)?),
+        P::AnimationName => V::Names(comma_list(p, animation_name)?),
+        P::AnimationDuration => V::Times(comma_list(p, |p| time(p).filter(|t| *t >= 0.0))?),
+        P::AnimationDelay => V::Times(comma_list(p, time)?),
+        P::AnimationTimingFunction => V::Easings(comma_list(p, easing)?),
+        P::AnimationIterationCount => V::Numbers(comma_list(p, iteration_count)?),
+        P::AnimationDirection => V::Names(comma_list(p, |p| keyword_of(p, &["normal", "reverse", "alternate", "alternate-reverse"]))?),
+        P::AnimationFillMode => V::Names(comma_list(p, |p| keyword_of(p, &["none", "forwards", "backwards", "both"]))?),
+        P::AnimationPlayState => V::Names(comma_list(p, |p| keyword_of(p, &["running", "paused"]))?),
         // `<number> | <percentage>`, clamped to [0, 1] at computed-value time.
         P::Opacity => V::Number(match p.next()? {
             Token::Number { value, .. } => value.clamp(0.0, 1.0),

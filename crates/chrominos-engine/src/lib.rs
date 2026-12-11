@@ -3285,10 +3285,41 @@ mod tests {
              </script>";
         let mut p = Page::from_html(html, Some(Url::parse("https://video.test/").unwrap()), Viewport::new(200, 100));
         poll_until(&mut p, |p| p.title().contains(','));
-        // AV1 where the hardware decodes it (Apple M3 and later), SDR only,
-        // Main profile only.
-        let av1 = if chrominos_media::av1_supported() { "1,1,0,0,probably" } else { "0,0,0,0,-" };
-        assert_eq!(p.title(), format!("1,0,11 00 00,true,{av1}"));
+        // As Chrome answers: the codec decides; `width`, `height`,
+        // `framerate` and the like are not checked. AV1 where the hardware
+        // decodes it (Apple M3 and later), Main profile only.
+        let av1 = if chrominos_media::av1_supported() { "1,1,1,0,probably" } else { "0,0,0,0,-" };
+        assert_eq!(p.title(), format!("1,1,11 11 11,true,{av1}"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn av1_media_sources_play() {
+        // FR-MEDIA-5: Chromium's fragmented AV1 test clip (`bear-av1.mp4`),
+        // appended as YouTube appends AV1 segments. Only where the
+        // hardware decodes AV1 (ADR-0039).
+        if !chrominos_media::av1_supported() {
+            return;
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets").canonicalize().unwrap();
+        let base = Url::from_file_path(dir.join("x.html")).unwrap();
+        let hex = std::fs::read(dir.join("bear-av1.mp4")).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let html = "<!doctype html><body style='margin:0'><video id=v muted autoplay></video><script>\
+             const v = document.getElementById('v'); const log = [];\
+             const note = (t) => { if (!log.includes(t)) log.push(t); document.title = log.join(' '); };\
+             v.addEventListener('ended', () => note('ended:' + v.videoWidth + 'x' + v.videoHeight + ':' + (v.getVideoPlaybackQuality().totalVideoFrames > 10)));\
+             v.addEventListener('error', () => note('error ' + (v.error && v.error.message)));\
+             const ms = new MediaSource(); v.src = URL.createObjectURL(ms);\
+             ms.addEventListener('sourceopen', () => {\
+               const sb = ms.addSourceBuffer('video/mp4; codecs=\"av01.0.04M.08\"');\
+               const data = new Uint8Array('HEX'.match(/../g).map((h) => parseInt(h, 16)));\
+               sb.addEventListener('updateend', () => { note('buffered:' + sb.buffered.end(0).toFixed(1)); ms.endOfStream(); }, { once: true });\
+               sb.appendBuffer(data);\
+             });\
+             </script>";
+        let mut p = Page::from_html(&html.replace("HEX", &hex), Some(base), Viewport::new(400, 300));
+        poll_until(&mut p, |p| p.title().contains("ended") || p.title().contains("error"));
+        assert!(p.title().starts_with("buffered:") && p.title().ends_with(":true") && !p.title().contains("ended:0x0"), "{}", p.title());
     }
 
     #[test]
@@ -3329,12 +3360,13 @@ mod tests {
         let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4")).replace("AUDIO", &hex("frames-320x240-high.audio.frag.mp4"));
         let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
         poll_until(&mut p, |p| p.title().ends_with(" ended") || p.title().contains("error"));
-        // AV1 is supported where the hardware decodes it (ADR-0039).
+        // AV1 is supported where the hardware decodes it (ADR-0039); sizes
+        // are not checked, as in Chrome.
         let av1 = u8::from(chrominos_media::av1_supported());
         assert_eq!(
             p.title(),
-            format!("types:1100{av1} state:closed:NaN sourceopen:open:0 buffers:2:true:segments:false updating:true:InvalidStateError buffered:1:0.0-2.0:2.0 sourceended:2.1 loadedmetadata loadeddata canplay playing ended"),
-            "MSE §2–3; H.264 and AAC-LC up to 1080p (and AV1 on capable hardware) are the supported types; the sound runs 0.05 s past the picture, and the end of stream makes that the duration"
+            format!("types:1101{av1} state:closed:NaN sourceopen:open:0 buffers:2:true:segments:false updating:true:InvalidStateError buffered:1:0.0-2.0:2.0 sourceended:2.1 loadedmetadata loadeddata canplay playing ended"),
+            "MSE §2–3; H.264 and AAC-LC (and AV1 on capable hardware) are the supported types; the sound runs 0.05 s past the picture, and the end of stream makes that the duration"
         );
         assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size, from the initialization segment");
         let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));

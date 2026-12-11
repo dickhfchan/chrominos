@@ -32,18 +32,30 @@ made, and `VTIsHardwareDecodeSupported` says whether the chip has it.
   session when a sample's configuration changes.
 * `chrominos_media::av1_supported()` is the hardware check. Only where it
   holds do `isTypeSupported`, `canPlayType` and `decodingInfo` accept
-  `av01` strings, and then only Main profile, 8 or 10 bits, and SDR
-  colour (the players show 8-bit BGRA pictures). No software decoder: on
-  an M1 or M2, sites keep sending H.264, as they did.
+  `av01` strings, and then Main profile, 8 or 10 bits. No software
+  decoder: on an M1 or M2, sites keep sending H.264, as they did.
+* **Extra parameters are not checked**, as in Chrome. We had refused
+  `width`/`height` above 1080p, `framerate` above 60 and any `eotf` but
+  `bt709`. Every question YouTube asked was put to Chrome 158: it says yes
+  to `height=99999`, `framerate=9999` and `eotf=catavision`, and to 4K
+  AV1 in `decodingInfo`. YouTube asks those to tell TV browsers (Cobalt,
+  which checks them) from desktop ones, and with our answers it started
+  every video in H.264 (itag 133 or 160) and moved to AV1 only seconds
+  later. Answering as Chrome, the first decoder made is AV1. The answer
+  now depends on the codec alone (and the container).
 
 ## Consequences
 * On this M4, YouTube moved to 720p AV1 where it had sent 144p H.264.
-* Startup still differs from Chrome: YouTube's first segments for us are
-  144p H.264, before it switches to AV1; Chrome starts in AV1. YouTube
-  decides that before measuring anything, so something it reads from the
-  page differs. That is a separate investigation.
+* YouTube starts in AV1, as in Chrome. Its starting resolution follows
+  its bandwidth estimate, which it keeps in localStorage (kept between
+  runs since FR-JS-24): after slow sessions it starts low, as Chrome with
+  the same history would.
+* Sites may now send 1440p or 4K, 60 fps and HDR streams when the
+  connection and player size call for them. VideoToolbox decodes them in
+  hardware; HDR pictures are converted to 8-bit SDR BGRA, not shown in
+  HDR.
 * Not yet: AV1 in progressive `<video src>` files (the `mp4` crate path),
   a software AV1 decoder for older Macs, HDR, VP9, Opus.
-* No AV1 clip is in the test assets yet: no encoder is installed here
-  (macOS has no AV1 encoder). The decode path is verified live on
-  YouTube; a fixture would make it a unit test.
+* Test clip: Chromium's `media/test/data/bear-av1.mp4` (fragmented AV1,
+  24 KB; Chromium's BSD-licensed test data) in `tests/pages/assets`,
+  played through MSE by `av1_media_sources_play`.

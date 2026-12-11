@@ -39,7 +39,10 @@ the interface the watch page shows a still picture and requests no media
   `video/mp4` with `avc1`/`avc3` and `audio/mp4` with `mp4a.40.2`, up to
   1920×1088 and 30 frames a second (the `width`, `height` and `framerate`
   parameters YouTube sends), and no for everything else (VP9, AV1, Opus,
-  WebM, 4K, 60 fps). A site then offers what can be played. This is the
+  WebM, 4K, 60 fps). A site then offers what can be played.
+  (Superseded in part by ADR-0039: like Chrome, the size, frame-rate and
+  other parameters are no longer checked, and AV1 is offered on capable
+  hardware.) This is the
   honest answer, not a disguise: no interface is present that does
   nothing.
 * **Memory**: a buffer holds about 160 MiB; past that an append evicts

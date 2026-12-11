@@ -44,6 +44,13 @@ For each page the harness:
 3. Diffs the two images: **mismatch %** (pixels beyond the tolerance) and **MAE** (mean absolute channel error).
 4. Writes `<page>.chrome.png`, `<page>.chrominos.png`, `<page>.diff.png`, `index.html` (side-by-side, diff and swipe views) and `results.json`.
 
+### Media test assets
+
+`tests/pages/assets` holds the media clips the media tests play. Most were made
+here; `bear-av1.mp4` (fragmented AV1, 24 KB) is Chromium's
+`media/test/data/bear-av1.mp4` (BSD-licensed test data), since macOS has no AV1
+encoder.
+
 ### Writing a test page
 
 * One feature per page, numbered by area: `00x` boxes, `01x` text, `02x` documents, and so on.
@@ -102,7 +109,7 @@ For each page the harness:
 | 120-table-rowspan | 0.21% (text) | 0.5% |
 | 121-column-span-and-forced-breaks | 0.06% | 0.2% |
 | 122-tables-and-flex-in-columns | 0.25% (text) | 0.6% |
-| 123-css-animations | 0.01% (paused at a negative delay, so both screenshots show the same moment) | 5% |
+| 123-css-animations | 0.01% (paused at a negative delay, so both screenshots show the same moment) | 0.1% |
 
 The remaining text mismatch is glyph-edge anti-aliasing: CoreText versus
 tiny-skia (ADR-0002). Line positions, line breaks and ink bounding boxes match
@@ -407,7 +414,7 @@ All are off by default and write to stderr (or files) only:
 | `CHROMINOS_STYLE_CHECK=1` | checks every cached style pass against a full one (ADR-0026) and logs `[style-check] ok: N reused, M computed` or `MISMATCH at node …`; a mismatch is a bug in the cache's fingerprints |
 | `CHROMINOS_SAVE_DIR=<dir>` | where ⌘S (Save page) writes; default `~/Downloads/chrominos/` |
 | `CHROMINOS_SAVE_ON_LOAD=1` | saves every page the active tab finishes loading, as ⌘S does |
-| `CHROMINOS_API_LOG=1` | `[js]` lines naming each member a page looks up that Chrominos lacks (window, DOM objects, `navigator`, `screen`), once per context |
+| `CHROMINOS_API_LOG=1` | `[js]` lines naming each member a page looks up that Chrominos lacks (window, DOM objects, `navigator`, `screen`), once per context; also `[media]` lines for each `isTypeSupported`, `canPlayType` and `decodingInfo` question and the answer given (put them to Chrome to compare, as ADR-0039 did) |
 | `CHROMINOS_NET_LOG=1` | one `[net]` line per request: start time, duration, source (cache, disk, preload), size |
 | `CHROMINOS_MSG_LOG=1` | `[msg]` lines for cross-context messaging: workers, `MessagePort`s, `postMessage` between frames (delivered or dropped and why), frames loading or skipped, each press in a page with frames (the element hit and every frame's box and visibility, bottom to top), each page load's phases (`load phase: scripts done / subresources done / page ready after N ms`) and `tab N finished loading`; `[msg]` and `[js]` lines carry a wall-clock `ss.mmm` stamp and `[js]` lines name their script context (`ctx N`), so delays between contexts can be measured |
 | `CHROMINOS_FRAME_DUMP=<dir>` | a click in a frame writes the frame's DOM to `<dir>/frame-<node>.txt`; a page with frames rewrites its own DOM to `<dir>/frame-parent.txt` after each script change |

@@ -20,6 +20,16 @@ mod output;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 
+/// Whether AV1 video decodes here: in hardware, on Apple M3 and later
+/// (ADR-0039). Sites are offered AV1 only then, as Chrome does on macOS.
+#[must_use]
+pub fn av1_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    return videotoolbox::av1_supported();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 use chrominos_gfx::Bitmap;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -835,6 +845,17 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AV1 decodes in hardware on Apple M3 and later (ADR-0039).
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn av1_decodes_on_apple_m3_and_later() {
+        let chip = std::process::Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let generation: u32 = chip.trim().strip_prefix("Apple M").and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(0);
+        if generation >= 3 {
+            assert!(av1_supported(), "{chip}");
+        }
+    }
 
     fn clip() -> Url {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4");

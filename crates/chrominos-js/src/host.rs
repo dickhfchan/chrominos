@@ -827,6 +827,7 @@ impl Host {
             // Video players (FR-MEDIA-2). Without a player set (a worker,
             // or an embedder without media), every source fails.
             "mediaSupported" => HostValue::Bool(self.media.is_some()),
+            "av1Supported" => HostValue::Bool(self.media.is_some() && chrominos_media::av1_supported()),
             "mediaOpen" => {
                 let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Bool(false) };
                 let Ok(url) = Url::parse(&s(1)) else { return HostValue::Bool(false) };

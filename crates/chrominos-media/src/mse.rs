@@ -12,11 +12,20 @@ use crate::{State, micros};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// A video track's codec and what its decoder is set up with.
+#[derive(Debug, PartialEq)]
+pub(crate) enum VideoCodec {
+    /// H.264: the parameter sets of `avcC`.
+    H264 { sps: Vec<u8>, pps: Vec<u8>, nal_length_size: usize },
+    /// AV1: the body of `av1C` (AV1 in ISO BMFF §2.3).
+    Av1 { av1c: Vec<u8> },
+}
+
 /// What decodes a track, from its initialization segment.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Config {
-    /// H.264: the parameter sets of `avcC`.
-    Video { sps: Vec<u8>, pps: Vec<u8>, nal_length_size: usize, width: u32, height: u32 },
+    /// A video track of this size.
+    Video { codec: VideoCodec, width: u32, height: u32 },
     /// AAC: the `AudioSpecificConfig` of `esds`.
     Audio { asc: Vec<u8>, rate: u32, channels: usize },
 }
@@ -191,7 +200,16 @@ fn parse_init(moov: &[u8]) -> Result<Init, String> {
             let nal_length_size = usize::from(*avcc.get(4).ok_or("short avcC")? & 3) + 1;
             let (sps, at) = parameter_sets(avcc, 6, usize::from(avcc.get(5).ok_or("short avcC")? & 0x1f)).ok_or("no SPS")?;
             let (pps, _) = parameter_sets(avcc, at + 1, usize::from(*avcc.get(at).ok_or("short avcC")?)).ok_or("no PPS")?;
-            Config::Video { sps, pps, nal_length_size, width: u32::from(width), height: u32::from(height) }
+            Config::Video { codec: VideoCodec::H264 { sps, pps, nal_length_size }, width: u32::from(width), height: u32::from(height) }
+        }
+        b"av01" => {
+            let (width, height) = (be16(entry, 24).ok_or("short av01")?, be16(entry, 26).ok_or("short av01")?);
+            let av1c = child(entry.get(78..).ok_or("short av01")?, b"av1C").ok_or("no av1C")?;
+            // marker 1, version 1; then profile, level, tier and depth.
+            if av1c.len() < 4 || av1c[0] != 0x81 {
+                return Err("bad av1C".into());
+            }
+            Config::Video { codec: VideoCodec::Av1 { av1c: av1c.to_vec() }, width: u32::from(width), height: u32::from(height) }
         }
         b"mp4a" => {
             let esds = child(entry.get(28..).ok_or("short mp4a")?, b"esds").ok_or("no esds")?;
@@ -523,8 +541,16 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
             }
         };
         if decoder.as_ref().is_none_or(|(c, _)| !Arc::ptr_eq(c, &sample.config)) {
-            let Config::Video { sps, pps, nal_length_size, .. } = &*sample.config else { continue };
-            match crate::videotoolbox::Decoder::new(sps, pps, *nal_length_size, 1_000_000) {
+            let Config::Video { codec, width, height } = &*sample.config else { continue };
+            if std::env::var_os("CHROMINOS_VIDEO_LOG").is_some() {
+                let name = if matches!(codec, VideoCodec::Av1 { .. }) { "AV1" } else { "H.264" };
+                eprintln!("[media] {name} decoder for {width}x{height}");
+            }
+            let made = match codec {
+                VideoCodec::H264 { sps, pps, nal_length_size } => crate::videotoolbox::Decoder::new(sps, pps, *nal_length_size, 1_000_000),
+                VideoCodec::Av1 { av1c } => crate::videotoolbox::Decoder::av1(av1c, *width, *height, 1_000_000),
+            };
+            match made {
                 Ok(d) => decoder = Some((Arc::clone(&sample.config), d)),
                 Err(e) => {
                     lock(state).error = Some(e);

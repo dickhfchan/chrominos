@@ -3277,12 +3277,18 @@ mod tests {
              const v = (framerate, width) => ({ type: 'media-source', video: { contentType: 'video/mp4; codecs=\"avc1.640028\"', width, height: width * 9 / 16, bitrate: 5e6, framerate } });\
              Promise.all([v(60, 1920), v(61, 1920), v(30, 3840)].map((c) => navigator.mediaCapabilities.decodingInfo(c))).then((r) => {\
                document.title = [t('video/mp4; codecs=\"avc1.64002a\"; width=1920; height=1080; framerate=60'), t('video/mp4; codecs=\"avc1.64002a\"; framerate=61'),\
-                 r.map((i) => +i.supported + '' + +i.smooth).join(' '), navigator.mediaCapabilities instanceof MediaCapabilities].join(',');\
+                 r.map((i) => +i.supported + '' + +i.smooth).join(' '), navigator.mediaCapabilities instanceof MediaCapabilities,\
+                 t('video/mp4; codecs=\"av01.0.08M.08\"'), t('video/mp4; codecs=\"av01.0.09M.10.0.110.01.01.01.0\"'),\
+                 t('video/mp4; codecs=\"av01.0.09M.10.0.110.09.16.09.0\"'), t('video/mp4; codecs=\"av01.1.08M.08\"'),\
+                 document.createElement('video').canPlayType('video/mp4; codecs=\"av01.0.05M.08, mp4a.40.2\"') || '-'].join(',');\
              });\
              </script>";
         let mut p = Page::from_html(html, Some(Url::parse("https://video.test/").unwrap()), Viewport::new(200, 100));
         poll_until(&mut p, |p| p.title().contains(','));
-        assert_eq!(p.title(), "1,0,11 00 00,true");
+        // AV1 where the hardware decodes it (Apple M3 and later), SDR only,
+        // Main profile only.
+        let av1 = if chrominos_media::av1_supported() { "1,1,0,0,probably" } else { "0,0,0,0,-" };
+        assert_eq!(p.title(), format!("1,0,11 00 00,true,{av1}"));
     }
 
     #[test]
@@ -3323,10 +3329,12 @@ mod tests {
         let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4")).replace("AUDIO", &hex("frames-320x240-high.audio.frag.mp4"));
         let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
         poll_until(&mut p, |p| p.title().ends_with(" ended") || p.title().contains("error"));
+        // AV1 is supported where the hardware decodes it (ADR-0039).
+        let av1 = u8::from(chrominos_media::av1_supported());
         assert_eq!(
             p.title(),
-            "types:11000 state:closed:NaN sourceopen:open:0 buffers:2:true:segments:false updating:true:InvalidStateError buffered:1:0.0-2.0:2.0 sourceended:2.1 loadedmetadata loadeddata canplay playing ended",
-            "MSE §2–3; H.264 and AAC-LC up to 1080p are the supported types; the sound runs 0.05 s past the picture, and the end of stream makes that the duration"
+            format!("types:1100{av1} state:closed:NaN sourceopen:open:0 buffers:2:true:segments:false updating:true:InvalidStateError buffered:1:0.0-2.0:2.0 sourceended:2.1 loadedmetadata loadeddata canplay playing ended"),
+            "MSE §2–3; H.264 and AAC-LC up to 1080p (and AV1 on capable hardware) are the supported types; the sound runs 0.05 s past the picture, and the end of stream makes that the duration"
         );
         assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size, from the initialization segment");
         let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));

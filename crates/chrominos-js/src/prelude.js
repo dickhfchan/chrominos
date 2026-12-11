@@ -2292,9 +2292,10 @@
   });
   Object.assign(mediaProto, {
     load() { mediaLoad(this); },
-    // With players: MP4 with H.264 video and AAC-LC sound, answered as
-    // Chrome answers for them; '' for what the players cannot play
-    // (Chrome says "probably" for HE-AAC, Opus, MP3 and ADTS too).
+    // With players: MP4 with H.264 (or, where the hardware decodes it,
+    // AV1) video and AAC-LC sound, answered as Chrome answers for them;
+    // '' for what the players cannot play (Chrome says "probably" for
+    // HE-AAC, Opus, MP3 and ADTS too).
     canPlayType(type) {
       if (!H('mediaSupported')) return '';
       const m = /^\s*(video|audio)\/(?:mp4|x-m4a)\s*(?:;\s*codecs\s*=\s*"?([^"]*)"?)?\s*$/i.exec(String(type));
@@ -2303,6 +2304,7 @@
       let answer = 'probably';
       for (const c of m[2].split(',').map((c) => c.trim())) {
         if (/^avc1\.[0-9a-f]{6}$/i.test(c) && m[1].toLowerCase() === 'video') continue;
+        if (av1Codec(c) && m[1].toLowerCase() === 'video') continue;
         if (/^mp4a\.(?:40\.0?2|67)$/i.test(c)) continue;
         if (/^mp4a\.40$/i.test(c)) { answer = 'maybe'; continue; }
         return '';
@@ -5491,10 +5493,18 @@
   URL.revokeObjectURL = function revokeObjectURL(u) { blobUrls.delete(String(u)); };
 
   // ---- Media Source Extensions (W3C MSE; FR-MEDIA-4) ---------------------------
-  // The engine's players take ISO BMFF streams of H.264 and AAC-LC, at
-  // most 1080p and 60 frames a second (VideoToolbox decodes, layers show
-  // the frames, ADR-0034): what `isTypeSupported` says, so a site offers
-  // those.
+  // The engine's players take ISO BMFF streams of H.264 (and AV1 where
+  // the hardware decodes it, ADR-0039) and AAC-LC, at most 1080p and 60
+  // frames a second (VideoToolbox decodes, layers show the frames,
+  // ADR-0034): what `isTypeSupported` says, so a site offers those.
+  // An AV1 codec string the hardware decoder plays (AV1 in ISO BMFF
+  // §5): Main profile, 8 or 10 bits, and if the colour fields are given,
+  // standard dynamic range (the players show 8-bit SDR pictures).
+  function av1Codec(c) {
+    const m = /^av01\.0\.\d{2}[MH]\.(08|10)(?:\.[01]\.[0-3]{3}\.(\d{2})\.(\d{2})\.(\d{2})\.[01])?$/.exec(c);
+    if (!m || !H('av1Supported')) return false;
+    return m[3] === undefined || !['16', '18'].includes(m[3]);
+  }
   function sourceType(type) {
     const m = /^\s*(video|audio)\/mp4\s*((?:;[^;]*)*)$/i.exec(String(type));
     if (!m || !H('mediaSupported')) return null;
@@ -5506,6 +5516,7 @@
     const video = m[1].toLowerCase() === 'video';
     for (const c of (params.codecs || '').split(',').map((c) => c.trim()).filter(Boolean)) {
       if (/^avc[13]\.[0-9a-f]{6}$/i.test(c) && video) continue;
+      if (av1Codec(c) && video) continue;
       if (/^mp4a\.40\.0?2$/i.test(c)) continue;
       return null;
     }

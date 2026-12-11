@@ -1,5 +1,5 @@
-//! H.264 decoding with macOS's VideoToolbox (ADR-0021), the decoder
-//! Chrome itself uses on macOS.
+//! H.264 and AV1 decoding with macOS's VideoToolbox (ADR-0021,
+//! ADR-0039), the decoder Chrome itself uses on macOS.
 //!
 //! This module and its functions are the media crate's only `unsafe`
 //! code: CoreMedia and VideoToolbox are C APIs. Each call states why it is
@@ -10,10 +10,11 @@
 //! by presentation time).
 #![allow(unsafe_code)]
 
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
-    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoFormatDescriptionCreateFromH264ParameterSets,
-    kCMBlockBufferAssureMemoryNowFlag,
+    CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoFormatDescriptionCreate,
+    CMVideoFormatDescriptionCreateFromH264ParameterSets, kCMBlockBufferAssureMemoryNowFlag, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+    kCMVideoCodecType_AV1,
 };
 use objc2_core_video::{
     CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
@@ -21,7 +22,7 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA,
 };
 use objc2_io_surface::IOSurfaceRef;
-use objc2_video_toolbox::{VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession};
+use objc2_video_toolbox::{VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession, VTIsHardwareDecodeSupported, VTRegisterSupplementalVideoDecoderIfAvailable};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::{Arc, Mutex};
 
@@ -66,7 +67,21 @@ pub(crate) struct Picture {
     pub buffer: PixelBuffer,
 }
 
-/// One H.264 stream's decompression session.
+/// Whether this Mac decodes AV1 in hardware (Apple M3 and later): its
+/// supplemental decoder is registered on first use. Chrome on macOS
+/// offers AV1 to sites only where the hardware decodes it.
+pub fn av1_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        // SAFETY: plain calls with a codec constant; registration is
+        // idempotent and thread-safe.
+        unsafe { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1) };
+        // SAFETY: as above.
+        unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) }
+    })
+}
+
+/// One H.264 or AV1 stream's decompression session.
 pub(crate) struct Decoder {
     session: CFRetained<VTDecompressionSession>,
     format: CFRetained<CMFormatDescription>,
@@ -103,6 +118,38 @@ impl Decoder {
         let format = NonNull::new(format.cast_mut()).filter(|_| status == 0).ok_or_else(|| format!("unsupported H.264 parameters ({status})"))?;
         // SAFETY: the call succeeded, so `format` is a +1 reference we own.
         let format: CFRetained<CMFormatDescription> = unsafe { CFRetained::from_raw(format) };
+        Self::session(format, timescale)
+    }
+
+    /// A session for an AV1 stream described by the body of its `av1C`
+    /// box (AV1 in ISO BMFF §2.3), whose samples are the temporal units'
+    /// OBUs as stored.
+    pub fn av1(av1c: &[u8], width: u32, height: u32, timescale: u32) -> Result<Self, String> {
+        if !av1_supported() {
+            return Err("no AV1 decoder".into());
+        }
+        let timescale = i32::try_from(timescale).map_err(|_| "timescale out of range")?;
+        // The sample description's `av1C` atom, as the extension CoreMedia
+        // hands the decoder.
+        let atom = CFData::from_bytes(av1c);
+        let atoms = CFDictionary::<CFString, CFType>::from_slices(&[&CFString::from_static_str("av1C")], &[atom.as_ref()]);
+        // SAFETY: an immutable `CFString` constant exported by CoreMedia.
+        let key: &CFString = unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms };
+        let extensions = CFDictionary::<CFString, CFType>::from_slices(&[key], &[atoms.as_ref()]);
+        let mut format: *const objc2_core_media::CMVideoFormatDescription = null();
+        let (w, h) = (i32::try_from(width).unwrap_or(0), i32::try_from(height).unwrap_or(0));
+        // SAFETY: `extensions` is a live dictionary of CF strings to CF
+        // objects (CoreMedia deep-copies it); `format` is a valid
+        // out-pointer.
+        let status = unsafe { CMVideoFormatDescriptionCreate(None, kCMVideoCodecType_AV1, w, h, Some(extensions.as_opaque()), NonNull::from(&mut format)) };
+        let format = NonNull::new(format.cast_mut()).filter(|_| status == 0).ok_or_else(|| format!("unsupported AV1 parameters ({status})"))?;
+        // SAFETY: the call succeeded, so `format` is a +1 reference we own.
+        let format: CFRetained<CMFormatDescription> = unsafe { CFRetained::from_raw(format.cast()) };
+        Self::session(format, timescale)
+    }
+
+    /// A decompression session for streams of `format`.
+    fn session(format: CFRetained<CMFormatDescription>, timescale: i32) -> Result<Self, String> {
 
         // Ask for 32-bit BGRA pictures (converted from the decoder's YUV
         // by VideoToolbox) in IOSurface memory, which a layer shows as it
@@ -118,7 +165,7 @@ impl Decoder {
         // output handler (as `decode` does); `session` is a valid
         // out-pointer.
         let status = unsafe { VTDecompressionSession::create(None, &format, None, Some(attributes.as_opaque()), null(), NonNull::from(&mut session)) };
-        let session = NonNull::new(session).filter(|_| status == 0).ok_or_else(|| format!("no H.264 decoder ({status})"))?;
+        let session = NonNull::new(session).filter(|_| status == 0).ok_or_else(|| format!("no video decoder ({status})"))?;
         // SAFETY: the call succeeded, so `session` is a +1 reference we own.
         let session: CFRetained<VTDecompressionSession> = unsafe { CFRetained::from_raw(session) };
         Ok(Self { session, format, timescale, out: Arc::default() })

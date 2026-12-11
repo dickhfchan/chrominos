@@ -243,6 +243,10 @@ fn run(mut page: Page, rx: &mpsc::Receiver<Msg>, ctx: &Ctx, view: &Mutex<Arc<Pag
             },
         };
         let mut actions = Vec::new();
+        // The wait ran out: what was due when it began is due now (a busy
+        // video player's wake is always a frame from now, so asking again
+        // would put it off for ever).
+        let timed_out = msg.is_none();
         let ran = match msg {
             Some(Msg::Job(job)) => {
                 actions.push(job(&mut page, ctx));
@@ -254,7 +258,7 @@ fn run(mut page: Page, rx: &mpsc::Receiver<Msg>, ctx: &Ctx, view: &Mutex<Arc<Pag
             }
             Some(Msg::Wake) | None => false,
         };
-        if page.script_wake().is_some_and(|t| t <= Instant::now()) {
+        if timed_out || page.script_wake().is_some_and(|t| t <= Instant::now()) {
             actions.push(page.poll_scripts());
         }
         let mut repaint = false;
@@ -322,6 +326,24 @@ mod tests {
         assert_eq!(host.view().title, "after");
         assert!(!Arc::ptr_eq(&before, &host.view().list), "a new display list");
         assert!(events.lock().unwrap().iter().any(|(id, e)| *id == host.id() && matches!(e, PageEvent::Action(PageAction::Repaint))));
+    }
+
+    /// A page with no scripts still has its video's frames picked up:
+    /// the page thread polls when the wake it slept until has come.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_video_plays_on_a_page_without_scripts() {
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4").canonicalize().unwrap();
+        let url = Url::from_file_path(&clip).unwrap();
+        let html = format!("<!doctype html><body style='margin:0'><video src='{url}' muted autoplay></video>");
+        let page = Page::from_html(&html, Some(url), Viewport::new(400, 300));
+        let host = PageHost::new(page, no_sink());
+        let time = || host.view().videos.first().map_or(0, |v| v.1);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while time() < 500_000 && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(time() >= 500_000, "the published frame advances: at {} µs", time());
     }
 
     /// Input sent to the page is handled in order, and what it asks for

@@ -24,7 +24,10 @@ A loaded page moves to a thread of its own (`renderer::PageHost`, shell):
 * The page thread runs the page's scripts when they are due (it sleeps
   until `Page::script_wake`, and the engine's script waker wakes it when
   mail arrives), and the input and commands the browser sends it as jobs,
-  in order.
+  in order. When the wait runs out it polls without asking again: a busy
+  video player's wake is always a frame from now, so a page with no
+  scripts of its own never came due, and its autoplaying video stood
+  still in the window.
 * After each, it publishes a `PageView`: the display list (shared `Arc`)
   and an `EmbedSnapshot`, the frames its videos show, title, URL, document
   height, icon and refresh, and `Page::scroll_regions`. It tells the

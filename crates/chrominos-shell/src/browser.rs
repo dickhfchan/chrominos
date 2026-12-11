@@ -266,7 +266,8 @@ impl Browser {
     pub fn apply_scroll_request(&mut self) {
         #[allow(clippy::cast_precision_loss)]
         let vh = self.viewport.height as f32;
-        let tab = &mut self.tabs[self.active];
+        // No tab at all once the last one is closed.
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let Some(page) = tab.page.as_mut() else { return };
         let Some(y) = page.take_scroll_request() else { return };
         let max = if page.viewport_scrolls() { (page.document_height() - vh).max(0.0) } else { 0.0 };

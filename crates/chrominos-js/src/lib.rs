@@ -1011,6 +1011,7 @@ impl Runner {
         host::SCRIPT_LAYOUT_MICROS.store(0, std::sync::atomic::Ordering::Relaxed);
         self.opts.script_budget = self.opts.script_budget.max(INPUT_SCRIPT_BUDGET);
         let allowed = input.is_none_or(|i| self.dispatch_input(i));
+        self.viewport_steps();
         self.pump_workers();
         self.deliver_mail();
         self.run_arrived_scripts();
@@ -1399,6 +1400,15 @@ impl Runner {
         }
         self.load_net_waited += t.elapsed();
         arrived
+    }
+
+    /// The resize and scroll steps of "update the rendering" (HTML
+    /// §8.1.7.3): `resize` and `scroll` events for what the embedder
+    /// changed since the last task (a resized window, a scroll).
+    fn viewport_steps(&mut self) {
+        let Some((resized, scrolled, elements)) = self.host.borrow_mut().viewport_changes() else { return };
+        let ids = elements.iter().map(|n| n.index().to_string()).collect::<Vec<_>>().join(",");
+        self.eval_hook(&format!("__viewportSteps({resized}, {scrolled}, [{ids}])"));
     }
 
     /// The part of "update the rendering" scripts can observe: styles are

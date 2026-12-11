@@ -529,6 +529,7 @@ impl Page {
             if next != cur {
                 self.scroll_offsets.insert(node, next);
                 self.repaint();
+                self.wake_for_viewport();
                 return true;
             }
         }
@@ -551,7 +552,17 @@ impl Page {
         let (mx, my) = scroll_range(f);
         self.scroll_offsets.insert(node, (x.clamp(0.0, mx), y.clamp(0.0, my)));
         self.repaint();
+        self.wake_for_viewport();
         true
+    }
+
+    /// The viewport or a scroll position changed: the scripts' next task
+    /// runs now, for its `resize` and `scroll` events (HTML §8.1.7.3).
+    fn wake_for_viewport(&mut self) {
+        if self.script.is_some() {
+            let now = std::time::Instant::now();
+            self.script_wake = Some(self.script_wake.map_or(now, |t| t.min(now)));
+        }
     }
 
     /// Whether the user can scroll the viewport: the overflow propagated
@@ -568,6 +579,7 @@ impl Page {
         if viewport != self.viewport {
             self.viewport = viewport;
             self.update_rendering();
+            self.wake_for_viewport();
         }
     }
 
@@ -661,7 +673,10 @@ impl Page {
     /// Tells the page where the embedder scrolled its viewport to
     /// (`window.scrollX`/`scrollY`, and what scripts measure against).
     pub fn set_viewport_scroll(&mut self, x: f32, y: f32) {
-        self.viewport_scroll = (x, y);
+        if self.viewport_scroll != (x, y) {
+            self.viewport_scroll = (x, y);
+            self.wake_for_viewport();
+        }
     }
 
     /// Hands the page's current layout inputs to its scripts' layout,
@@ -3103,6 +3118,40 @@ mod tests {
         assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size, from the initialization segment");
         let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));
         assert_eq!(number(&p), 59, "the last frame shows at the end");
+    }
+
+    #[test]
+    fn scrolling_and_resizing_fire_scroll_and_resize_events() {
+        // CSSOM View §13.1, HTML §8.1.7.3: the embedder's scroll fires
+        // `scroll` at the document (seen at the window too), an element's
+        // at the element; a new viewport size fires `resize` at the window
+        // and is the new `innerWidth`/`innerHeight`.
+        let html = "<!doctype html><body style='margin:0'><div id=box style='height:100px;overflow:auto'><div style='height:500px'></div></div>\
+             <div style='height:3000px'></div><script>\
+             const log = []; const note = (t) => { log.push(t); document.title = log.join(' '); };\
+             document.addEventListener('scroll', () => note('doc:' + scrollY));\
+             window.addEventListener('scroll', (e) => note('win:' + (e.target === document)));\
+             window.addEventListener('resize', () => note('resize:' + innerWidth + 'x' + innerHeight));\
+             document.getElementById('box').addEventListener('scroll', (e) => note('box:' + e.target.scrollTop + ':' + e.bubbles));\
+             </script>";
+        let mut p = Page::from_html(html, None, Viewport::new(400, 300));
+        for _ in 0..20 {
+            p.poll_scripts();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(p.title(), "", "no events before anything changes");
+        p.set_viewport_scroll(0.0, 250.0);
+        poll_until(&mut p, |p| !p.title().is_empty());
+        assert_eq!(p.title(), "doc:250 win:true");
+        let doc = &p.document;
+        let bx = doc.descendants(doc.root()).find(|n| doc.node(*n).as_element().and_then(|e| e.id()) == Some("box")).unwrap();
+        let at = p.layout.root.as_ref().and_then(|r| find_fragment(r, bx)).map(|f| f.border_box).unwrap();
+        assert!(p.scroll_at(at.x + 10.0, at.y + 10.0, 0.0, 40.0), "the box scrolls");
+        poll_until(&mut p, |p| p.title().contains("box"));
+        assert_eq!(p.title(), "doc:250 win:true box:40:false");
+        p.set_viewport(Viewport::new(500, 320));
+        poll_until(&mut p, |p| p.title().contains("resize"));
+        assert_eq!(p.title(), "doc:250 win:true box:40:false resize:500x320");
     }
 
     #[test]

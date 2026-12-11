@@ -40,6 +40,13 @@ pub(crate) static SCRIPT_LAYOUT_MICROS: std::sync::atomic::AtomicU64 = std::sync
 /// Local name of the element that stands in for a `DocumentFragment`.
 pub(crate) use chrominos_dom::FRAGMENT;
 
+/// The viewport as the scripts last had events for it.
+struct SeenView {
+    size: Option<(f32, f32)>,
+    scroll: (f32, f32),
+    elements: HashMap<NodeId, (f32, f32)>,
+}
+
 /// State shared by the host function and the script runner.
 pub(crate) struct Host {
     pub doc: Document,
@@ -115,6 +122,9 @@ pub(crate) struct Host {
     pub canvas: crate::canvas::Canvases,
     /// Lays the document out for geometry reads (FR-JS-5).
     pub layout: Option<crate::LayoutHandle>,
+    /// The viewport size, viewport scroll and element scroll positions
+    /// the scripts last had events for ([`Host::viewport_changes`]).
+    seen_view: Option<SeenView>,
     /// The document's video players (FR-MEDIA-2), shared with the engine.
     pub media: Option<chrominos_media::Media>,
     /// The last layout, until the document changes or the task ends.
@@ -160,7 +170,7 @@ impl Host {
     }
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -172,6 +182,28 @@ impl Host {
             self.laid_out = None;
         }
         self.base_cache = None;
+    }
+
+    /// What changed in the viewport since the last call, for the resize
+    /// and scroll steps: whether its size changed, whether it scrolled,
+    /// and the elements the embedder scrolled. The first call only
+    /// records (the page starts at that size and position). The size
+    /// becomes `innerWidth`/`innerHeight` and what `@media` queries see.
+    pub(crate) fn viewport_changes(&mut self) -> Option<(bool, bool, Vec<NodeId>)> {
+        let layout = self.layout.as_ref()?;
+        let size = layout.0.viewport_size();
+        let now = SeenView { size, scroll: layout.0.viewport_scroll(), elements: layout.0.scroll_positions().into_iter().collect() };
+        if let Some((w, h)) = size {
+            self.viewport = (f64::from(w), f64::from(h));
+        }
+        let before = self.seen_view.replace(now);
+        let (before, now) = (before?, self.seen_view.as_ref()?);
+        let mut elements: Vec<NodeId> = now.elements.iter().filter(|(n, o)| before.elements.get(n).map_or(**o != (0.0, 0.0), |b| b != *o)).map(|(n, _)| *n).collect();
+        // Scrolled back to the start: the offset is dropped.
+        elements.extend(before.elements.iter().filter(|(n, o)| !now.elements.contains_key(n) && **o != (0.0, 0.0)).map(|(n, _)| *n));
+        elements.sort_unstable_by_key(|n| n.index());
+        let (resized, scrolled) = (before.size != now.size, before.scroll != now.scroll);
+        (resized || scrolled || !elements.is_empty()).then_some((resized, scrolled, elements))
     }
 
     /// At the end of a task, before the document goes back.

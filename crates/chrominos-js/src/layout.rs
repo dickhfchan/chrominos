@@ -24,6 +24,17 @@ pub trait LayoutProvider: Send + Sync {
     fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout>;
     /// The viewport's scroll position (`window.scrollX`/`scrollY`).
     fn viewport_scroll(&self) -> (f32, f32);
+    /// The viewport's size in CSS px (`innerWidth`/`innerHeight`), when
+    /// the embedder's may change; `None` keeps the one the scripts
+    /// started with.
+    fn viewport_size(&self) -> Option<(f32, f32)> {
+        None
+    }
+    /// The scroll positions the embedder gave scroll containers (a wheel
+    /// over them), by element.
+    fn scroll_positions(&self) -> Vec<(NodeId, (f32, f32))> {
+        Vec::new()
+    }
     /// Called once, before the window's `load` event: the event waits for
     /// the document's images (HTML §8.4 "delay the load event"), so the
     /// layouts its listeners ask for are of the page with its images.

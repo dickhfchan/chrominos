@@ -6982,6 +6982,15 @@
         enumerable: true, configurable: true,
       });
     }
+    // The window's size follows the embedder's (a resized window, a
+    // zoom), as `resize` reports.
+    for (const [k, i] of [['innerWidth', 0], ['outerWidth', 0], ['innerHeight', 1], ['outerHeight', 1]]) {
+      Object.defineProperty(g, k, {
+        get() { return H('viewport')[i]; },
+        set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: true }); },
+        enumerable: true, configurable: true,
+      });
+    }
   }
 
   // GlobalEventHandlers (HTML §8.1.8.1): `on<event>` properties exist,
@@ -7448,6 +7457,20 @@
     },
     // The user followed a link to a fragment of this document.
     __fragment(u) { fragmentNavigate(u); },
+    // HTML §8.1.7.3 "update the rendering": the resize steps (`resize` at
+    // the window when its size changed), then the scroll steps (CSSOM
+    // View §13.1: `scroll` at the document, bubbling to the window, when
+    // the viewport scrolled; at each element the embedder scrolled,
+    // not bubbling).
+    __viewportSteps(resized, scrolled, elements) {
+      if (isWorker) return;
+      if (resized) g.dispatchEvent(new Event('resize'));
+      if (scrolled) document.dispatchEvent(new Event('scroll', { bubbles: true }));
+      for (const id of elements) {
+        const el = wrap(id);
+        if (el && el.isConnected) el.dispatchEvent(new Event('scroll'));
+      }
+    },
     // A message from another window (see remoteWindow).
     __message(json, origin, kind, id) {
       let m;

@@ -102,7 +102,10 @@ through a provider the engine supplies (`script_layout`, SRS FR-JS-5,
 [ADR-0016](../adr/0016-layout-for-scripts.md)): on the first geometry or computed-style read
 after a change, the document the script thread holds is styled and laid
 out there, with the viewport, scroll offsets, image sizes and web fonts the
-page shares before each task. With `@container` rules (SRS FR-CSS-19) style
+page shares before each task. At the start of a task the host compares the
+viewport size, its scroll and the scroll containers' positions with those
+the page last saw and fires `resize` and `scroll` (SRS FR-JS-21); a change
+makes a task due at once. With `@container` rules (SRS FR-CSS-19) style
 depends on layout: `style_and_layout` restyles with the query containers'
 content-box sizes from the previous layout and lays out again until the
 sizes settle (at most three passes), starting from the sizes the last

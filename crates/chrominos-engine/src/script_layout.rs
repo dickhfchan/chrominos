@@ -201,6 +201,16 @@ impl chrominos_js::LayoutProvider for Shared {
     fn viewport_scroll(&self) -> (f32, f32) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).viewport_scroll
     }
+
+    fn viewport_size(&self) -> Option<(f32, f32)> {
+        let v = self.0.lock().unwrap_or_else(PoisonError::into_inner).viewport;
+        #[allow(clippy::cast_precision_loss)]
+        Some((v.width as f32, v.height as f32))
+    }
+
+    fn scroll_positions(&self) -> Vec<(NodeId, (f32, f32))> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).scroll_offsets.iter().map(|(n, o)| (*n, *o)).collect()
+    }
 }
 
 /// A box of an element, where it is shown.

@@ -103,6 +103,45 @@ impl Scene<'_> {
     }
 }
 
+/// Draws a whole window frame with the GPU into `target` (ADR-0036): the
+/// page below the chrome, scrolled and zoomed as [`Retained::compose`]
+/// draws it, then the chrome. With `video_holes`, playing videos are left
+/// transparent; returns where (device px).
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn render_gpu(gpu: &mut chrominos_gpu::GpuRaster, target: &chrominos_gpu::SurfaceTarget, browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32, video_holes: bool) -> Vec<VideoHole> {
+    let top = BrowserUi::top_height();
+    let fonts = FontContext::global();
+    let tab = browser.tabs.get(browser.active);
+    let page = tab.and_then(|t| t.page.as_ref());
+    let zoom = browser.zoom;
+    let px_per_css = scale * zoom;
+    let scroll_y = tab.map_or(0.0, |t| (t.scroll_y * px_per_css).round() / px_per_css);
+    let ui_list = ui.paint(width, fonts);
+    let painter = page.map(chrominos_engine::Page::painter);
+    let embed = |c: &mut Canvas, id: usize, area: RectF| {
+        if let Some(p) = &painter {
+            p.paint_embed(c, id, area);
+        }
+    };
+    let mut passes = Vec::with_capacity(2);
+    if let Some(p) = &painter {
+        passes.push(chrominos_gpu::Pass {
+            list: p.list(),
+            scale: px_per_css,
+            dx: 0.0,
+            dy: top / zoom,
+            scroll_y,
+            clip: Some(RectF::new(0.0, top * scale, width * scale, (height - top) * scale)),
+            embed: Some(&embed),
+            video_holes,
+        });
+    }
+    passes.push(chrominos_gpu::Pass { list: &ui_list, scale, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false });
+    gpu.render_into(&passes, fonts, target, Color::WHITE);
+    gpu.video_holes().to_vec()
+}
+
 /// Threads that rasterise a large repaint, this one included: one a
 /// performance core (`hw.perflevel0.physicalcpu` on Apple silicon; a band
 /// on an efficiency core finishes last), or as the environment's

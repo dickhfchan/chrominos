@@ -28,6 +28,7 @@ objc2.workspace = true
 objc2-core-foundation.workspace = true
 objc2-io-surface.workspace = true
 objc2-quartz-core.workspace = true
+chrominos-gpu.workspace = true
 
 [[bin]]
 name = "chrominos"

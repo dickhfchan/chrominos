@@ -33,6 +33,8 @@ struct Surface {
     /// What changed since this surface was last written: `None` for all
     /// of it.
     stale: Option<Vec<Rect>>,
+    /// The GPU's render target over it, once made (ADR-0036).
+    gpu: Option<chrominos_gpu::SurfaceTarget>,
 }
 
 /// A video shown through a layer of its own (ADR-0034): where the page
@@ -111,8 +113,44 @@ impl Presenter {
     /// `damage` what differs from the frame before it (`None`: all).
     /// Returns whether it was shown.
     pub fn present(&mut self, pixels: &[u8], width: u32, height: u32, damage: Option<&[Rect]>) -> bool {
-        if width == 0 || height == 0 || pixels.len() < width as usize * height as usize * 4 {
+        if pixels.len() < width as usize * height as usize * 4 {
             return false;
+        }
+        let Some(at) = self.slot(width, height, damage) else { return false };
+        let surface = &mut self.surfaces[at];
+        let whole = [[0, 0, width, height]];
+        let rects: &[Rect] = surface.stale.as_deref().unwrap_or(&whole);
+        if !copy(&surface.io, pixels, width, height, rects) {
+            return false;
+        }
+        surface.stale = Some(Vec::new());
+        self.show(at);
+        true
+    }
+
+    /// Shows a frame the GPU draws, whole, straight into a surface
+    /// (ADR-0036): `draw` draws it into the target it is given and returns
+    /// the videos to show through it, whose layers are set before the frame
+    /// is shown. Returns whether it was shown.
+    pub fn present_gpu(&mut self, gpu: &mut chrominos_gpu::GpuRaster, width: u32, height: u32, draw: impl FnOnce(&mut chrominos_gpu::GpuRaster, &chrominos_gpu::SurfaceTarget) -> Vec<Video>) -> bool {
+        let Some(at) = self.slot(width, height, None) else { return false };
+        let surface = &mut self.surfaces[at];
+        if surface.gpu.is_none() {
+            surface.gpu = gpu.iosurface_target(&surface.io);
+        }
+        let Some(target) = &surface.gpu else { return false };
+        let videos = draw(gpu, target);
+        surface.stale = Some(Vec::new());
+        self.set_videos(&videos);
+        self.show(at);
+        true
+    }
+
+    /// A surface to write a `width`×`height` frame into, with `damage`
+    /// (`None`: all) recorded against the others.
+    fn slot(&mut self, width: u32, height: u32, damage: Option<&[Rect]>) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
         }
         if self.size != (width, height) {
             self.surfaces.clear();
@@ -127,25 +165,22 @@ impl Presenter {
             }
         }
         let free = (0..self.surfaces.len()).find(|&i| Some(i) != self.shown && !self.surfaces[i].io.is_in_use());
-        let at = match free {
+        Some(match free {
             Some(i) => i,
             None if self.surfaces.len() < POOL => {
-                let Some(io) = new_surface(width, height) else { return false };
-                self.surfaces.push(Surface { io, stale: None });
+                let io = new_surface(width, height)?;
+                self.surfaces.push(Surface { io, stale: None, gpu: None });
                 self.surfaces.len() - 1
             }
             // All held by the window server: write the oldest anyway
             // rather than drop the frame.
             None => (0..self.surfaces.len()).find(|&i| Some(i) != self.shown).unwrap_or(0),
-        };
-        let surface = &mut self.surfaces[at];
-        let whole = [[0, 0, width, height]];
-        let rects: &[Rect] = surface.stale.as_deref().unwrap_or(&whole);
-        if !copy(&surface.io, pixels, width, height, rects) {
-            return false;
-        }
-        surface.stale = Some(Vec::new());
+        })
+    }
 
+    /// Puts surface `at` on screen.
+    fn show(&mut self, at: usize) {
+        let surface = &self.surfaces[at];
         // Without a transaction that disables actions, new contents fade
         // in over a quarter of a second.
         CATransaction::begin();
@@ -156,7 +191,6 @@ impl Presenter {
         unsafe { self.layer.setContents(Some(surface_object(&surface.io))) };
         CATransaction::commit();
         self.shown = Some(at);
-        true
     }
 }
 

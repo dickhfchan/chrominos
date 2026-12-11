@@ -265,7 +265,7 @@ fn gpu_render(gpu: &std::sync::Mutex<chrominos_gpu::GpuRaster>, page: &Page, nam
     let mut g = gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let painter = page.painter();
     let embed = |c: &mut chrominos_gfx::Canvas, id: usize, area: chrominos_gfx::RectF| painter.paint_embed(c, id, area);
-    let pass = chrominos_gpu::Pass { list: page.display_list(), scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed) };
+    let pass = chrominos_gpu::Pass { list: page.display_list(), scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: false };
     let mut rgba = g.render(&[pass], chrominos_text::FontContext::global(), width, height, chrominos_gfx::Color::WHITE);
     let s = g.stats();
     if !s.fallback.is_empty() || s.embeds > 0 {

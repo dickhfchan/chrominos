@@ -49,6 +49,10 @@ pub struct Pass<'a> {
     /// document) into an area (CSS px) of a canvas; drawn on the CPU into
     /// a patch. Without it, embeds are left out.
     pub embed: Option<&'a EmbedPainter<'a>>,
+    /// Videos the embed painter shows through layers of their own are
+    /// left as transparent holes ([`Canvas::punch_video_hole`]), outside
+    /// groups; [`GpuRaster::video_holes`] says where.
+    pub video_holes: bool,
 }
 
 #[repr(C)]
@@ -90,14 +94,28 @@ enum Tex {
     Image(usize),
     /// A finished layer, by index into the frame's layers.
     Layer(usize),
+    /// One opaque white pixel.
+    White,
+}
+
+/// How a quad blends with what is under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Blend {
+    /// Source-over.
+    Over,
+    /// Destination-in: what is drawn stays as much as the quad's alpha
+    /// says (a mask).
+    Keep,
+    /// Destination-out: what is drawn goes as much as the quad's alpha
+    /// says (a video hole).
+    Erase,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cmd {
     Shape(ShapeInstance, [u32; 4]),
-    /// A textured quad; `keep` blends destination-in (a mask: what is
-    /// drawn stays as much as the texture's alpha says).
-    Quad { tex: Tex, linear: bool, quad: QuadInstance, scissor: [u32; 4], keep: bool },
+    /// A textured quad.
+    Quad { tex: Tex, linear: bool, quad: QuadInstance, scissor: [u32; 4], blend: Blend },
 }
 
 impl PartialEq for ShapeInstance {
@@ -157,9 +175,13 @@ pub struct GpuRaster {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter: String,
-    shape_pipeline: wgpu::RenderPipeline,
-    tex_pipeline: wgpu::RenderPipeline,
-    keep_pipeline: wgpu::RenderPipeline,
+    module: wgpu::ShaderModule,
+    shape_layout: wgpu::PipelineLayout,
+    tex_pipeline_layout: wgpu::PipelineLayout,
+    /// Pipelines by the format they draw into: the frame's and layers'
+    /// RGBA, a window surface's BGRA.
+    pipelines: HashMap<wgpu::TextureFormat, Pipelines>,
+    white: wgpu::TextureView,
     target_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     nearest: wgpu::Sampler,
@@ -179,6 +201,95 @@ pub struct GpuRaster {
     targets: HashMap<(u32, u32), Vec<wgpu::Texture>>,
     /// The read-back buffer, kept while the frame size stays.
     readback: Option<(u64, wgpu::Buffer)>,
+    /// Where the last frame left video holes.
+    holes: Vec<chrominos_gfx::VideoHole>,
+    /// CPU patches kept across frames, by device area: the item, where
+    /// it was drawn from (CSS offset and scale) and the frame last used.
+    /// A frame mostly draws what the one before drew.
+    patches: HashMap<[u32; 4], Vec<Patch>>,
+}
+
+/// A CPU patch kept for reuse.
+struct Patch {
+    item: DisplayItem,
+    at: [u32; 3],
+    view: wgpu::TextureView,
+    used: u64,
+}
+
+/// A texture frames can be drawn into with [`GpuRaster::render_into`]: a
+/// window's surface.
+pub struct SurfaceTarget(wgpu::Texture);
+
+#[cfg(target_os = "macos")]
+impl GpuRaster {
+    /// A render target over `surface`, an IOSurface of 32-bit BGRA pixels
+    /// (what a window's layer shows, ADR-0032): frames are drawn straight
+    /// into the memory the window server reads. `None` off Metal.
+    #[allow(unsafe_code)]
+    pub fn iosurface_target(&self, surface: &objc2_io_surface::IOSurfaceRef) -> Option<SurfaceTarget> {
+        use metal::foreign_types::ForeignType;
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        let (width, height) = (u32::try_from(surface.width()).ok()?, u32::try_from(surface.height()).ok()?);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        // SAFETY: the device is wgpu's own, used here only to make a
+        // texture, as wgpu-hal documents for interop.
+        let hal = unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }?;
+        let desc = metal::TextureDescriptor::new();
+        desc.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
+        desc.set_width(u64::from(width));
+        desc.set_height(u64::from(height));
+        desc.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+        desc.set_storage_mode(if cfg!(target_arch = "aarch64") { metal::MTLStorageMode::Shared } else { metal::MTLStorageMode::Managed });
+        let device: *mut AnyObject = hal.raw_device().as_ptr().cast();
+        let desc: *mut AnyObject = desc.as_ptr().cast();
+        // SAFETY: `-[MTLDevice newTextureWithDescriptor:iosurface:plane:]`
+        // takes a descriptor, an IOSurfaceRef and a plane index, and
+        // returns a +1 texture or nil; both objects are live here.
+        let raw: *mut AnyObject = unsafe { msg_send![device, newTextureWithDescriptor: desc, iosurface: surface, plane: 0usize] };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: a +1 `MTLTexture`, now owned by the wrapper.
+        let raw = unsafe { metal::Texture::from_ptr(raw.cast()) };
+        // SAFETY: a 2D, single-level BGRA texture of this size, as described.
+        let texture = unsafe {
+            let hal_texture = wgpu::hal::metal::Device::texture_from_raw(raw, wgpu::TextureFormat::Bgra8Unorm, metal::MTLTextureType::D2, 1, 1, wgpu::hal::CopyExtent { width, height, depth: 1 });
+            self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_texture,
+                &wgpu::TextureDescriptor {
+                    label: Some("window surface"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                },
+            )
+        };
+        Some(SurfaceTarget(texture))
+    }
+}
+
+/// The pipelines that draw into one texture format.
+struct Pipelines {
+    shape: wgpu::RenderPipeline,
+    over: wgpu::RenderPipeline,
+    keep: wgpu::RenderPipeline,
+    erase: wgpu::RenderPipeline,
+}
+
+/// Where a frame goes.
+enum Output<'t> {
+    /// Read back into memory.
+    Read,
+    /// Into a texture of the caller's (a window's surface).
+    Into(&'t wgpu::Texture),
 }
 
 /// What an image texture was made from, kept alive while it is cached.
@@ -223,35 +334,6 @@ impl GpuRaster {
         });
         let shape_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shape"), bind_group_layouts: &[&target_layout], immediate_size: 0 });
         let tex_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tex"), bind_group_layouts: &[&target_layout, &tex_layout], immediate_size: 0 });
-        // Premultiplied source-over, as the CPU rasteriser blends.
-        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-        // Destination-in: d·αs.
-        let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
-        let keep = wgpu::BlendState { color: keep, alpha: keep };
-        let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, attrs: &[wgpu::VertexAttribute], stride: usize, blend: wgpu::BlendState| {
-            let target = [Some(wgpu::ColorTargetState { format: FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vs),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: attrs }],
-                },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: wgpu::PipelineCompilationOptions::default(), targets: &target }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let shape_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4];
-        let quad_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
-        let shape_pipeline = pipeline("shape", &shape_layout, "shape_vs", "shape_fs", &shape_attrs, std::mem::size_of::<ShapeInstance>(), over);
-        let tex_pipeline = pipeline("tex", &tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, std::mem::size_of::<QuadInstance>(), over);
-        let keep_pipeline = pipeline("keep", &tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, std::mem::size_of::<QuadInstance>(), keep);
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: None,
@@ -275,13 +357,32 @@ impl GpuRaster {
         });
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let info = adapter.get_info();
-        Some(Self {
+        let white = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("white"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &white, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &[255; 4],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let white = white.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut raster = Self {
             device,
             queue,
             adapter: format!("{} ({:?})", info.name, info.backend),
-            shape_pipeline,
-            tex_pipeline,
-            keep_pipeline,
+            module,
+            shape_layout,
+            tex_pipeline_layout,
+            pipelines: HashMap::new(),
+            white,
             target_layout,
             tex_layout,
             nearest,
@@ -295,7 +396,55 @@ impl GpuRaster {
             stats: Stats::default(),
             targets: HashMap::new(),
             readback: None,
-        })
+            holes: Vec::new(),
+            patches: HashMap::new(),
+        };
+        raster.prepare(FORMAT);
+        Some(raster)
+    }
+
+    /// Makes the pipelines that draw into `format`, once.
+    fn prepare(&mut self, format: wgpu::TextureFormat) {
+        if self.pipelines.contains_key(&format) {
+            return;
+        }
+        // Premultiplied source-over, as the CPU rasteriser blends.
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let blend = |dst_factor| {
+            let c = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor, operation: wgpu::BlendOperation::Add };
+            wgpu::BlendState { color: c, alpha: c }
+        };
+        // Destination-in, d·αs; destination-out, d·(1 − αs).
+        let (keep, erase) = (blend(wgpu::BlendFactor::SrcAlpha), blend(wgpu::BlendFactor::OneMinusSrcAlpha));
+        let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, attrs: &[wgpu::VertexAttribute], stride: usize, blend: wgpu::BlendState| {
+            let target = [Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })];
+            self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &self.module,
+                    entry_point: Some(vs),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: attrs }],
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some(fs), compilation_options: wgpu::PipelineCompilationOptions::default(), targets: &target }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let shape_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4];
+        let quad_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
+        let quad = std::mem::size_of::<QuadInstance>();
+        let p = Pipelines {
+            shape: pipeline("shape", &self.shape_layout, "shape_vs", "shape_fs", &shape_attrs, std::mem::size_of::<ShapeInstance>(), over),
+            over: pipeline("over", &self.tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, quad, over),
+            keep: pipeline("keep", &self.tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, quad, keep),
+            erase: pipeline("erase", &self.tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, quad, erase),
+        };
+        self.pipelines.insert(format, p);
     }
 
     /// The GPU and graphics API in use.
@@ -313,18 +462,40 @@ impl GpuRaster {
     /// Draws `passes` over `background` into a `width`×`height` frame and
     /// returns its premultiplied RGBA pixels, as [`Canvas::data`] has them.
     pub fn render(&mut self, passes: &[Pass<'_>], fonts: &FontContext, width: u32, height: u32, background: Color) -> Vec<u8> {
+        self.frame(passes, fonts, width, height, background, Output::Read)
+    }
+
+    /// Draws `passes` over `background` into `target` (a window's surface,
+    /// [`GpuRaster::iosurface_target`]), and waits until the GPU is done.
+    pub fn render_into(&mut self, passes: &[Pass<'_>], fonts: &FontContext, target: &SurfaceTarget, background: Color) {
+        let (w, h) = (target.0.width(), target.0.height());
+        self.frame(passes, fonts, w, h, background, Output::Into(&target.0));
+    }
+
+    /// Where the last frame left videos as holes (frame px).
+    #[must_use]
+    pub fn video_holes(&self) -> &[chrominos_gfx::VideoHole] {
+        &self.holes
+    }
+
+    fn frame(&mut self, passes: &[Pass<'_>], fonts: &FontContext, width: u32, height: u32, background: Color, out: Output<'_>) -> Vec<u8> {
         self.frame_no += 1;
         self.stats = Stats::default();
+        self.holes.clear();
         let mut rec = Recorder { raster: self, fonts, width, height, targets: vec![Target { cmds: Vec::new(), drawn: None }], layers: Vec::new(), textures: Vec::new() };
         for pass in passes {
             rec.pass(pass);
         }
         let Recorder { targets, layers, textures, .. } = rec;
         let root = targets.into_iter().next().map_or_else(Vec::new, |t| t.cmds);
-        self.execute(&root, &layers, &textures, width, height, background)
+        self.execute(&root, &layers, &textures, width, height, background, out)
     }
 
-    fn execute(&mut self, root: &[Cmd], layers: &[Layer], textures: &[wgpu::TextureView], width: u32, height: u32, background: Color) -> Vec<u8> {
+    #[allow(clippy::too_many_arguments)]
+    fn execute(&mut self, root: &[Cmd], layers: &[Layer], textures: &[wgpu::TextureView], width: u32, height: u32, background: Color, out: Output<'_>) -> Vec<u8> {
+        if let Output::Into(t) = out {
+            self.prepare(t.format());
+        }
         let mut pool = std::mem::take(&mut self.targets);
         let mut make_target = |w: u32, h: u32, label: &str| {
             let (w, h) = (w.max(1), h.max(1));
@@ -344,17 +515,28 @@ impl GpuRaster {
         };
         let layer_textures: Vec<wgpu::Texture> = layers.iter().map(|l| make_target(l.area[2] - l.area[0], l.area[3] - l.area[1], "layer")).collect();
         let layer_views: Vec<wgpu::TextureView> = layer_textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect();
-        let frame = make_target(width, height, "frame");
+        let frame = match out {
+            Output::Read => make_target(width, height, "frame"),
+            Output::Into(t) => t.clone(),
+        };
         drop(make_target);
+        self.targets = pool;
         let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let transparent = wgpu::Color::TRANSPARENT;
         for (i, layer) in layers.iter().enumerate() {
-            self.encode(&mut encoder, &layer_views[i], [layer.area[0], layer.area[1]], [layer.area[2] - layer.area[0], layer.area[3] - layer.area[1]], &layer.cmds, &layer_views, textures, transparent);
+            self.encode(&mut encoder, &layer_views[i], FORMAT, [layer.area[0], layer.area[1]], [layer.area[2] - layer.area[0], layer.area[3] - layer.area[1]], &layer.cmds, &layer_views, textures, transparent);
         }
         let bg = wgpu::Color { r: f64::from(background.r) / 255.0, g: f64::from(background.g) / 255.0, b: f64::from(background.b) / 255.0, a: f64::from(background.a) / 255.0 };
         let bg = wgpu::Color { r: bg.r * bg.a, g: bg.g * bg.a, b: bg.b * bg.a, a: bg.a };
-        self.encode(&mut encoder, &frame_view, [0, 0], [width, height], root, &layer_views, textures, bg);
+        self.encode(&mut encoder, &frame_view, frame.format(), [0, 0], [width, height], root, &layer_views, textures, bg);
+        if let Output::Into(_) = out {
+            // Shown by the window server once written: done before it is.
+            self.queue.submit([encoder.finish()]);
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            self.recycle(layer_textures, None);
+            return Vec::new();
+        }
         // Read the frame back, rows padded as copies require.
         let row = width * 4;
         let padded = row.div_ceil(256) * 256;
@@ -378,26 +560,33 @@ impl GpuRaster {
             let start = y * padded as usize;
             out.extend_from_slice(&data[start..start + row as usize]);
         }
+        let out = out;
         drop(data);
         buffer.unmap();
         self.readback = Some((size, buffer));
-        // The targets go back to the pool, the frame's first.
-        for t in std::iter::once(frame).chain(layer_textures) {
-            let key = (t.width(), t.height());
-            let list = pool.entry(key).or_default();
+        self.recycle(layer_textures, Some(frame));
+        out
+    }
+
+    /// Puts the frame's render targets back in the pool, and drops images
+    /// not drawn for a while.
+    fn recycle(&mut self, layers: Vec<wgpu::Texture>, frame: Option<wgpu::Texture>) {
+        for t in frame.into_iter().chain(layers) {
+            let list = self.targets.entry((t.width(), t.height())).or_default();
             if list.len() < 4 {
                 list.push(t);
             }
         }
-        self.targets = pool;
-        // Images not drawn for a while are dropped.
         let now = self.frame_no;
         self.images.retain(|_, (_, _, _, used)| now - *used < 120);
-        out
+        self.patches.retain(|_, list| {
+            list.retain(|p| now - p.used < 120);
+            !list.is_empty()
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, origin: [u32; 2], size: [u32; 2], cmds: &[Cmd], layers: &[wgpu::TextureView], textures: &[wgpu::TextureView], clear: wgpu::Color) {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, format: wgpu::TextureFormat, origin: [u32; 2], size: [u32; 2], cmds: &[Cmd], layers: &[wgpu::TextureView], textures: &[wgpu::TextureView], clear: wgpu::Color) {
         #[allow(clippy::cast_precision_loss)]
         let uniform = [size[0] as f32, size[1] as f32, origin[0] as f32, origin[1] as f32];
         let ubuf = wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("target"), contents: bytemuck::cast_slice(&uniform), usage: wgpu::BufferUsages::UNIFORM });
@@ -407,7 +596,7 @@ impl GpuRaster {
         let mut quads: Vec<QuadInstance> = Vec::new();
         enum Batch {
             Shapes(std::ops::Range<u32>, [u32; 4]),
-            Quads(std::ops::Range<u32>, Tex, bool, [u32; 4], bool),
+            Quads(std::ops::Range<u32>, Tex, bool, [u32; 4], Blend),
         }
         let mut batches: Vec<Batch> = Vec::new();
         for c in cmds {
@@ -420,12 +609,12 @@ impl GpuRaster {
                         _ => batches.push(Batch::Shapes(i..i + 1, sc)),
                     }
                 }
-                Cmd::Quad { tex, linear, quad, scissor, keep } => {
+                Cmd::Quad { tex, linear, quad, scissor, blend } => {
                     let i = u32::try_from(quads.len()).unwrap_or(u32::MAX);
                     quads.push(quad);
                     match batches.last_mut() {
-                        Some(Batch::Quads(r, t, l, b, k)) if *t == tex && *l == linear && *b == scissor && *k == keep && r.end == i => r.end += 1,
-                        _ => batches.push(Batch::Quads(i..i + 1, tex, linear, scissor, keep)),
+                        Some(Batch::Quads(r, t, l, b, k)) if *t == tex && *l == linear && *b == scissor && *k == blend && r.end == i => r.end += 1,
+                        _ => batches.push(Batch::Quads(i..i + 1, tex, linear, scissor, blend)),
                     }
                 }
             }
@@ -441,6 +630,7 @@ impl GpuRaster {
                         Tex::Atlas => &self.atlas_view,
                         Tex::Image(i) => &textures[*i],
                         Tex::Layer(i) => &layers[*i],
+                        Tex::White => &self.white,
                     };
                     self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
@@ -453,6 +643,7 @@ impl GpuRaster {
                 });
             }
         }
+        let Some(pipelines) = self.pipelines.get(&format) else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("raster"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } })],
@@ -480,17 +671,21 @@ impl GpuRaster {
                     if let Some(buf) = &shape_buf
                         && scissor(&mut pass, *s)
                     {
-                        pass.set_pipeline(&self.shape_pipeline);
+                        pass.set_pipeline(&pipelines.shape);
                         pass.set_vertex_buffer(0, buf.slice(..));
                         pass.draw(0..4, r.clone());
                     }
                 }
-                Batch::Quads(r, tex, linear, s, keep) => {
+                Batch::Quads(r, tex, linear, s, blend) => {
                     if let Some(buf) = &quad_buf
                         && scissor(&mut pass, *s)
                         && let Some(g) = groups.get(&(*tex, *linear))
                     {
-                        pass.set_pipeline(if *keep { &self.keep_pipeline } else { &self.tex_pipeline });
+                        pass.set_pipeline(match blend {
+                            Blend::Over => &pipelines.over,
+                            Blend::Keep => &pipelines.keep,
+                            Blend::Erase => &pipelines.erase,
+                        });
                         pass.set_bind_group(1, g, &[]);
                         pass.set_vertex_buffer(0, buf.slice(..));
                         pass.draw(0..4, r.clone());
@@ -657,7 +852,10 @@ impl Recorder<'_> {
                         let device = RectF::new(area.x * k, area.y * k, area.w * k, area.h * k);
                         let (clip, round) = clip_state(&clips, self.canvas_rect());
                         let visible = device.intersect(&clip);
-                        self.patch_with(visible, k, pixel_area(clip), round, "Embed", |c, ox, oy| {
+                        // Not in a group: its compositing a hole cannot
+                        // pass through.
+                        let holes = pass.video_holes && self.targets.len() == 1;
+                        self.patch_with(visible, k, pixel_area(clip), round, "Embed", holes, |c, ox, oy| {
                             paint(c, *id, RectF::new(area.x - ox, area.y - oy, area.w, area.h));
                         });
                     }
@@ -699,7 +897,7 @@ impl Recorder<'_> {
             #[allow(clippy::cast_precision_loss)]
             let (ox, oy, fw, fh) = (*mx as f32 - 1.0, *my as f32 - 1.0, w as f32, h as f32);
             let uv = [(rect[0] - ox) / fw, (rect[1] - oy) / fh, (rect[2] - ox) / fw, (rect[3] - oy) / fh];
-            t.cmds.push(Cmd::Quad { tex: Tex::Image(self.textures.len() - 1), linear: false, quad: quad_instance(rect, IDENTITY, uv, [1.0; 4], false, None), scissor: area, keep: true });
+            t.cmds.push(Cmd::Quad { tex: Tex::Image(self.textures.len() - 1), linear: false, quad: quad_instance(rect, IDENTITY, uv, [1.0; 4], false, None), scissor: area, blend: Blend::Keep });
         }
         let index = self.layers.len();
         self.layers.push(Layer { cmds: t.cmds, area });
@@ -717,7 +915,7 @@ impl Recorder<'_> {
         // Where the composited layer lands: its corners mapped.
         let mapped = map_bounds(m, RectF::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]));
         let quad = quad_instance(rect, m, [0.0, 0.0, 1.0, 1.0], [alpha, alpha, alpha, alpha], false, round);
-        self.push(Cmd::Quad { tex: Tex::Layer(index), linear, quad, scissor: pixel_area(scissor), keep: false }, mapped.intersect(&scissor));
+        self.push(Cmd::Quad { tex: Tex::Layer(index), linear, quad, scissor: pixel_area(scissor), blend: Blend::Over }, mapped.intersect(&scissor));
     }
 
     fn push(&mut self, cmd: Cmd, bounds: RectF) {
@@ -799,7 +997,7 @@ impl Recorder<'_> {
             #[allow(clippy::cast_precision_loss)]
             let uv = [ax as f32 / a, ay as f32 / a, (ax + w) as f32 / a, (ay + h) as f32 / a];
             let bounds = RectF::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]).intersect(&clip);
-            self.push(Cmd::Quad { tex: Tex::Atlas, linear: false, quad: quad_instance(rect, IDENTITY, uv, tint, true, round), scissor, keep: false }, bounds);
+            self.push(Cmd::Quad { tex: Tex::Atlas, linear: false, quad: quad_instance(rect, IDENTITY, uv, tint, true, round), scissor, blend: Blend::Over }, bounds);
         }
     }
 
@@ -825,7 +1023,7 @@ impl Recorder<'_> {
             (dst, index, !unscaled)
         };
         let r = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
-        self.push(Cmd::Quad { tex: Tex::Image(index), linear, quad: quad_instance(r, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, keep: false }, rect.intersect(&clip));
+        self.push(Cmd::Quad { tex: Tex::Image(index), linear, quad: quad_instance(r, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Over }, rect.intersect(&clip));
     }
 
     /// The frame's texture of an image, made or reused.
@@ -848,18 +1046,42 @@ impl Recorder<'_> {
     /// composited like an image.
     #[allow(clippy::too_many_arguments)]
     fn patch(&mut self, item: &DisplayItem, ex: f32, ey: f32, k: f32, visible: RectF, scissor: [u32; 4], round: Option<RRect>) {
+        let area = pixel_area(visible);
+        let at = [ex.to_bits(), ey.to_bits(), k.to_bits()];
+        let now = self.raster.frame_no;
+        // Drawn before, the same at the same place: its pixels are too.
+        if let Some(p) = self.raster.patches.get_mut(&area).and_then(|l| l.iter_mut().find(|p| p.at == at && p.item == *item)) {
+            p.used = now;
+            let view = p.view.clone();
+            *self.raster.stats.fallback.entry(kind(item)).or_default() += 1;
+            self.textures.push(view);
+            #[allow(clippy::cast_precision_loss)]
+            let rect = [area[0] as f32, area[1] as f32, area[2] as f32, area[3] as f32];
+            self.push(Cmd::Quad { tex: Tex::Image(self.textures.len() - 1), linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Over }, visible);
+            return;
+        }
         let fonts = self.fonts;
-        self.patch_with(visible, k, scissor, round, kind(item), |canvas, ox, oy| {
+        let before = self.textures.len();
+        self.patch_with(visible, k, scissor, round, kind(item), false, |canvas, ox, oy| {
             let mut one = DisplayList::default();
             one.push(item.clone());
             canvas.draw_display_list(&one, fonts, ex - ox, ey - oy);
         });
+        // The patch drawn, if it was: the frame's one new texture.
+        if let Some(view) = self.textures.get(before).filter(|_| self.textures.len() == before + 1) {
+            let list = self.raster.patches.entry(area).or_default();
+            if list.len() < 4 {
+                list.push(Patch { item: item.clone(), at, view: view.clone(), used: now });
+            }
+        }
     }
 
     /// Draws with the CPU rasteriser into a patch over `visible` (device
     /// px) and composites it like an image. `paint` gets the patch, at
-    /// scale `k`, and the CSS position of its top left.
-    fn patch_with(&mut self, visible: RectF, k: f32, scissor: [u32; 4], round: Option<RRect>, what: &'static str, paint: impl FnOnce(&mut Canvas, f32, f32)) {
+    /// scale `k`, and the CSS position of its top left. With `holes`, the
+    /// video holes it leaves are erased from the frame under it.
+    #[allow(clippy::too_many_arguments)]
+    fn patch_with(&mut self, visible: RectF, k: f32, scissor: [u32; 4], round: Option<RRect>, what: &'static str, holes: bool, paint: impl FnOnce(&mut Canvas, f32, f32)) {
         let area = pixel_area(visible);
         let (w, h) = (area[2].saturating_sub(area[0]), area[3].saturating_sub(area[1]));
         if w == 0 || h == 0 {
@@ -868,14 +1090,29 @@ impl Recorder<'_> {
         *self.raster.stats.fallback.entry(what).or_default() += 1;
         let Ok(mut canvas) = Canvas::new(w, h) else { return };
         canvas.set_scale(k);
+        canvas.set_video_holes(holes);
         #[allow(clippy::cast_precision_loss)]
         paint(&mut canvas, area[0] as f32 / k, area[1] as f32 / k);
+        #[allow(clippy::cast_precision_loss)]
+        let (ax, ay) = (area[0] as f32, area[1] as f32);
+        for mut hole in canvas.take_video_holes() {
+            hole.frame.x += ax;
+            hole.frame.y += ay;
+            hole.clip.x += ax;
+            hole.clip.y += ay;
+            let r = hole.frame.intersect(&hole.clip);
+            let rect = [r.x, r.y, r.x + r.w, r.y + r.h];
+            // Erased through a rounded clip's shape, as the CPU path does.
+            self.push(Cmd::Quad { tex: Tex::White, linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Erase }, r);
+            self.raster.holes.retain(|h| h.id != hole.id);
+            self.raster.holes.push(hole);
+        }
         let (_, view) = self.raster.upload(canvas.data(), w, h);
         self.textures.push(view);
         let index = self.textures.len() - 1;
         #[allow(clippy::cast_precision_loss)]
         let rect = [area[0] as f32, area[1] as f32, area[2] as f32, area[3] as f32];
-        self.push(Cmd::Quad { tex: Tex::Image(index), linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, keep: false }, visible);
+        self.push(Cmd::Quad { tex: Tex::Image(index), linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Over }, visible);
     }
 }
 
@@ -1010,9 +1247,71 @@ mod tests {
         let mut c = Canvas::new(w, h).unwrap();
         c.set_scale(k);
         let cpu_us = time(&mut || { c.clear(Color::WHITE); c.draw_display_list(&l, fonts, 0.0, 0.0); });
-        let gpu_us = time(&mut || { let _ = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None }], fonts, w, h, Color::WHITE); });
-        let g = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None }], fonts, w, h, Color::WHITE);
+        let gpu_us = time(&mut || { let _ = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false }], fonts, w, h, Color::WHITE); });
+        let g = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false }], fonts, w, h, Color::WHITE);
         eprintln!("{} items: CPU {} us, GPU {} us (with read-back); {} px differ; {:?}", l.items.len(), cpu_us, gpu_us, differing(&g, c.data(), 24), gpu.stats());
+    }
+
+    /// Drawn into a window's IOSurface, a frame has the pixels it has read
+    /// back, and a video left as a hole is transparent there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn frames_drawn_into_an_iosurface_match_those_read_back() {
+        use objc2_core_foundation::{CFDictionary, CFNumber, CFString};
+        use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth};
+        let Some(mut gpu) = GpuRaster::new() else { return };
+        let (w, h) = (300u32, 200u32);
+        let n = |v: u32| CFNumber::new_i32(i32::try_from(v).unwrap());
+        let (cw, ch, bpe, fmt) = (n(w), n(h), n(4), CFNumber::new_i32(i32::from_be_bytes(*b"BGRA")));
+        // SAFETY: constants exported by IOSurface.
+        let keys: [&CFString; 4] = unsafe { [kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat] };
+        let props = CFDictionary::<CFString, CFNumber>::from_slices(&keys, &[&*cw, &*ch, &*bpe, &*fmt]);
+        // SAFETY: the documented keys, with number values.
+        let io = unsafe { IOSurfaceRef::new(props.as_opaque()) }.unwrap();
+        let target = gpu.iosurface_target(&io).expect("an IOSurface target");
+
+        let mut l = DisplayList::default();
+        l.push(DisplayItem::FillRect { rect: RectF::new(10.0, 10.0, 200.0, 120.0), color: Color::rgb(30, 120, 220) });
+        l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(60.0, 40.0, 180.0, 140.0), [(20.0, 20.0); 4]), color: Color::rgba(250, 80, 20, 180) });
+        l.push(DisplayItem::PushOpacity(0.5));
+        l.push(DisplayItem::FillCircle { cx: 240.0, cy: 60.0, r: 40.0, color: Color::rgb(20, 160, 60) });
+        l.push(DisplayItem::PopOpacity);
+        l.push(DisplayItem::Embed { id: 7, rect: RectF::new(20.0, 140.0, 100.0, 50.0) });
+        let embed = |c: &mut Canvas, id: usize, area: RectF| {
+            if !c.punch_video_hole(id, area) {
+                c.fill_rect(area, Color::BLACK);
+            }
+        };
+        let pass = |holes| Pass { list: &l, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: holes };
+        let read = gpu.render(&[pass(false)], FontContext::global(), w, h, Color::WHITE);
+        gpu.render_into(&[pass(true)], FontContext::global(), &target, Color::WHITE);
+        assert_eq!(gpu.video_holes().len(), 1, "{:?}", gpu.video_holes());
+        assert_eq!(gpu.video_holes()[0].frame, RectF::new(20.0, 140.0, 100.0, 50.0));
+
+        // SAFETY: locked for reading, unlocked below.
+        assert_eq!(unsafe { io.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()) }, 0);
+        let stride = io.bytes_per_row();
+        // SAFETY: while locked, the base address holds `h` rows of `stride`.
+        let px = unsafe { std::slice::from_raw_parts(io.base_address().as_ptr().cast::<u8>(), stride * h as usize) }.to_vec();
+        // SAFETY: locked above.
+        unsafe { io.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()) };
+        let at = |x: usize, y: usize| {
+            let p = &px[y * stride + x * 4..][..4];
+            [p[2], p[1], p[0], p[3]]
+        };
+        let mut differ = 0;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let hole = (20..120).contains(&x) && (140..190).contains(&y);
+                let want: [u8; 4] = if hole { [0; 4] } else { read[(y * w as usize + x) * 4..][..4].try_into().unwrap() };
+                if at(x, y).iter().zip(want).any(|(a, b)| a.abs_diff(b) > 1) {
+                    differ += 1;
+                }
+            }
+        }
+        assert_eq!(differ, 0);
+        assert_eq!(&read[(150 * w as usize + 30) * 4..][..4], &[0, 0, 0, 255], "read back, the video is drawn");
     }
 
     #[test]
@@ -1037,7 +1336,7 @@ mod tests {
             wedge: None,
         });
         let (w, h, k) = (400, 300, 2.0);
-        let pass = Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None };
+        let pass = Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false };
         let g = gpu.render(&[pass], FontContext::global(), w, h, Color::WHITE);
         let c = cpu(&l, w, h, k);
         let bad = differing(&g, &c, 24);

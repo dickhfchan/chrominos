@@ -33,8 +33,17 @@ GPU work happens in three stages, each usable alone:
      a patch the size of its bounds and composited like an image. So the
      GPU path is correct from the start, and items move to native drawing
      one kind at a time, checked against Chrome by `chrominos-compare`.
-   * The CPU rasteriser stays, as the fallback where there is no GPU and
-     for comparison (`CHROMINOS_GPU=0`).
+   * Items drawn as CPU patches are kept across frames: one the same,
+     at the same place, as the frame before drew reuses its texture.
+   * Embedded videos and frames are painted by the engine into patches;
+     a video shown through a layer of its own (ADR-0034) leaves a hole,
+     erased with destination-out, as the CPU path punches one.
+   * In the window (macOS, `CHROMINOS_GPU=1`), frames are drawn whole
+     straight into the presenter's IOSurfaces (ADR-0032), wrapped as Metal
+     textures: nothing is read back or copied. The window falls back to
+     the CPU path if the GPU fails.
+   * The CPU rasteriser stays, as the default for now, the fallback where
+     there is no GPU, and for comparison.
 2. **Layers and tiles**: fixed, transformed, scrolling and video content
    become composited layers, cut into GPU tiles.
 3. **A compositor thread** scrolls tiles and runs simple animations apart
@@ -48,8 +57,10 @@ control over how each kind of item is drawn.
 ## Consequences
 * \+ Text keeps the CPU path's pixels; other items can be checked one
   kind at a time.
-* \+ The window can later show the GPU's frame without a copy, through
-  the IOSurface presentation (ADR-0032) or a Metal layer.
+* \+ The window shows the GPU's frame without a copy, through the
+  IOSurface presentation (ADR-0032).
+* − Each GPU frame is drawn whole (the CPU path repaints only what
+  changed), and waits for the GPU before it is shown.
 * − A renderer of our own: shaders, an atlas, offscreen layers. Its
   anti-aliasing differs slightly from tiny-skia's and must stay within the
   comparison's tolerances.

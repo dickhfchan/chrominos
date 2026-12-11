@@ -16,3 +16,11 @@ tiny-skia.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 pollster.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal.workspace = true
+objc2.workspace = true
+objc2-io-surface.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-foundation.workspace = true

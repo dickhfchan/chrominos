@@ -69,6 +69,10 @@ struct WindowState {
     /// (ADR-0032); softbuffer is what is left if that fails.
     #[cfg(target_os = "macos")]
     presenter: Option<crate::present::Presenter>,
+    /// macOS, with `CHROMINOS_GPU=1`: frames drawn by the GPU straight
+    /// into the presenter's surfaces (ADR-0036).
+    #[cfg(target_os = "macos")]
+    gpu: Option<chrominos_gpu::GpuRaster>,
     // Must outlive the surface.
     _context: softbuffer::Context<Rc<Window>>,
 }
@@ -210,6 +214,27 @@ impl App {
         let video_holes = state.presenter.is_some();
         #[cfg(not(target_os = "macos"))]
         let video_holes = false;
+        #[cfg(target_os = "macos")]
+        if let (Some(p), Some(g)) = (state.presenter.as_mut(), state.gpu.as_mut()) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (pw, ph) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
+            let (browser, ui) = (&self.browser, &self.ui);
+            let shown = p.present_gpu(g, pw, ph, |g, target| {
+                let holes = frame::render_gpu(g, target, browser, ui, w, h, scale, true);
+                videos(browser, &holes)
+            });
+            if shown {
+                // A CPU frame after this one starts from scratch.
+                state.frame = None;
+                static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if started.elapsed().as_millis() >= 12 && *LOG.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some()) {
+                    eprintln!("[paint] {} ms on the GPU; {pw}x{ph} px; {:?}", started.elapsed().as_millis(), g.stats());
+                }
+                return;
+            }
+            eprintln!("GPU rasterisation failed; drawing on the CPU");
+            state.gpu = None;
+        }
         if frame::Retained::compose(&mut state.frame, &self.browser, &self.ui, w, h, scale, video_holes).is_err() {
             return;
         }
@@ -732,12 +757,25 @@ impl ApplicationHandler<UserEvent> for App {
         let surface = softbuffer::Surface::new(&context, Rc::clone(&window)).expect("softbuffer surface");
         #[cfg(target_os = "macos")]
         let presenter = crate::present::Presenter::new(&window);
+        #[cfg(target_os = "macos")]
+        let gpu = if presenter.is_some() && std::env::var("CHROMINOS_GPU").is_ok_and(|v| v != "0") {
+            let gpu = chrominos_gpu::GpuRaster::new();
+            match &gpu {
+                Some(g) => eprintln!("GPU rasterisation: {}", g.adapter()),
+                None => eprintln!("GPU rasterisation: no adapter; drawing on the CPU"),
+            }
+            gpu
+        } else {
+            None
+        };
         self.state = Some(WindowState {
             window,
             surface,
             frame: None,
             #[cfg(target_os = "macos")]
             presenter,
+            #[cfg(target_os = "macos")]
+            gpu,
             _context: context,
         });
         self.update_viewport();

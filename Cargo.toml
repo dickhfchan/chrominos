@@ -85,6 +85,8 @@ arboard = { version = "3", default-features = false }
 block2 = "0.6"
 # GPU rasterisation (ADR-0036).
 wgpu = "28"
+# The Metal bindings wgpu-hal 28 is built on (IOSurface render targets).
+metal = "0.33"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 symphonia-core = "0.5"

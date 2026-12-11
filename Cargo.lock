@@ -554,6 +554,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-video",
+ "objc2-io-surface",
  "objc2-video-toolbox",
  "symphonia-codec-aac",
  "symphonia-core",

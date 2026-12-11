@@ -29,6 +29,58 @@ use url::Url;
 /// Frames decoded ahead of the clock.
 const AHEAD: usize = 4;
 
+/// One decoded picture. On macOS it stays in the decoder's IOSurface
+/// memory, which the window shows through a layer without copying it
+/// (ADR-0034); an RGBA bitmap is made from it only when something draws
+/// it in software (a screenshot, a video inside an opacity or transform
+/// layer), once.
+pub struct Frame {
+    #[cfg(target_os = "macos")]
+    buffer: videotoolbox::PixelBuffer,
+    bitmap: std::sync::OnceLock<Option<Arc<Bitmap>>>,
+}
+
+impl Frame {
+    #[cfg(target_os = "macos")]
+    fn new(buffer: videotoolbox::PixelBuffer) -> Self {
+        Self { buffer, bitmap: std::sync::OnceLock::new() }
+    }
+
+    /// The picture as an RGBA bitmap, made on first use.
+    #[must_use]
+    pub fn bitmap(&self) -> Option<Arc<Bitmap>> {
+        self.bitmap
+            .get_or_init(|| {
+                #[cfg(target_os = "macos")]
+                {
+                    let (w, h, rgba) = self.buffer.to_rgba()?;
+                    Bitmap::from_premultiplied(w, h, rgba).ok().map(Arc::new)
+                }
+                #[cfg(not(target_os = "macos"))]
+                None
+            })
+            .clone()
+    }
+
+    /// Width and height in pixels.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        #[cfg(target_os = "macos")]
+        return self.buffer.size();
+        #[cfg(not(target_os = "macos"))]
+        self.bitmap().map_or((0, 0), |b| (b.width(), b.height()))
+    }
+
+    /// The IOSurface holding the picture, for a layer to show. The frame
+    /// must be kept alive while it is shown: the decoder reuses the
+    /// memory of frames it no longer holds.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn surface(&self) -> Option<objc2_core_foundation::CFRetained<objc2_io_surface::IOSurfaceRef>> {
+        self.buffer.surface()
+    }
+}
+
 /// What script sees of a player (HTML §4.8.11).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
@@ -60,6 +112,9 @@ pub struct Changes {
     pub repaint: bool,
     /// A player's video size became known: lay out again.
     pub relayout: bool,
+    /// A player shown through a layer has a new frame: update the layer,
+    /// without repainting the page.
+    pub frames: bool,
 }
 
 #[derive(Default)]
@@ -71,7 +126,7 @@ struct State {
     duration: Option<f64>,
     error: Option<String>,
     /// Decoded frames by presentation time (µs).
-    frames: BTreeMap<i64, Arc<Bitmap>>,
+    frames: BTreeMap<i64, Arc<Frame>>,
     /// Every sample has been decoded.
     eof: bool,
     /// Every frame presented before this time (µs) has been decoded:
@@ -347,11 +402,9 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
             if s.seek_gen != generation {
                 continue; // a seek started meanwhile: this frame is stale
             }
-            if let Some(p) = picture
-                && let Ok(b) = Bitmap::from_premultiplied(p.width, p.height, p.rgba)
-            {
+            if let Some(p) = picture {
                 let key = micros(track.seconds(p.pts));
-                s.frames.insert(key, Arc::new(b));
+                s.frames.insert(key, Arc::new(Frame::new(p.buffer)));
             }
             // B-frames reorder within a few pictures: the earliest of the
             // next samples bounds what is still to come.
@@ -454,6 +507,8 @@ struct Registry {
     blocking: bool,
     /// Opens nothing (a load's preview paint).
     inert: bool,
+    /// Players shown through layers ([`Media::set_layered`]).
+    layered: std::collections::HashSet<usize>,
 }
 
 impl Media {
@@ -462,7 +517,7 @@ impl Media {
     /// page should show it.
     #[must_use]
     pub fn new(blocking: bool) -> Self {
-        Self { inner: Arc::new(Mutex::new(Registry { players: HashMap::new(), pinned: std::collections::HashSet::new(), blocking, inert: false })) }
+        Self { inner: Arc::new(Mutex::new(Registry { players: HashMap::new(), pinned: std::collections::HashSet::new(), blocking, inert: false, layered: std::collections::HashSet::new() })) }
     }
 
     /// A set that opens no players: videos stay empty boxes. For the paint
@@ -702,7 +757,23 @@ impl Media {
     /// The frame to show now.
     #[must_use]
     pub fn frame(&self, key: usize) -> Option<Arc<Bitmap>> {
-        self.with(key, |s| s.frame_key().and_then(|k| s.frames.get(&k).cloned())).flatten()
+        self.video_frame(key)?.1.bitmap()
+    }
+
+    /// The frame shown now and its presentation time (µs), which changes
+    /// when the next one is due.
+    #[must_use]
+    pub fn video_frame(&self, key: usize) -> Option<(i64, Arc<Frame>)> {
+        self.with(key, |s| s.frame_key().and_then(|k| s.frames.get(&k).map(|f| (k, Arc::clone(f))))).flatten()
+    }
+
+    /// The players whose frames the window shows through layers of their
+    /// own (ADR-0034): a new frame of theirs needs no repaint, so
+    /// [`Media::take_changes`] reports it as [`Changes::frames`] instead.
+    pub fn set_layered(&self, keys: &[usize]) {
+        let mut r = self.registry();
+        r.layered.clear();
+        r.layered.extend(keys.iter().copied());
     }
 
     /// What changed since the last call: a new frame to paint, a size to
@@ -710,15 +781,21 @@ impl Media {
     pub fn take_changes(&self) -> Changes {
         let mut r = self.registry();
         let mut c = Changes::default();
-        for p in r.players.values_mut() {
+        let layered = std::mem::take(&mut r.layered);
+        for (key, p) in &mut r.players {
             let (frame, sized) = {
                 let mut s = p.lock();
                 s.check_end();
                 (s.frame_key(), s.duration.map(|_| (s.width, s.height)))
             };
             if frame != p.shown {
+                // A layer's player repaints only to appear or disappear.
+                if layered.contains(key) && frame.is_some() && p.shown.is_some() {
+                    c.frames = true;
+                } else {
+                    c.repaint = true;
+                }
                 p.shown = frame;
-                c.repaint = true;
             }
             // Also when a source's next segments are of another size.
             if sized.is_some() && sized != p.sized {
@@ -726,6 +803,7 @@ impl Media {
                 c.relayout = true;
             }
         }
+        r.layered = layered;
         c
     }
 

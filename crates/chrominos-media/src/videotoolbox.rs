@@ -10,26 +10,60 @@
 //! by presentation time).
 #![allow(unsafe_code)]
 
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoFormatDescriptionCreateFromH264ParameterSets,
     kCMBlockBufferAssureMemoryNowFlag,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_32BGRA,
 };
+use objc2_io_surface::IOSurfaceRef;
 use objc2_video_toolbox::{VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::{Arc, Mutex};
 
-/// A decoded picture: RGBA rows, top to bottom, and its presentation time
-/// in track units.
+/// A decoded picture as VideoToolbox made it: 32-bit BGRA in
+/// IOSurface-backed memory, which the window can show without copying it
+/// (ADR-0034).
+pub struct PixelBuffer(CFRetained<CVPixelBuffer>);
+
+// SAFETY: Core Video pixel buffers are reference counted Core Foundation
+// objects, retained and released from any thread; their pixels are only
+// read here, under `CVPixelBufferLockBaseAddress`.
+unsafe impl Send for PixelBuffer {}
+// SAFETY: as above; `&PixelBuffer` only reads.
+unsafe impl Sync for PixelBuffer {}
+
+impl PixelBuffer {
+    /// Width and height in pixels.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        let (w, h) = (CVPixelBufferGetWidth(&self.0), CVPixelBufferGetHeight(&self.0));
+        (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0))
+    }
+
+    /// The IOSurface holding the pixels, for a layer to show.
+    #[must_use]
+    pub fn surface(&self) -> Option<CFRetained<IOSurfaceRef>> {
+        CVPixelBufferGetIOSurface(Some(&self.0))
+    }
+
+    /// The pixels copied into tightly packed opaque RGBA rows (for
+    /// drawing in software).
+    #[must_use]
+    pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        // SAFETY: the decoder asked for `kCVPixelFormatType_32BGRA`.
+        unsafe { read_bgra(&self.0) }
+    }
+}
+
+/// A decoded picture and its presentation time in track units.
 pub(crate) struct Picture {
     pub pts: i64,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    pub buffer: PixelBuffer,
 }
 
 /// One H.264 stream's decompression session.
@@ -71,11 +105,13 @@ impl Decoder {
         let format: CFRetained<CMFormatDescription> = unsafe { CFRetained::from_raw(format) };
 
         // Ask for 32-bit BGRA pictures (converted from the decoder's YUV
-        // by VideoToolbox).
+        // by VideoToolbox) in IOSurface memory, which a layer shows as it
+        // is.
         let pixel_format = CFNumber::new_i32(i32::from_ne_bytes(kCVPixelFormatType_32BGRA.to_ne_bytes()));
-        // SAFETY: an immutable `CFString` constant exported by CoreVideo.
-        let key: &CFString = unsafe { kCVPixelBufferPixelFormatTypeKey };
-        let attributes = CFDictionary::<CFString, CFNumber>::from_slices(&[key], &[&pixel_format]);
+        // SAFETY: immutable `CFString` constants exported by CoreVideo.
+        let (format_key, surface_key): (&CFString, &CFString) = unsafe { (kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey) };
+        let surface_properties = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(&[format_key, surface_key], &[pixel_format.as_ref(), surface_properties.as_ref()]);
         let mut session: *mut VTDecompressionSession = null_mut();
         // SAFETY: `format` and `attributes` are live CF objects; a null
         // output callback is allowed when frames are decoded with an
@@ -125,7 +161,9 @@ impl Decoder {
         let handler = block2::RcBlock::new(move |status: i32, _info: VTDecodeInfoFlags, image: *mut CVImageBuffer, pts: CMTime, _duration: CMTime| {
             // SAFETY: VideoToolbox passes a pixel buffer that is valid for
             // the duration of the handler, or null on failure.
-            let picture = if status == 0 && show { unsafe { image.as_ref() }.and_then(|img| unsafe { read_bgra(img) }).map(|(width, height, rgba)| Picture { pts: pts.value, width, height, rgba }) } else { None };
+            // SAFETY: a non-null image is a live pixel buffer for the
+            // duration of the handler; retaining it keeps it past that.
+            let picture = if status == 0 && show { NonNull::new(image).map(|img| Picture { pts: pts.value, buffer: PixelBuffer(unsafe { CFRetained::retain(img) }) }) } else { None };
             if let Ok(mut o) = out.lock() {
                 o.push(picture.ok_or(status));
             }
@@ -196,6 +234,12 @@ fn swizzle_row(bgra: &[u8], rgba: &mut [u8]) {
     }
 }
 
+// The session and format description are thread-safe CF objects, used by
+// one thread at a time here (the player's decoding thread owns them).
+// SAFETY: VideoToolbox sessions and CoreMedia format descriptions may be
+// used from any thread; `Decoder` is moved, never shared.
+unsafe impl Send for Decoder {}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -205,9 +249,3 @@ mod tests {
         assert_eq!(out, [3, 2, 1, 255, 30, 20, 10, 255]);
     }
 }
-
-// The session and format description are thread-safe CF objects, used by
-// one thread at a time here (the player's decoding thread owns them).
-// SAFETY: VideoToolbox sessions and CoreMedia format descriptions may be
-// used from any thread; `Decoder` is moved, never shared.
-unsafe impl Send for Decoder {}

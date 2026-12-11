@@ -33,6 +33,10 @@ use std::time::{Duration, Instant};
 pub use chrominos_net::{NavigationContext, fixup_url};
 /// Keeps compiled scripts on disk between runs (ADR-0029).
 pub use chrominos_js::enable_bytecode_cache;
+/// A decoded video frame (ADR-0034).
+pub use chrominos_media::Frame as VideoFrame;
+/// Where a video was left transparent for a layer to show it (ADR-0034).
+pub use chrominos_gfx::VideoHole;
 pub use forms::{EditKey, PageAction};
 pub use script::set_interactive_loads;
 
@@ -106,6 +110,8 @@ pub struct Page {
     url: Option<Url>,
     /// The document's video players (FR-MEDIA-2), shared with its scripts.
     media: chrominos_media::Media,
+    /// A video shown through a layer has a new frame (ADR-0034).
+    video_frames_changed: bool,
     document: Document,
     stylesheets: Vec<std::sync::Arc<Stylesheet>>,
     /// The document's `@font-face` families.
@@ -377,6 +383,7 @@ impl Page {
         Self {
             url,
             media,
+            video_frames_changed: false,
             document,
             stylesheets,
             web_fonts: Arc::new(web_fonts),
@@ -3055,6 +3062,36 @@ mod tests {
         assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size, from the initialization segment");
         let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));
         assert_eq!(number(&p), 59, "the last frame shows at the end");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn play_before_a_media_source_opens_starts_playback() {
+        // HTML §4.8.11.8: play() while the load is under way leaves
+        // `paused` false, and playback starts once there is data. YouTube
+        // calls it between setting the next video's source and its
+        // `sourceopen`; the player must then start without another play().
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets").canonicalize().unwrap();
+        let base = Url::from_file_path(dir.join("x.html")).unwrap();
+        let hex = |name: &str| std::fs::read(dir.join(name)).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let html = "<!doctype html><body style='margin:0'><video id=v muted></video><script>\
+             const v = document.getElementById('v'); const log = [];\
+             const note = (t) => { log.push(t); document.title = log.join(' '); };\
+             for (const t of ['play','playing','pause','ended']) v.addEventListener(t, () => note(t));\
+             const ms = new MediaSource();\
+             v.src = URL.createObjectURL(ms);\
+             v.play().then(() => note('resolved'));\
+             ms.addEventListener('sourceopen', async () => {\
+               const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.640028\"');\
+               const data = new Uint8Array('VIDEO'.match(/../g).map((h) => parseInt(h, 16))).buffer;\
+               await new Promise((done) => { sb.addEventListener('updateend', done, { once: true }); sb.appendBuffer(data); });\
+               ms.endOfStream();\
+             });\
+             </script>";
+        let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4"));
+        let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
+        poll_until(&mut p, |p| p.title().ends_with(" ended"));
+        assert_eq!(p.title(), "play playing resolved pause ended", "one play() plays the stream to its end");
     }
 
     #[test]

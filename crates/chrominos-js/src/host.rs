@@ -1337,6 +1337,17 @@ fn num_id(v: Option<&HostValue>) -> Option<u64> {
     (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < 9.0e15).then_some(n as u64)
 }
 
+/// Sites Chrome lets play media with sound without a user gesture on a new
+/// profile: its Media Engagement preload list (a component Chrome
+/// downloads; sites where people usually play media) seeds the engagement
+/// score that a fresh profile has not built up yet. Only the entries pages
+/// here need are listed; a site matches with its subdomains.
+const MEDIA_ENGAGEMENT_PRELOAD: &[&str] = &["youtube.com", "youtube-nocookie.com"];
+
+fn high_media_engagement(host: &str) -> bool {
+    MEDIA_ENGAGEMENT_PRELOAD.iter().any(|site| host == *site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1390,15 +1401,4 @@ mod tests {
         assert_eq!(h.call("getAttr", &[HostValue::String("x".into())]), HostValue::Null);
         assert_eq!(h.call("nonsense", &[]), HostValue::Undefined);
     }
-}
-
-/// Sites Chrome lets play media with sound without a user gesture on a new
-/// profile: its Media Engagement preload list (a component Chrome
-/// downloads; sites where people usually play media) seeds the engagement
-/// score that a fresh profile has not built up yet. Only the entries pages
-/// here need are listed; a site matches with its subdomains.
-const MEDIA_ENGAGEMENT_PRELOAD: &[&str] = &["youtube.com", "youtube-nocookie.com"];
-
-fn high_media_engagement(host: &str) -> bool {
-    MEDIA_ENGAGEMENT_PRELOAD.iter().any(|site| host == *site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.')))
 }

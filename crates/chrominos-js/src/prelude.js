@@ -1993,7 +1993,7 @@
   // media engagement. A new profile has no engagement yet, so Chrome
   // seeds it with a preloaded list of sites where people usually play
   // media (YouTube among them): there a video starts with sound unasked.
-  const mediaLog = !!H('apiLog');
+  const mediaLog = H('apiLog') ? {} : null;
   const mayPlayWithSound = () => stickyActivation || H('highMediaEngagement');
   function mediaState(el) {
     let st = mediaStates.get(el);
@@ -2004,14 +2004,19 @@
     return st;
   }
   const fireMedia = (el, type) => {
-    if (mediaLog && type !== 'timeupdate' && type !== 'progress') H('log', 'info', `[media] event ${type} t=${el.currentTime} ready=${el.readyState}`);
+    if (mediaLog && (type !== 'timeupdate' || Date.now() - (mediaLog.last || 0) >= 2000) && type !== 'progress') {
+      if (type === 'timeupdate') mediaLog.last = Date.now();
+      H('log', 'info', `[media] event ${type} t=${el.currentTime} ready=${el.readyState}`);
+    }
     return el.dispatchEvent(new Event(type));
   };
   // Opens the player for the source the load algorithm chose.
   function openPlayer(el, autoplay) {
     const st = mediaState(el);
     st.deferred = false;
-    if (!H('mediaOpen', nid(el), st.src, autoplay, aHas(el, 'loop'))) return false;
+    // play() during the load (§4.8.11.8: `paused` is already false)
+    // starts the player as soon as it has data, as autoplay does.
+    if (!H('mediaOpen', nid(el), st.src, autoplay || !st.paused, aHas(el, 'loop'))) return false;
     st.attached = true;
     H('mediaVolume', nid(el), st.volume, st.muted);
     watchMedia(el);
@@ -5664,7 +5669,9 @@
   function attachSource(el, ms, autoplay) {
     const st = mediaState(el);
     if (ms.__state !== 'closed') return;
-    if (!H('mseOpen', nid(el), autoplay)) return;
+    // play() during the load (YouTube calls it before the source opens)
+    // starts the player as soon as it has data.
+    if (!H('mseOpen', nid(el), autoplay || !st.paused)) return;
     st.attached = true;
     st.source = ms;
     st.deferred = false;

@@ -11,9 +11,11 @@
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject};
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CGPoint};
+use chrominos_engine::VideoFrame;
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize};
+use std::sync::Arc;
 use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth};
-use objc2_quartz_core::{CALayer, CATransaction, kCAGravityTopLeft};
+use objc2_quartz_core::{CALayer, CATransaction, kCAFilterTrilinear, kCAGravityResize, kCAGravityTopLeft};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// A rectangle of device pixels: `[x0, y0, x1, y1)`.
@@ -33,10 +35,38 @@ struct Surface {
     stale: Option<Vec<Rect>>,
 }
 
+/// A video shown through a layer of its own (ADR-0034): where the page
+/// left a hole for it, and the frame to show. Device pixels.
+pub struct Video {
+    /// The video element's node index.
+    pub id: usize,
+    /// The frame's rectangle.
+    pub frame: [f32; 4],
+    /// The clip's bounds there.
+    pub clip: [f32; 4],
+    /// The frame's presentation time: the layer changes when it does.
+    pub time: i64,
+    pub picture: Arc<VideoFrame>,
+}
+
+/// The layers of one video: a clip with the frame inside it.
+struct VideoLayer {
+    clip: Retained<CALayer>,
+    content: Retained<CALayer>,
+    time: Option<i64>,
+    /// The frames shown last: the decoder reuses a frame's memory once
+    /// nothing holds it, and the window server may still be reading the
+    /// one before.
+    held: std::collections::VecDeque<Arc<VideoFrame>>,
+}
+
 /// A window's layer and the surfaces shown in it.
 pub struct Presenter {
     root: Retained<CALayer>,
     layer: Retained<CALayer>,
+    /// Holds the video layers, behind `layer` (the page).
+    videos: Retained<CALayer>,
+    video_layers: std::collections::HashMap<usize, VideoLayer>,
     surfaces: Vec<Surface>,
     size: (u32, u32),
     /// The surface on screen.
@@ -65,10 +95,19 @@ impl Presenter {
         // SAFETY: a constant `CALayerContentsGravity` exported by QuartzCore.
         layer.setContentsGravity(unsafe { kCAGravityTopLeft });
         layer.setOpaque(true);
-        Some(Self { root, layer, surfaces: Vec::new(), size: (0, 0), shown: None })
+        // Videos show through holes in the page: their layers are below it.
+        // The root's sublayer geometry already runs from the top left (the
+        // view is flipped), so the video layers are placed as the frames
+        // have them; only each frame's contents are flipped, as the page's
+        // are.
+        let videos = CALayer::new();
+        root.insertSublayer_below(&videos, Some(&layer));
+        videos.setAnchorPoint(CGPoint::new(0.0, 0.0));
+        Some(Self { root, layer, videos, video_layers: std::collections::HashMap::new(), surfaces: Vec::new(), size: (0, 0), shown: None })
     }
 
-    /// Shows a frame: `pixels` is `width`×`height` opaque RGBA, and
+    /// Shows a frame: `pixels` is `width`×`height` premultiplied RGBA
+    /// (opaque but where videos show through), and
     /// `damage` what differs from the frame before it (`None`: all).
     /// Returns whether it was shown.
     pub fn present(&mut self, pixels: &[u8], width: u32, height: u32, damage: Option<&[Rect]>) -> bool {
@@ -121,10 +160,73 @@ impl Presenter {
     }
 }
 
+impl Presenter {
+    /// Shows `videos` through layers behind the page, which has left holes
+    /// for them, and removes the layers of videos no longer there. A frame
+    /// is shown as the decoder left it, in IOSurface memory: nothing is
+    /// copied, and Core Animation scales it on the GPU (ADR-0034).
+    pub fn set_videos(&mut self, videos: &[Video]) {
+        let k = self.root.contentsScale().max(1.0);
+        let rect = |r: [f32; 4], ox: f32, oy: f32| {
+            CGRect::new(CGPoint::new(f64::from(r[0] - ox) / k, f64::from(r[1] - oy) / k), CGSize::new(f64::from(r[2]) / k, f64::from(r[3]) / k))
+        };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.videos.setFrame(self.root.bounds());
+        self.video_layers.retain(|id, v| {
+            let keep = videos.iter().any(|x| x.id == *id);
+            if !keep {
+                v.clip.removeFromSuperlayer();
+            }
+            keep
+        });
+        static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("CHROMINOS_VIDEO_LOG").is_some());
+        for v in videos {
+            if *LOG {
+                eprintln!("[video] id={} frame={:?} clip={:?} size={:?} t={} scale={k}", v.id, v.frame, v.clip, v.picture.size(), v.time);
+            }
+            let entry = self.video_layers.entry(v.id).or_insert_with(|| {
+                let clip = CALayer::new();
+                clip.setAnchorPoint(CGPoint::new(0.0, 0.0));
+                clip.setMasksToBounds(true);
+                let content = CALayer::new();
+                content.setAnchorPoint(CGPoint::new(0.0, 0.0));
+                content.setGeometryFlipped(true);
+                // SAFETY: constants exported by QuartzCore.
+                unsafe {
+                    content.setContentsGravity(kCAGravityResize);
+                    content.setMinificationFilter(kCAFilterTrilinear);
+                }
+                clip.addSublayer(&content);
+                self.videos.addSublayer(&clip);
+                VideoLayer { clip, content, time: None, held: std::collections::VecDeque::new() }
+            });
+            entry.clip.setFrame(rect(v.clip, 0.0, 0.0));
+            entry.content.setFrame(rect(v.frame, v.clip[0], v.clip[1]));
+            if entry.time != Some(v.time)
+                && let Some(io) = v.picture.surface()
+            {
+                // SAFETY: an `IOSurface` is a valid value for a layer's
+                // `contents`.
+                unsafe { entry.content.setContents(Some(surface_object(&io))) };
+                entry.time = Some(v.time);
+                entry.held.push_back(Arc::clone(&v.picture));
+                while entry.held.len() > 3 {
+                    entry.held.pop_front();
+                }
+            }
+        }
+        // The page is see-through only where it left holes.
+        self.layer.setOpaque(videos.is_empty());
+        CATransaction::commit();
+    }
+}
+
 impl Drop for Presenter {
     fn drop(&mut self) {
         // What is under it (softbuffer's layer) shows again.
         self.layer.removeFromSuperlayer();
+        self.videos.removeFromSuperlayer();
     }
 }
 
@@ -176,7 +278,9 @@ fn copy(io: &IOSurfaceRef, pixels: &[u8], width: u32, height: u32, rects: &[Rect
                     let y = first + i;
                     let src = &pixels[(y * width + x0) * 4..(y * width + x1) * 4];
                     for (d, s) in row[x0 * 4..x1 * 4].as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-                        *d = [s[2], s[1], s[0], 255];
+                        // Premultiplied, as Core Animation reads it: the
+                        // page is transparent where videos show through.
+                        *d = [s[2], s[1], s[0], s[3]];
                     }
                 }
             };

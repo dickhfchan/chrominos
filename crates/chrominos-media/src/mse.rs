@@ -538,10 +538,8 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
         if s.seek_gen != generation {
             continue;
         }
-        if let Some(p) = picture
-            && let Ok(b) = chrominos_gfx::Bitmap::from_premultiplied(p.width, p.height, p.rgba)
-        {
-            s.frames.insert(p.pts, Arc::new(b));
+        if let Some(p) = picture {
+            s.frames.insert(p.pts, Arc::new(crate::Frame::new(p.buffer)));
         }
         cursor = Some((sample.dts, sample.dts + sample.dur));
         decoded_until = decoded_until.max(sample.pts + sample.dur);

@@ -98,6 +98,26 @@ impl Page {
     /// scaled to fit and centred (`object-fit: contain`, the video
     /// default). Returns false when `id` is not a video with either.
     pub(crate) fn paint_video(&self, canvas: &mut Canvas, id: usize, area: RectF) -> bool {
+        // Scaled to fit and centred (`object-fit: contain`).
+        let fit = |bw: f32, bh: f32| {
+            let k = (area.w / bw).min(area.h / bh);
+            let (w, h) = (bw * k, bh * k);
+            RectF::new(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h)
+        };
+        // The window shows a playing frame through a layer of its own,
+        // behind the page: the page leaves a hole there (ADR-0034).
+        if let Some((_, frame)) = self.media.video_frame(id) {
+            #[allow(clippy::cast_precision_loss)]
+            let (bw, bh) = (frame.size().0 as f32, frame.size().1 as f32);
+            if bw > 0.0 && bh > 0.0 && area.w > 0.0 && area.h > 0.0 {
+                canvas.push_clip(area);
+                let punched = canvas.punch_video_hole(id, fit(bw, bh));
+                canvas.pop_clip();
+                if punched {
+                    return true;
+                }
+            }
+        }
         let poster = || self.images.posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
         let Some(bitmap) = self.media.frame(id).or_else(poster) else { return self.media.has(id) };
         #[allow(clippy::cast_precision_loss)]
@@ -105,9 +125,7 @@ impl Page {
         if bw <= 0.0 || bh <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
             return true;
         }
-        let k = (area.w / bw).min(area.h / bh);
-        let (w, h) = (bw * k, bh * k);
-        let rect = RectF::new(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h);
+        let rect = fit(bw, bh);
         canvas.push_clip(area);
         let mut list = DisplayList::default();
         list.push(DisplayItem::Image { rect, bitmap });
@@ -124,7 +142,27 @@ impl Page {
         if c.relayout {
             self.update_rendering();
         }
+        self.video_frames_changed |= c.frames;
         c.relayout || c.repaint
+    }
+
+    /// The frame a video shows now and its presentation time (µs), for
+    /// the window to show through a layer.
+    #[must_use]
+    pub fn video_frame(&self, id: usize) -> Option<(i64, Arc<chrominos_media::Frame>)> {
+        self.media.video_frame(id)
+    }
+
+    /// Tells the players which videos the window shows through layers:
+    /// their new frames then need no repaint (ADR-0034).
+    pub fn set_video_layers(&self, ids: &[usize]) {
+        self.media.set_layered(ids);
+    }
+
+    /// Whether a video shown through a layer has a new frame since the
+    /// last poll (the window updates the layer without a repaint).
+    pub fn take_video_frames(&mut self) -> bool {
+        std::mem::take(&mut self.video_frames_changed)
     }
 
     /// When the players next need [`Page::poll_scripts`].

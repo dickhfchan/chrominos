@@ -204,8 +204,20 @@ impl App {
         let scale = self.scale();
         let Some(state) = &mut self.state else { return };
         let started = std::time::Instant::now();
-        if frame::Retained::compose(&mut state.frame, &self.browser, &self.ui, w, h, scale).is_err() {
+        // Videos show through layers of their own where the window
+        // presents through IOSurface (ADR-0034).
+        #[cfg(target_os = "macos")]
+        let video_holes = state.presenter.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let video_holes = false;
+        if frame::Retained::compose(&mut state.frame, &self.browser, &self.ui, w, h, scale, video_holes).is_err() {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref()) {
+            // Before the page: a hole never shows what is behind the
+            // window.
+            p.set_videos(&videos(&self.browser, f.video_holes()));
         }
         let Some(canvas) = state.frame.as_ref().map(frame::Retained::canvas) else { return };
         let (Some(pw), Some(ph)) = (NonZeroU32::new(canvas.width()), NonZeroU32::new(canvas.height())) else { return };
@@ -236,7 +248,8 @@ impl App {
         // Slow frames, with the layout log (TESTING.md).
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if started.elapsed().as_millis() >= 12 && *LOG.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some()) {
-            eprintln!("[paint] {} ms, of which {} ms to draw and {} ms to copy; {pw}x{ph} px", started.elapsed().as_millis(), drawn.as_millis(), (composed - drawn).as_millis());
+            let rects = state.frame.as_ref().and_then(frame::Retained::damage).map_or_else(|| "whole".to_owned(), |d| format!("{} rects {:?}", d.len(), d));
+            eprintln!("[paint] {} ms, of which {} ms to draw and {} ms to copy; {pw}x{ph} px; {rects}", started.elapsed().as_millis(), drawn.as_millis(), (composed - drawn).as_millis());
         }
     }
 
@@ -755,6 +768,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
+        // A new frame of a video shown through a layer: only the layer
+        // changes.
+        #[cfg(target_os = "macos")]
+        if let Some(page) = self.browser.tabs.get_mut(active).and_then(|t| t.page.as_mut())
+            && page.take_video_frames()
+            && let Some(state) = self.state.as_mut()
+            && let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref())
+        {
+            p.set_videos(&videos(&self.browser, f.video_holes()));
+        }
         let mut repaint = false;
         for action in actions {
             match action {
@@ -861,4 +884,21 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+}
+
+/// The videos of the active page the window shows through layers: where
+/// its last frame left holes for them, with the frames to show now.
+/// The page is told which they are, so their new frames need no repaint.
+#[cfg(target_os = "macos")]
+fn videos(browser: &Browser, holes: &[chrominos_engine::VideoHole]) -> Vec<crate::present::Video> {
+    let Some(page) = browser.tabs.get(browser.active).and_then(|t| t.page.as_ref()) else { return Vec::new() };
+    let out: Vec<crate::present::Video> = holes
+        .iter()
+        .filter_map(|h| {
+            let (time, picture) = page.video_frame(h.id)?;
+            Some(crate::present::Video { id: h.id, frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h], clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h], time, picture })
+        })
+        .collect();
+    page.set_video_layers(&out.iter().map(|v| v.id).collect::<Vec<_>>());
+    out
 }

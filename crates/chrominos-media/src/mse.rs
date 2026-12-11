@@ -540,6 +540,7 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
         }
         if let Some(p) = picture {
             s.frames.insert(p.pts, Arc::new(crate::Frame::new(p.buffer)));
+            s.decoded += 1;
         }
         cursor = Some((sample.dts, sample.dts + sample.dur));
         decoded_until = decoded_until.max(sample.pts + sample.dur);

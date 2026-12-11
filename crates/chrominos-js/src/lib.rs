@@ -41,6 +41,7 @@ mod compression;
 mod crypto;
 mod mail;
 mod net;
+mod storage;
 pub mod quickjs;
 pub mod v8;
 
@@ -54,6 +55,7 @@ fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
     }
 }
 pub use bytecode::enable_bytecode_cache;
+pub use storage::{enable_local_storage, save_local_storage};
 
 /// Device pixels per CSS pixel, times 100: what `window.devicePixelRatio`
 /// reports. 1 until the embedder says otherwise (headless runs and the

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 /// Frames decoded ahead of the clock.
-const AHEAD: usize = 4;
+const AHEAD: usize = 6;
 
 /// One decoded picture. On macOS it stays in the decoder's IOSurface
 /// memory, which the window shows through a layer without copying it
@@ -103,6 +103,9 @@ pub struct Status {
     pub seeking: bool,
     /// Why the resource failed (fetch, format or decoder), if it did.
     pub error: Option<String>,
+    /// Frames decoded so far (`getVideoPlaybackQuality().totalVideoFrames`;
+    /// none are dropped: they are decoded ahead and shown as they come).
+    pub frames: u64,
 }
 
 /// What changed since [`Media::take_changes`] was last called.
@@ -127,6 +130,8 @@ struct State {
     error: Option<String>,
     /// Decoded frames by presentation time (µs).
     frames: BTreeMap<i64, Arc<Frame>>,
+    /// How many frames have been decoded (`totalVideoFrames`).
+    decoded: u64,
     /// Every sample has been decoded.
     eof: bool,
     /// Every frame presented before this time (µs) has been decoded:
@@ -405,6 +410,7 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
             if let Some(p) = picture {
                 let key = micros(track.seconds(p.pts));
                 s.frames.insert(key, Arc::new(Frame::new(p.buffer)));
+                s.decoded += 1;
             }
             // B-frames reorder within a few pictures: the earliest of the
             // next samples bounds what is still to come.
@@ -745,6 +751,7 @@ impl Media {
             ended: s.ended,
             seeking: s.seeking(),
             error: s.error.clone(),
+            frames: s.decoded,
         })
     }
 

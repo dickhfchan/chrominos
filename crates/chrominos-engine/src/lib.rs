@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 pub use chrominos_net::{NavigationContext, fixup_url};
 /// Keeps compiled scripts on disk between runs (ADR-0029).
 pub use chrominos_js::enable_bytecode_cache;
+pub use chrominos_js::{enable_local_storage, save_local_storage};
 /// A decoded video frame (ADR-0034).
 pub use chrominos_media::Frame as VideoFrame;
 /// Where a video was left transparent for a layer to show it (ADR-0034).
@@ -3196,6 +3197,25 @@ mod tests {
         // The frame number along the top band (8 blocks of 40 px).
         let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));
         assert_eq!(number(&p), 59, "the last frame shows at the end");
+    }
+
+    /// What a streaming site asks before choosing a format: 1080p at 60
+    /// frames a second plays (VideoToolbox decodes, a layer shows it);
+    /// more does not.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn sites_are_told_which_formats_play() {
+        let html = "<!doctype html><body><script>\
+             const t = (s) => +MediaSource.isTypeSupported(s);\
+             const v = (framerate, width) => ({ type: 'media-source', video: { contentType: 'video/mp4; codecs=\"avc1.640028\"', width, height: width * 9 / 16, bitrate: 5e6, framerate } });\
+             Promise.all([v(60, 1920), v(61, 1920), v(30, 3840)].map((c) => navigator.mediaCapabilities.decodingInfo(c))).then((r) => {\
+               document.title = [t('video/mp4; codecs=\"avc1.64002a\"; width=1920; height=1080; framerate=60'), t('video/mp4; codecs=\"avc1.64002a\"; framerate=61'),\
+                 r.map((i) => +i.supported + '' + +i.smooth).join(' '), navigator.mediaCapabilities instanceof MediaCapabilities].join(',');\
+             });\
+             </script>";
+        let mut p = Page::from_html(html, Some(Url::parse("https://video.test/").unwrap()), Viewport::new(200, 100));
+        poll_until(&mut p, |p| p.title().contains(','));
+        assert_eq!(p.title(), "1,0,11 00 00,true");
     }
 
     #[test]

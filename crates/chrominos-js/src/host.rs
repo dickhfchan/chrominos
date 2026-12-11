@@ -934,9 +934,25 @@ impl Host {
                     HostValue::Bool(st.ended),
                     HostValue::Bool(st.seeking),
                     st.error.map_or(HostValue::Null, HostValue::String),
+                    #[allow(clippy::cast_precision_loss)]
+                    HostValue::Number(st.frames as f64),
                 ])
             }
             "parentOrigin" => self.parent_origin.clone().map_or(HostValue::Null, HostValue::String),
+            // ---- localStorage kept between runs (see crate::storage) ----
+            "storageLoad" => crate::storage::load(&s(0)).map_or(HostValue::Null, HostValue::String),
+            "storageSet" => {
+                crate::storage::set(&s(0), &s(1), &s(2));
+                HostValue::Undefined
+            }
+            "storageRemove" => {
+                crate::storage::remove(&s(0), Some(&s(1)));
+                HostValue::Undefined
+            }
+            "storageClear" => {
+                crate::storage::remove(&s(0), None);
+                HostValue::Undefined
+            }
             "windowName" => HostValue::String(self.window_name.clone()),
             // ---- workers and transferred ports (see crate::mail) ----
             "isWorker" => HostValue::Bool(self.worker.is_some()),

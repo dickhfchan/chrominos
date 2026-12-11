@@ -111,9 +111,12 @@ fn main() -> ExitCode {
             // renders and comparisons start with no cookies.
             if let Some(file) = cookie_file() {
                 chrominos_net::enable_cookie_store(&file);
+                // localStorage beside the cookies, kept or not with them.
+                chrominos_engine::enable_local_storage(&file.with_file_name("Local Storage.json"));
             }
             let r = urls.and_then(|u| app::run(u).map_err(|e| e.to_string()));
             chrominos_net::save_cookies();
+            chrominos_engine::save_local_storage();
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),

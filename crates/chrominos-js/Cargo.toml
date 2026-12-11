@@ -28,6 +28,6 @@ tiny-skia.workspace = true
 image.workspace = true
 chrominos-gfx.workspace = true
 miniz_oxide.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true

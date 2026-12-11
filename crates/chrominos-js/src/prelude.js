@@ -2366,7 +2366,12 @@
     height: { get() { return Number.parseInt(aGet(this, 'height'), 10) >>> 0; }, set(v) { aSet(this, 'height', String(v >>> 0)); }, configurable: true, enumerable: true },
   });
   Object.assign(g.HTMLVideoElement.prototype, {
-    getVideoPlaybackQuality() { return { creationTime: performance.now(), droppedVideoFrames: 0, totalVideoFrames: 0, corruptedVideoFrames: 0 }; },
+    // Frames decoded so far; none dropped (decoded ahead, shown through a
+    // layer as they come). Sites lower their quality on a dropped share.
+    getVideoPlaybackQuality() {
+      const s = attachedStatus(this);
+      return { creationTime: performance.now(), droppedVideoFrames: 0, totalVideoFrames: (s && s[9]) || 0, corruptedVideoFrames: 0 };
+    },
     requestPictureInPicture() { return Promise.reject(domError('NotSupportedError', 'Picture-in-Picture is not supported.')); },
     requestVideoFrameCallback() { return 0; },
     cancelVideoFrameCallback() {},
@@ -4722,6 +4727,20 @@
   // A Proxy makes `storage.key = v` / `storage.key` / `delete` behave as
   // the named-property setters, getters and deleters do.
   const storageData = new WeakMap();
+  // An area's items; a kept one (localStorage of a network origin, in the
+  // window) also tells the store each change (FR-JS-24).
+  class StorageMap extends Map {
+    constructor(origin) {
+      super();
+      this.origin = origin;
+      const saved = origin ? H('storageLoad', origin) : null;
+      if (saved === null || saved === undefined) { this.origin = null; return; }
+      try { for (const [k, v] of JSON.parse(saved)) super.set(k, v); } catch (e) { /* an unreadable area starts empty */ }
+    }
+    set(k, v) { super.set(k, v); if (this.origin) H('storageSet', this.origin, k, v); return this; }
+    delete(k) { const had = super.delete(k); if (had && this.origin) H('storageRemove', this.origin, k); return had; }
+    clear() { super.clear(); if (this.origin) H('storageClear', this.origin); }
+  }
   class Storage {
     get length() { return storageData.get(this).size; }
     key(i) { const k = [...storageData.get(this).keys()][i]; return k === undefined ? null : k; }
@@ -4730,9 +4749,9 @@
     removeItem(k) { storageData.get(this).delete(String(k)); }
     clear() { storageData.get(this).clear(); }
   }
-  const makeStorage = () => {
+  const makeStorage = (origin) => {
     const target = Object.create(Storage.prototype);
-    const map = new Map();
+    const map = new StorageMap(origin);
     const proxy = new Proxy(target, {
       get(t, k, r) {
         if (typeof k === 'symbol' || k in Storage.prototype) return Reflect.get(t, k, proxy);
@@ -4750,7 +4769,7 @@
     storageData.set(target, map);
     return proxy;
   };
-  const localStorage = makeStorage();
+  const localStorage = makeStorage(/^https?:/.test(location.protocol) ? location.origin : null);
   const sessionStorage = makeStorage();
 
   // Chrome's fixed plugin list (the built-in PDF viewer under five names)
@@ -5473,8 +5492,9 @@
 
   // ---- Media Source Extensions (W3C MSE; FR-MEDIA-4) ---------------------------
   // The engine's players take ISO BMFF streams of H.264 and AAC-LC, at
-  // most 1080p and 30 frames a second (frames are converted and drawn in
-  // software): what `isTypeSupported` says, so a site offers those.
+  // most 1080p and 60 frames a second (VideoToolbox decodes, layers show
+  // the frames, ADR-0034): what `isTypeSupported` says, so a site offers
+  // those.
   function sourceType(type) {
     const m = /^\s*(video|audio)\/mp4\s*((?:;[^;]*)*)$/i.exec(String(type));
     if (!m || !H('mediaSupported')) return null;
@@ -5489,7 +5509,7 @@
       if (/^mp4a\.40\.0?2$/i.test(c)) continue;
       return null;
     }
-    if (Number(params.width) > 1920 || Number(params.height) > 1088 || Number(params.framerate) > 30) return null;
+    if (Number(params.width) > 1920 || Number(params.height) > 1088 || Number(params.framerate) > 60) return null;
     if (params.eotf && params.eotf !== 'bt709') return null;
     return { video };
   }
@@ -5664,6 +5684,24 @@
     clearLiveSeekableRange() {}
   }
   for (const C of [MediaSource, SourceBuffer, SourceBufferList]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+  // Media Capabilities (W3C): what decodes, and smoothly. The players'
+  // formats as `isTypeSupported` names them; VideoToolbox decodes them in
+  // hardware, so all are smooth and power efficient.
+  class MediaCapabilities {
+    decodingInfo(config) {
+      if (!config || typeof config !== 'object' || !['file', 'media-source', 'webrtc'].includes(config.type) || (!config.video && !config.audio)) {
+        return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The provided value is not a valid MediaDecodingConfiguration."));
+      }
+      const v = config.video, a = config.audio;
+      const ok = (!v || sourceType(`${v.contentType}; width=${v.width}; height=${v.height}; framerate=${v.framerate}`) !== null)
+        && (!a || sourceType(String(a.contentType)) !== null)
+        && config.type !== 'webrtc';
+      return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: ok, configuration: config });
+    }
+    encodingInfo() { return Promise.resolve({ supported: false, smooth: false, powerEfficient: false }); }
+  }
+  Object.defineProperty(MediaCapabilities.prototype, Symbol.toStringTag, { value: 'MediaCapabilities', configurable: true });
+  Object.defineProperty(navigator, 'mediaCapabilities', { value: new MediaCapabilities(), configurable: true, enumerable: true });
   // Attaches a MediaSource to a media element (§2.4.1): the element gets
   // a player fed by the source's buffers, and the source opens.
   function attachSource(el, ms, autoplay) {
@@ -6864,7 +6902,7 @@
     }
   }
   const props = {
-    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, MediaSource, SourceBuffer, SourceBufferList,
+    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
     window: g, self: g, top: framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
     MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,

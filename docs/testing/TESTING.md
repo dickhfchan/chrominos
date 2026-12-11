@@ -32,8 +32,10 @@ Global options: `--width 800 --height 600` (viewport), `--tolerance 24`
 
 `CHROMINOS_GPU=1` rasterises Chrominos's side on the GPU (`chrominos-gpu`,
 ADR-0036) instead of the CPU, so both rasterisers are held to the same
-budgets. It prints the adapter, and for each page what the GPU path drew
-through CPU patches (`[gpu] page: … fallback {…}`).
+budgets. Pages that can be (`chrominos_gpu::can_tile`) are drawn as the
+window draws them, scrolling content in tiles with fixed content over it.
+It prints the adapter, and for each page drawn as one list or with CPU
+patches how (`[gpu] page: tiled | not tileable; … fallback {…}`).
 
 For each page the harness:
 

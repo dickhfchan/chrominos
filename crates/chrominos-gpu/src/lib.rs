@@ -26,10 +26,98 @@ pub struct Stats {
     pub embeds: usize,
     /// Groups composited from offscreen textures.
     pub layers: usize,
+    /// Page tiles drawn ([`GpuRaster::draw_tiled`]).
+    pub tiles: usize,
 }
 
 /// Paints an embed (its id) into an area (CSS px) of a canvas.
 pub type EmbedPainter<'a> = dyn Fn(&mut Canvas, usize, RectF) + Sync + 'a;
+
+/// Which of a list's content a pass draws (stage 2: the page's scrolling
+/// content in tiles, fixed and sticky content over them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Layering {
+    /// All of it.
+    #[default]
+    All,
+    /// What scrolls with the page: not fixed or sticky content.
+    Scrolled,
+    /// Fixed and sticky content only.
+    Overlay,
+}
+
+/// Whether `list` can be drawn as scrolling content in tiles with its
+/// fixed and sticky content over them ([`GpuRaster::draw_tiled`]): when
+/// nothing that scrolls paints after fixed or sticky content, so drawing
+/// that content last keeps the paint order, and there is no transform (a
+/// transformed group is drawn untransformed into a layer bounded by its
+/// target: content a tile's neighbour holds could land in the tile).
+#[must_use]
+pub fn can_tile(list: &DisplayList) -> bool {
+    let (mut fixed, mut sticky) = (0u32, Vec::<bool>::new());
+    let mut overlay_seen = false;
+    for item in &list.items {
+        match item {
+            DisplayItem::PushTransform(_) => return false,
+            DisplayItem::PushFixed => fixed += 1,
+            DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+            DisplayItem::PushOffset { .. } => sticky.push(false),
+            DisplayItem::PushSticky(_) => sticky.push(true),
+            DisplayItem::PopOffset => {
+                sticky.pop();
+            }
+            DisplayItem::PushClip(_)
+            | DisplayItem::PushClipRRect(_)
+            | DisplayItem::PopClip
+            | DisplayItem::PushOpacity(_)
+            | DisplayItem::PopOpacity
+            | DisplayItem::PopTransform
+            | DisplayItem::PushMask(_)
+            | DisplayItem::PopMask => {}
+            _ => {
+                if fixed > 0 || sticky.contains(&true) {
+                    overlay_seen = true;
+                } else if overlay_seen {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A page drawn as scrolling content in tiles ([`GpuRaster::draw_tiled`]).
+pub struct TiledPage<'a> {
+    /// The page's list.
+    pub list: &'a DisplayList,
+    /// Device px per CSS px.
+    pub scale: f32,
+    /// Device position of the page's origin when not scrolled.
+    pub origin: (f32, f32),
+    /// Scroll offset (CSS px).
+    pub scroll_y: f32,
+    /// Device rectangle the page shows in.
+    pub clip: RectF,
+    /// Paints embedded content, as [`Pass::embed`].
+    pub embed: Option<&'a EmbedPainter<'a>>,
+    /// Leaves videos as holes, as [`Pass::video_holes`].
+    pub video_holes: bool,
+    /// What changed since the last tiled frame, in CSS px from the page's
+    /// origin: the tiles there are drawn again. `None`: all of them.
+    pub invalid: Option<&'a [RectF]>,
+}
+
+/// Side of a page tile, device px.
+const TILE: u32 = 512;
+
+/// A drawn tile of a page's scrolling content.
+struct Tile {
+    view: wgpu::TextureView,
+    _texture: wgpu::Texture,
+    /// Video holes in it, tile px.
+    holes: Vec<chrominos_gfx::VideoHole>,
+    used: u64,
+}
 
 /// One display list to draw into a frame, at an offset and scale.
 pub struct Pass<'a> {
@@ -53,6 +141,8 @@ pub struct Pass<'a> {
     /// left as transparent holes ([`Canvas::punch_video_hole`]), outside
     /// groups; [`GpuRaster::video_holes`] says where.
     pub video_holes: bool,
+    /// Which content it draws.
+    pub layer: Layering,
 }
 
 #[repr(C)]
@@ -192,6 +282,15 @@ enum Group {
     Mask(Option<(tiny_skia::Pixmap, usize, usize)>),
 }
 
+/// A recorded frame: its commands, the layers they composite, the
+/// textures they sample and the edges of their paths.
+struct Recorded {
+    root: Vec<Cmd>,
+    layers: Vec<Layer>,
+    textures: Vec<wgpu::TextureView>,
+    edges: Vec<[f32; 4]>,
+}
+
 /// A finished group, rendered before the targets that composite it.
 struct Layer {
     cmds: Vec<Cmd>,
@@ -236,6 +335,10 @@ pub struct GpuRaster {
     holes: Vec<chrominos_gfx::VideoHole>,
     /// The frame kept between frames, drawn over where damaged.
     frame: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// Tiles of the page's scrolling content, by column and row, and the
+    /// scale they were drawn at.
+    tiles: HashMap<(i32, i32), Tile>,
+    tile_scale: f32,
     /// CPU patches kept across frames, by device area: the item, where
     /// it was drawn from (CSS offset and scale) and the frame last used.
     /// A frame mostly draws what the one before drew.
@@ -439,6 +542,8 @@ impl GpuRaster {
             holes: Vec::new(),
             patches: HashMap::new(),
             frame: None,
+            tiles: HashMap::new(),
+            tile_scale: 0.0,
         };
         raster.prepare(FORMAT);
         Some(raster)
@@ -521,13 +626,116 @@ impl GpuRaster {
         self.frame_no += 1;
         self.stats = Stats::default();
         self.holes.clear();
-        let mut rec = Recorder { raster: self, fonts, width, height, targets: vec![Target { cmds: Vec::new(), drawn: None }], layers: Vec::new(), textures: Vec::new(), edges: Vec::new() };
+        let frame = self.record(fonts, width, height, Vec::new(), Vec::new(), passes);
+        self.execute(&frame, width, height, background, damage);
+    }
+
+    /// Records `passes` into a `width`×`height` target, after `root`
+    /// (commands on its textures `textures`).
+    fn record(&mut self, fonts: &FontContext, width: u32, height: u32, root: Vec<Cmd>, textures: Vec<wgpu::TextureView>, passes: &[Pass<'_>]) -> Recorded {
+        let mut rec = Recorder { raster: self, fonts, width, height, targets: vec![Target { cmds: root, drawn: None }], layers: Vec::new(), textures, edges: Vec::new() };
         for pass in passes {
             rec.pass(pass);
         }
         let Recorder { targets, layers, textures, edges, .. } = rec;
-        let root = targets.into_iter().next().map_or_else(Vec::new, |t| t.cmds);
-        self.execute(&root, &layers, &textures, &edges, width, height, background, damage);
+        Recorded { root: targets.into_iter().next().map_or_else(Vec::new, |t| t.cmds), layers, textures, edges }
+    }
+
+    /// Draws a frame of a page whose scrolling content is kept in tiles
+    /// (ADR-0036, stage 2): the tiles in view, drawing those missing or
+    /// [`TiledPage::invalid`], placed at the scroll offset, then `overlays`
+    /// (the page's fixed and sticky content, [`Layering::Overlay`], and
+    /// whatever else goes over it). A scroll draws only the tiles it
+    /// brings into view. Into the kept frame, whole.
+    pub fn draw_tiled(&mut self, page: &TiledPage<'_>, overlays: &[Pass<'_>], fonts: &FontContext, width: u32, height: u32, background: Color) {
+        self.frame_no += 1;
+        self.stats = Stats::default();
+        let k = page.scale;
+        // What changed: its tiles go (a margin for anti-aliasing).
+        if self.tile_scale.to_bits() != k.to_bits() || page.invalid.is_none() {
+            self.tiles.clear();
+            self.tile_scale = k;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let t = TILE as f32;
+        let span = |a: f32, b: f32| {
+            #[allow(clippy::cast_possible_truncation)]
+            let (a, b) = ((a / t).floor() as i32, (b / t).ceil() as i32);
+            a..b
+        };
+        for r in page.invalid.unwrap_or(&[]) {
+            let (x0, y0, x1, y1) = (r.x * k - 2.0, r.y * k - 2.0, (r.x + r.w) * k + 2.0, (r.y + r.h) * k + 2.0);
+            let (cols, rows) = (span(x0, x1), span(y0, y1));
+            self.tiles.retain(|(c, r), _| !(cols.contains(c) && rows.contains(r)));
+        }
+        // The tiles in view: page device px, from the page's origin.
+        let scroll = page.scroll_y * k;
+        let clip = page.clip.intersect(&RectF::new(0.0, 0.0, width as f32, height as f32));
+        let (vx, vy) = (clip.x - page.origin.0, clip.y - page.origin.1 + scroll);
+        let (cols, rows) = (span(vx, vx + clip.w), span(vy, vy + clip.h));
+        let now = self.frame_no;
+        for row in rows.clone() {
+            for col in cols.clone() {
+                if let Some(tile) = self.tiles.get_mut(&(col, row)) {
+                    tile.used = now;
+                    continue;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let (tx, ty) = (col as f32 * t, row as f32 * t);
+                let pass = Pass { list: page.list, scale: k, dx: -tx / k, dy: -ty / k, scroll_y: 0.0, clip: None, embed: page.embed, video_holes: page.video_holes, layer: Layering::Scrolled };
+                self.holes.clear();
+                let rec = self.record(fonts, TILE, TILE, Vec::new(), Vec::new(), &[pass]);
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("tile"),
+                    size: wgpu::Extent3d { width: TILE, height: TILE, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                self.run(&rec, &view, TILE, TILE, background, None);
+                self.stats.tiles += 1;
+                let holes = std::mem::take(&mut self.holes);
+                self.tiles.insert((col, row), Tile { view, _texture: texture, holes, used: now });
+            }
+        }
+        // Tiles far out of view go: those of two views above and below
+        // are kept.
+        let keep = (rows.start - 2 * rows.len() as i32)..(rows.end + 2 * rows.len() as i32);
+        self.tiles.retain(|(_, r), tile| keep.contains(r) || tile.used == now);
+        // The frame: the tiles, replacing what is under them (a video hole
+        // stays a hole), then the overlays.
+        let scissor = pixel_area(clip);
+        let (mut root, mut textures) = (Vec::new(), Vec::new());
+        self.holes.clear();
+        for row in rows {
+            for col in cols.clone() {
+                let Some(tile) = self.tiles.get(&(col, row)) else { continue };
+                #[allow(clippy::cast_precision_loss)]
+                let (x, y) = (page.origin.0 + col as f32 * t, page.origin.1 + row as f32 * t - scroll);
+                textures.push(tile.view.clone());
+                root.push(Cmd::Quad { tex: Tex::Image(textures.len() - 1), linear: false, quad: quad_instance([x, y, x + t, y + t], IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, None), scissor, blend: Blend::Copy });
+                for h in &tile.holes {
+                    let mut h = *h;
+                    h.frame.x += x;
+                    h.frame.y += y;
+                    h.clip = RectF::new(h.clip.x + x, h.clip.y + y, h.clip.w, h.clip.h).intersect(&clip);
+                    if h.clip.is_empty() {
+                        continue;
+                    }
+                    match self.holes.iter_mut().find(|o| o.id == h.id) {
+                        Some(o) if o.frame == h.frame => o.clip = o.clip.union(&h.clip),
+                        Some(_) => {}
+                        None => self.holes.push(h),
+                    }
+                }
+            }
+        }
+        let frame = self.record(fonts, width, height, root, textures, overlays);
+        self.execute(&frame, width, height, background, None);
     }
 
     /// The kept frame's premultiplied RGBA pixels.
@@ -599,40 +807,58 @@ impl GpuRaster {
         &self.holes
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn execute(&mut self, root: &[Cmd], layers: &[Layer], textures: &[wgpu::TextureView], edges: &[[f32; 4]], width: u32, height: u32, background: Color, damage: Option<&[[u32; 4]]>) {
-        // The frame's path edges, one buffer for all its targets (never
-        // empty: a binding needs a size).
-        let edge_data: &[[f32; 4]] = if edges.is_empty() { &[[0.0; 4]] } else { edges };
-        let edge_buf = wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(edge_data), usage: wgpu::BufferUsages::STORAGE });
-        let edge_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("edges"), layout: &self.edges_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: edge_buf.as_entire_binding() }] });
-        let mut pool = std::mem::take(&mut self.targets);
-        let mut make_target = |w: u32, h: u32, label: &str| {
-            let (w, h) = (w.max(1), h.max(1));
-            if let Some(t) = pool.get_mut(&(w, h)).and_then(Vec::pop) {
-                return t;
-            }
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    /// Draws `frame` into the kept frame: only `damage`, or all of it
+    /// (`None`, or a new size).
+    fn execute(&mut self, frame: &Recorded, width: u32, height: u32, background: Color, damage: Option<&[[u32; 4]]>) {
+        let kept = self.frame.take().filter(|(t, _)| t.width() == width.max(1) && t.height() == height.max(1));
+        let damage = damage.filter(|_| kept.is_some());
+        let target = kept.unwrap_or_else(|| {
+            let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("frame"),
+                size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
-            })
-        };
-        let layer_textures: Vec<wgpu::Texture> = layers.iter().map(|l| make_target(l.area[2] - l.area[0], l.area[3] - l.area[1], "layer")).collect();
-        // The kept frame: drawn over where damaged, made anew at a new size.
-        let kept = self.frame.take().filter(|(t, _)| t.width() == width.max(1) && t.height() == height.max(1));
-        let damage = damage.filter(|_| kept.is_some());
-        let frame = kept.unwrap_or_else(|| {
-            let t = make_target(width, height, "frame");
+            });
             let v = t.create_view(&wgpu::TextureViewDescriptor::default());
             (t, v)
         });
-        drop(make_target);
+        self.run(frame, &target.1, width, height, background, damage);
+        self.frame = Some(target);
+    }
+
+    /// Draws `frame` into `dest`, `width`×`height`: only the rectangles
+    /// `damage`, each cleared to `background` and everything in it
+    /// scissored to it, or all of it over `background` (`None`).
+    fn run(&mut self, frame: &Recorded, dest: &wgpu::TextureView, width: u32, height: u32, background: Color, damage: Option<&[[u32; 4]]>) {
+        let Recorded { root, layers, textures, edges } = frame;
+        // The frame's path edges, one buffer for all its targets (never
+        // empty: a binding needs a size).
+        let edge_data: &[[f32; 4]] = if edges.is_empty() { &[[0.0; 4]] } else { edges };
+        let edge_buf = wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(edge_data), usage: wgpu::BufferUsages::STORAGE });
+        let edge_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("edges"), layout: &self.edges_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: edge_buf.as_entire_binding() }] });
+        let mut pool = std::mem::take(&mut self.targets);
+        let layer_textures: Vec<wgpu::Texture> = layers
+            .iter()
+            .map(|l| {
+                let (w, h) = ((l.area[2] - l.area[0]).max(1), (l.area[3] - l.area[1]).max(1));
+                pool.get_mut(&(w, h)).and_then(Vec::pop).unwrap_or_else(|| {
+                    self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("layer"),
+                        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                })
+            })
+            .collect();
         self.targets = pool;
         let layer_views: Vec<wgpu::TextureView> = layer_textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect();
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
@@ -658,16 +884,15 @@ impl GpuRaster {
                         }
                     }
                 }
-                self.encode(&mut encoder, &frame.1, FORMAT, [0, 0], [width, height], &cmds, &layer_views, textures, &edge_group, None);
+                self.encode(&mut encoder, dest, FORMAT, [0, 0], [width, height], &cmds, &layer_views, textures, &edge_group, None);
             }
             None => {
                 let bg = wgpu::Color { r: f64::from(background.r) / 255.0, g: f64::from(background.g) / 255.0, b: f64::from(background.b) / 255.0, a: f64::from(background.a) / 255.0 };
                 let bg = wgpu::Color { r: bg.r * bg.a, g: bg.g * bg.a, b: bg.b * bg.a, a: bg.a };
-                self.encode(&mut encoder, &frame.1, FORMAT, [0, 0], [width, height], root, &layer_views, textures, &edge_group, Some(bg));
+                self.encode(&mut encoder, dest, FORMAT, [0, 0], [width, height], root, &layer_views, textures, &edge_group, Some(bg));
             }
         }
         self.queue.submit([encoder.finish()]);
-        self.frame = Some(frame);
         self.recycle(layer_textures, None);
     }
 
@@ -913,7 +1138,8 @@ impl Recorder<'_> {
         let mut clips: Vec<Clip> = pass.clip.map(|r| vec![Clip { rect: r, round: None }]).unwrap_or_default();
         let mut open: Vec<Open> = Vec::new();
         let mut fixed = 0u32;
-        let mut offsets: Vec<(f32, f32)> = Vec::new();
+        // Offsets in effect, and whether each is a sticky one.
+        let mut offsets: Vec<(f32, f32, bool)> = Vec::new();
         let (mut ox, mut oy) = (0.0f32, 0.0f32);
         // Offsets nested in a group, to pop with it: a pop of the offset
         // pushes `PopOffset`, matching each push in list order.
@@ -923,12 +1149,12 @@ impl Recorder<'_> {
                 DisplayItem::PushFixed => fixed += 1,
                 DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
                 DisplayItem::PushOffset { dx, dy } => {
-                    offsets.push((*dx, *dy));
+                    offsets.push((*dx, *dy, false));
                     ox += dx;
                     oy += dy;
                 }
                 DisplayItem::PopOffset => {
-                    if let Some((x, y)) = offsets.pop() {
+                    if let Some((x, y, _)) = offsets.pop() {
                         ox -= x;
                         oy -= y;
                     }
@@ -937,7 +1163,7 @@ impl Recorder<'_> {
                     #[allow(clippy::cast_precision_loss)]
                     let (w, h) = (self.width as f32 / k - pass.dx, self.height as f32 / k - pass.dy);
                     let (sx, sy) = c.offset(RectF::new(0.0, pass.scroll_y, w, h));
-                    offsets.push((sx, sy));
+                    offsets.push((sx, sy, true));
                     ox += sx;
                     oy += sy;
                 }
@@ -977,6 +1203,8 @@ impl Recorder<'_> {
                         self.finish_group(o.group, &clips);
                     }
                 }
+                // Content of the other layer.
+                _ if pass.layer != Layering::All && (fixed > 0 || offsets.iter().any(|o| o.2)) != (pass.layer == Layering::Overlay) => {}
                 DisplayItem::Embed { id, rect } => match pass.embed {
                     Some(paint) => {
                         let area = RectF::new(rect.x + ex, rect.y + ey, rect.w, rect.h);
@@ -1452,6 +1680,7 @@ fn kind(item: &DisplayItem) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrominos_gfx::damage;
 
     /// The CPU rasteriser's pixels for `list`.
     fn cpu(list: &DisplayList, w: u32, h: u32, scale: f32) -> Vec<u8> {
@@ -1463,6 +1692,10 @@ mod tests {
     }
 
     /// Pixels differing by more than `tolerance` in any channel.
+    fn where_differ(a: &[u8], b: &[u8], w: usize) -> Vec<(usize, usize, [u8; 4], [u8; 4])> {
+        a.chunks(4).zip(b.chunks(4)).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i % w, i / w, x.try_into().unwrap(), y.try_into().unwrap())).take(8).collect()
+    }
+
     fn differing(a: &[u8], b: &[u8], tolerance: u8) -> usize {
         a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > tolerance)).count()
     }
@@ -1504,8 +1737,8 @@ mod tests {
         let mut c = Canvas::new(w, h).unwrap();
         c.set_scale(k);
         let cpu_us = time(&mut || { c.clear(Color::WHITE); c.draw_display_list(&l, fonts, 0.0, 0.0); });
-        let gpu_us = time(&mut || { let _ = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false }], fonts, w, h, Color::WHITE); });
-        let g = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false }], fonts, w, h, Color::WHITE);
+        let gpu_us = time(&mut || { let _ = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All }], fonts, w, h, Color::WHITE); });
+        let g = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All }], fonts, w, h, Color::WHITE);
         eprintln!("{} items: CPU {} us, GPU {} us (with read-back); {} px differ; {:?}", l.items.len(), cpu_us, gpu_us, differing(&g, c.data(), 24), gpu.stats());
     }
 
@@ -1540,7 +1773,7 @@ mod tests {
                 c.fill_rect(area, Color::BLACK);
             }
         };
-        let pass = |holes| Pass { list: &l, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: holes };
+        let pass = |holes| Pass { list: &l, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: holes, layer: Layering::All };
         let read = gpu.render(&[pass(false)], FontContext::global(), w, h, Color::WHITE);
         gpu.draw(&[pass(true)], FontContext::global(), w, h, Color::WHITE, None);
         gpu.copy_into(&target, None);
@@ -1587,7 +1820,7 @@ mod tests {
             l
         };
         let (w, h, k) = (600, 400, 2.0);
-        let pass = |l| Pass { list: l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false };
+        let pass = |l| Pass { list: l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All };
         let (a, b) = (frame(20.0, Color::rgb(200, 40, 40)), frame(60.0, Color::rgb(40, 160, 40)));
         let whole = gpu.render(&[pass(&b)], FontContext::global(), w, h, Color::WHITE);
         gpu.draw(&[pass(&a)], FontContext::global(), w, h, Color::WHITE, None);
@@ -1595,6 +1828,56 @@ mod tests {
         gpu.draw(&[pass(&b)], FontContext::global(), w, h, Color::WHITE, Some(&[[38, 58, 282, 182]]));
         let damaged = gpu.read_frame();
         assert_eq!(differing(&damaged, &whole, 0), 0);
+    }
+
+    /// A page drawn as tiles with its fixed content over them has the
+    /// pixels of one drawn as one list, scrolled or not, before and after
+    /// it changes (to a level of rounding: tiles place shapes from their
+    /// own origin); a scroll draws only the tiles it brings into view.
+    #[test]
+    fn tiled_pages_match_pages_drawn_whole() {
+        let Some(mut gpu) = GpuRaster::new() else { return };
+        let page = |accent: Color| {
+            let mut l = DisplayList::default();
+            l.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 300.0, 1200.0), color: Color::rgb(250, 250, 245) });
+            for i in 0..12 {
+                let y = 20.0 + i as f32 * 95.0;
+                l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(15.3, y, 260.0, 80.0), [(12.0, 12.0); 4]), color: if i == 5 { accent } else { Color::rgb(60, 110, 200) } });
+                l.push(DisplayItem::FillPolygon { points: vec![(30.0, y + 10.0), (120.0, y + 70.0), (200.0, y + 15.0)], color: Color::rgba(0, 0, 0, 120) });
+            }
+            l.push(DisplayItem::PushFixed);
+            l.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 300.0, 30.0), color: Color::rgba(20, 20, 20, 220) });
+            l.push(DisplayItem::PopFixed);
+            l
+        };
+        let (w, h, k) = (600u32, 500u32, 2.0f32);
+        let clip = RectF::new(0.0, 0.0, w as f32, h as f32);
+        let whole = |gpu: &mut GpuRaster, l: &DisplayList, scroll: f32| {
+            gpu.render(&[Pass { list: l, scale: k, dx: 0.0, dy: 0.0, scroll_y: scroll, clip: Some(clip), embed: None, video_holes: false, layer: Layering::All }], FontContext::global(), w, h, Color::WHITE)
+        };
+        let tiled = |gpu: &mut GpuRaster, l: &DisplayList, scroll: f32, invalid: Option<&[RectF]>| {
+            let page = TiledPage { list: l, scale: k, origin: (0.0, 0.0), scroll_y: scroll, clip, embed: None, video_holes: false, invalid };
+            let overlay = Pass { list: l, scale: k, dx: 0.0, dy: 0.0, scroll_y: scroll, clip: Some(clip), embed: None, video_holes: false, layer: Layering::Overlay };
+            gpu.draw_tiled(&page, &[overlay], FontContext::global(), w, h, Color::WHITE);
+            (gpu.read_frame(), gpu.stats().tiles)
+        };
+        let a = page(Color::rgb(60, 110, 200));
+        assert!(can_tile(&a));
+        let (t0, n0) = tiled(&mut gpu, &a, 0.0, None);
+        let w0 = whole(&mut gpu, &a, 0.0);
+        assert_eq!(differing(&t0, &w0, 1), 0, "{:?}", where_differ(&t0, &w0, w as usize));
+        assert_eq!(n0, 2, "two tiles across, one down");
+        let (t1, n1) = tiled(&mut gpu, &a, 100.0, Some(&[]));
+        assert_eq!(differing(&t1, &whole(&mut gpu, &a, 100.0), 1), 0);
+        assert_eq!(n1, 2, "a scroll draws the row it brings into view");
+        let b = page(Color::rgb(220, 60, 30));
+        let changed = damage(&a, &b, 0.0, 0.0, 0.0, (300.0, 1.0e7)).unwrap();
+        let (t2, n2) = tiled(&mut gpu, &b, 100.0, Some(&changed));
+        assert_eq!(differing(&t2, &whole(&mut gpu, &b, 100.0), 1), 0);
+        assert!(n2 <= 2, "{n2} tiles drawn again");
+        let mut c = a.clone();
+        c.push(DisplayItem::FillRect { rect: RectF::new(0.0, 500.0, 10.0, 10.0), color: Color::BLACK });
+        assert!(!can_tile(&c), "scrolling content painted after fixed content");
     }
 
     #[test]
@@ -1630,7 +1913,7 @@ mod tests {
             wedge: Some([(110.0, 60.0), (180.0, 60.0), (174.0, 64.0), (116.0, 64.0)]),
         });
         let (w, h, k) = (400, 300, 2.0);
-        let pass = Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false };
+        let pass = Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All };
         let g = gpu.render(&[pass], FontContext::global(), w, h, Color::WHITE);
         let c = cpu(&l, w, h, k);
         let bad = differing(&g, &c, 24);

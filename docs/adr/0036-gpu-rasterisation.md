@@ -1,6 +1,6 @@
 # ADR-0036: GPU rasterisation of the display list
 
-* Status: accepted (stage 1 in progress)
+* Status: accepted (stage 1 done behind `CHROMINOS_GPU=1`; stage 2 in progress)
 * Date: 2026-12-10
 
 ## Context
@@ -54,7 +54,21 @@ GPU work happens in three stages, each usable alone:
    * The CPU rasteriser stays, as the default for now, the fallback where
      there is no GPU, and for comparison.
 2. **Layers and tiles**: fixed, transformed, scrolling and video content
-   become composited layers, cut into GPU tiles.
+   become composited layers, cut into GPU tiles. First step, done:
+   * A page's scrolling content is drawn into 512-px tiles in page
+     coordinates (`draw_tiled`), kept across frames. A frame places the
+     tiles in view at the scroll offset (replacing what is under them, so
+     a video hole stays one), then draws the page's fixed and sticky
+     content (`Layering::Overlay`) and the chrome over them. A scroll
+     draws only the tiles it brings into view; a change draws again the
+     tiles its damage (`damage_scrolled` at equal offsets, in page
+     coordinates) touches. Tiles two views beyond the visible ones go.
+   * Only where that keeps paint order (`can_tile`): nothing that scrolls
+     paints after fixed or sticky content, and no transforms (a
+     transformed group's layer is bounded by its target, so content a
+     neighbouring tile holds could land in a tile). Other pages are drawn
+     as one list, as in stage 1.
+   * Video layers are already composited by Core Animation (ADR-0034).
 3. **A compositor thread** scrolls tiles and runs simple animations apart
    from the page's scripts.
 

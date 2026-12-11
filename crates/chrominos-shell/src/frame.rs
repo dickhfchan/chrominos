@@ -113,6 +113,9 @@ pub struct GpuKept {
     key: [f32; 5],
     /// Videos left as holes for layers.
     videos: Vec<usize>,
+    /// Whether the page was drawn in tiles (the rasteriser's tiles are
+    /// then up to date with `page`).
+    tiled: bool,
 }
 
 /// A window frame drawn with the GPU into the frame it keeps (ADR-0036).
@@ -151,7 +154,7 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
 
     // Damage, as `Retained::compose` finds it; a video shown through a
     // layer needs no repaint for a new frame of it.
-    let damage = kept.as_ref().filter(|k| k.key == key).and_then(|k| {
+    let damage = kept.as_ref().filter(|k| k.key == key && !k.tiled).and_then(|k| {
         let still: Vec<usize> = match page {
             Some(p) if video_holes => k.videos.iter().copied().filter(|id| p.video_frame(*id).is_some()).collect(),
             _ => Vec::new(),
@@ -185,6 +188,44 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
             p.paint_embed(c, id, area);
         }
     };
+    let page_clip = RectF::new(0.0, top * scale, width * scale, (height - top) * scale);
+    let ui_pass = chrominos_gpu::Pass { list: &ui_list, scale, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: chrominos_gpu::Layering::All };
+
+    // The page's scrolling content in tiles, its fixed and sticky content
+    // and the chrome over them (stage 2): a scroll draws only the tiles it
+    // brings into view.
+    if let Some(p) = painter.as_ref().filter(|p| chrominos_gpu::can_tile(p.list())) {
+        // What changed on the page, from its origin: the tiles there are
+        // drawn again (all of them after a frame drawn otherwise, or at
+        // another size, scale or zoom).
+        let same = kept.as_ref().filter(|k| k.tiled && k.key[..4] == key[..4]);
+        let still: Vec<usize> = match (same, page) {
+            (Some(k), Some(pg)) if video_holes => k.videos.iter().copied().filter(|id| pg.video_frame(*id).is_some()).collect(),
+            _ => Vec::new(),
+        };
+        let invalid = same.and_then(|k| chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, 0.0, 0.0, 0.0, (width / zoom, 1.0e7), &still));
+        let ui_same = same.and_then(|k| chrominos_gfx::damage(&k.ui, &ui_list, 0.0, 0.0, 0.0, (width, height))).is_some_and(|d| d.is_empty());
+        // Nothing changed or moved: nothing to draw.
+        let idle = ui_same && invalid.as_ref().is_some_and(Vec::is_empty) && same.is_some_and(|k| k.key[4] == scroll_y);
+        if !idle {
+            let tiled = chrominos_gpu::TiledPage {
+                list: p.list(),
+                scale: px_per_css,
+                origin: (0.0, top * scale),
+                scroll_y,
+                clip: page_clip,
+                embed: Some(&embed),
+                video_holes,
+                invalid: invalid.as_deref(),
+            };
+            let overlay = chrominos_gpu::Pass { list: p.list(), scale: px_per_css, dx: 0.0, dy: top / zoom, scroll_y, clip: Some(page_clip), embed: Some(&embed), video_holes, layer: chrominos_gpu::Layering::Overlay };
+            gpu.draw_tiled(&tiled, &[overlay, ui_pass], fonts, pw, ph, Color::WHITE);
+        }
+        let holes = gpu.video_holes().to_vec();
+        *kept = Some(GpuKept { page: page_list.clone(), ui: ui_list, key, videos: holes.iter().map(|h| h.id).collect(), tiled: true });
+        return GpuFrame { width: pw, height: ph, damage: if idle { Some(Vec::new()) } else { None }, holes };
+    }
+
     let mut passes = Vec::with_capacity(2);
     if let Some(p) = &painter {
         passes.push(chrominos_gpu::Pass {
@@ -193,18 +234,19 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
             dx: 0.0,
             dy: top / zoom,
             scroll_y,
-            clip: Some(RectF::new(0.0, top * scale, width * scale, (height - top) * scale)),
+            clip: Some(page_clip),
             embed: Some(&embed),
             video_holes,
+            layer: chrominos_gpu::Layering::All,
         });
     }
-    passes.push(chrominos_gpu::Pass { list: &ui_list, scale, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false });
+    passes.push(ui_pass);
     // Nothing changed: nothing to draw.
     if damage.as_ref().is_none_or(|d| !d.is_empty()) {
         gpu.draw(&passes, fonts, pw, ph, Color::WHITE, damage.as_deref());
     }
     let holes = gpu.video_holes().to_vec();
-    *kept = Some(GpuKept { page: page_list.clone(), ui: ui_list, key, videos: holes.iter().map(|h| h.id).collect() });
+    *kept = Some(GpuKept { page: page_list.clone(), ui: ui_list, key, videos: holes.iter().map(|h| h.id).collect(), tiled: false });
     GpuFrame { width: pw, height: ph, damage, holes }
 }
 

@@ -265,11 +265,25 @@ fn gpu_render(gpu: &std::sync::Mutex<chrominos_gpu::GpuRaster>, page: &Page, nam
     let mut g = gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let painter = page.painter();
     let embed = |c: &mut chrominos_gfx::Canvas, id: usize, area: chrominos_gfx::RectF| painter.paint_embed(c, id, area);
-    let pass = chrominos_gpu::Pass { list: page.display_list(), scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: false };
-    let mut rgba = g.render(&[pass], chrominos_text::FontContext::global(), width, height, chrominos_gfx::Color::WHITE);
+    let list = page.display_list();
+    let fonts = chrominos_text::FontContext::global();
+    let white = chrominos_gfx::Color::WHITE;
+    // As the window draws it: in tiles where the page allows (stage 2).
+    let tiled = chrominos_gpu::can_tile(list);
+    #[allow(clippy::cast_precision_loss)]
+    let clip = chrominos_gfx::RectF::new(0.0, 0.0, width as f32, height as f32);
+    let mut rgba = if tiled {
+        let page = chrominos_gpu::TiledPage { list, scale: 1.0, origin: (0.0, 0.0), scroll_y: 0.0, clip, embed: Some(&embed), video_holes: false, invalid: None };
+        let overlay = chrominos_gpu::Pass { list, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: Some(clip), embed: Some(&embed), video_holes: false, layer: chrominos_gpu::Layering::Overlay };
+        g.draw_tiled(&page, &[overlay], fonts, width, height, white);
+        g.read_frame()
+    } else {
+        let pass = chrominos_gpu::Pass { list, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: false, layer: chrominos_gpu::Layering::All };
+        g.render(&[pass], fonts, width, height, white)
+    };
     let s = g.stats();
-    if !s.fallback.is_empty() || s.embeds > 0 {
-        eprintln!("[gpu] {name}: {} native, fallback {:?}, {} embeds left out", s.native, s.fallback, s.embeds);
+    if !s.fallback.is_empty() || s.embeds > 0 || !tiled {
+        eprintln!("[gpu] {name}: {}; {} native, fallback {:?}, {} embeds left out", if tiled { "tiled" } else { "not tileable" }, s.native, s.fallback, s.embeds);
     }
     // Straight alpha, as `Image` holds it.
     for px in rgba.chunks_mut(4) {

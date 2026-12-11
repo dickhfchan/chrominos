@@ -788,6 +788,29 @@ pub fn damage(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, scroll_y: 
     damage_scrolled(old, new, dx, dy, scroll_y, scroll_y, view, &[])
 }
 
+/// Where two rectangles that share three edges differ: the strip between
+/// their fourth edges.
+fn edge_change(a: RectF, b: RectF) -> Option<RectF> {
+    let (ar, ab, br, bb) = (a.x + a.w, a.y + a.h, b.x + b.w, b.y + b.h);
+    if a.x == b.x && a.w == b.w {
+        if a.y == b.y {
+            return Some(RectF::new(a.x, ab.min(bb), a.w, (ab - bb).abs()));
+        }
+        if ab == bb {
+            return Some(RectF::new(a.x, a.y.min(b.y), a.w, (a.y - b.y).abs()));
+        }
+    }
+    if a.y == b.y && a.h == b.h {
+        if a.x == b.x {
+            return Some(RectF::new(ar.min(br), a.y, (ar - br).abs(), a.h));
+        }
+        if ar == br {
+            return Some(RectF::new(a.x.min(b.x), a.y, (a.x - b.x).abs(), a.h));
+        }
+    }
+    None
+}
+
 /// How items are placed at one point of a display list: the offsets in
 /// effect and whether they are fixed or transformed.
 #[derive(Clone, Default, PartialEq)]
@@ -800,6 +823,11 @@ struct Placement {
     /// The transforms in effect, outermost first, each with the origin
     /// its layer was drawn at ([`Canvas::draw_scrolled_with`]).
     matrices: Vec<([f32; 6], (f32, f32))>,
+    /// Groups open (pushes not yet popped).
+    open: u32,
+    /// Inside a transform or opacity group that changed (an animation):
+    /// how many groups were open outside it. All it draws is repainted.
+    changed: Option<u32>,
 }
 
 impl Placement {
@@ -820,6 +848,23 @@ impl Placement {
     /// Follows a structural item at `origin` (where it is placed);
     /// `scroll` places sticky content.
     fn follow(&mut self, item: &DisplayItem, scroll: f32, view: RectF, origin: (f32, f32)) {
+        match item {
+            DisplayItem::PushClip(_)
+            | DisplayItem::PushClipRRect(_)
+            | DisplayItem::PushFixed
+            | DisplayItem::PushMask(_)
+            | DisplayItem::PushOffset { .. }
+            | DisplayItem::PushOpacity(_)
+            | DisplayItem::PushSticky(_)
+            | DisplayItem::PushTransform(_) => self.open += 1,
+            DisplayItem::PopClip | DisplayItem::PopFixed | DisplayItem::PopMask | DisplayItem::PopOffset | DisplayItem::PopOpacity | DisplayItem::PopTransform => {
+                self.open = self.open.saturating_sub(1);
+                if self.changed == Some(self.open) {
+                    self.changed = None;
+                }
+            }
+            _ => {}
+        }
         if let DisplayItem::PushTransform(m) = item {
             self.matrices.push((*m, origin));
         } else if let DisplayItem::PopTransform = item {
@@ -885,13 +930,17 @@ pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, o
     let at_new = |p: &Placement| (dx + p.x, p.y + if p.fixed > 0 { dy } else { dy - scroll_y });
     // The unchanged start and end, and what lies between.
     let (no, nn) = (old.items.len(), new.items.len());
-    let prefix = old.items.iter().zip(&new.items).take_while(|(a, b)| a == b).count();
-    let suffix = if no == nn { 0 } else { old.items[prefix..].iter().rev().zip(new.items[prefix..].iter().rev()).take_while(|(a, b)| a == b).count() };
+    // Items correspond when they are equal, or are drawings of one kind
+    // (what they draw is then compared as a change).
+    let alike = |a: &DisplayItem, b: &DisplayItem| a == b || (std::mem::discriminant(a) == std::mem::discriminant(b) && Canvas::item_bounds(a, 0.0, 0.0, 1.0).is_some() && Canvas::item_bounds(b, 0.0, 0.0, 1.0).is_some());
+    let prefix = old.items.iter().zip(&new.items).take_while(|(a, b)| alike(a, b)).count();
+    let suffix = if no == nn { 0 } else { old.items[prefix..].iter().rev().zip(new.items[prefix..].iter().rev()).take_while(|(a, b)| alike(a, b)).count() };
     let (old_mid, new_mid) = if no == nn { (no, nn) } else { (no - suffix, nn - suffix) };
     let (mut po, mut pn) = (Placement::default(), Placement::default());
     let pair = |a: &DisplayItem, b: &DisplayItem, po: &mut Placement, pn: &mut Placement, add: &mut dyn FnMut(RectF)| -> Option<()> {
         let ((ax, ay), (bx, by)) = (at_old(po), at_new(pn));
-        let moved = (ax, ay) != (bx, by);
+        // Inside a changed group everything counts as moved.
+        let moved = (ax, ay) != (bx, by) || po.changed.is_some() || pn.changed.is_some();
         match b {
             DisplayItem::Embed { rect, id } => {
                 if a != b || pn.transforms > 0 {
@@ -906,6 +955,20 @@ pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, o
                 return Some(());
             }
             _ if a == b && !moved => {}
+            // A filled rectangle that grew or shrank at one edge (a page's
+            // background as its content loads): only the strip between.
+            DisplayItem::FillRect { rect: r1, color: c1 } if !moved && pn.matrices.is_empty() && matches!(a, DisplayItem::FillRect { color: c0, .. } if c0 == c1) => {
+                let DisplayItem::FillRect { rect: r0, .. } = a else { return None };
+                let (r0, r1) = (RectF::new(r0.x + ax, r0.y + ay, r0.w, r0.h), RectF::new(r1.x + bx, r1.y + by, r1.w, r1.h));
+                if let Some(strip) = edge_change(r0, r1) {
+                    // Two pixels more for anti-aliasing at fractional edges.
+                    add(RectF::new(strip.x - 2.0, strip.y - 2.0, strip.w + 4.0, strip.h + 4.0));
+                } else {
+                    add(r0);
+                    add(r1);
+                }
+                return Some(());
+            }
             _ => {
                 if let (Some(ra), Some(rb)) = (Canvas::item_bounds(a, ax, ay, 1.0), Canvas::item_bounds(b, bx, by, 1.0)) {
                     add(po.map(ra));
@@ -913,7 +976,15 @@ pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, o
                     return Some(());
                 }
                 if a != b {
-                    return None;
+                    // A transform or opacity that changed (an animation):
+                    // what the group draws is repainted, under the old and
+                    // the new one.
+                    let animated = matches!((a, b), (DisplayItem::PushTransform(_), DisplayItem::PushTransform(_)) | (DisplayItem::PushOpacity(_), DisplayItem::PushOpacity(_)));
+                    if !animated {
+                        return None;
+                    }
+                    po.changed.get_or_insert(po.open);
+                    pn.changed.get_or_insert(pn.open);
                 }
             }
         }
@@ -1627,7 +1698,11 @@ impl Canvas {
                         self.finish_layer(layer, region);
                         return;
                     }
-                    let paint = layer_paint(&layer, 1.0, tiny_skia::FilterQuality::Bilinear);
+                    // A move by whole pixels samples pixels exactly.
+                    let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+                    let shifts = t.sx == 1.0 && t.sy == 1.0 && t.kx == 0.0 && t.ky == 0.0 && whole(t.tx) && whole(t.ty);
+                    let quality = if shifts { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
+                    let paint = layer_paint(&layer, 1.0, quality);
                     self.pixmap.fill_rect(rect, &paint, t, cached_mask(&self.mask_cache, use_mask));
                     self.mark_dirty(target);
                 }
@@ -1868,9 +1943,11 @@ impl Canvas {
         );
         let paint = tiny_skia::Paint { shader: pattern, anti_alias: false, ..tiny_skia::Paint::default() };
         let use_mask = self.prepare_mask(Some(dst));
-        // At whole device pixels: the scaled copy, kept for the next frame.
-        let whole = |v: f32| (v - v.round()).abs() < 0.01;
-        if !unscaled && whole(dst.x) && whole(dst.y) && whole(dst.w) && whole(dst.h) && dst.w * dst.h <= 4_000_000.0 {
+        // Snapped to whole device pixels, as Blink paints images
+        // (`PixelSnappedIntRect`): the scaled copy, kept for the next frame.
+        let snapped = dst.snapped();
+        if !unscaled && snapped.w >= 1.0 && snapped.h >= 1.0 && snapped.w * snapped.h <= 4_000_000.0 {
+            let dst = snapped;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let (w, h) = (dst.w.round() as u32, dst.h.round() as u32);
             let mut slot = bitmap.scaled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1929,6 +2006,36 @@ impl Canvas {
     /// Fails on encoding errors.
     pub fn encode_png(&self) -> Result<Vec<u8>, GfxError> {
         self.pixmap.encode_png().map_err(|e| GfxError::Png(e.to_string()))
+    }
+
+    /// Replaces the pixels of `[x0, y0, x1, y1)` with `src`'s, whose pixel
+    /// `(sx, sy)` lands on `(x0, y0)`: parts of a frame rasterised apart.
+    pub fn put(&mut self, src: &Canvas, sx: u32, sy: u32, [x0, y0, x1, y1]: [u32; 4]) {
+        let (w, sw) = (self.width() as usize, src.width() as usize);
+        let x1 = x1.min(self.width()).min(x0 + src.width().saturating_sub(sx));
+        let y1 = y1.min(self.height()).min(y0 + src.height().saturating_sub(sy));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let n = (x1 - x0) as usize * 4;
+        let sdata = src.pixmap.data();
+        let data = self.pixmap.data_mut();
+        for row in 0..(y1 - y0) as usize {
+            let d = ((y0 as usize + row) * w + x0 as usize) * 4;
+            let s = ((sy as usize + row) * sw + sx as usize) * 4;
+            data[d..d + n].copy_from_slice(&sdata[s..s + n]);
+        }
+    }
+
+    /// Records a video hole found elsewhere (in a part of the frame
+    /// rasterised apart), joined with one for the same video.
+    pub fn add_video_hole(&mut self, hole: VideoHole) {
+        if let Some(h) = self.holes.iter_mut().find(|h| h.id == hole.id && h.frame == hole.frame) {
+            h.clip = h.clip.union(&hole.clip);
+        } else {
+            self.holes.retain(|h| h.id != hole.id);
+            self.holes.push(hole);
+        }
     }
 
     /// Copies `src` onto this canvas at `(x, y)` (source-over).
@@ -2342,15 +2449,27 @@ mod tests {
             dl
         };
         let d = damage(&list(30.0), &list(40.0), 0.0, 0.0, 50.0, (200.0, 200.0)).expect("same structure");
-        // The bar (offset, scrolled, 2px of anti-aliasing) and the embed
-        // (scrolled half out of view).
-        assert_eq!(d, [RectF::new(8.0, 68.0, 44.0, 8.0), RectF::new(100.0, 0.0, 50.0, 0.0).intersect(&RectF::new(0.0, 0.0, 200.0, 200.0))].into_iter().filter(|r| !r.is_empty()).collect::<Vec<_>>());
+        // Where the bar grew (offset, scrolled, 2px of anti-aliasing) and
+        // the embed (scrolled half out of view).
+        assert_eq!(d, [RectF::new(38.0, 68.0, 14.0, 8.0), RectF::new(100.0, 0.0, 50.0, 0.0).intersect(&RectF::new(0.0, 0.0, 200.0, 200.0))].into_iter().filter(|r| !r.is_empty()).collect::<Vec<_>>());
         // An item inserted (content a page adds as it is scrolled) is
         // repainted where it draws, inside its offset; what follows it is
         // as before.
         let mut longer = list(30.0);
         longer.items.insert(3, DisplayItem::FillRect { rect: RectF::new(0.0, 10.0, 20.0, 5.0), color: Color::BLACK });
         assert_eq!(damage(&list(30.0), &longer, 0.0, 0.0, 0.0, (200.0, 200.0)), Some(vec![RectF::new(8.0, 28.0, 24.0, 9.0), RectF::new(100.0, 0.0, 50.0, 50.0)]));
+        // The page's background grows as content is added below the view:
+        // only the strip it gained, out of view.
+        let grown = |h: f32, extra: bool| {
+            let mut dl = DisplayList::default();
+            dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 200.0, h), color: Color::WHITE });
+            dl.push(DisplayItem::FillRect { rect: RectF::new(10.0, 10.0, 20.0, 20.0), color: Color::BLACK });
+            if extra {
+                dl.push(DisplayItem::FillRect { rect: RectF::new(10.0, 600.0, 20.0, 20.0), color: Color::BLACK });
+            }
+            dl
+        };
+        assert_eq!(damage(&grown(500.0, false), &grown(700.0, true), 0.0, 0.0, 0.0, (200.0, 200.0)), Some(vec![]));
         // A repaint of the damage alone gives the same pixels as a full one.
         let fonts = FontContext::global();
         let mut full = Canvas::new(200, 200).unwrap();
@@ -2360,6 +2479,35 @@ mod tests {
         for r in d {
             part.push_clip(r);
             part.draw_scrolled(&list(40.0), fonts, 0.0, 0.0, 50.0);
+            part.pop_clip();
+        }
+        assert_eq!(full.data(), part.data());
+    }
+
+    #[test]
+    fn an_animated_transform_repaints_only_what_it_draws() {
+        // A progress bar grown by `transform: scaleX()` as a video plays:
+        // its old and new extent, not the whole frame.
+        let list = |sx: f32| {
+            let mut dl = DisplayList::default();
+            dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 200.0, 200.0), color: Color::WHITE });
+            dl.push(DisplayItem::PushTransform([sx, 0.0, 0.0, 1.0, 20.0 * (1.0 - sx), 0.0]));
+            dl.push(DisplayItem::FillRect { rect: RectF::new(20.0, 150.0, 160.0, 4.0), color: Color::BLACK });
+            dl.push(DisplayItem::PopTransform);
+            dl.push(DisplayItem::FillRect { rect: RectF::new(10.0, 10.0, 30.0, 30.0), color: Color::BLACK });
+            dl
+        };
+        let d = damage(&list(0.25), &list(0.5), 0.0, 0.0, 0.0, (200.0, 200.0)).expect("an animation is no reason to repaint all");
+        assert!(d.iter().all(|r| r.y >= 140.0 && r.y + r.h <= 160.0), "around the bar: {d:?}");
+        let fonts = FontContext::global();
+        let mut full = Canvas::new(200, 200).unwrap();
+        full.draw_scrolled(&list(0.5), fonts, 0.0, 0.0, 0.0);
+        let mut part = Canvas::new(200, 200).unwrap();
+        part.draw_scrolled(&list(0.25), fonts, 0.0, 0.0, 0.0);
+        for r in d {
+            part.push_clip(r);
+            part.fill_rect(RectF::new(0.0, 0.0, 200.0, 200.0), Color::WHITE);
+            part.draw_scrolled(&list(0.5), fonts, 0.0, 0.0, 0.0);
             part.pop_clip();
         }
         assert_eq!(full.data(), part.data());

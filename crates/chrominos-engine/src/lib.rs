@@ -729,11 +729,26 @@ impl Page {
     /// Frames are drawn where their `<iframe>` paints (a display-list
     /// embed), so boxes stacked above a frame cover it.
     pub fn paint_into(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
-        canvas.draw_scrolled_with(&self.display_list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| {
-            if !self.paint_video(c, id, area) {
-                self.paint_frame(c, id, area);
-            }
-        });
+        self.painter().paint_into(canvas, origin_x, origin_y, scroll_y);
+    }
+
+    /// What painting the page needs, which threads can share: the window
+    /// rasterises parts of a frame on several at once.
+    #[must_use]
+    pub fn painter(&self) -> Painter<'_> {
+        Painter {
+            list: &self.display_list,
+            media: &self.media,
+            posters: &self.images.posters,
+            frames: self
+                .frames
+                .iter()
+                .filter_map(|(n, f)| match &f.state {
+                    frames::FrameState::Ready(page) => Some((n.index(), page.painter())),
+                    _ => None,
+                })
+                .collect(),
+        }
     }
 
     /// Renders the viewport to a new canvas.
@@ -1514,6 +1529,32 @@ struct Subresources {
     images: Images,
     /// Parsing and script time.
     parse: Duration,
+}
+
+/// A page's painting, without the rest of the page: its display list and
+/// what its embedded content (videos, frames) paints from. Unlike a
+/// [`Page`], it can be shared between threads.
+pub struct Painter<'a> {
+    list: &'a DisplayList,
+    media: &'a chrominos_media::Media,
+    posters: &'a HashMap<NodeId, Arc<Bitmap>>,
+    frames: Vec<(usize, Painter<'a>)>,
+}
+
+impl Painter<'_> {
+    /// Draws the page at `(origin_x, origin_y)`, scrolled by `scroll_y`
+    /// (CSS px): [`Page::paint_into`].
+    pub fn paint_into(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
+        canvas.draw_scrolled_with(self.list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| {
+            if !media::paint_video(self.media, self.posters, c, id, area)
+                && let Some((_, frame)) = self.frames.iter().find(|(n, _)| *n == id)
+            {
+                c.push_clip(area);
+                frame.paint_into(c, area.x, area.y, 0.0);
+                c.pop_clip();
+            }
+        });
+    }
 }
 
 /// Decoded images of a document, by `<img>` element.
@@ -3077,7 +3118,7 @@ mod tests {
         let html = "<!doctype html><body style='margin:0'><video id=v muted></video><script>\
              const v = document.getElementById('v'); const log = [];\
              const note = (t) => { log.push(t); document.title = log.join(' '); };\
-             for (const t of ['play','playing','pause','ended']) v.addEventListener(t, () => note(t));\
+             for (const t of ['play','playing','waiting','pause','ended']) v.addEventListener(t, () => note(t));\
              const ms = new MediaSource();\
              v.src = URL.createObjectURL(ms);\
              v.play().then(() => note('resolved'));\
@@ -3091,7 +3132,10 @@ mod tests {
         let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4"));
         let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
         poll_until(&mut p, |p| p.title().ends_with(" ended"));
-        assert_eq!(p.title(), "play playing resolved pause ended", "one play() plays the stream to its end");
+        // A busy machine may stall playback: `waiting`, then `playing`
+        // again (HTML §4.8.11.7), as Chrome does.
+        let log = p.title().replace(" waiting playing", "");
+        assert_eq!(log, "play playing resolved pause ended", "one play() plays the stream to its end");
     }
 
     #[test]

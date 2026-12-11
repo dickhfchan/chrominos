@@ -192,7 +192,7 @@ test or a comparison page that guards it:
                                                                                     net + full pipeline
  UserEvent::Loaded ◀──────────────────────────────────────────────────────────── EventLoopProxy
        ─▶ Browser::complete (drops stale nav_id) ─▶ request_redraw
- RedrawRequested ─▶ frame::Retained::compose(page @ scroll, UI; a scroll moves the drawn pixels, ADR-0035) ─▶ present (macOS: damaged rectangles into an IOSurface, ADR-0032, videos as layers behind holes in it, ADR-0034; else softbuffer)
+ RedrawRequested ─▶ frame::Retained::compose(page @ scroll, UI; a scroll moves the drawn pixels, ADR-0035; large repaints rasterised in bands on the performance cores through Page::painter) ─▶ present (macOS: damaged rectangles into an IOSurface, ADR-0032, videos as layers behind holes in it, ADR-0034; else softbuffer)
                     (the last frame is kept; only where the display lists
                      draw differently is repainted, NFR-PERF-20)
 ```

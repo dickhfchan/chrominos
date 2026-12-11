@@ -23,6 +23,7 @@ softbuffer.workspace = true
 arboard.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2.workspace = true
 objc2-core-foundation.workspace = true
 objc2-io-surface.workspace = true

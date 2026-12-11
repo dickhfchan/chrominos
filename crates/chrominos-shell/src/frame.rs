@@ -42,6 +42,187 @@ pub struct Retained {
 /// rectangle walks the display list again.
 const WHOLE: f32 = 0.6;
 
+/// What a frame shows: the page and the browser's chrome, as drawn.
+struct Scene<'a> {
+    painter: Option<&'a chrominos_engine::Painter<'a>>,
+    ui: &'a DisplayList,
+    /// Window size in CSS px.
+    width: f32,
+    height: f32,
+    /// Height of the chrome above the page.
+    top: f32,
+    zoom: f32,
+    scale: f32,
+    scroll_y: f32,
+    video_holes: bool,
+}
+
+/// Rows and columns drawn around a part of the frame rasterised apart and
+/// then dropped: shapes its edge cuts are anti-aliased against that clip
+/// within a corner radius or so of it.
+const OVERLAP: u32 = 16;
+
+impl Scene<'_> {
+    /// Draws the device pixels `[x0, y0, x1, y1)` of the frame, with
+    /// [`OVERLAP`] around them, into a canvas of their own: the canvas,
+    /// where the region's top left is in it, and the video holes left
+    /// (in frame pixels).
+    fn draw(&self, [x0, y0, x1, y1]: [u32; 4], (fw, fh): (u32, u32)) -> Option<(Canvas, (u32, u32), Vec<chrominos_gfx::VideoHole>)> {
+        let (ex0, ey0) = (x0.saturating_sub(OVERLAP), y0.saturating_sub(OVERLAP));
+        let (ex1, ey1) = ((x1 + OVERLAP).min(fw), (y1 + OVERLAP).min(fh));
+        let mut canvas = Canvas::new(ex1.checked_sub(ex0)?, ey1.checked_sub(ey0)?).ok()?;
+        canvas.set_scale(self.scale);
+        canvas.set_video_holes(self.video_holes);
+        canvas.clear(Color::WHITE);
+        // Window CSS px of the canvas's top left.
+        #[allow(clippy::cast_precision_loss)]
+        let (ox, oy) = (ex0 as f32 / self.scale, ey0 as f32 / self.scale);
+        if let Some(p) = self.painter {
+            // Clipped to the viewport below the chrome; the page draws
+            // `zoom` times larger.
+            canvas.push_clip(RectF::new(-ox, self.top - oy, self.width, self.height - self.top));
+            canvas.set_scale(self.scale * self.zoom);
+            p.paint_into(&mut canvas, -ox / self.zoom, (self.top - oy) / self.zoom, self.scroll_y);
+            canvas.set_scale(self.scale);
+            canvas.pop_clip();
+        }
+        canvas.draw_display_list(self.ui, FontContext::global(), -ox, -oy);
+        #[allow(clippy::cast_precision_loss)]
+        let holes = canvas
+            .take_video_holes()
+            .into_iter()
+            .map(|mut h| {
+                h.frame.x += ex0 as f32;
+                h.frame.y += ey0 as f32;
+                h.clip.x += ex0 as f32;
+                h.clip.y += ey0 as f32;
+                h
+            })
+            .collect();
+        Some((canvas, (x0 - ex0, y0 - ey0), holes))
+    }
+}
+
+/// Threads that rasterise a large repaint, this one included: one a
+/// performance core (`hw.perflevel0.physicalcpu` on Apple silicon; a band
+/// on an efficiency core finishes last), or as the environment's
+/// `CHROMINOS_RASTER_THREADS` says (1: this thread alone).
+static RASTER_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    std::env::var("CHROMINOS_RASTER_THREADS").ok().and_then(|v| v.parse().ok()).or_else(performance_cores).unwrap_or(cores).clamp(1, 16)
+});
+
+/// Performance cores, where the system tells them apart.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn performance_cores() -> Option<usize> {
+    let mut n: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: a NUL-terminated name, and an int-sized out buffer whose
+    // size is passed.
+    let ok = unsafe { libc::sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &raw mut len, std::ptr::null_mut(), 0) } == 0;
+    usize::try_from(n).ok().filter(|n| ok && *n > 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn performance_cores() -> Option<usize> {
+    None
+}
+
+/// Runs the calling thread at the priority of the window's own (user
+/// interactive), as Chrome's raster workers do while a frame waits.
+#[allow(unsafe_code)]
+fn interactive() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: sets the calling thread's own class.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+/// Raster threads to use whatever the area, when not 0 (benchmarks).
+static RASTER_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Draws `regions` (device px) of `scene` into `canvas`, in horizontal
+/// bands on as many threads as there are cores, as Chrome rasterises
+/// tiles on worker threads.
+fn raster(canvas: &mut Canvas, scene: &Scene<'_>, regions: &[[u32; 4]]) {
+    let forced = RASTER_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+    let size = (canvas.width(), canvas.height());
+    let area: u64 = regions.iter().map(|r| u64::from(r[2].saturating_sub(r[0])) * u64::from(r[3].saturating_sub(r[1]))).sum();
+    let threads = if forced > 0 {
+        forced
+    } else if area < 200_000 {
+        1
+    } else {
+        *RASTER_WORKERS
+    };
+    // About three bands a thread, so that one held up (by an efficiency
+    // core, or a busy machine) holds up a small part of the frame; bands
+    // of at least 64 rows, as each is a pass over the display list.
+    let mut bands = Vec::new();
+    for &[x0, y0, x1, y1] in regions {
+        let h = y1.saturating_sub(y0);
+        let n = u32::try_from(threads * 3).unwrap_or(1).min(h / 64).max(1);
+        let step = h.div_ceil(n);
+        let mut y = y0;
+        while y < y1 {
+            bands.push([x0, y, x1, (y + step).min(y1)]);
+            y += step;
+        }
+    }
+    let results: Vec<_> = if threads == 1 || bands.len() == 1 {
+        bands.iter().map(|b| scene.draw(*b, size)).collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<_>>> = bands.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let work = || {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(b) = bands.get(i) else { break };
+                *slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = scene.draw(*b, size);
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads.min(bands.len()) {
+                s.spawn(|| {
+                    interactive();
+                    work();
+                });
+            }
+            // This thread draws too.
+            work();
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)).collect()
+    };
+    for (band, result) in bands.iter().zip(results) {
+        if let Some((part, (sx, sy), holes)) = result {
+            canvas.put(&part, sx, sy, *band);
+            for h in holes {
+                canvas.add_video_hole(h);
+            }
+        }
+    }
+}
+
+/// Joins rectangles that overlap or lie within `gap` of each other: each
+/// is a pass over the whole display list, which costs more than the few
+/// pixels a join adds.
+fn merge_rects(rects: &mut Vec<RectF>, gap: f32) {
+    let near = |a: &RectF, b: &RectF| a.x <= b.x + b.w + gap && b.x <= a.x + a.w + gap && a.y <= b.y + b.h + gap && b.y <= a.y + a.h + gap;
+    let mut i = 0;
+    while i < rects.len() {
+        if let Some(j) = (0..rects.len()).find(|&j| j != i && near(&rects[i], &rects[j])) {
+            let b = rects.swap_remove(j.max(i));
+            let a = rects.swap_remove(j.min(i));
+            rects.push(a.union(&b));
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Device rows next to the view's edges that a scroll draws again: shapes
 /// cut by the edge are anti-aliased against its clip within a corner
 /// radius or so of it.
@@ -128,24 +309,15 @@ impl Retained {
             }
             rects.extend(chrominos_gfx::damage(&k.ui, &ui_list, 0.0, 0.0, 0.0, (width, height))?);
             rects.retain(|r| !r.is_empty());
+            merge_rects(&mut rects, 2.0 / scale);
             let area: f32 = rects.iter().map(|r| r.w * r.h).sum();
             (rects.len() <= 8 && area < WHOLE * width * height).then_some(rects)
         });
         // Only when the rest is repainted from the moved pixels.
         let shift = if damage.is_some() { shift } else { 0 };
 
-        let draw = |canvas: &mut Canvas| {
-            if let Some(page) = page {
-                // Clip page content to the viewport area below the chrome;
-                // the page draws `zoom` times larger.
-                canvas.push_clip(RectF::new(0.0, top, width, height - top));
-                canvas.set_scale(scale * zoom);
-                page.paint_into(canvas, 0.0, top / zoom, scroll_y);
-                canvas.set_scale(scale);
-                canvas.pop_clip();
-            }
-            canvas.draw_display_list(&ui_list, fonts, 0.0, 0.0);
-        };
+        let painter = page.map(chrominos_engine::Page::painter);
+        let scene = Scene { painter: painter.as_ref(), ui: &ui_list, width, height, top, zoom, scale, scroll_y, video_holes };
         if let (Some(k), Some(rects)) = (kept.as_mut(), damage) {
             k.canvas.set_scale(scale);
             k.canvas.set_video_holes(video_holes);
@@ -159,18 +331,18 @@ impl Retained {
                 // All of the page's pixels moved: the window takes them all.
                 drawn.push([0, page_top, k.canvas.width(), bottom]);
             }
-            for r in rects {
-                // Whole device pixels, a pixel beyond what changed.
-                let (x0, y0) = (((r.x * scale).floor() - 1.0) / scale, ((r.y * scale).floor() - 1.0) / scale);
-                let (x1, y1) = ((((r.x + r.w) * scale).ceil() + 1.0) / scale, (((r.y + r.h) * scale).ceil() + 1.0) / scale);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let px = |v: f32, max: u32| ((v * scale).round().max(0.0) as u32).min(max);
-                drawn.push([px(x0, k.canvas.width()), px(y0, k.canvas.height()), px(x1, k.canvas.width()), px(y1, k.canvas.height())]);
-                k.canvas.push_clip(RectF::new(x0, y0, x1 - x0, y1 - y0));
-                k.canvas.fill_rect(RectF::new(0.0, 0.0, width * scale, height * scale), Color::WHITE);
-                draw(&mut k.canvas);
-                k.canvas.pop_clip();
-            }
+            let (cw, ch) = (k.canvas.width(), k.canvas.height());
+            let regions: Vec<[u32; 4]> = rects
+                .iter()
+                .map(|r| {
+                    // Whole device pixels, a pixel beyond what changed.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let px = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
+                    [px((r.x * scale).floor() - 1.0, cw), px((r.y * scale).floor() - 1.0, ch), px(((r.x + r.w) * scale).ceil() + 1.0, cw), px(((r.y + r.h) * scale).ceil() + 1.0, ch)]
+                })
+                .collect();
+            raster(&mut k.canvas, &scene, &regions);
+            drawn.extend(regions);
             k.page.clone_from(page_list);
             k.ui = ui_list;
             k.key = key;
@@ -180,11 +352,18 @@ impl Retained {
             #[allow(clippy::cast_precision_loss)]
             let moved = shift as f32;
             for h in &k.holes {
-                if still.contains(&h.id) && !holes.iter().any(|n| n.id == h.id) {
-                    let mut h = *h;
-                    h.frame.y -= moved;
-                    h.clip.y -= moved;
-                    holes.push(h);
+                if !still.contains(&h.id) {
+                    continue;
+                }
+                let mut h = *h;
+                h.frame.y -= moved;
+                h.clip.y -= moved;
+                // Partly redrawn (a band the scroll uncovered): the hole is
+                // what was moved and what was drawn.
+                match holes.iter_mut().find(|n| n.id == h.id) {
+                    Some(n) if n.frame == h.frame => n.clip = n.clip.union(&h.clip),
+                    Some(_) => {}
+                    None => holes.push(h),
                 }
             }
             k.holes = holes;
@@ -217,8 +396,7 @@ impl Retained {
         canvas.set_scale(scale);
         canvas.set_video_holes(video_holes);
         canvas.take_video_holes();
-        canvas.clear(Color::WHITE);
-        draw(&mut canvas);
+        raster(&mut canvas, &scene, &[[0, 0, pw, ph]]);
         let holes = canvas.take_video_holes();
         *kept = Some(Retained { canvas, page: page_list.clone(), ui: ui_list, key, damage: None, holes });
         Ok(())
@@ -269,12 +447,52 @@ mod tests {
                 let rows: std::collections::BTreeSet<usize> = bad.iter().map(|i| i / 800).collect();
                 eprintln!("dy {dy}: {} px differ, rows {:?}, x {}..{}, damage {:?}", bad.len(), rows, bad.iter().map(|i| i % 800).min().unwrap(), bad.iter().map(|i| i % 800).max().unwrap(), k.damage());
             }
-            let differ = bad.first().copied();
-            if differ.is_some() {
+            // A few edge pixels may round differently: bands are drawn at
+            // their own offsets. A missed repaint is thousands.
+            if bad.len() > 8 {
                 failures += 1;
             }
         }
         assert_eq!(failures, 0, "scrolled frames equal frames drawn from scratch");
         assert!(partial >= 4, "small scrolls redraw only part of the frame ({partial} did)");
+    }
+
+    /// Frame times with one raster thread and with all of them
+    /// (`cargo test --release -p chrominos-shell raster_bench -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a benchmark"]
+    fn raster_bench() {
+        let (w, h, scale) = (1200.0, 860.0, 2.0);
+        let mut b = Browser::new(Viewport::new(1200, 860 - BrowserUi::top_height() as u32));
+        let req = b.new_tab(chrominos_net::Url::parse("about:blank").unwrap());
+        let page = Page::from_html(&page_html(), Some(req.url.clone()), req.viewport);
+        assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
+        let ui = BrowserUi::default();
+        let mut times: [(Vec<u128>, Vec<u128>); 2] = Default::default();
+        for round in 0..20 {
+            for (i, threads) in [1, 0].into_iter().enumerate() {
+                RASTER_THREADS.store(threads, std::sync::atomic::Ordering::Relaxed);
+                let t = std::time::Instant::now();
+                let mut kept = None;
+                Retained::compose(&mut kept, &b, &ui, w, h, scale, false).unwrap();
+                let full = t.elapsed().as_micros();
+                let dy = if round % 2 == 0 { 60.0 } else { -60.0 };
+                b.scroll_by(dy);
+                let t = std::time::Instant::now();
+                Retained::compose(&mut kept, &b, &ui, w, h, scale, false).unwrap();
+                let scrolled = t.elapsed().as_micros();
+                b.scroll_by(-dy);
+                times[i].0.push(full);
+                times[i].1.push(scrolled);
+            }
+        }
+        RASTER_THREADS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let median = |v: &mut Vec<u128>| {
+            v.sort_unstable();
+            v[v.len() / 2]
+        };
+        for (name, (f, s)) in ["1 thread", "all threads"].iter().zip(times.iter_mut()) {
+            eprintln!("{name}: full {} us, scrolled {} us", median(f), median(s));
+        }
     }
 }

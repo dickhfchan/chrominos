@@ -19,7 +19,7 @@
 
 use crate::{Page, PageAction, Viewport, find_fragment, paint_layer, resolve};
 use chrominos_dom::NodeId;
-use chrominos_gfx::{Canvas, RectF};
+use chrominos_gfx::RectF;
 use chrominos_net::Url;
 use std::collections::HashMap;
 use std::thread::JoinHandle;
@@ -34,10 +34,10 @@ const MAX_DEPTH: usize = 3;
 pub(crate) struct Frame {
     /// The URL loaded (or being loaded).
     url: Url,
-    state: FrameState,
+    pub(crate) state: FrameState,
 }
 
-enum FrameState {
+pub(crate) enum FrameState {
     Loading(JoinHandle<Option<Page>>),
     Ready(Box<Page>),
     Failed,
@@ -328,16 +328,6 @@ impl Page {
                 .collect();
             format!("press at ({x:.0}, {y:.0}) hits {hit}; frames bottom to top: {}", frames.join(" | "))
         });
-    }
-
-    /// Paints the loaded frame whose `<iframe>` has node index `id` into
-    /// `area` (its content box, in canvas coordinates), clipped to it.
-    pub(crate) fn paint_frame(&self, canvas: &mut Canvas, id: usize, area: RectF) {
-        let Some((_, frame)) = self.frames.iter().find(|(n, _)| n.index() == id) else { return };
-        let FrameState::Ready(page) = &frame.state else { return };
-        canvas.push_clip(area);
-        page.paint_into(canvas, area.x, area.y, 0.0);
-        canvas.pop_clip();
     }
 
     /// Delivers `postMessage` calls between this page and its frames

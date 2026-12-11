@@ -93,47 +93,6 @@ impl Page {
         self.media.retain(&keep);
     }
 
-    /// Paints the video element with node index `id` into `area` (its
-    /// content box on the canvas): the current frame, else the poster,
-    /// scaled to fit and centred (`object-fit: contain`, the video
-    /// default). Returns false when `id` is not a video with either.
-    pub(crate) fn paint_video(&self, canvas: &mut Canvas, id: usize, area: RectF) -> bool {
-        // Scaled to fit and centred (`object-fit: contain`).
-        let fit = |bw: f32, bh: f32| {
-            let k = (area.w / bw).min(area.h / bh);
-            let (w, h) = (bw * k, bh * k);
-            RectF::new(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h)
-        };
-        // The window shows a playing frame through a layer of its own,
-        // behind the page: the page leaves a hole there (ADR-0034).
-        if let Some((_, frame)) = self.media.video_frame(id) {
-            #[allow(clippy::cast_precision_loss)]
-            let (bw, bh) = (frame.size().0 as f32, frame.size().1 as f32);
-            if bw > 0.0 && bh > 0.0 && area.w > 0.0 && area.h > 0.0 {
-                canvas.push_clip(area);
-                let punched = canvas.punch_video_hole(id, fit(bw, bh));
-                canvas.pop_clip();
-                if punched {
-                    return true;
-                }
-            }
-        }
-        let poster = || self.images.posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
-        let Some(bitmap) = self.media.frame(id).or_else(poster) else { return self.media.has(id) };
-        #[allow(clippy::cast_precision_loss)]
-        let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
-        if bw <= 0.0 || bh <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
-            return true;
-        }
-        let rect = fit(bw, bh);
-        canvas.push_clip(area);
-        let mut list = DisplayList::default();
-        list.push(DisplayItem::Image { rect, bitmap });
-        canvas.draw_display_list(&list, chrominos_text::FontContext::global(), 0.0, 0.0);
-        canvas.pop_clip();
-        true
-    }
-
     /// Applies what the players did since the last poll: a new size lays
     /// the page out again, a new frame paints it. Returns whether the
     /// page changed.
@@ -189,4 +148,45 @@ pub(crate) fn load_posters(doc: &Document, base: Option<&Url>) -> std::collectio
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     })
+}
+
+/// Paints the video element with node index `id` into `area` (its
+/// content box on the canvas): the current frame, else the poster,
+/// scaled to fit and centred (`object-fit: contain`, the video
+/// default). Returns false when `id` is not a video with either.
+pub(crate) fn paint_video(media: &chrominos_media::Media, posters: &std::collections::HashMap<NodeId, Arc<Bitmap>>, canvas: &mut Canvas, id: usize, area: RectF) -> bool {
+    // Scaled to fit and centred (`object-fit: contain`).
+    let fit = |bw: f32, bh: f32| {
+        let k = (area.w / bw).min(area.h / bh);
+        let (w, h) = (bw * k, bh * k);
+        RectF::new(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h)
+    };
+    // The window shows a playing frame through a layer of its own,
+    // behind the page: the page leaves a hole there (ADR-0034).
+    if let Some((_, frame)) = media.video_frame(id) {
+        #[allow(clippy::cast_precision_loss)]
+        let (bw, bh) = (frame.size().0 as f32, frame.size().1 as f32);
+        if bw > 0.0 && bh > 0.0 && area.w > 0.0 && area.h > 0.0 {
+            canvas.push_clip(area);
+            let punched = canvas.punch_video_hole(id, fit(bw, bh));
+            canvas.pop_clip();
+            if punched {
+                return true;
+            }
+        }
+    }
+    let poster = || posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
+    let Some(bitmap) = media.frame(id).or_else(poster) else { return media.has(id) };
+    #[allow(clippy::cast_precision_loss)]
+    let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
+    if bw <= 0.0 || bh <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
+        return true;
+    }
+    let rect = fit(bw, bh);
+    canvas.push_clip(area);
+    let mut list = DisplayList::default();
+    list.push(DisplayItem::Image { rect, bitmap });
+    canvas.draw_display_list(&list, chrominos_text::FontContext::global(), 0.0, 0.0);
+    canvas.pop_clip();
+    true
 }

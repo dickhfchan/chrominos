@@ -21,6 +21,41 @@ pub struct FontFaceRule {
     pub weight: (u16, u16),
     /// `font-style: italic | oblique`.
     pub italic: bool,
+    /// `unicode-range` as inclusive code point ranges (CSS Fonts 4
+    /// §4.5); empty for the initial value, every code point.
+    pub unicode_range: Vec<(u32, u32)>,
+}
+
+impl FontFaceRule {
+    /// Whether the face is for `c`: fonts are downloaded only for text
+    /// that has such characters (§4.5).
+    #[must_use]
+    pub fn covers(&self, c: char) -> bool {
+        self.unicode_range.is_empty() || self.unicode_range.iter().any(|&(a, b)| (a..=b).contains(&u32::from(c)))
+    }
+}
+
+/// `<urange>#`: `U+26`, `U+0-7F`, `U+4??`. `None` if any entry is invalid
+/// (the descriptor is then ignored).
+fn unicode_ranges(value: &str) -> Option<Vec<(u32, u32)>> {
+    value
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            let hex = part.strip_prefix("U+").or_else(|| part.strip_prefix("u+"))?;
+            let (a, b) = match hex.split_once('-') {
+                Some((a, b)) => (u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?),
+                None if hex.contains('?') => {
+                    (u32::from_str_radix(&hex.replace('?', "0"), 16).ok()?, u32::from_str_radix(&hex.replace('?', "F"), 16).ok()?)
+                }
+                None => {
+                    let v = u32::from_str_radix(hex, 16).ok()?;
+                    (v, v)
+                }
+            };
+            (hex.len() <= 13 && a <= b && b <= 0x10_FFFF).then_some((a, b))
+        })
+        .collect()
 }
 
 /// One entry of the `src` descriptor.
@@ -42,7 +77,7 @@ pub enum FontFaceSource {
 /// `src` is missing or invalid (the rule is then ignored, §4.1).
 #[must_use]
 pub fn parse_font_face(block: &[Token]) -> Option<FontFaceRule> {
-    let mut rule = FontFaceRule { family: String::new(), sources: Vec::new(), weight: (400, 400), italic: false };
+    let mut rule = FontFaceRule { family: String::new(), sources: Vec::new(), weight: (400, 400), italic: false, unicode_range: Vec::new() };
     for decl in split_top_level(block, &Token::Semicolon) {
         let mut p = Parser::new(decl);
         let Some(name) = p.ident() else { continue };
@@ -60,6 +95,13 @@ pub fn parse_font_face(block: &[Token]) -> Option<FontFaceRule> {
             "font-weight" => {
                 if let Some(w) = weight_range(&mut p) {
                     rule.weight = w;
+                }
+            }
+            "unicode-range" => {
+                if let Some(Token::String(v)) = p.next()
+                    && let Some(r) = unicode_ranges(v)
+                {
+                    rule.unicode_range = r;
                 }
             }
             "font-style" => rule.italic = matches!(p.ident().as_deref(), Some("italic" | "oblique")),
@@ -183,6 +225,10 @@ mod tests {
     #[test]
     fn google_style_variable_font() {
         let r = parse("font-family:'Google Sans';font-style:italic;font-weight:400 700;src:url(//f/g.woff2)format('woff2'), local(Arial Bold);unicode-range:U+0000-00FF").unwrap();
+        assert_eq!(r.unicode_range, [(0, 0xFF)]);
+        let r2 = parse("font-family:x;src:url(a.woff2);unicode-range: U+1E00-1E9F, U+20AC, u+4??").unwrap();
+        assert_eq!(r2.unicode_range, [(0x1E00, 0x1E9F), (0x20AC, 0x20AC), (0x400, 0x4FF)]);
+        assert!(r2.covers('\u{1E01}') && !r2.covers('a'));
         assert_eq!(r.family, "Google Sans");
         assert_eq!(r.weight, (400, 700));
         assert!(r.italic);

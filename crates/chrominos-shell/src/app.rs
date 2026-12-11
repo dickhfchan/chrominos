@@ -63,6 +63,12 @@ pub enum UserEvent {
 struct WindowState {
     window: Rc<Window>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    /// The frame on screen, repainted where the next one differs.
+    frame: Option<frame::Retained>,
+    /// macOS: frames go to the window's layer through IOSurface
+    /// (ADR-0032); softbuffer is what is left if that fails.
+    #[cfg(target_os = "macos")]
+    presenter: Option<crate::present::Presenter>,
     // Must outlive the surface.
     _context: softbuffer::Context<Rc<Window>>,
 }
@@ -125,6 +131,7 @@ impl App {
     }
 
     fn update_viewport(&mut self) {
+        chrominos_engine::set_device_scale(self.scale());
         let (w, h) = self.css_size();
         let z = self.browser.zoom;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -195,17 +202,42 @@ impl App {
     fn redraw(&mut self) {
         let (w, h) = self.css_size();
         let scale = self.scale();
-        let Ok(canvas) = frame::compose(&self.browser, &self.ui, w, h, scale) else { return };
         let Some(state) = &mut self.state else { return };
-        let (Some(pw), Some(ph)) = (NonZeroU32::new(canvas.width()), NonZeroU32::new(canvas.height())) else { return };
-        if state.surface.resize(pw, ph).is_err() {
+        let started = std::time::Instant::now();
+        if frame::Retained::compose(&mut state.frame, &self.browser, &self.ui, w, h, scale).is_err() {
             return;
         }
-        let Ok(mut buffer) = state.surface.buffer_mut() else { return };
-        for (dst, px) in buffer.iter_mut().zip(canvas.data().as_chunks::<4>().0) {
-            *dst = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+        let Some(canvas) = state.frame.as_ref().map(frame::Retained::canvas) else { return };
+        let (Some(pw), Some(ph)) = (NonZeroU32::new(canvas.width()), NonZeroU32::new(canvas.height())) else { return };
+        let drawn = started.elapsed();
+        #[cfg(target_os = "macos")]
+        let shown = {
+            let damage = state.frame.as_ref().and_then(frame::Retained::damage);
+            let shown = state.presenter.as_mut().is_some_and(|p| p.present(canvas.data(), pw.get(), ph.get(), damage));
+            if !shown {
+                state.presenter = None;
+            }
+            shown
+        };
+        #[cfg(not(target_os = "macos"))]
+        let shown = false;
+        let mut composed = started.elapsed();
+        if !shown {
+            if state.surface.resize(pw, ph).is_err() {
+                return;
+            }
+            let Ok(mut buffer) = state.surface.buffer_mut() else { return };
+            for (dst, px) in buffer.iter_mut().zip(canvas.data().as_chunks::<4>().0) {
+                *dst = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+            }
+            composed = started.elapsed();
+            let _ = buffer.present();
         }
-        let _ = buffer.present();
+        // Slow frames, with the layout log (TESTING.md).
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if started.elapsed().as_millis() >= 12 && *LOG.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some()) {
+            eprintln!("[paint] {} ms, of which {} ms to draw and {} ms to copy; {pw}x{ph} px", started.elapsed().as_millis(), drawn.as_millis(), (composed - drawn).as_millis());
+        }
     }
 
     fn ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
@@ -685,7 +717,16 @@ impl ApplicationHandler<UserEvent> for App {
         };
         let context = softbuffer::Context::new(Rc::clone(&window)).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&context, Rc::clone(&window)).expect("softbuffer surface");
-        self.state = Some(WindowState { window, surface, _context: context });
+        #[cfg(target_os = "macos")]
+        let presenter = crate::present::Presenter::new(&window);
+        self.state = Some(WindowState {
+            window,
+            surface,
+            frame: None,
+            #[cfg(target_os = "macos")]
+            presenter,
+            _context: context,
+        });
         self.update_viewport();
         for url in self.start_urls.clone() {
             let req = self.browser.new_tab(url);

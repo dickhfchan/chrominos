@@ -369,13 +369,109 @@ pub struct ContextFeatures {
     pub empty: bool,
     /// A [`state`] (`:hover`, …) is tested on an ancestor or sibling.
     pub states: bool,
+    /// Which [`state`] bits are tested there, by what else the compound
+    /// asks of the element: `.menu:hover .item` reads the hover of
+    /// elements with class `menu` only, so the pointer moving over the
+    /// page (every ancestor's hover) disturbs no other element's
+    /// subtree. `state_any` is for compounds with no id, class or type.
+    pub state_any: u8,
+    /// The states read on elements with an id.
+    pub state_ids: std::collections::HashMap<String, u8>,
+    /// The states read on elements with a class.
+    pub state_classes: std::collections::HashMap<String, u8>,
+    /// The states read on elements of a type.
+    pub state_types: std::collections::HashMap<String, u8>,
+    /// An element's place among its siblings (a sibling combinator,
+    /// `:first-child`, `:nth-child()`, …) is read on an ancestor or
+    /// sibling of some subject: `li:first-child a`, `.a + .b .c`. Without
+    /// it a change of place restyles the element alone, not its subtree
+    /// (`.item:not(:last-child)`, `.a + .b`).
+    pub place_in_context: bool,
+    /// On which elements it is read, by what else the compound asks of
+    /// them (as for the states): any element, or those with one of
+    /// these ids, classes, types or attributes.
+    pub place_any: bool,
+    /// See `place_any`.
+    pub place_ids: std::collections::HashSet<String>,
+    /// See `place_any`.
+    pub place_classes: std::collections::HashSet<String>,
+    /// See `place_any`.
+    pub place_types: std::collections::HashSet<String>,
+    /// See `place_any`: elements with one of these attributes.
+    pub place_attrs: std::collections::HashSet<String>,
     /// The [`state`] bits tested anywhere: a change of the others
     /// changes no style.
     pub dynamic: u8,
 }
 
 impl ContextFeatures {
-    fn compound(&mut self, simple: &[SimpleSelector], subject: bool) {
+    /// The [`state`] bits a compound tests on its element, with those in
+    /// its `:not()`, `:is()` and `:where()` lists.
+    fn state_bits(simple: &[SimpleSelector]) -> u8 {
+        simple.iter().fold(0, |bits, s| match s {
+            SimpleSelector::PseudoClass(PseudoClass::State(bit)) => bits | bit,
+            SimpleSelector::PseudoClass(PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list)) => {
+                list.iter().filter_map(|s| s.parts.first()).fold(bits, |bits, (_, inner)| bits | Self::state_bits(inner))
+            }
+            _ => bits,
+        })
+    }
+
+    /// Whether a compound reads its element's place among its siblings,
+    /// with its `:not()`, `:is()` and `:where()` lists.
+    fn reads_place(simple: &[SimpleSelector]) -> bool {
+        simple.iter().any(|s| match s {
+            SimpleSelector::PseudoClass(PseudoClass::NthChild(..) | PseudoClass::NthLastChild(..) | PseudoClass::OnlyChild | PseudoClass::FirstOfType | PseudoClass::LastOfType) => true,
+            SimpleSelector::PseudoClass(PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list)) => list.iter().filter_map(|s| s.parts.first()).any(|(_, inner)| Self::reads_place(inner)),
+            _ => false,
+        })
+    }
+
+    /// Notes that the place of the elements `simple` matches is read for
+    /// another element's style; `keyed`: every such element matches all
+    /// of `simple`.
+    fn place_read(&mut self, simple: &[SimpleSelector], keyed: bool) {
+        self.place_in_context = true;
+        let key = |want: fn(&SimpleSelector) -> Option<&String>| simple.iter().find_map(want).filter(|_| keyed);
+        if let Some(id) = key(|s| if let SimpleSelector::Id(v) = s { Some(v) } else { None }) {
+            self.place_ids.insert(id.clone());
+        } else if let Some(c) = key(|s| if let SimpleSelector::Class(v) = s { Some(v) } else { None }) {
+            self.place_classes.insert(c.clone());
+        } else if let Some(t) = key(|s| if let SimpleSelector::Type(v) = s { Some(v) } else { None }) {
+            self.place_types.insert(t.to_ascii_lowercase());
+            self.place_types.insert(t.clone());
+        } else if let Some(a) = key(|s| if let SimpleSelector::Attribute { name, .. } = s { Some(name) } else { None }) {
+            self.place_attrs.insert(a.to_ascii_lowercase());
+            self.place_attrs.insert(a.clone());
+        } else {
+            self.place_any = true;
+        }
+    }
+
+    /// `nested`: the compound is the subject of a selector in a list of
+    /// the compound above, which accounts for its states.
+    ///
+    /// `own`: the compound is tested on the element being styled (the
+    /// subject, or the subject of a selector in one of its lists).
+    fn compound(&mut self, simple: &[SimpleSelector], subject: bool, nested: bool, own: bool) {
+        let bits = if subject || nested { 0 } else { Self::state_bits(simple) };
+        if bits != 0 {
+            self.states = true;
+            let key = |want: fn(&SimpleSelector) -> Option<&String>| simple.iter().find_map(want);
+            if let Some(id) = key(|s| if let SimpleSelector::Id(v) = s { Some(v) } else { None }) {
+                *self.state_ids.entry(id.clone()).or_default() |= bits;
+            } else if let Some(c) = key(|s| if let SimpleSelector::Class(v) = s { Some(v) } else { None }) {
+                *self.state_classes.entry(c.clone()).or_default() |= bits;
+            } else if let Some(t) = key(|s| if let SimpleSelector::Type(v) = s { Some(v) } else { None }) {
+                *self.state_types.entry(t.to_ascii_lowercase()).or_default() |= bits;
+                *self.state_types.entry(t.clone()).or_default() |= bits;
+            } else {
+                self.state_any |= bits;
+            }
+        }
+        if !own && !nested && Self::reads_place(simple) {
+            self.place_read(simple, true);
+        }
         for s in simple {
             match s {
                 SimpleSelector::Universal | SimpleSelector::Type(_) => {}
@@ -389,12 +485,13 @@ impl ContextFeatures {
                     self.attrs.insert(name.to_ascii_lowercase());
                 }
                 SimpleSelector::Id(_) | SimpleSelector::Class(_) | SimpleSelector::Attribute { .. } => {}
-                SimpleSelector::PseudoClass(p) => self.pseudo(p, subject),
+                SimpleSelector::PseudoClass(p) => self.pseudo(p, subject, own),
             }
         }
     }
 
-    fn pseudo(&mut self, p: &PseudoClass, subject: bool) {
+    fn pseudo(&mut self, p: &PseudoClass, subject: bool, own: bool) {
+        let _ = own;
         let mut attrs = |names: &[&str]| self.attrs.extend(names.iter().map(|n| (*n).to_owned()));
         match p {
             PseudoClass::NthChild(0, 1) | PseudoClass::NthLastChild(0, 1) | PseudoClass::OnlyChild => {}
@@ -402,10 +499,7 @@ impl ContextFeatures {
             PseudoClass::NthLastChild(..) | PseudoClass::LastOfType => self.nth_backward = true,
             // A disabled `<fieldset>` disables the controls inside it.
             PseudoClass::Disabled | PseudoClass::Enabled => attrs(&["disabled"]),
-            PseudoClass::State(bit) => {
-                self.dynamic |= bit;
-                self.states |= !subject;
-            }
+            PseudoClass::State(bit) => self.dynamic |= bit,
             PseudoClass::Empty if !subject => self.empty = true,
             PseudoClass::Checked if !subject => attrs(&["checked", "selected", "type"]),
             PseudoClass::Link if !subject => attrs(&["href"]),
@@ -413,31 +507,43 @@ impl ContextFeatures {
                 attrs(&["placeholder", "value"]);
                 self.empty = true;
             }
-            // Nested lists: everything in them counts as context.
-            PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::HostContext(list) | PseudoClass::Host(Some(list)) => {
+            // Nested lists: everything in them counts as context (the
+            // states of their subjects are the compound's, see
+            // `compound`).
+            PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
                 for s in list {
-                    self.selector(s, false);
+                    self.selector(s, false, true, own);
+                }
+            }
+            PseudoClass::HostContext(list) | PseudoClass::Host(Some(list)) => {
+                for s in list {
+                    self.selector(s, false, false, false);
                 }
             }
             _ => {}
         }
     }
 
-    fn selector(&mut self, s: &Selector, subject: bool) {
+    fn selector(&mut self, s: &Selector, subject: bool, nested: bool, own: bool) {
         for (i, (combinator, simple)) in s.parts.iter().enumerate() {
-            self.compound(simple, subject && i == 0);
+            self.compound(simple, subject && i == 0, nested && i == 0, own && i == 0);
             if i > 0 && matches!(combinator, Combinator::NextSibling | Combinator::SubsequentSibling) {
                 self.siblings = true;
+                // The sibling of something other than the styled element:
+                // in a list, of an element that need not match the rest.
+                if i > 1 || !own {
+                    self.place_read(&s.parts[i - 1].1, !(nested && i == 1));
+                }
             }
         }
         for inner in &s.slotted {
-            self.selector(inner, false);
+            self.selector(inner, false, false, false);
         }
     }
 
     /// Adds what `selector` reads around the element it matches.
     pub fn add(&mut self, selector: &Selector) {
-        self.selector(selector, true);
+        self.selector(selector, true, false, true);
     }
 }
 

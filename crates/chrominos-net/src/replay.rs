@@ -56,7 +56,7 @@ pub(crate) fn offline() -> bool {
     *OFFLINE.get_or_init(|| flag("CHROMINOS_OFFLINE"))
 }
 
-fn recording() -> bool {
+pub(crate) fn recording() -> bool {
     static RECORD: OnceLock<bool> = OnceLock::new();
     *RECORD.get_or_init(|| flag("CHROMINOS_RECORD"))
 }

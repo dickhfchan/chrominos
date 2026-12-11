@@ -1,0 +1,403 @@
+//! [`ScriptEngine`] on V8, Chrome's own engine, through the `v8` crate
+//! (ADR-0030). QuickJS interprets; V8 compiles to machine code, and runs
+//! the object-heavy code of site frameworks tens of times faster.
+//!
+//! Two `unsafe` blocks, for what the crate has no safe wrapper for: the
+//! scope of the promise rejection callback ([`on_rejection`]) and marking
+//! `document.all`'s object undetectable ([`new_html_dda`]).
+
+use crate::engine::{HostFn, HostValue, ScriptEngine, ScriptError};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::time::{Duration, Instant};
+
+/// The most realms (blank frames' windows) one page may have.
+const MAX_REALMS: usize = 64;
+/// What a script stopped at its deadline fails with (the QuickJS
+/// backend's words, which callers look for).
+const INTERRUPTED: &str = "InternalError: interrupted: script deadline passed";
+
+fn initialize() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
+        v8::V8::initialize();
+    });
+}
+
+/// What the watchdog thread shares with the engine: the deadline of the
+/// code running now, as microseconds after `base`.
+struct Watch {
+    base: Instant,
+    deadline: AtomicU64,
+    /// Whether script runs now. Held while terminating and while ending a
+    /// run, so a termination never lands after the run it was meant for.
+    running: Mutex<bool>,
+    stop: AtomicBool,
+}
+
+impl Watch {
+    fn set(&self, deadline: Instant) {
+        let us = u64::try_from(deadline.saturating_duration_since(self.base).as_micros()).unwrap_or(u64::MAX);
+        self.deadline.store(us, Ordering::Relaxed);
+    }
+
+    fn passed(&self) -> bool {
+        u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX) > self.deadline.load(Ordering::Relaxed)
+    }
+}
+
+/// The engine's state that callbacks reach (an isolate slot).
+struct Shared {
+    host: RefCell<Option<HostFn>>,
+    deadline: Rc<Cell<Instant>>,
+    watch: Arc<Watch>,
+    /// The realms made for blank frames, alive as long as the page.
+    realms: RefCell<Vec<v8::Global<v8::Context>>>,
+    /// Promises rejected with no handler yet (HTML §8.1.7.3), with what
+    /// to report if none is added by the end of the microtask checkpoint.
+    rejections: RefCell<Vec<(v8::Global<v8::Promise>, String)>>,
+}
+
+/// A V8 isolate and context for one document.
+pub struct V8 {
+    // Dropped before the isolate, whose handles they hold.
+    context: v8::Global<v8::Context>,
+    shared: Rc<Shared>,
+    isolate: v8::OwnedIsolate,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+impl V8 {
+    /// Creates an isolate with a watchdog for the script deadline.
+    ///
+    /// # Errors
+    /// If the watchdog thread cannot be started.
+    pub fn new() -> Result<Self, ScriptError> {
+        initialize();
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        // Microtasks run when `run_jobs` says so, as the event loop's
+        // microtask checkpoints (HTML §8.1.7.3).
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        isolate.set_promise_reject_callback(on_rejection);
+        let watch = Arc::new(Watch { base: Instant::now(), deadline: AtomicU64::new(u64::MAX), running: Mutex::new(false), stop: AtomicBool::new(false) });
+        let shared = Rc::new(Shared {
+            host: RefCell::new(None),
+            deadline: Rc::new(Cell::new(Instant::now())),
+            watch: Arc::clone(&watch),
+            realms: RefCell::default(),
+            rejections: RefCell::default(),
+        });
+        isolate.set_slot(Rc::clone(&shared));
+        let context = {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, v8::ContextOptions::default());
+            v8::Global::new(scope, context)
+        };
+        // The interpreter cannot be polled as QuickJS's is: a thread
+        // terminates execution once the deadline passes.
+        let handle = isolate.thread_safe_handle();
+        let watchdog = std::thread::Builder::new()
+            .name("chrominos-js-watchdog".into())
+            .spawn(move || {
+                while !watch.stop.load(Ordering::Relaxed) {
+                    let running = watch.running.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !*running {
+                        drop(running);
+                        std::thread::park();
+                        continue;
+                    }
+                    if watch.passed() {
+                        handle.terminate_execution();
+                    }
+                    drop(running);
+                    std::thread::park_timeout(Duration::from_millis(20));
+                }
+            })
+            .map_err(|e| ScriptError(format!("V8: {e}")))?;
+        Ok(Self { context, shared, isolate, watchdog: Some(watchdog) })
+    }
+
+    /// Runs `f` in the page's context with script allowed until
+    /// `deadline`; a run the watchdog stopped gives [`INTERRUPTED`].
+    fn run<T>(&mut self, deadline: Instant, f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> Result<T, ScriptError>) -> Result<T, ScriptError> {
+        self.shared.deadline.set(deadline);
+        let watch = Arc::clone(&self.shared.watch);
+        watch.set(deadline);
+        *watch.running.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        if let Some(t) = &self.watchdog {
+            t.thread().unpark();
+        }
+        let result = {
+            v8::scope!(let scope, &mut self.isolate);
+            let context = v8::Local::new(scope, &self.context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            f(scope)
+        };
+        let mut running = watch.running.lock().unwrap_or_else(PoisonError::into_inner);
+        *running = false;
+        let terminated = self.isolate.is_execution_terminating();
+        self.isolate.cancel_terminate_execution();
+        drop(running);
+        if terminated { Err(ScriptError(INTERRUPTED.to_owned())) } else { result }
+    }
+}
+
+impl Drop for V8 {
+    fn drop(&mut self) {
+        self.shared.watch.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.watchdog.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+        // Handles go before the isolate they belong to.
+        self.shared.realms.borrow_mut().clear();
+        self.shared.rejections.borrow_mut().clear();
+        *self.shared.host.borrow_mut() = None;
+    }
+}
+
+impl ScriptEngine for V8 {
+    fn install_host(&mut self, host: HostFn) {
+        *self.shared.host.borrow_mut() = Some(host);
+        let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
+            let global = scope.get_current_context().global(scope);
+            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda))] {
+                let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
+                global.set(scope, key.into(), function.into());
+            }
+            Ok(())
+        });
+        if let Err(e) = installed {
+            eprintln!("[js] cannot install the host function: {e}");
+        }
+    }
+
+    fn eval(&mut self, source: &str, name: &str, deadline: Instant) -> Result<HostValue, ScriptError> {
+        self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            let (Some(code), Some(resource)) = (v8::String::new(tc, source), v8::String::new(tc, name)) else {
+                return Err(ScriptError("RangeError: script too large".into()));
+            };
+            let origin = v8::ScriptOrigin::new(tc, resource.into(), 0, 0, false, 0, None, false, false, false, None);
+            match v8::Script::compile(tc, code, Some(&origin)).and_then(|script| script.run(tc)) {
+                Some(value) => Ok(to_host(tc, value)),
+                None => Err(caught(tc)),
+            }
+        })
+    }
+
+    fn deadline_cell(&self) -> Rc<Cell<Instant>> {
+        Rc::clone(&self.shared.deadline)
+    }
+
+    fn run_jobs(&mut self, deadline: Instant) -> Vec<ScriptError> {
+        let shared = Rc::clone(&self.shared);
+        let mut errors = Vec::new();
+        let ran = self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            tc.perform_microtask_checkpoint();
+            if tc.has_caught() && !tc.has_terminated() {
+                errors.push(caught(tc));
+            }
+            Ok(())
+        });
+        if let Err(e) = ran {
+            errors.push(e);
+        }
+        // Rejections nobody handled by the end of the microtask checkpoint
+        // (Chrome's console: "Uncaught (in promise)").
+        for (_, msg) in shared.rejections.borrow_mut().drain(..) {
+            errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
+        }
+        errors
+    }
+}
+
+/// `__host(op, ...args)`.
+///
+/// A call made after the running script's deadline terminates it, as the
+/// watchdog would within its next 20 ms: a loop whose every step forces a
+/// layout must not run on.
+fn host_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    if Instant::now() > shared.deadline.get() {
+        scope.terminate_execution();
+        return;
+    }
+    let op = args.get(0).to_rust_string_lossy(scope);
+    let values: Vec<HostValue> = (1..args.length()).map(|i| to_host(scope, args.get(i))).collect();
+    // The watchdog stands down during the call: a wait for the network
+    // does not count against the script, and the host pushes the deadline
+    // back by it.
+    shared.watch.deadline.store(u64::MAX, Ordering::Relaxed);
+    // Host ops never call back into JavaScript, so this borrow cannot be
+    // re-entered.
+    let result = match shared.host.borrow_mut().as_mut() {
+        Some(host) => host(&op, &values),
+        None => HostValue::Undefined,
+    };
+    shared.watch.set(shared.deadline.get());
+    rv.set(from_host(scope, &result));
+}
+
+/// `__newRealm()`: the global object of a fresh realm that the page's
+/// scripts may reach into (HTML §7.3.1: a blank frame's window, with
+/// built-ins of its own), or undefined once the page has too many.
+fn new_realm(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    if shared.realms.borrow().len() >= MAX_REALMS {
+        return;
+    }
+    let token = scope.get_current_context().get_security_token(scope);
+    let realm = v8::Context::new(scope, v8::ContextOptions::default());
+    realm.set_security_token(token);
+    shared.realms.borrow_mut().push(v8::Global::new(scope, realm));
+    rv.set(realm.global(scope).into());
+}
+
+/// `__newHTMLDDA(prototype, call)`: an object with the [[IsHTMLDDA]]
+/// internal slot (ECMA-262 Annex B.3.6), which `document.all` has in
+/// browsers: `typeof` says "undefined", it converts to `false` and
+/// `== null` holds, yet it is not `undefined`. Calling it calls `call`;
+/// everything else it gets from `prototype` (the prelude's proxy).
+///
+/// V8 calls such objects undetectable and makes them from a template
+/// marked so. The crate does not wrap `ObjectTemplate::MarkAsUndetectable`,
+/// so the C++ method is called by its symbol.
+#[allow(unsafe_code)]
+fn new_html_dda(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    unsafe extern "C" {
+        /// `void v8::ObjectTemplate::MarkAsUndetectable()`, by its
+        /// Itanium C++ ABI name (the ABI of every target the crate's
+        /// prebuilt library exists for but Windows).
+        #[link_name = "_ZN2v814ObjectTemplate18MarkAsUndetectableEv"]
+        fn mark_as_undetectable(this: *const v8::ObjectTemplate);
+    }
+    let template = v8::ObjectTemplate::new(scope);
+    // V8 requires an undetectable object to be callable.
+    template.set_call_as_function_handler(html_dda_call, Some(args.get(1)));
+    // SAFETY: a `Local` points at what C++ sees as the `ObjectTemplate*`
+    // of the handle (the crate passes `&*local` to its own bindings the
+    // same way), and in the Itanium ABI a member function takes `this`
+    // as its first argument. The template is live, held by `scope`; the
+    // call sets a flag on it and keeps nothing.
+    unsafe { mark_as_undetectable(&raw const *template) };
+    let Some(object) = template.new_instance(scope) else { return };
+    object.set_prototype(scope, args.get(0));
+    rv.set(object.into());
+}
+
+/// A call of `document.all(key)`: the function given to `__newHTMLDDA`.
+fn html_dda_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Ok(call) = v8::Local::<v8::Function>::try_from(args.data()) else { return };
+    let values: Vec<v8::Local<'_, v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+    let receiver = v8::undefined(scope).into();
+    if let Some(result) = call.call(scope, receiver, &values) {
+        rv.set(result);
+    }
+}
+
+/// V8 tells of a promise rejected with no handler, and of a handler added
+/// to one later.
+#[allow(unsafe_code)]
+extern "C" fn on_rejection(message: v8::PromiseRejectMessage<'_>) {
+    // SAFETY: `callback_scope!` must be given the argument of the callback
+    // V8 is calling right now, on its thread, which `message` is; the
+    // scope lives no longer than this call.
+    v8::callback_scope!(unsafe scope, &message);
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let promise = message.get_promise();
+    match message.get_event() {
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
+            let text = message.get_value().map_or_else(|| "Uncaught undefined".to_owned(), |v| describe(scope, v).0);
+            shared.rejections.borrow_mut().push((v8::Global::new(scope, promise), text));
+        }
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            shared.rejections.borrow_mut().retain(|(p, _)| *p != promise);
+        }
+        _ => {}
+    }
+}
+
+fn to_host(scope: &v8::PinScope<'_, '_>, v: v8::Local<'_, v8::Value>) -> HostValue {
+    if v.is_null() {
+        HostValue::Null
+    } else if v.is_boolean() {
+        HostValue::Bool(v.is_true())
+    } else if v.is_number() {
+        HostValue::Number(v.number_value(scope).unwrap_or(f64::NAN))
+    } else if v.is_string() {
+        HostValue::String(v.to_rust_string_lossy(scope))
+    } else if let Ok(a) = v8::Local::<v8::Array>::try_from(v) {
+        HostValue::Array((0..a.length()).map(|i| a.get_index(scope, i).map_or(HostValue::Undefined, |item| to_host(scope, item))).collect())
+    } else {
+        HostValue::Undefined
+    }
+}
+
+fn from_host<'s>(scope: &v8::PinScope<'s, '_>, v: &HostValue) -> v8::Local<'s, v8::Value> {
+    match v {
+        HostValue::Undefined => v8::undefined(scope).into(),
+        HostValue::Null => v8::null(scope).into(),
+        HostValue::Bool(b) => v8::Boolean::new(scope, *b).into(),
+        HostValue::Number(n) => v8::Number::new(scope, *n).into(),
+        HostValue::String(s) => v8::String::new(scope, s).map_or_else(|| v8::undefined(scope).into(), Into::into),
+        HostValue::Array(items) => {
+            let a = v8::Array::new(scope, i32::try_from(items.len()).unwrap_or(i32::MAX));
+            for (i, item) in items.iter().enumerate() {
+                let value = from_host(scope, item);
+                a.set_index(scope, u32::try_from(i).unwrap_or(u32::MAX), value);
+            }
+            a.into()
+        }
+    }
+}
+
+/// The exception a `TryCatch` holds, described; for a syntax error, which
+/// has no stack, with the place V8's message gives.
+fn caught(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> ScriptError {
+    if tc.has_terminated() {
+        return ScriptError(INTERRUPTED.to_owned());
+    }
+    let Some(exception) = tc.exception() else { return ScriptError("Uncaught unknown value".into()) };
+    let mut error = describe(tc, exception);
+    if !error.0.contains(" (at ")
+        && exception.is_native_error()
+        && let Some(message) = tc.message()
+    {
+        let resource = message.get_script_resource_name(tc).map(|n| n.to_rust_string_lossy(tc)).unwrap_or_default();
+        let line = message.get_line_number(tc).unwrap_or(0);
+        error.0 = format!("{} (at {resource}:{line}:{})", error.0, message.get_start_column() + 1);
+    }
+    error
+}
+
+/// `Name: message` plus the innermost stack frame, or the whole stack when
+/// `CHROMINOS_JS_STACK=1` (for debugging sites).
+fn describe(scope: &v8::PinScope<'_, '_>, v: v8::Local<'_, v8::Value>) -> ScriptError {
+    if v.is_native_error()
+        && let Ok(e) = v8::Local::<v8::Object>::try_from(v)
+    {
+        let field = |name: &str| {
+            let key = v8::String::new(scope, name)?;
+            let value = e.get(scope, key.into())?;
+            (!value.is_null_or_undefined()).then(|| value.to_rust_string_lossy(scope))
+        };
+        let name = field("name").unwrap_or_else(|| "Error".to_owned());
+        let msg = field("message").unwrap_or_default();
+        let full = std::env::var_os("CHROMINOS_JS_STACK").is_some_and(|v| v != "0");
+        let frame = field("stack").and_then(|s| {
+            // V8's stack starts with the error itself; frames are "at …".
+            let mut frames = s.lines().map(str::trim).filter(|l| l.starts_with("at "));
+            if full { Some(frames.collect::<Vec<_>>().join(" | ")).filter(|f| !f.is_empty()) } else { frames.next().map(str::to_owned) }
+        });
+        return ScriptError(match frame {
+            Some(f) => format!("{name}: {msg} ({f})"),
+            None => format!("{name}: {msg}"),
+        });
+    }
+    ScriptError(format!("Uncaught {}", v.to_rust_string_lossy(scope)))
+}

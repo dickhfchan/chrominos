@@ -135,6 +135,8 @@ struct Inner {
     /// The system font's instances by weight and italic (`None`: the
     /// font file is not there).
     system_faces: HashMap<(u16, bool), Option<FaceId>>,
+    /// Instances of variable faces at a weight.
+    instances: HashMap<(FaceId, u16), FaceId>,
     /// An optical face at a size (bits of the px size).
     sized: HashMap<(FaceId, u32), Arc<rustybuzz::Face<'static>>>,
     fallback_cache: HashMap<(FaceId, char), FaceId>,
@@ -168,7 +170,21 @@ impl FontContext {
     /// The process-wide context, created on first use.
     pub fn global() -> &'static FontContext {
         static CTX: OnceLock<FontContext> = OnceLock::new();
-        CTX.get_or_init(FontContext::with_system_fonts)
+        CTX.get_or_init(|| {
+            // The fallback fonts are large files (CJK, emoji: hundreds of
+            // megabytes together): read ahead of the first text that
+            // needs them, they do not stall a layout for half a second.
+            let _ = std::thread::Builder::new().name("font-warm".into()).spawn(|| {
+                let ctx = FontContext::global();
+                for family in platform::FALLBACK_FAMILIES {
+                    let q = fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() };
+                    if let Some(id) = ctx.db.query(&q) {
+                        ctx.load(id);
+                    }
+                }
+            });
+            FontContext::with_system_fonts()
+        })
     }
 
     /// Number of faces known to the database.
@@ -194,16 +210,19 @@ impl FontContext {
             _ => None,
         };
 
+        // The file is read without the lock: text in fonts already loaded
+        // is shaped meanwhile.
+        let known = path.as_ref().and_then(|p| self.inner.read().ok()?.data_by_path.get(p).copied());
+        let read = if known.is_none() { Some(self.db.with_face_data(db_id, |d, _| d.to_vec())?) } else { None };
         let mut inner = self.inner.write().ok()?;
         // Another thread may have loaded the face since the read check;
         // re-check under the write lock so each face gets exactly one id.
         if let Some(&id) = inner.by_db_id.get(&db_id) {
             return Some(id);
         }
-        let data: &'static [u8] = match path.as_ref().and_then(|p| inner.data_by_path.get(p)) {
-            Some(d) => d,
-            None => {
-                let bytes = self.db.with_face_data(db_id, |d, _| d.to_vec())?;
+        let data: &'static [u8] = match (path.as_ref().and_then(|p| inner.data_by_path.get(p).copied()), read) {
+            (Some(d), _) => d,
+            (None, Some(bytes)) => {
                 // Interned for the process lifetime (ADR-0004).
                 let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
                 if let Some(p) = path {
@@ -211,6 +230,7 @@ impl FontContext {
                 }
                 leaked
             }
+            (None, None) => return None,
         };
         let hb = rustybuzz::Face::from_slice(data, index)?;
         let mac_ascent_hack = cfg!(target_os = "macos") && matches!(family.as_str(), "Times" | "Helvetica" | "Courier");
@@ -245,7 +265,7 @@ impl FontContext {
         let mut id = None;
         for fam in families.iter().chain(std::iter::once(&FamilyName::Serif)) {
             if let (Some(web), FamilyName::Named(name)) = (web, fam)
-                && let Some(found) = web.select(name, weight, italic)
+                && let Some(found) = web.select(name, weight, italic).map(|f| self.weighted(f, weight))
             {
                 id = Some(found);
                 break;
@@ -309,6 +329,34 @@ impl FontContext {
         });
         inner.system_faces.insert((weight, italic), id);
         id
+    }
+
+    /// `id` at `weight`: itself, or for a variable font (an `fvar` weight
+    /// axis, as Google Fonts serves Roboto) the instance at that weight,
+    /// within the axis's range. Chrome sets the same variation from
+    /// `font-weight` (CSS Fonts 4 §5.2).
+    fn weighted(&self, id: FaceId, weight: u16) -> FaceId {
+        let wght = ttf_parser::Tag::from_bytes(b"wght");
+        let f = self.face(id);
+        let Some(axis) = f.hb.variation_axes().into_iter().find(|a| a.tag == wght) else { return id };
+        let w = f32::from(weight).clamp(axis.min_value, axis.max_value);
+        #[allow(clippy::float_cmp)]
+        if w == axis.def_value {
+            return id;
+        }
+        if let Some(&i) = self.inner.read().expect("font cache poisoned").instances.get(&(id, weight)) {
+            return i;
+        }
+        let mut hb = f.hb.clone();
+        hb.set_variation(wght, w);
+        let mut inner = self.inner.write().expect("font cache poisoned");
+        if let Some(&i) = inner.instances.get(&(id, weight)) {
+            return i;
+        }
+        let Ok(n) = u32::try_from(inner.faces.len()) else { return id };
+        inner.faces.push(Arc::new(LoadedFace { family: f.family.clone(), hb, mac_ascent_hack: f.mac_ascent_hack, optical: f.optical }));
+        inner.instances.insert((id, weight), FaceId(n));
+        FaceId(n)
     }
 
     /// `face` as it is at `size`: itself, or for the system font the

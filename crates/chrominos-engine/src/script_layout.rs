@@ -134,6 +134,7 @@ impl chrominos_js::LayoutProvider for Shared {
     }
 
     fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout> {
+        let started = std::time::Instant::now();
         let mut i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let i = &mut *i;
         if !i.live {
@@ -156,7 +157,8 @@ impl chrominos_js::LayoutProvider for Shared {
         images.extend(doc.images.iter().map(|(&n, px)| (n, (px.width as f32, px.height as f32))));
         let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(&i.web_fonts), viewport_width: w, viewport_height: h, images: &images, cache: Some(&i.layout_cache) };
         let mut sizes = std::mem::take(&mut i.container_sizes);
-        let (styles, result, _) = crate::style_and_layout(doc, &ctx, &lctx, &mut sizes, &mut i.style_cache);
+        let before = started.elapsed();
+        let (styles, result, (style_time, layout_time)) = crate::style_and_layout(doc, &ctx, &lctx, &mut sizes, &mut i.style_cache);
         i.container_sizes = sizes;
         // Offsets script set this task, on scroll containers, within range.
         let mut offsets = i.scroll_offsets.clone();
@@ -178,6 +180,21 @@ impl chrominos_js::LayoutProvider for Shared {
         let transition_starts = i.styles.as_ref().map_or_else(Vec::new, |old| crate::transitions::starts(old, &styles, &rendered));
         let wants_transitions = crate::transitions::declared(&sheets) || rendered.iter().any(|&n| styles.get(n).is_some_and(|s| crate::transitions::wanted(s)));
         i.styles = Some(Arc::clone(&styles));
+        // `CHROMINOS_LAYOUT_LOG=1`: where a slow layout's time went (the
+        // script host logs the total and what caused it).
+        if started.elapsed().as_millis() >= 50 && std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some_and(|v| v != "0") {
+            let (kept, laid) = i.layout_cache.counts();
+            eprintln!(
+                "[layout-parts] sheets {} ms, style {} ms ({} reused, {} computed), layout {} ms ({kept} boxes reused, {laid} laid out to keep), rest {} ms; {} nodes",
+                before.as_millis(),
+                style_time.as_millis(),
+                i.style_cache.reused,
+                i.style_cache.computed,
+                layout_time.as_millis(),
+                (started.elapsed() - before - style_time - layout_time).as_millis(),
+                doc.len(),
+            );
+        }
         Box::new(Laid { result, styles, boxes, fragments: std::sync::OnceLock::new(), scroll_offsets: offsets, viewport: (w, h), viewport_scroll: i.viewport_scroll, transition_starts, wants_transitions })
     }
 

@@ -85,7 +85,7 @@ enum ControlType {
 }
 
 /// How often the window looks whether its script task is done.
-const TASK_CHECK: std::time::Duration = std::time::Duration::from_millis(4);
+pub(crate) const TASK_CHECK: std::time::Duration = std::time::Duration::from_millis(4);
 
 impl Page {
     /// Handles a primary click at document position `(x, y)`: focuses a

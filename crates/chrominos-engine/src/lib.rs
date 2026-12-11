@@ -31,8 +31,24 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use chrominos_net::{NavigationContext, fixup_url};
+/// Keeps compiled scripts on disk between runs (ADR-0029).
+pub use chrominos_js::enable_bytecode_cache;
 pub use forms::{EditKey, PageAction};
 pub use script::set_interactive_loads;
+
+/// Device pixels per CSS pixel of the screen pages are shown on, times
+/// 100: what inline SVG is rasterised for.
+static DEVICE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// Tells the engine the window's device scale (2.0 on Retina displays).
+/// Inline `<svg>` is then rasterised at device resolution: at one bitmap
+/// pixel per CSS pixel YouTube's logo and icons were scaled up and blurry
+/// (FR-LAYOUT-15). `render` and the comparisons draw at 1.
+pub fn set_device_scale(scale: f32) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    DEVICE_SCALE.store((scale.clamp(1.0, 4.0) * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    chrominos_js::set_device_scale(scale);
+}
 /// Registers the embedder's wake-up for script mail (a worker's or another
 /// frame's message for a page): [`Page::script_wake`] only sees mail that
 /// is already there, so an event loop sleeping until the next timer must
@@ -330,7 +346,7 @@ impl Page {
                 images
             });
             let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
-            let web_fonts = fonts::load_web_fonts(&sheets, &env);
+            let web_fonts = fonts::load_web_fonts(&sheets, &env, &document);
             (sheets, web_fonts, images.join().unwrap_or_default())
         });
         frames::trace(|| format!("load phase: subresources done after {} ms: {}", t0.elapsed().as_millis(), short()));
@@ -1640,7 +1656,11 @@ impl Images {
             if self.svg_sources.get(&node).is_some_and(|(s, ow, oh)| *s == src && *ow == w && *oh == h) {
                 continue;
             }
-            match Bitmap::from_svg(&src, w, h) {
+            // At device resolution (the window tells us; 1 headless), a
+            // whole number of bitmap pixels per CSS pixel.
+            let k = DEVICE_SCALE.load(std::sync::atomic::Ordering::Relaxed).div_ceil(100).max(1);
+            let k = if w.max(h) * k > 4096 { 1 } else { k };
+            match Bitmap::from_svg(&src, w * k, h * k) {
                 Ok(b) => {
                     self.bitmaps.insert(node, Arc::new(b));
                 }
@@ -2985,6 +3005,54 @@ mod tests {
             "Chrome's order for a muted autoplay video (recorded from Chrome up to canplaythrough), then the end (HTML §4.8.11.8)"
         );
         // The frame number along the top band (8 blocks of 40 px).
+        let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));
+        assert_eq!(number(&p), 59, "the last frame shows at the end");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn media_sources_play_appended_segments() {
+        // FR-MEDIA-4: the fragmented test clip (`write_fragmented_assets`),
+        // fetched and appended by script as a streaming site does.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets").canonicalize().unwrap();
+        let base = Url::from_file_path(dir.join("x.html")).unwrap();
+        let hex = |name: &str| std::fs::read(dir.join(name)).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let html = "<!doctype html><body style='margin:0'><video id=v muted autoplay></video><script>\
+             const files = { video: 'VIDEO', audio: 'AUDIO' };\
+             const v = document.getElementById('v'); const log = [];\
+             const note = (t) => { if (!log.includes(t)) log.push(t); document.title = log.join(' '); };\
+             for (const t of ['loadedmetadata','loadeddata','canplay','playing','ended','error']) v.addEventListener(t, () => note(t));\
+             const types = ['video/mp4; codecs=\"avc1.640028\"', 'audio/mp4; codecs=\"mp4a.40.2\"', 'video/webm; codecs=\"vp9\"', 'video/mp4; codecs=\"avc1.640033\"; width=3840; height=2160', 'video/mp4; codecs=\"av01.0.08M.08\"'];\
+             note('types:' + types.map((t) => +MediaSource.isTypeSupported(t)).join(''));\
+             const ms = new MediaSource();\
+             note('state:' + ms.readyState + ':' + ms.duration);\
+             v.src = URL.createObjectURL(ms);\
+             ms.addEventListener('sourceended', () => note('sourceended:' + ms.duration.toFixed(1)));\
+             ms.addEventListener('sourceopen', async () => {\
+               note('sourceopen:' + ms.readyState + ':' + ms.sourceBuffers.length);\
+               const sb = ms.addSourceBuffer(types[0]);\
+               const sa = ms.addSourceBuffer(types[1]);\
+               note('buffers:' + ms.sourceBuffers.length + ':' + (ms.sourceBuffers[0] === sb) + ':' + sb.mode + ':' + sb.updating);\
+               const get = (k) => new Uint8Array(files[k].match(/../g).map((h) => parseInt(h, 16))).buffer;\
+               const [video, audio] = [get('video'), get('audio')];\
+               const append = (b, data) => new Promise((done) => { b.addEventListener('updateend', done, { once: true }); b.appendBuffer(data); });\
+               const p = append(sb, video);\
+               let threw = ''; try { sb.appendBuffer(video); } catch (e) { threw = e.name; }\
+               note('updating:' + sb.updating + ':' + threw);\
+               await p; await append(sa, audio);\
+               note('buffered:' + sb.buffered.length + ':' + sb.buffered.start(0).toFixed(1) + '-' + sb.buffered.end(0).toFixed(1) + ':' + v.buffered.end(0).toFixed(1));\
+               ms.endOfStream();\
+             });\
+             </script>";
+        let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4")).replace("AUDIO", &hex("frames-320x240-high.audio.frag.mp4"));
+        let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
+        poll_until(&mut p, |p| p.title().ends_with(" ended") || p.title().contains("error"));
+        assert_eq!(
+            p.title(),
+            "types:11000 state:closed:NaN sourceopen:open:0 buffers:2:true:segments:false updating:true:InvalidStateError buffered:1:0.0-2.0:2.0 sourceended:2.1 loadedmetadata loadeddata canplay playing ended",
+            "MSE §2–3; H.264 and AAC-LC up to 1080p are the supported types; the sound runs 0.05 s past the picture, and the end of stream makes that the duration"
+        );
+        assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size, from the initialization segment");
         let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));
         assert_eq!(number(&p), 59, "the last frame shows at the end");
     }

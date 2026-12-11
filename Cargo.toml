@@ -42,9 +42,13 @@ chrominos-ui = { path = "crates/chrominos-ui" }
 # Third-party crates
 clap = { version = "4.6", features = ["derive"] }
 fontdb = "0.24"
+wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 miniz_oxide = "0.8"
 httpdate = "1"
 rquickjs = "0.15"
+# Chrome's JavaScript engine (ADR-0030); a prebuilt static library is
+# downloaded at build time.
+v8 = "158"
 rustybuzz = "0.20"
 serde_json = "1"
 softbuffer = "0.4"
@@ -71,6 +75,10 @@ objc2-video-toolbox = "0.3"
 # macOS image decoding for the formats the `image` crate lacks (AVIF, HEIC; ADR-0028).
 objc2-core-graphics = "0.3"
 objc2-image-io = "0.3"
+# macOS presentation through IOSurface (ADR-0032).
+objc2 = "0.6"
+objc2-io-surface = "0.3"
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
 # The system clipboard, for the address bar and form fields (FR-UI-19).
 arboard = { version = "3", default-features = false }
 block2 = "0.6"

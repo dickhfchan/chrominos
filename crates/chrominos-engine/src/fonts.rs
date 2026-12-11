@@ -77,7 +77,7 @@ fn worth_fetching(url: &str, format: Option<&str>) -> bool {
         Some(f) => supports_format_hint(f),
         None => {
             let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-            !(path.ends_with(".eot") || path.ends_with(".svg") || path.ends_with(".woff2"))
+            !(path.ends_with(".eot") || path.ends_with(".svg"))
         }
     }
 }
@@ -106,6 +106,8 @@ pub(crate) fn font_urls(sheet: &Stylesheet, env: &MediaEnvironment) -> Vec<Strin
     sheet
         .font_faces(&media)
         .into_iter()
+        // Before the document's text is known: the Latin faces.
+        .filter(|rule| rule.covers('a'))
         .filter_map(|rule| {
             rule.sources.iter().find_map(|src| match src {
                 FontFaceSource::Url { url, format } if worth_fetching(url, format.as_deref()) => Some(url.clone()),
@@ -115,9 +117,22 @@ pub(crate) fn font_urls(sheet: &Stylesheet, env: &MediaEnvironment) -> Vec<Strin
         .collect()
 }
 
-pub(crate) fn load_web_fonts(sheets: &[std::sync::Arc<Stylesheet>], env: &MediaEnvironment) -> WebFonts {
+///
+/// A rule with a `unicode-range` is fetched only if the document has text
+/// in that range, as in Chrome (CSS Fonts 4 §4.5: Google Fonts splits a
+/// family into some thirty such faces); the Latin faces always are, for
+/// the text scripts add later. Which face of a family draws a character
+/// is not decided by range yet: the last matching rule draws what it has
+/// glyphs for, system fonts the rest.
+pub(crate) fn load_web_fonts(sheets: &[std::sync::Arc<Stylesheet>], env: &MediaEnvironment, doc: &chrominos_dom::Document) -> WebFonts {
     let media = |q: &MediaQueryList| q.matches(env);
-    let rules: Vec<_> = sheets.iter().flat_map(|s| s.font_faces(&media)).collect();
+    let mut used: std::collections::HashSet<char> = std::collections::HashSet::from(['a']);
+    for n in doc.descendants(doc.root()) {
+        if let Some(t) = doc.node(n).as_text() {
+            used.extend(t.chars());
+        }
+    }
+    let rules: Vec<_> = sheets.iter().flat_map(|s| s.font_faces(&media)).filter(|r| r.unicode_range.is_empty() || used.iter().any(|&c| r.covers(c))).collect();
     let faces: Vec<Option<FaceId>> = std::thread::scope(|scope| {
         let handles: Vec<_> = rules
             .iter()
@@ -150,7 +165,7 @@ mod tests {
         assert!(worth_fetching("https://x/a.woff?t=1#", Some("woff")));
         assert!(worth_fetching("https://x/a.ttf", None));
         assert!(!worth_fetching("https://x/a.eot?#iefix", Some("embedded-opentype")));
-        assert!(!worth_fetching("https://x/a.woff2", Some("woff2")));
+        assert!(worth_fetching("https://x/a.woff2", Some("woff2")));
         assert!(!worth_fetching("https://x/a.eot", None));
         assert!(!worth_fetching("", None));
     }

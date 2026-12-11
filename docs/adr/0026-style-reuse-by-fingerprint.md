@@ -60,6 +60,12 @@ an element is stale when a container above it changed size or stopped
 being one (YouTube's pages are full of container rules, and styling them
 in full made every script layout cost about 70 ms).
 
+The cache also keeps the index of the document's rules (`RuleIndex`) for
+as long as its key holds, and `CustomProperties` compares by identity
+first: an element that declares no custom property shares its parent's
+map, so the comparison that decides whether a recomputed style is the old
+one (`share`) no longer walks hundreds of inherited values per element.
+
 The page and the script thread's layout each keep a cache
 (`Page::style_cache`, `script_layout::Inputs::style_cache`).
 
@@ -80,8 +86,26 @@ every tick.
   cost is that every pass still visits every element and hashes its
   attributes (about 1 ms for 4,000 elements).
 * It is conservative where Blink is precise: a change to a context feature
-  restyles the whole subtree and the later siblings' subtrees, not only the
-  elements whose selectors name that feature.
+  restyles the whole subtree, not only the elements whose selectors name
+  that feature.
+* Two refinements (2026-12-10, NFR-PERF-21), after a playing YouTube watch
+  page restyled its whole document on every mouse press and every node
+  appended to `<body>`:
+  * *States by key.* `:hover`, `:active` and `:focus-within` are set on
+    every ancestor of the element concerned, the root included. A state
+    read in a context compound is recorded with one thing the compound
+    also requires (its id, else a class, else its type; `state_ids`,
+    `state_classes`, `state_types`, or `state_any` when it has none), and
+    an element's state enters `print_for_others` only under the bits read
+    on elements like it. `.menu:hover .item` no longer makes `<html>`'s
+    hover a context feature.
+  * *Place by key.* An element whose place among its siblings changed is
+    restyled itself, but its subtree stays clean unless a selector reads
+    the place of a non-subject element like it (`place_ids`, …,
+    `place_any`): a structural pseudo-class in a context compound, or a
+    sibling combinator whose right-hand side is not the subject. The
+    parent's identity is checked separately (`CacheEntry::under`): a
+    moved element has other ancestors.
 * Anything new that a style can depend on must be added to a fingerprint or
   to the cache key, or the cache will serve stale styles. Two guards:
   `cached_passes_give_the_styles_of_full_passes` applies 1,600 random

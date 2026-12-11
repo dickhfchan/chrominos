@@ -1,4 +1,5 @@
-//! The HTTP transport: one request, one response, no redirects or cookies
+//! The HTTP transport: one request, one response (whose body can be read
+//! as it arrives), no redirects or cookies
 //! (those are [`crate::send_following`]'s). HTTP/2 where the server offers
 //! it (ALPN), HTTP/1.1 otherwise, over rustls; `gzip`, `br`, `zstd` and
 //! `deflate` bodies are decoded (ADR-0023).
@@ -78,8 +79,44 @@ fn client() -> &'static reqwest::Client {
     })
 }
 
-/// Sends one request and reads the whole response.
-pub(crate) fn send(method: &str, url: &Url, headers: &[(String, String)], body: Option<&[u8]>) -> Result<Raw, NetError> {
+/// A response whose headers have arrived and whose body is still to be
+/// read, chunk by chunk as the server sends it (Fetch §4.6 "HTTP-network
+/// fetch" step 12: the response is handed over at its headers, and its
+/// body streams after).
+pub(crate) struct Open {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    resp: reqwest::Response,
+}
+
+impl Open {
+    /// The first header named `name` (lower-case).
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The next piece of the (decoded) body, as it arrives; `None` at its
+    /// end. Blocks the calling thread until there is one.
+    pub(crate) fn chunk(&mut self) -> Result<Option<Vec<u8>>, NetError> {
+        let resp = &mut self.resp;
+        runtime().block_on(async move { resp.chunk().await.map(|c| c.map(|b| b.to_vec())).map_err(|e| describe(&e)) })
+    }
+
+    /// Reads the rest of the body.
+    pub(crate) fn read_all(mut self) -> Result<Raw, NetError> {
+        let mut body = Vec::new();
+        while let Some(chunk) = self.chunk()? {
+            if body.len() + chunk.len() > MAX_BODY {
+                return Err(NetError::Http(format!("response larger than {MAX_BODY} bytes")));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Raw { status: self.status, headers: self.headers, body })
+    }
+}
+
+/// Sends one request and returns once its response headers are here.
+pub(crate) fn open(method: &str, url: &Url, headers: &[(String, String)], body: Option<&[u8]>) -> Result<Open, NetError> {
     let err = |e: &dyn std::fmt::Display| NetError::Http(e.to_string());
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| err(&e))?;
     let mut map = reqwest::header::HeaderMap::new();
@@ -93,20 +130,13 @@ pub(crate) fn send(method: &str, url: &Url, headers: &[(String, String)], body: 
         request = request.body(b.to_vec());
     }
     runtime().block_on(async move {
-        let mut resp = request.send().await.map_err(|e| describe(&e))?;
+        let resp = request.send().await.map_err(|e| describe(&e))?;
         let status = resp.status().as_u16();
         if net_log() {
             eprintln!("[net] {:?} {}", resp.version(), resp.url().host_str().unwrap_or(""));
         }
         let headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| describe(&e))? {
-            if body.len() + chunk.len() > MAX_BODY {
-                return Err(NetError::Http(format!("response larger than {MAX_BODY} bytes")));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(Raw { status, headers, body })
+        Ok(Open { status, headers, resp })
     })
 }
 

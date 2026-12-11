@@ -86,6 +86,8 @@
   }
   const markHTMLDDA = g.__markHTMLDDA;
   delete g.__markHTMLDDA;
+  const newHTMLDDA = g.__newHTMLDDA;
+  delete g.__newHTMLDDA;
   const newRealm = g.__newRealm;
   delete g.__newRealm;
   // Platform APIs return native promises even after a page replaces the
@@ -1024,9 +1026,12 @@
       if (a) for (let i = 0; i < a.length; i += 2) m.set(a[i], a[i + 1]);
       return m;
     };
+    // One property is asked of the host by name: the whole declaration
+    // is hundreds of strings.
     const value = (k) => {
-      const v = read().get(k);
-      return v !== undefined ? v : (el.isConnected && parseStyle(el).get(k)) || '';
+      const v = H('computedValue', nid(el), k);
+      if (v === undefined) return parseStyle(el).get(k) || '';
+      return v !== null ? v : (el.isConnected && parseStyle(el).get(k)) || '';
     };
     const readOnly = (p) => { throw new DOMException(`Failed to execute '${p}' on 'CSSStyleDeclaration': These styles are computed, and therefore the '${p === 'setProperty' ? 'property' : p}' property is read-only.`, 'NoModificationAllowedError'); };
     return new Proxy(Object.create(CSSStyleDeclaration.prototype), {
@@ -1945,10 +1950,25 @@
   Object.defineProperty(g, 'DOMStringMap', { value: DOMStringMap, writable: true, configurable: true, enumerable: false });
   const datasets = new WeakMap();
   class TimeRanges {
-    get length() { return 0; }
-    start(i) { throw domError('IndexSizeError', `Failed to execute 'start' on 'TimeRanges': The index provided (${i >>> 0}) is greater than or equal to the maximum bound (0).`); }
-    end(i) { throw domError('IndexSizeError', `Failed to execute 'end' on 'TimeRanges': The index provided (${i >>> 0}) is greater than or equal to the maximum bound (0).`); }
+    get length() { return (this.__r || []).length; }
+    start(i) {
+      const r = this.__r || [];
+      if (!(i >>> 0 < r.length)) throw domError('IndexSizeError', `Failed to execute 'start' on 'TimeRanges': The index provided (${i >>> 0}) is greater than or equal to the maximum bound (${r.length}).`);
+      return r[i >>> 0][0];
+    }
+    end(i) {
+      const r = this.__r || [];
+      if (!(i >>> 0 < r.length)) throw domError('IndexSizeError', `Failed to execute 'end' on 'TimeRanges': The index provided (${i >>> 0}) is greater than or equal to the maximum bound (${r.length}).`);
+      return r[i >>> 0][1];
+    }
   }
+  // A TimeRanges of [start, end] pairs, or of the host's flat list.
+  const timeRanges = (pairs) => {
+    const t = Object.create(TimeRanges.prototype);
+    Object.defineProperty(t, '__r', { value: pairs });
+    return t;
+  };
+  const flatRanges = (flat) => { const out = []; for (let i = 0; flat && i + 1 < flat.length; i += 2) out.push([flat[i], flat[i + 1]]); return out; };
   const HTMLMediaElement = class HTMLMediaElement extends HTMLElement {};
   const MEDIA_CONST = { NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 };
   for (const [k, v] of Object.entries(MEDIA_CONST)) {
@@ -1967,6 +1987,14 @@
   // Sticky user activation (HTML §6.4.1): set by the first trusted click
   // or key press.
   let stickyActivation = false;
+  // Chrome's autoplay policy (Autoplay Policy Detection; Chrome's
+  // AutoplayPolicy::IsDocumentAllowedToPlay): media may play with sound
+  // once the user has interacted with the page, or on a site with high
+  // media engagement. A new profile has no engagement yet, so Chrome
+  // seeds it with a preloaded list of sites where people usually play
+  // media (YouTube among them): there a video starts with sound unasked.
+  const mediaLog = !!H('apiLog');
+  const mayPlayWithSound = () => stickyActivation || H('highMediaEngagement');
   function mediaState(el) {
     let st = mediaStates.get(el);
     if (!st) {
@@ -1975,7 +2003,10 @@
     }
     return st;
   }
-  const fireMedia = (el, type) => el.dispatchEvent(new Event(type));
+  const fireMedia = (el, type) => {
+    if (mediaLog && type !== 'timeupdate' && type !== 'progress') H('log', 'info', `[media] event ${type} t=${el.currentTime} ready=${el.readyState}`);
+    return el.dispatchEvent(new Event(type));
+  };
   // Opens the player for the source the load algorithm chose.
   function openPlayer(el, autoplay) {
     const st = mediaState(el);
@@ -2045,6 +2076,13 @@
         continue;
       }
       st.ready = ready;
+      // The duration changed after the metadata (a MediaSource's).
+      if (was >= 1 && ready >= 1 && s[2] !== st.dur && !(Number.isNaN(s[2]) && Number.isNaN(st.dur))) fireMedia(el, 'durationchange');
+      st.dur = s[2];
+      // Playback ran out of data (§4.8.11.7): `waiting`, then `canplay`
+      // and `playing` again once there is more.
+      if (was >= 3 && ready < 3 && !st.paused && !ended && !seeking) { fireMedia(el, 'waiting'); st.playingDue = true; }
+      if (st.source && ready >= 1 && vnow - (st.lastProgress || 0) >= 350) { st.lastProgress = vnow; fireMedia(el, 'progress'); }
       // Chrome's order: … loadedmetadata, progress, suspend (the whole file
       // is fetched), loadeddata, canplay, play, playing, canplaythrough.
       if (was < 1 && ready >= 1) {
@@ -2062,7 +2100,11 @@
         for (const p of st.pending.splice(0)) p.resolve();
       }
       if (was < 4 && ready >= 4) fireMedia(el, 'canplaythrough');
-      if (st.seekingFired && !seeking) {
+      // A seek ends (HTML §4.8.11.9 steps 12–17) after its `seeking`
+      // event, once there is a frame at the new position: Chrome fires
+      // `seeked` when its pipeline has data there, so a seek into a
+      // stream not appended yet waits for the append.
+      if (st.seekingFired && st.seekingSent && !seeking && ready >= 2) {
         st.seekingFired = false;
         fireMedia(el, 'timeupdate');
         fireMedia(el, 'seeked');
@@ -2082,7 +2124,7 @@
         fireMedia(el, 'ended');
       }
       if (!ended) st.endedFired = false;
-      const idle = st.paused && ready >= 4 && !seeking && !st.seekingFired;
+      const idle = st.paused && ready >= 4 && !seeking && !st.seekingFired && !st.source;
       if (idle) watched.delete(el);
       void time;
     }
@@ -2101,6 +2143,8 @@
     }
     st.error = null;
     st.paused = true;
+    if (st.source) detachSource(el);
+    if (st.attached) { H('mediaClose', nid(el)); st.attached = false; st.ready = 0; }
     st.network = 3; // NETWORK_NO_SOURCE until a source is chosen
     const srcAttr = aGet(el, 'src');
     const source = srcAttr === null ? Array.from(el.children).find((c) => H('name', nid(c)) === 'source' && aGet(c, 'src')) : null;
@@ -2119,9 +2163,14 @@
       addTimer(() => {
         if (st.gen !== gen) return;
         fireMedia(el, 'loadstart');
+        // A MediaSource's object URL (MSE §2.4.1).
+        if (abs && blobUrls.get(abs) instanceof MediaSource && H('mediaSupported')) {
+          attachSource(el, blobUrls.get(abs), aHas(el, 'autoplay') && (st.muted || mayPlayWithSound()));
+          return;
+        }
         if (abs && (el.localName === 'video' || el.localName === 'audio') && H('mediaSupported')) {
           st.src = abs;
-          const autoplay = aHas(el, 'autoplay') && st.muted;
+          const autoplay = aHas(el, 'autoplay') && (st.muted || mayPlayWithSound());
           // preload="none": nothing is fetched until play() (§4.8.11.5).
           if (el.preload === 'none' && !autoplay) {
             st.network = 1;
@@ -2192,8 +2241,9 @@
         if (attachedStatus(this)) {
           H('mediaSeek', nid(this), v);
           st.seekingFired = true;
+          st.seekingSent = false;
           st.endedFired = false;
-          addTimer(() => fireMedia(this, 'seeking'), 0, [], false);
+          addTimer(() => { st.seekingSent = true; fireMedia(this, 'seeking'); watchMedia(this); }, 0, [], false);
           watchMedia(this);
         }
       }, configurable: true, enumerable: true,
@@ -2213,9 +2263,26 @@
     },
     playbackRate: { get() { return mediaState(this).rate; }, set(v) { mediaState(this).rate = Number(v); }, configurable: true, enumerable: true },
     defaultPlaybackRate: { get() { return mediaState(this).defaultRate; }, set(v) { mediaState(this).defaultRate = Number(v); }, configurable: true, enumerable: true },
-    buffered: { get() { return Object.create(TimeRanges.prototype); }, configurable: true, enumerable: true },
-    played: { get() { return Object.create(TimeRanges.prototype); }, configurable: true, enumerable: true },
-    seekable: { get() { return Object.create(TimeRanges.prototype); }, configurable: true, enumerable: true },
+    // A file's player has the whole file; a MediaSource's what its
+    // buffers hold in common.
+    buffered: {
+      get() {
+        const s = attachedStatus(this);
+        if (!s) return timeRanges([]);
+        if (mediaState(this).source) return timeRanges(flatRanges(H('mseRanges', nid(this), null)));
+        return timeRanges(s[0] >= 1 && s[2] > 0 ? [[0, s[2]]] : []);
+      }, configurable: true, enumerable: true,
+    },
+    played: { get() { const s = attachedStatus(this); return timeRanges(s && s[1] > 0 ? [[0, s[1]]] : []); }, configurable: true, enumerable: true },
+    seekable: {
+      get() {
+        const s = attachedStatus(this);
+        if (!s || s[0] < 1) return timeRanges([]);
+        if (Number.isFinite(s[2])) return timeRanges(s[2] > 0 ? [[0, s[2]]] : []);
+        const b = flatRanges(H('mseRanges', nid(this), null));
+        return timeRanges(b.length ? [[0, b[b.length - 1][1]]] : []);
+      }, configurable: true, enumerable: true,
+    },
     textTracks: { get() { return Object.assign(Object.create(null), { length: 0 }); }, configurable: true, enumerable: true },
   });
   Object.assign(mediaProto, {
@@ -2239,9 +2306,10 @@
     },
     play() {
       const st = mediaState(this);
+      if (mediaLog) H('log', 'info', `[media] play() muted=${this.muted} sticky=${stickyActivation} engaged=${H('highMediaEngagement')} attached=${!!st.attached} src=${String(st.src || st.currentSrc || '').slice(0, 60)}`);
       return new Promise((resolve, reject) => {
         // Autoplay policy: sound needs a user gesture first.
-        if (!this.muted && !stickyActivation) {
+        if (!this.muted && !mayPlayWithSound()) {
           reject(domError('NotAllowedError', "play() failed because the user didn't interact with the document first. https://goo.gl/xX8pDD"));
           return;
         }
@@ -2430,7 +2498,10 @@
       apply(t, self, args) { return args.length && args[0] !== undefined ? byKey(args[0]) : null; },
       getPrototypeOf() { return HTMLAllCollection.prototype; },
     });
-    markHTMLDDA(p);
+    // QuickJS marks the proxy itself; V8 makes an undetectable callable
+    // object, which gets the proxy as its prototype.
+    if (markHTMLDDA) markHTMLDDA(p);
+    else p = newHTMLDDA(p, function (k) { return arguments.length && k !== undefined ? byKey(k) : null; });
     allCollections.set(doc, p);
     return p;
   }
@@ -2458,7 +2529,7 @@
     get applets() { return collection('applet'); }
     // Only when the engine can give it [[IsHTMLDDA]]: a truthy
     // `document.all` would send legacy pages down their old-IE paths.
-    get all() { return markHTMLDDA ? documentAll(this) : undefined; }
+    get all() { return markHTMLDDA || newHTMLDDA ? documentAll(this) : undefined; }
     get nodeName() { return '#document'; }
     get documentElement() { return wrap(H('documentElement')); }
     get head() { return wrap(H('head')); }
@@ -2494,7 +2565,15 @@
       if (el instanceof HTMLMediaElement) mediaState(el);
       return el;
     }
-    createElementNS(_, tag) { return this.createElement(String(tag).replace(/^.*:/, '')); }
+    // The document keeps no namespaces; an SVG element's names keep
+    // their case (DOM §4.5, §4.9).
+    createElementNS(ns, tag) {
+      const local = String(tag).replace(/^.*:/, '');
+      if (ns !== 'http://www.w3.org/2000/svg') return this.createElement(local);
+      const id = H('create', local, true);
+      if (id === null) throw domError('InvalidCharacterError', `'${tag}' is not a valid name.`);
+      return wrap(id);
+    }
     createTextNode(s) { return wrap(H('text', String(s))); }
     createComment(s) { return wrap(H('comment', String(s))); }
     createDocumentFragment() { return wrap(H('fragment')); }
@@ -4124,6 +4203,40 @@
       for (const el of qsa(root, 'link')) startLinkLoad(el, sync);
     }
   }
+  // A response body read from the network as it arrives (Fetch §4.6
+  // step 12): chunks are pulled from the host while script reads, so a
+  // streamed body (YouTube's video, sent at the pace it plays) is usable
+  // from its first bytes. Aborting the signal, or cancelling the stream,
+  // stops the download.
+  function netBodyStream(id, signal) {
+    let finished = false;
+    let ctrl = null;
+    const stop = () => { finished = true; if (signal) signal.removeEventListener('abort', onAbort); };
+    const onAbort = () => {
+      if (finished) return;
+      stop();
+      H('netAbort', id);
+      try { ctrl.error(signal.reason); } catch (e) { /* already closed */ }
+    };
+    return new ReadableStream({
+      start(c) { ctrl = c; if (signal) signal.addEventListener('abort', onAbort); },
+      pull(c) {
+        return new Promise((resolve) => {
+          const poll = () => {
+            if (finished) { resolve(); return; }
+            const r = H('netRead', id);
+            if (r[0].length) c.enqueue(bytesOfBin(r[0]));
+            if (r[1] === 1) { stop(); c.close(); resolve(); return; }
+            if (r[1] === 2) { stop(); if (r[2]) H('log', 'error', r[2]); c.error(new TypeError('network error')); resolve(); return; }
+            if (r[0].length) { resolve(); return; }
+            addTimer(poll, NET_POLL_MS, [], false);
+          };
+          poll();
+        });
+      },
+      cancel() { if (!finished) { stop(); H('netAbort', id); } },
+    });
+  }
   function fetch(input, init) {
     let req;
     try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
@@ -4133,19 +4246,31 @@
       const id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(req.__body), req.credentials);
       if (id === null) { reject(new TypeError('Failed to fetch')); return; }
       let done = false;
-      const onAbort = () => { if (!done) { done = true; reject(signal.reason); } };
+      const onAbort = () => { if (!done) { done = true; H('netAbort', id); reject(signal.reason); } };
       signal.addEventListener('abort', onAbort);
+      const fail = (msg) => {
+        if (msg) H('log', 'error', msg);
+        reject(new TypeError('Failed to fetch'));
+      };
+      // The promise resolves at the response's headers, as in Chrome; the
+      // body follows on `response.body`.
       whenArrived(id, () => {
-        const r = H('netTake', id);
         signal.removeEventListener('abort', onAbort);
         if (done) return;
         done = true;
-        if (!r || r[0] === 0) {
-          if (r && r[1]) H('log', 'error', r[1]);
-          reject(new TypeError('Failed to fetch'));
+        const h = H('netHead', id);
+        if (!h || h[0] === 0) { fail(h && h[1]); return; }
+        const init = { status: h[0], statusText: h[1], headers: new Headers(h[3]), __url: h[2], __redirected: h[2] !== req.url, __type: 'basic' };
+        if (H('netDone', id)) {
+          // All of the body is already here: hand it over whole.
+          const r = H('netTake', id);
+          if (!r || r[0] === 0) { fail(r && r[1]); return; }
+          init.__net = true;
+          init.__raw = r[5];
+          resolve(new Response(r[4], init));
           return;
         }
-        resolve(new Response(r[4], { status: r[0], statusText: r[1], headers: new Headers(r[3]), __url: r[2], __redirected: r[2] !== req.url, __type: 'basic', __net: true, __raw: r[5] }));
+        resolve(new Response(netBodyStream(id, signal), init));
       });
     });
   }
@@ -4174,7 +4299,9 @@
     }
     // readystatechange is a plain Event; the others are ProgressEvents.
     __event(type) {
-      this.dispatchEvent(type === 'readystatechange' ? new Event(type) : new ProgressEvent(type, { loaded: this.__text.length }));
+      if (type === 'readystatechange') { this.dispatchEvent(new Event(type)); return; }
+      const total = this.__total || 0;
+      this.dispatchEvent(new ProgressEvent(type, { loaded: this.__loaded || 0, total, lengthComputable: total > 0 }));
     }
     __state(n) { this.readyState = n; this.__event('readystatechange'); }
     open(method, url, async) {
@@ -4206,30 +4333,93 @@
         addTimer(() => {
           if (gen !== this.__gen || this.readyState === 4) return;
           this.__gen++;
+          if (this.__id !== null) { H('netAbort', this.__id); this.__id = null; }
           this.__finish(null, 'timeout');
         }, this.timeout, [], false);
       }
       whenArrived(this.__id, () => this.__deliver(gen));
     }
     __deliver(gen) {
-      const r = this.__id === null ? null : H('netTake', this.__id);
-      this.__id = null;
-      if (gen !== this.__gen) return; // aborted or re-opened meanwhile
-      if (!r || r[0] === 0) {
-        if (r && r[1]) H('log', 'error', r[1]);
+      const id = this.__id;
+      if (gen !== this.__gen || id === null) return; // aborted or re-opened meanwhile
+      // Synchronous, or the body all here with the headers: deliver it
+      // whole.
+      if (!this.__req.async || H('netDone', id)) {
+        const r = H('netTake', id);
+        this.__id = null;
+        if (!r || r[0] === 0) {
+          if (r && r[1]) H('log', 'error', r[1]);
+          this.__finish(null, 'error');
+          return;
+        }
+        this.__head(r);
+        this.__text = r[4];
+        this.__raw = r[5] == null ? null : r[5];
+        this.__loaded = this.__raw != null ? this.__raw.length : new TextEncoder().encode(this.__text).length;
+        this.__state(3);
+        this.__event('progress');
+        this.__finish(r, 'load');
+        return;
+      }
+      // XHR §3.6.1 "process response": HEADERS_RECEIVED at the headers,
+      // then LOADING with readystatechange and progress as the body
+      // arrives (at most every 50 ms, as Chrome throttles them), DONE at
+      // its end.
+      const h = H('netHead', id);
+      if (!h || h[0] === 0) {
+        this.__id = null;
+        if (h && h[1]) H('log', 'error', h[1]);
         this.__finish(null, 'error');
         return;
       }
+      this.__head(h);
+      const decode = this.responseType === '' || this.responseType === 'text' || this.responseType === 'json';
+      const decoder = new TextDecoder();
+      let bin = '';
+      let lastProgress = -Infinity;
+      const progress = () => {
+        lastProgress = performance.now();
+        this.__state(3);
+        this.__event('progress');
+      };
+      const pump = () => {
+        if (gen !== this.__gen) return;
+        const r = H('netRead', id);
+        if (r[0].length) {
+          bin += r[0];
+          this.__loaded = bin.length;
+          if (decode) this.__text += decoder.decode(bytesOfBin(r[0]), { stream: true });
+        }
+        if (r[1] === 2) {
+          this.__id = null;
+          if (r[2]) H('log', 'error', r[2]);
+          this.__finish(null, 'error');
+          return;
+        }
+        if (r[1] === 1) {
+          this.__id = null;
+          if (decode) this.__text += decoder.decode();
+          this.__raw = bin;
+          if (this.readyState !== 3 || r[0].length) progress();
+          this.__finish(h, 'load');
+          return;
+        }
+        if (r[0].length && performance.now() - lastProgress >= 50) progress();
+        addTimer(pump, NET_POLL_MS, [], false);
+      };
+      pump();
+    }
+    __head(r) {
       this.status = r[0];
       this.statusText = r[1];
       this.responseURL = r[2];
       this.__headers = new Headers(r[3]);
+      const total = Number(this.__headers.get('content-length'));
+      this.__total = Number.isFinite(total) && total > 0 && !this.__headers.has('content-encoding') ? total : 0;
+      this.__text = '';
+      this.__raw = null;
+      this.__loaded = 0;
       this.__state(2);
-      this.__text = r[4];
-      this.__raw = r[5] == null ? null : r[5];
-      this.__state(3);
-      this.__event('progress');
-      this.__finish(r, 'load');
     }
     __finish(r, kind) {
       if (kind !== 'load') { this.status = 0; this.statusText = ''; this.__text = ''; this.__headers = null; }
@@ -4241,6 +4431,7 @@
     abort() {
       const active = this.readyState >= 1 && this.readyState < 4 && this.__id !== null;
       this.__gen++;
+      if (this.__id !== null) H('netAbort', this.__id);
       this.__id = null;
       if (active) {
         this.status = 0;
@@ -5268,12 +5459,235 @@
   // blob: URLs created in this context (File API §8).
   const blobUrls = new Map();
   URL.createObjectURL = function createObjectURL(blob) {
-    if (!(blob instanceof Blob)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
+    if (!(blob instanceof Blob) && !(blob instanceof MediaSource)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
     const u = `blob:${location.origin}/${crypto.randomUUID()}`;
     blobUrls.set(u, blob);
     return u;
   };
   URL.revokeObjectURL = function revokeObjectURL(u) { blobUrls.delete(String(u)); };
+
+  // ---- Media Source Extensions (W3C MSE; FR-MEDIA-4) ---------------------------
+  // The engine's players take ISO BMFF streams of H.264 and AAC-LC, at
+  // most 1080p and 30 frames a second (frames are converted and drawn in
+  // software): what `isTypeSupported` says, so a site offers those.
+  function sourceType(type) {
+    const m = /^\s*(video|audio)\/mp4\s*((?:;[^;]*)*)$/i.exec(String(type));
+    if (!m || !H('mediaSupported')) return null;
+    const params = {};
+    for (const part of m[2].split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) params[part.slice(0, eq).trim().toLowerCase()] = part.slice(eq + 1).trim().replace(/^"|"$/g, '');
+    }
+    const video = m[1].toLowerCase() === 'video';
+    for (const c of (params.codecs || '').split(',').map((c) => c.trim()).filter(Boolean)) {
+      if (/^avc[13]\.[0-9a-f]{6}$/i.test(c) && video) continue;
+      if (/^mp4a\.40\.0?2$/i.test(c)) continue;
+      return null;
+    }
+    if (Number(params.width) > 1920 || Number(params.height) > 1088 || Number(params.framerate) > 30) return null;
+    if (params.eotf && params.eotf !== 'bt709') return null;
+    return { video };
+  }
+  const queueEvent = (target, type) => addTimer(() => target.dispatchEvent(new Event(type)), 0, [], false);
+  class SourceBufferList extends EventTarget {
+    constructor() { super(); this.__list = []; this.onaddsourcebuffer = null; this.onremovesourcebuffer = null; }
+    get length() { return this.__list.length; }
+    [Symbol.iterator]() { return this.__list[Symbol.iterator](); }
+  }
+  const listed = (list) => new Proxy(list, {
+    get(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? t.__list[+k] : Reflect.get(t, k, t); },
+    has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? +k < t.__list.length : Reflect.has(t, k); },
+  });
+  class SourceBuffer extends EventTarget {
+    constructor(key) {
+      if (key !== sourceKey) throw new TypeError('Illegal constructor');
+      super();
+      for (const n of ['updatestart', 'update', 'updateend', 'error', 'abort']) this['on' + n] = null;
+    }
+    get updating() { return this.__updating; }
+    get buffered() {
+      if (!this.__source) throw domError('InvalidStateError', "Failed to read the 'buffered' property from 'SourceBuffer': This SourceBuffer has been removed from the parent media source.");
+      return timeRanges(flatRanges(H('mseRanges', nid(this.__source.__el), this.__id)));
+    }
+    get mode() { return this.__mode; }
+    set mode(v) { if (v === 'segments' || v === 'sequence') { this.__check('mode'); this.__mode = v; } }
+    get timestampOffset() { return this.__offset; }
+    set timestampOffset(v) { v = Number(v); if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'timestampOffset' property on 'SourceBuffer': The provided double value is non-finite."); this.__check('timestampOffset'); this.__offset = v; }
+    get appendWindowStart() { return this.__windowStart; }
+    set appendWindowStart(v) { this.__check('appendWindowStart'); this.__windowStart = Number(v); }
+    get appendWindowEnd() { return this.__windowEnd; }
+    set appendWindowEnd(v) { this.__check('appendWindowEnd'); this.__windowEnd = Number(v); }
+    // §3.5: not removed, not updating; an ended source opens again.
+    __check(what) {
+      const ms = this.__source;
+      if (!ms) throw domError('InvalidStateError', `Failed to execute '${what}' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.`);
+      if (this.__updating) throw domError('InvalidStateError', `Failed to execute '${what}' on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.`);
+      if (ms.__state === 'ended') { ms.__state = 'open'; queueEvent(ms, 'sourceopen'); }
+    }
+    __run(work) {
+      this.__updating = true;
+      const run = ++this.__runs;
+      queueEvent(this, 'updatestart');
+      addTimer(() => {
+        if (this.__runs !== run || !this.__source) return;
+        const error = work();
+        this.__updating = false;
+        if (error) {
+          // The append error algorithm (§3.5.3).
+          console.warn('SourceBuffer: ' + error);
+          this.dispatchEvent(new Event('error'));
+          this.dispatchEvent(new Event('updateend'));
+          if (this.__source) this.__source.endOfStream('decode');
+          return;
+        }
+        this.dispatchEvent(new Event('update'));
+        this.dispatchEvent(new Event('updateend'));
+      }, 0, [], false);
+    }
+    appendBuffer(data) {
+      const u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+      if (!u8) throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': parameter 1 is not of type 'ArrayBuffer'.");
+      this.__check('appendBuffer');
+      const el = this.__source.__el;
+      const bytes = bytesToStr(u8);
+      this.__run(() => {
+        const e = H('mseAppend', nid(el), this.__id, bytes, this.__offset);
+        if (mediaLog) H('log', 'info', `[media] append ${u8.length}B -> ${e || 'ok'} buffered=${JSON.stringify(H('mseRanges', nid(el), this.__id))}`);
+        if (!e) watchMedia(el);
+        return e;
+      });
+    }
+    remove(start, end) {
+      start = Number(start); end = Number(end);
+      if (!(start >= 0) || !(end > start)) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The start or end provided is invalid.");
+      this.__check('remove');
+      const el = this.__source.__el;
+      this.__run(() => { H('mseRemove', nid(el), this.__id, start, end === Infinity ? 1e18 : end); return null; });
+    }
+    abort() {
+      const ms = this.__source;
+      if (!ms || ms.__state !== 'open') throw domError('InvalidStateError', "Failed to execute 'abort' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source, or it is not open.");
+      if (this.__updating) {
+        this.__runs++;
+        this.__updating = false;
+        queueEvent(this, 'abort');
+        queueEvent(this, 'updateend');
+      }
+      this.__windowStart = 0;
+      this.__windowEnd = Infinity;
+    }
+    changeType(type) {
+      const t = sourceType(type);
+      if (!t || t.video !== this.__video) throw domError('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is not supported.`);
+      this.__check('changeType');
+    }
+  }
+  const sourceKey = {};
+  class MediaSource extends EventTarget {
+    constructor() {
+      super();
+      this.__state = 'closed';
+      this.__duration = NaN;
+      this.__el = null;
+      this.__buffers = new SourceBufferList();
+      this.__active = new SourceBufferList();
+      for (const n of ['sourceopen', 'sourceended', 'sourceclose']) this['on' + n] = null;
+    }
+    static isTypeSupported(type) { return sourceType(type) !== null; }
+    static get canConstructInDedicatedWorker() { return false; }
+    get readyState() { return this.__state; }
+    get sourceBuffers() { return listed(this.__buffers); }
+    get activeSourceBuffers() { return listed(this.__active); }
+    get duration() { return this.__state === 'closed' ? NaN : this.__duration; }
+    set duration(v) {
+      v = Number(v);
+      if (v < 0 || Number.isNaN(v)) throw new TypeError("Failed to set the 'duration' property on 'MediaSource': The provided double value is invalid.");
+      this.__open('duration');
+      this.__duration = v;
+      H('mseState', nid(this.__el), v === Infinity ? 1e18 : v, false);
+    }
+    __open(what) {
+      if (this.__state !== 'open') throw domError('InvalidStateError', `Failed to execute '${what}' on 'MediaSource': The MediaSource's readyState is not 'open'.`);
+      if (this.__buffers.__list.some((b) => b.__updating)) throw domError('InvalidStateError', `Failed to execute '${what}' on 'MediaSource': The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.`);
+    }
+    addSourceBuffer(type) {
+      if (type === '') throw new TypeError("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided is empty.");
+      const t = sourceType(type);
+      if (!t) throw domError('NotSupportedError', `Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`);
+      if (this.__state !== 'open') throw domError('InvalidStateError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
+      const id = H('mseAddBuffer', nid(this.__el), t.video);
+      if (id === null) throw domError('QuotaExceededError', "Failed to execute 'addSourceBuffer' on 'MediaSource': This MediaSource has reached the limit of SourceBuffer objects it can handle.");
+      const b = new SourceBuffer(sourceKey);
+      Object.assign(b, { __source: this, __id: id, __video: t.video, __updating: false, __mode: 'segments', __offset: 0, __windowStart: 0, __windowEnd: Infinity, __runs: 0 });
+      this.__buffers.__list.push(b);
+      this.__active.__list.push(b);
+      queueEvent(this.__buffers, 'addsourcebuffer');
+      queueEvent(this.__active, 'addsourcebuffer');
+      return b;
+    }
+    removeSourceBuffer(b) {
+      const i = this.__buffers.__list.indexOf(b);
+      if (i < 0) throw domError('NotFoundError', "Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.");
+      if (b.__updating) b.abort();
+      H('mseRemove', nid(this.__el), b.__id, 0, 1e18);
+      b.__source = null;
+      this.__buffers.__list.splice(i, 1);
+      this.__active.__list.splice(this.__active.__list.indexOf(b), 1);
+      queueEvent(this.__buffers, 'removesourcebuffer');
+    }
+    endOfStream(error) {
+      this.__open('endOfStream');
+      this.__state = 'ended';
+      queueEvent(this, 'sourceended');
+      const el = this.__el;
+      if (error === 'network' || error === 'decode') {
+        const st = mediaState(el);
+        const err = Object.create(MediaError.prototype);
+        Object.defineProperties(err, { __code: { value: error === 'network' ? 2 : 3 }, __msg: { value: 'MEDIA_ELEMENT_ERROR: ' + error } });
+        st.error = err;
+        queueEvent(el, 'error');
+        return;
+      }
+      // The duration becomes the end of what is buffered (§3.6.4).
+      let end = 0;
+      for (const b of this.__buffers.__list) { const r = flatRanges(H('mseRanges', nid(el), b.__id)); if (r.length) end = Math.max(end, r[r.length - 1][1]); }
+      this.__duration = end;
+      H('mseState', nid(el), end, true);
+      watchMedia(el);
+    }
+    setLiveSeekableRange() {}
+    clearLiveSeekableRange() {}
+  }
+  for (const C of [MediaSource, SourceBuffer, SourceBufferList]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+  // Attaches a MediaSource to a media element (§2.4.1): the element gets
+  // a player fed by the source's buffers, and the source opens.
+  function attachSource(el, ms, autoplay) {
+    const st = mediaState(el);
+    if (ms.__state !== 'closed') return;
+    if (!H('mseOpen', nid(el), autoplay)) return;
+    st.attached = true;
+    st.source = ms;
+    st.deferred = false;
+    ms.__el = el;
+    ms.__state = 'open';
+    ms.__duration = NaN;
+    H('mediaVolume', nid(el), st.volume, st.muted);
+    queueEvent(ms, 'sourceopen');
+    watchMedia(el);
+  }
+  // Detaching (§2.4.2): the source closes and loses its buffers.
+  function detachSource(el) {
+    const st = mediaState(el);
+    const ms = st.source;
+    st.source = null;
+    if (!ms) return;
+    ms.__state = 'closed';
+    ms.__duration = NaN;
+    for (const b of ms.__buffers.__list.splice(0)) { b.__source = null; b.__updating = false; }
+    ms.__active.__list.splice(0);
+    ms.__el = null;
+    queueEvent(ms, 'sourceclose');
+  }
 
   class ErrorEvent extends Event {
     constructor(type, init) {
@@ -6443,7 +6857,7 @@
     }
   }
   const props = {
-    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker,
+    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, MediaSource, SourceBuffer, SourceBufferList,
     window: g, self: g, top: framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
     MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,
@@ -6463,7 +6877,7 @@
     WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy,
     TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream,
     Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload,
-    innerWidth: vw, innerHeight: vh, outerWidth: vw, outerHeight: vh, devicePixelRatio: 1,
+    innerWidth: vw, innerHeight: vh, outerWidth: vw, outerHeight: vh, devicePixelRatio: H('devicePixelRatio'),
     scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0,
     screen: { width: vw, height: vh, availWidth: vw, availHeight: vh, colorDepth: 24, pixelDepth: 24 },
     history,

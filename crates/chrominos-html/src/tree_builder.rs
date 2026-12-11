@@ -572,6 +572,11 @@ impl TreeBuilder {
             return;
         }
         match name {
+            // "In body" an end tag for head is a parse error and ignored
+            // (HTML §13.2.6.4.7): YouTube's watch page has a <div> in its
+            // head, which opens the body early, and the scripts after the
+            // stray </head> belong in the body, not back in the head.
+            "head" if self.phase == Phase::InBody => return,
             "head" => {
                 if let Some(head) = self.head
                     && let Some(i) = self.open.iter().position(|&n| n == head)
@@ -896,5 +901,16 @@ mod tests {
     fn quirks_mode_without_doctype() {
         assert!(TreeBuilder::new().parse("<p>").quirks_mode);
         assert!(!TreeBuilder::new().parse("<!doctype html><p>").quirks_mode);
+    }
+
+    #[test]
+    fn a_stray_head_end_tag_in_body_is_ignored() {
+        // HTML §13.2.6.4.7; matches Chrome: the script stays in the body,
+        // after the paragraph.
+        let doc = crate::parse("<!DOCTYPE html><head><title>x</title><div id=d></div></head><body dir=ltr><p id=o></p><script>1</script>");
+        let body = doc.body().expect("body");
+        let names: Vec<_> = doc.children(body).filter_map(|c| doc.node(c).as_element().map(|e| e.local_name.to_string())).collect();
+        assert_eq!(names, ["div", "p", "script"]);
+        assert_eq!(doc.node(body).as_element().and_then(|e| e.attr("dir")), Some("ltr"));
     }
 }

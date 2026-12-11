@@ -72,8 +72,23 @@ pub fn tokenize(input: &str) -> Vec<Token> {
     let mut t = Lexer { chars: input.chars().collect(), pos: 0, pending: Vec::new() };
     let mut out = Vec::new();
     while let Some(tok) = t.next_token() {
+        let colon = tok == Token::Colon;
         out.push(tok);
         out.append(&mut t.pending);
+        // The value of `unicode-range` (`U+0400-04FF, U+1E??`) is not
+        // made of this grammar's tokens (`+1E00` would be a number): it is
+        // kept as written, in one string token, for the @font-face parser
+        // (CSS Syntax 3 §4.3.11 gives it a token of its own).
+        if colon
+            && let Some(Token::Ident(name)) = out[..out.len() - 1].iter().rev().find(|t| **t != Token::Whitespace)
+            && name.eq_ignore_ascii_case("unicode-range")
+        {
+            let start = t.pos;
+            while t.pos < t.chars.len() && !matches!(t.chars[t.pos], ';' | '}') {
+                t.pos += 1;
+            }
+            out.push(Token::String(t.chars[start..t.pos].iter().collect::<String>().trim().to_owned()));
+        }
     }
     out
 }

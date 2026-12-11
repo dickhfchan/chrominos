@@ -1,6 +1,7 @@
 //! [`ScriptEngine`] on QuickJS, through the `rquickjs` safe bindings
-//! (ADR-0010). All `unsafe` stays inside `rquickjs`; this module is safe
-//! Rust like the rest of the workspace.
+//! (ADR-0010). `unsafe` stays inside `rquickjs`, but for two things it
+//! has no safe wrapper for: `mark_html_dda` here (ADR-0020) and the
+//! bytecode cache (`bytecode.rs`, ADR-0029).
 
 use crate::engine::{HostFn, HostValue, ScriptEngine, ScriptError};
 use rquickjs::context::EvalOptions;
@@ -128,7 +129,12 @@ impl ScriptEngine for QuickJs {
             let mut opts = EvalOptions::default();
             opts.strict = false; // classic scripts are sloppy-mode
             opts.filename = Some(name.to_owned());
-            match ctx.eval_with_options::<Value<'_>, _>(source, opts) {
+            // A large external script runs from the bytecode cache.
+            let value = match crate::bytecode::eval(&ctx, source, name) {
+                Some(r) => r,
+                None => ctx.eval_with_options::<Value<'_>, _>(source, opts),
+            };
+            match value {
                 Ok(v) => Ok(to_host(&v)),
                 Err(rquickjs::Error::Exception) => Err(describe(&ctx.catch())),
                 Err(e) => Err(ScriptError(e.to_string())),
@@ -277,6 +283,69 @@ mod tests {
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(5)
+    }
+
+    /// NFR-PERF-18: a large external script runs from its kept bytecode
+    /// the second time, and behaves as when compiled from source.
+    #[test]
+    fn large_scripts_run_from_the_bytecode_cache() {
+        let dir = std::env::temp_dir().join(format!("chrominos-bytecode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::enable_bytecode_cache(Some(&dir));
+        let files = || std::fs::read_dir(dir.join("bytecode")).map_or(0, |d| d.flatten().filter(|e| e.path().extension().is_none()).count());
+        let wait_for = |n: usize| {
+            for _ in 0..500 {
+                if files() == n {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{} files, expected {n}", files());
+        };
+        let source = format!(
+            "var runs = (typeof runs == 'number' ? runs : 0) + 1;\nfunction add(a, b) {{ return a + b; }}\n\
+             function fail() {{ throw new Error('boom'); }}\n{}\n\
+             var where; try {{ fail(); }} catch (e) {{ where = e.stack; }}\n\
+             [add(2, 3), String(add), where, this === globalThis, runs].join('|')",
+            "/* padding to make the script large */\n".repeat(600)
+        );
+        let name = "https://example.test/big.js";
+        let text = |r: Result<HostValue, ScriptError>| r.map(|v| v.as_str().into_owned());
+        let run = |src: &str| text(QuickJs::new().unwrap().eval(src, name, soon()));
+        let first = run(&source).unwrap();
+        assert!(first.starts_with("5|function add(a, b) { return a + b; }|"), "{first}");
+        assert!(first.contains("fail (https://example.test/big.js:3:"), "{first}");
+        assert!(first.ends_with("|true|1"), "{first}");
+        wait_for(1);
+        // From the cache: the same result, in a new engine and twice in one.
+        assert_eq!(run(&source).unwrap(), first);
+        let mut js = QuickJs::new().unwrap();
+        assert_eq!(text(js.eval(&source, name, soon())).unwrap(), first);
+        assert!(text(js.eval(&source, name, soon())).unwrap().ends_with("|true|2"));
+        // An uncaught exception and a syntax error are reported as ever.
+        let throwing = format!("{source}; fail()");
+        for _ in 0..2 {
+            let e = run(&throwing).unwrap_err().0;
+            assert!(e.contains("boom"), "{e}");
+            wait_for(2);
+        }
+        let e = run(&format!("{source} )")).unwrap_err().0;
+        assert!(e.contains("SyntaxError"), "{e}");
+        assert_eq!(files(), 2);
+        // A damaged file is not read: the script is compiled again.
+        for f in std::fs::read_dir(dir.join("bytecode")).unwrap().flatten() {
+            let mut bytes = std::fs::read(f.path()).unwrap();
+            let mid = bytes.len() / 2;
+            bytes[mid] ^= 0xff;
+            std::fs::write(f.path(), bytes).unwrap();
+        }
+        assert_eq!(run(&source).unwrap(), first);
+        // Small and inline scripts are not kept.
+        assert_eq!(text(QuickJs::new().unwrap().eval("1 + 1", name, soon())).unwrap(), "2");
+        assert_eq!(text(QuickJs::new().unwrap().eval(&source, "inline", soon())).unwrap().replace("inline", name), first);
+        assert_eq!(files(), 2);
+        crate::enable_bytecode_cache(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

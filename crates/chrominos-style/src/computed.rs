@@ -583,8 +583,35 @@ pub enum TransformOp {
     Skew(f32, f32),
 }
 
-/// An element's custom properties.
-pub type CustomProperties = Arc<HashMap<u32, chrominos_css::custom::CustomValue>>;
+/// An element's custom properties: its parent's map itself when it
+/// declares none. Sites define hundreds on the root, which every element
+/// inherits, so two styles' maps are compared by identity first, then
+/// value by value the same way (a restyled element's unchanged values are
+/// still its parent's).
+#[derive(Clone, Debug, Default)]
+pub struct CustomProperties(Arc<HashMap<u32, chrominos_css::custom::CustomValue>>);
+
+impl CustomProperties {
+    /// A map of an element that declares custom properties.
+    #[must_use]
+    pub fn new(map: HashMap<u32, chrominos_css::custom::CustomValue>) -> Self {
+        Self(Arc::new(map))
+    }
+}
+
+impl std::ops::Deref for CustomProperties {
+    type Target = HashMap<u32, chrominos_css::custom::CustomValue>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for CustomProperties {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || self.0.len() == other.0.len() && self.0.iter().all(|(k, v)| other.0.get(k).is_some_and(|w| Arc::ptr_eq(v, w) || v == w))
+    }
+}
 
 /// Chromium's default `medium` font size.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
@@ -715,7 +742,7 @@ impl ComputedStyle {
     #[must_use]
     pub fn inherit(&self) -> Self {
         Self {
-            custom_properties: Arc::clone(&self.custom_properties),
+            custom_properties: self.custom_properties.clone(),
             color: self.color,
             font_family: Arc::clone(&self.font_family),
             font_size: self.font_size,

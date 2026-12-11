@@ -36,7 +36,7 @@ pub fn sniff_format(data: &[u8]) -> Option<FontFormat> {
 /// §4.3: sources with unsupported formats are skipped without download).
 #[must_use]
 pub fn supports_format_hint(hint: &str) -> bool {
-    matches!(hint, "truetype" | "opentype" | "woff" | "truetype-variations" | "opentype-variations" | "woff-variations")
+    matches!(hint, "truetype" | "opentype" | "woff" | "woff2" | "truetype-variations" | "opentype-variations" | "woff-variations" | "woff2-variations")
 }
 
 /// Turns a downloaded font file into `sfnt` bytes, or `None` if the format
@@ -46,7 +46,9 @@ pub fn decode_font(data: &[u8]) -> Option<Vec<u8>> {
     match sniff_format(data)? {
         FontFormat::Sfnt => Some(data.to_vec()),
         FontFormat::Woff => decode_woff(data),
-        FontFormat::Woff2 => None,
+        // WOFF 2.0 (W3C WOFF2): Brotli and the glyf/loca/hmtx transforms,
+        // undone by the `wuff` crate. What Google Fonts serves Chrome.
+        FontFormat::Woff2 => wuff::decompress_woff2(data).ok(),
     }
 }
 

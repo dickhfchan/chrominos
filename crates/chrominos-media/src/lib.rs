@@ -15,6 +15,7 @@
 
 mod audio;
 mod demux;
+mod mse;
 mod output;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
@@ -191,9 +192,11 @@ fn micros(t: f64) -> i64 {
 struct Player {
     url: Url,
     shared: Arc<(Mutex<State>, Condvar)>,
-    /// The frame last reported painted, and whether the size was reported.
+    /// The frame last reported painted, and the size last reported.
     shown: Option<i64>,
-    sized: bool,
+    sized: Option<(u32, u32)>,
+    /// The buffers of a player fed by a `MediaSource` (FR-MEDIA-4).
+    source: Option<Arc<Mutex<mse::Store>>>,
 }
 
 impl Player {
@@ -204,7 +207,24 @@ impl Player {
         let worker = Arc::clone(&shared);
         let u = url.clone();
         let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || decode_loop(&u, &worker, audible));
-        Self { url, shared, shown: None, sized: false }
+        Self { url, shared, shown: None, sized: None, source: None }
+    }
+
+    /// A player fed by a `MediaSource`'s buffers.
+    fn open_source(autoplay: bool, audible: bool) -> Self {
+        let state = State { playing: autoplay, volume: 1.0, muted: true, ..State::default() };
+        let shared = Arc::new((Mutex::new(state), Condvar::new()));
+        let store = Arc::new(Mutex::new(mse::Store::default()));
+        #[cfg(target_os = "macos")]
+        {
+            let (worker, source) = (Arc::clone(&shared), Arc::clone(&store));
+            let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || mse::video_loop(&worker, &source));
+        }
+        if audible {
+            let (worker, source) = (Arc::clone(&shared), Arc::clone(&store));
+            let _ = std::thread::Builder::new().name("media-sound".into()).spawn(move || mse::sound_loop(&worker, &source, output::Output::open));
+        }
+        Self { url: Url::parse("about:mediasource").expect("a valid URL"), shared, shown: None, sized: None, source: Some(store) }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -288,7 +308,7 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
         let mut generation = u64::MAX;
         let mut next = 0usize;
         loop {
-            let (index, data) = {
+            let (index, data, now) = {
                 let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 loop {
                     if s.stop {
@@ -314,11 +334,15 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
                     }
                     s = cvar.wait_timeout(s, Duration::from_millis(15)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
                 }
-                (next, track.data(next))
+                (next, track.data(next), micros(s.time()))
             };
             next += 1;
             let sample = track.samples[index].clone();
-            let picture = data.and_then(|d| decoder.decode(&d, sample.dts, sample.pts, sample.duration).ok().flatten());
+            // A frame that ends before the position (decoded from the sync
+            // sample before a seek's target) is dropped at once: decode it
+            // for its references only.
+            let show = micros(track.seconds(sample.pts + sample.duration)) > now;
+            let picture = data.and_then(|d| decoder.decode(&d, sample.dts, sample.pts, sample.duration, show).ok().flatten());
             let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if s.seek_gen != generation {
                 continue; // a seek started meanwhile: this frame is stale
@@ -461,7 +485,9 @@ impl Media {
     /// waits for that frame (also when script opened the player first).
     pub fn open(&self, key: usize, url: &Url, autoplay: bool, looping: bool) {
         let mut r = self.registry();
-        if r.inert {
+        // A `blob:` URL names a `MediaSource`, which script attaches
+        // ([`Media::open_source`]): nothing to fetch.
+        if r.inert || url.scheme() == "blob" {
             return;
         }
         let shared = match r.players.get(&key) {
@@ -486,6 +512,88 @@ impl Media {
                 s = cvar.wait_timeout(s, Duration::from_millis(20)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
             }
         }
+    }
+
+    /// Drops `key`'s player (the element loads something else).
+    pub fn close(&self, key: usize) {
+        let mut r = self.registry();
+        r.players.remove(&key);
+        r.pinned.remove(&key);
+    }
+
+    /// Gives `key` a player fed by a `MediaSource` (MSE §2.4.1, attaching
+    /// to a media element), replacing any other.
+    pub fn open_source(&self, key: usize, autoplay: bool) {
+        let mut r = self.registry();
+        if r.inert {
+            return;
+        }
+        let audible = !r.blocking;
+        r.players.insert(key, Player::open_source(autoplay, audible));
+    }
+
+    fn source<T>(&self, key: usize, f: impl FnOnce(&mut mse::Store, i64) -> T) -> Option<T> {
+        let r = self.registry();
+        let p = r.players.get(&key)?;
+        let now = micros(p.lock().time());
+        let out = f(&mut p.source.as_ref()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner), now);
+        p.wake();
+        Some(out)
+    }
+
+    /// `addSourceBuffer()`: a buffer for a video or an audio track; its
+    /// index.
+    pub fn source_add_buffer(&self, key: usize, video: bool) -> Option<usize> {
+        self.source(key, |s, _| {
+            let mut b = mse::Buffer::default();
+            b.video = video;
+            s.buffers.push(b);
+            s.buffers.len() - 1
+        })
+    }
+
+    /// `appendBuffer()`: parses `bytes` into `buffer`'s coded frames,
+    /// `offset` seconds later than the stream says (`timestampOffset`).
+    ///
+    /// # Errors
+    /// The bytes are not the ISO BMFF stream of a track the buffer plays
+    /// (the append error algorithm follows).
+    pub fn source_append(&self, key: usize, buffer: usize, bytes: &[u8], offset: f64) -> Result<(), String> {
+        self.source(key, |s, now| {
+            s.ended = false;
+            s.buffers.get_mut(buffer).ok_or("no such buffer")?.append(bytes, micros(offset), now)
+        })
+        .unwrap_or_else(|| Err("no media source".into()))
+    }
+
+    /// `SourceBuffer.remove(start, end)`, seconds.
+    pub fn source_remove(&self, key: usize, buffer: usize, start: f64, end: f64) {
+        self.source(key, |s, _| {
+            if let Some(b) = s.buffers.get_mut(buffer) {
+                b.remove(micros(start), if end.is_finite() { micros(end) } else { i64::MAX });
+            }
+        });
+    }
+
+    /// `SourceBuffer.buffered`, or with no buffer named
+    /// `HTMLMediaElement.buffered`: ranges in seconds.
+    #[must_use]
+    pub fn source_ranges(&self, key: usize, buffer: Option<usize>) -> Vec<(f64, f64)> {
+        self.source(key, |s, _| match buffer {
+            Some(b) => s.buffers.get(b).map(mse::Buffer::ranges).unwrap_or_default(),
+            None => s.ranges(),
+        })
+        .unwrap_or_default()
+    }
+
+    /// `MediaSource.duration = d`, and `endOfStream()` with `ended`.
+    pub fn source_state(&self, key: usize, duration: Option<f64>, ended: bool) {
+        self.source(key, |s, _| {
+            if duration.is_some() {
+                s.duration = duration;
+            }
+            s.ended = ended;
+        });
     }
 
     /// Drops the players of elements not in `keep`, except those script
@@ -606,14 +714,15 @@ impl Media {
             let (frame, sized) = {
                 let mut s = p.lock();
                 s.check_end();
-                (s.frame_key(), s.duration.is_some())
+                (s.frame_key(), s.duration.map(|_| (s.width, s.height)))
             };
             if frame != p.shown {
                 p.shown = frame;
                 c.repaint = true;
             }
-            if sized && !p.sized {
-                p.sized = true;
+            // Also when a source's next segments are of another size.
+            if sized.is_some() && sized != p.sized {
+                p.sized = sized;
                 c.relayout = true;
             }
         }
@@ -627,6 +736,11 @@ impl Media {
         let r = self.registry();
         let busy = r.players.values().any(|p| {
             let s = p.lock();
+            // A source's player waits on script for its data: nothing to
+            // poll for until it plays or its first frame is due.
+            if p.source.is_some() {
+                return s.started.is_some() || (s.duration.is_some() && p.shown != s.frame_key());
+            }
             s.started.is_some() || (s.error.is_none() && (!s.ready() || s.seeking()))
         });
         busy.then(|| Instant::now() + Duration::from_millis(16))
@@ -651,6 +765,65 @@ mod tests {
             let (x, y) = (bit * (w / 8) + w / 16, h / 8);
             (n << 1) | u32::from(px[(y * w + x) * 4] > 128)
         })
+    }
+
+    /// A `MediaSource`'s player (FR-MEDIA-4): nothing until the
+    /// initialization segment, the first frame once its segment is
+    /// appended, a stall at the end of what is buffered, the end after
+    /// `endOfStream()`.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn plays_appended_segments() {
+        let wait = |m: &Media, what: &str, f: &dyn Fn(&Status) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let s = m.status(1).unwrap();
+                if f(&s) {
+                    return s;
+                }
+                assert!(Instant::now() < deadline, "{what}: {s:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let segments = mse::tests::fragmented("frames-320x240-high.mp4", mp4::MediaType::H264, 15);
+        assert_eq!(segments.len(), 5, "an initialization segment and four of 15 frames");
+        let m = Media::new(true);
+        m.open_source(1, false);
+        let v = m.source_add_buffer(1, true).unwrap();
+        assert_eq!(m.status(1).unwrap().ready_state, 0);
+        m.source_state(1, Some(2.0), false);
+        m.source_append(1, v, &segments[0], 0.0).unwrap();
+        let s = wait(&m, "metadata", &|s| s.ready_state >= 1);
+        assert_eq!((s.width, s.height, s.duration, s.paused), (320, 240, 2.0, true));
+        assert!(m.source_ranges(1, None).is_empty());
+        m.source_append(1, v, &segments[1], 0.0).unwrap();
+        wait(&m, "the first frame", &|s| s.ready_state >= 2);
+        assert_eq!(frame_number(&m.frame(1).unwrap()), 0);
+        // Fifteen frames in decoding order: B-frames reach a little past
+        // the half second.
+        let end = match m.source_ranges(1, Some(v))[..] {
+            [(start, end)] if start == 0.0 && (0.5..0.6).contains(&end) => end,
+            ref other => panic!("{other:?}"),
+        };
+        // Playback runs to the end of what is buffered and waits there.
+        m.play(1);
+        let s = wait(&m, "the stall", &|s| s.time > 0.4 && s.ready_state <= 2);
+        assert!(s.time <= end + 1e-6 && !s.paused && !s.ended, "{s:?}");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(m.status(1).unwrap().time <= end + 1e-6, "the clock waits for data");
+        for seg in &segments[2..] {
+            m.source_append(1, v, seg, 0.0).unwrap();
+        }
+        assert_eq!(m.source_ranges(1, None), [(0.0, 2.0)]);
+        m.source_state(1, None, true);
+        // A seek into the last segment shows its frame.
+        m.seek(1, 1.6);
+        wait(&m, "the seek", &|s| !s.seeking && s.ready_state >= 2);
+        assert!(frame_number(&m.frame(1).unwrap()) >= 48);
+        let s = wait(&m, "the end", &|s| s.ended);
+        assert!((s.time - 2.0).abs() < 1e-6 && s.paused);
+        // An append the buffer cannot take is an error to script.
+        assert!(m.source_append(1, v, &mse::tests::fragmented("frames-320x240-high-aac.mp4", mp4::MediaType::AAC, 20)[0], 0.0).is_err());
     }
 
     #[test]

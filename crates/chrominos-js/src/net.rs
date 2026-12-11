@@ -1,9 +1,11 @@
 //! Script networking (FR-JS-7) and URL parsing (FR-JS-8) for the prelude's
 //! `fetch()`, `XMLHttpRequest` and `URL`.
 //!
-//! A request starts on its own thread (`netStart`) and is collected later
-//! (`netTake`), so the requests a page starts in one task overlap on the
-//! network, as in Chrome. Cookies go with a request as its credentials
+//! A request starts on its own thread (`netStart`); its headers are
+//! collected when they arrive (`netHead`) and its body as it arrives
+//! (`netRead`), or whole (`netTake`), so the requests a page starts in one
+//! task overlap on the network and a streamed body is usable from its
+//! first bytes, as in Chrome. Cookies go with a request as its credentials
 //! mode says (Fetch §3.1.4: `fetch`'s `credentials`, XHR's
 //! `withCredentials`), and the response is filtered by a CORS check
 //! (Fetch §4.9, simplified: no preflight) so scripts see what Chrome would
@@ -11,6 +13,8 @@
 
 use crate::engine::HostValue;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use url::Url;
 
@@ -46,21 +50,100 @@ fn is_forbidden_header(name: &str) -> bool {
         || n.starts_with("sec-")
 }
 
-type Outcome = Result<chrominos_net::Response, String>;
+/// What has arrived of one request: written by its thread, read by the
+/// page's.
+#[derive(Default)]
+struct Flow {
+    /// The response's status and headers (a response with an empty body),
+    /// or the failure before them.
+    head: Option<Result<chrominos_net::Response, String>>,
+    /// Body bytes received and not yet taken.
+    body: Vec<u8>,
+    /// The body's end, or the failure that cut it off.
+    end: Option<Result<(), String>>,
+}
+
+struct Entry {
+    url: Url,
+    flow: Arc<Mutex<Flow>>,
+    /// Set when script aborts: the thread stops reading, which closes the
+    /// response.
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    started: std::time::Instant,
+    /// A `no-cors` request (a subresource), whose response is not
+    /// CORS-checked.
+    no_cors: bool,
+    /// `include` credentials mode, whose response gets the stricter CORS
+    /// check.
+    include: bool,
+    /// Script has seen the headers (`netHead`).
+    head_seen: bool,
+    /// Script has read some of the body (`netRead`).
+    read_any: bool,
+}
+
+impl Entry {
+    fn flow(&self) -> std::sync::MutexGuard<'_, Flow> {
+        self.flow.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether something has arrived that script has not seen: the
+    /// headers, body bytes or the end.
+    fn has_news(&self) -> bool {
+        let f = self.flow();
+        f.head.is_some() && (!self.head_seen || !f.body.is_empty() || f.end.is_some())
+    }
+}
 
 /// In-flight requests of one document.
+///
+/// As in Chrome, a response is handed to script when its headers arrive
+/// and its body follows as the server sends it (Fetch §4.6 step 12): a
+/// streamed body (YouTube's video, sent at the pace it plays) is usable
+/// from its first bytes instead of after its last (ADR-0033).
 #[derive(Default)]
 pub(crate) struct Requests {
     next: u32,
-    running: HashMap<u32, (Url, JoinHandle<Outcome>)>,
-    /// When each request in flight started.
-    started: HashMap<u32, std::time::Instant>,
-    /// Requests made in `no-cors` mode (subresources), whose responses are
-    /// not CORS-checked.
-    no_cors: std::collections::HashSet<u32>,
-    /// Requests in `include` credentials mode, whose responses get the
-    /// stricter CORS check.
-    include: std::collections::HashSet<u32>,
+    running: HashMap<u32, Entry>,
+}
+
+fn lock(flow: &Mutex<Flow>) -> std::sync::MutexGuard<'_, Flow> {
+    flow.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reads `req`'s response into `flow` as it arrives, until its end or
+/// until `cancel` is set.
+fn stream(req: &chrominos_net::Request, flow: &Mutex<Flow>, cancel: &AtomicBool) {
+    let mut resp = match chrominos_net::request_streaming(req) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut f = lock(flow);
+            f.head = Some(Err(e.to_string()));
+            f.end = Some(Err(e.to_string()));
+            return;
+        }
+    };
+    let head = chrominos_net::Response { url: resp.url.clone(), status: resp.status, status_text: resp.status_text.clone(), headers: resp.headers.clone(), body: Vec::new() };
+    lock(flow).head = Some(Ok(head));
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let next = resp.next_chunk();
+        let mut f = lock(flow);
+        match next {
+            Ok(Some(chunk)) => f.body.extend_from_slice(&chunk),
+            Ok(None) => {
+                f.end = Some(Ok(()));
+                return;
+            }
+            Err(e) => {
+                f.end = Some(Err(e.to_string()));
+                return;
+            }
+        }
+    }
 }
 
 impl Requests {
@@ -118,14 +201,16 @@ impl Requests {
             Some(v) => Some(v.as_str().into_owned().into_bytes()),
         };
         let req = chrominos_net::Request { method, url: url.clone(), headers, body, credentials };
-        let handle = std::thread::spawn(move || chrominos_net::request(&req).map_err(|e| e.to_string()));
+        let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
+        let (f, c) = (Arc::clone(&flow), Arc::clone(&cancel));
+        let thread = std::thread::spawn(move || stream(&req, &f, &c));
+        HostValue::Number(f64::from(self.add(Entry { url, flow, cancel, thread, started: std::time::Instant::now(), no_cors: false, include, head_seen: false, read_any: false })))
+    }
+
+    fn add(&mut self, entry: Entry) -> u32 {
         self.next += 1;
-        self.running.insert(self.next, (url, handle));
-        self.started.insert(self.next, std::time::Instant::now());
-        if include {
-            self.include.insert(self.next);
-        }
-        HostValue::Number(f64::from(self.next))
+        self.running.insert(self.next, entry);
+        self.next
     }
 
     /// `subresourceStart(url)` → request id, or `null` for an unparsable
@@ -134,22 +219,162 @@ impl Requests {
     pub(crate) fn start_subresource(&mut self, args: &[HostValue]) -> HostValue {
         let Some(Ok(url)) = args.first().map(|v| Url::parse(&v.as_str())) else { return HostValue::Null };
         let u = url.clone();
-        let handle = std::thread::spawn(move || {
-            chrominos_net::preload_wait(&u, chrominos_net::Priority::High)
-                .map(|r| chrominos_net::Response {
-                    url: r.url,
-                    status: r.status,
-                    status_text: String::new(),
-                    headers: vec![("content-type".into(), r.mime_type)],
-                    body: r.body,
-                })
-                .map_err(|e| e.to_string())
+        let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
+        let f = Arc::clone(&flow);
+        let thread = std::thread::spawn(move || {
+            let r = chrominos_net::preload_wait(&u, chrominos_net::Priority::High);
+            let mut f = lock(&f);
+            match r {
+                Ok(r) => {
+                    f.head = Some(Ok(chrominos_net::Response { url: r.url, status: r.status, status_text: String::new(), headers: vec![("content-type".into(), r.mime_type)], body: Vec::new() }));
+                    f.body = r.body;
+                    f.end = Some(Ok(()));
+                }
+                Err(e) => {
+                    f.head = Some(Err(e.to_string()));
+                    f.end = Some(Err(e.to_string()));
+                }
+            }
         });
-        self.next += 1;
-        self.running.insert(self.next, (url, handle));
-        self.started.insert(self.next, std::time::Instant::now());
-        self.no_cors.insert(self.next);
-        HostValue::Number(f64::from(self.next))
+        HostValue::Number(f64::from(self.add(Entry { url, flow, cancel, thread, started: std::time::Instant::now(), no_cors: true, include: false, head_seen: false, read_any: false })))
+    }
+
+    fn id(args: &[HostValue]) -> Option<u32> {
+        match args.first() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(HostValue::Number(n)) => Some(*n as u32),
+            _ => None,
+        }
+    }
+
+    /// `netReady(id)`: whether the response's headers (or its failure)
+    /// have arrived, so `netHead` has them.
+    pub(crate) fn ready(&self, args: &[HostValue]) -> HostValue {
+        let ready = Self::id(args).and_then(|id| self.running.get(&id)).is_none_or(|e| e.flow().head.is_some());
+        HostValue::Bool(ready)
+    }
+
+    /// `netDone(id)`: whether the whole body (or its failure) has arrived,
+    /// so `netTake` will not wait.
+    pub(crate) fn done(&self, args: &[HostValue]) -> HostValue {
+        let done = Self::id(args).and_then(|id| self.running.get(&id)).is_none_or(|e| e.flow().end.is_some());
+        HostValue::Bool(done)
+    }
+
+    /// The headers of request `id` once here, after the CORS check of a
+    /// cors-mode request.
+    fn head_of(&self, base: Option<&Url>, id: u32) -> Option<Result<chrominos_net::Response, String>> {
+        let e = self.running.get(&id)?;
+        let head = e.flow().head.clone()?;
+        Some(head.and_then(|h| {
+            if !e.no_cors {
+                cors_check(base, &e.url, &h, e.include)?;
+            }
+            Ok(h)
+        }))
+    }
+
+    /// `netHead(id)` → `[status, statusText, url, [[name, value]…]]` once
+    /// the headers are here, `[0, message]` for a network error (including
+    /// a CORS failure, which also ends the request), or `null` while they
+    /// are not. The body is then read with `netRead`, or whole with
+    /// `netTake`.
+    pub(crate) fn head(&mut self, base: Option<&Url>, args: &[HostValue]) -> HostValue {
+        let Some(id) = Self::id(args) else { return HostValue::Null };
+        let head = self.head_of(base, id);
+        if head.is_some()
+            && let Some(e) = self.running.get_mut(&id)
+        {
+            e.head_seen = true;
+        }
+        match head {
+            None => HostValue::Null,
+            Some(Ok(h)) => HostValue::Array(vec![
+                HostValue::Number(f64::from(h.status)),
+                HostValue::String(h.status_text),
+                HostValue::String(h.url.to_string()),
+                HostValue::Array(h.headers.into_iter().map(|(k, v)| HostValue::Array(vec![HostValue::String(k), HostValue::String(v)])).collect()),
+            ]),
+            Some(Err(msg)) => {
+                self.abort(&[HostValue::Number(f64::from(id))]);
+                HostValue::Array(vec![HostValue::Number(0.0), HostValue::String(msg)])
+            }
+        }
+    }
+
+    /// `netRead(id)` → `[bytes, state, error]`: the body bytes received
+    /// since the last read (a binary string, one char per byte), and
+    /// `state` 0 while more may come, 1 at the body's end, 2 when the
+    /// connection failed (`error` says how). The request is forgotten once
+    /// it has ended.
+    pub(crate) fn read(&mut self, args: &[HostValue]) -> HostValue {
+        let Some(id) = Self::id(args) else { return HostValue::Null };
+        let Some(e) = self.running.get(&id) else { return HostValue::Array(vec![HostValue::String(String::new()), HostValue::Number(1.0), HostValue::Null]) };
+        let (bytes, end) = {
+            let mut f = e.flow();
+            (std::mem::take(&mut f.body), f.end.clone())
+        };
+        if !bytes.is_empty() && !e.read_any && net_log() {
+            eprintln!("[net] script reads the body of {} from {} ms", e.url.as_str().chars().take(90).collect::<String>(), e.started.elapsed().as_millis());
+        }
+        if let Some(e) = self.running.get_mut(&id) {
+            e.read_any |= !bytes.is_empty();
+        }
+        let (state, error) = match end {
+            None => (0.0, HostValue::Null),
+            Some(Ok(())) => (1.0, HostValue::Null),
+            Some(Err(msg)) => (2.0, HostValue::String(msg)),
+        };
+        if end_reached(state) {
+            self.running.remove(&id);
+        }
+        HostValue::Array(vec![HostValue::String(bytes.iter().map(|&b| char::from(b)).collect()), HostValue::Number(state), error])
+    }
+
+    /// `netAbort(id)`: stops reading the response and forgets the request
+    /// (an aborted `fetch` or `XMLHttpRequest`).
+    pub(crate) fn abort(&mut self, args: &[HostValue]) -> HostValue {
+        if let Some(e) = Self::id(args).and_then(|id| self.running.remove(&id)) {
+            e.cancel.store(true, Ordering::Relaxed);
+        }
+        HostValue::Undefined
+    }
+
+    /// Waits for the whole of request `id` and forgets it: the response
+    /// with its body, after the CORS check of a cors-mode request, and
+    /// whether it was a `no-cors` request.
+    fn finish(&mut self, base: Option<&Url>, id: u32) -> Result<(chrominos_net::Response, bool), String> {
+        let e = self.running.remove(&id).ok_or("no such request")?;
+        let Entry { url, flow, thread, no_cors, include, .. } = e;
+        thread.join().map_err(|_| "request thread panicked".to_owned())?;
+        let mut f = lock(&flow);
+        let mut resp = f.head.take().ok_or("no response")??;
+        f.end.take().unwrap_or(Ok(()))?;
+        resp.body = std::mem::take(&mut f.body);
+        if !no_cors {
+            cors_check(base, &url, &resp, include)?;
+        }
+        Ok((resp, no_cors))
+    }
+
+    /// The response of request `id` with its body as bytes (an image's),
+    /// after the CORS check of a cors-mode request, and whether it was a
+    /// `no-cors` request. Blocks until the whole response has arrived.
+    pub(crate) fn take_raw(&mut self, base: Option<&Url>, id: u32) -> Result<(chrominos_net::Response, bool), String> {
+        self.finish(base, id)
+    }
+
+    /// Whether any request is still receiving (its headers or its body).
+    pub(crate) fn busy(&self) -> bool {
+        self.running.values().any(|e| e.flow().end.is_none())
+    }
+
+    /// Whether the page load should keep waiting for the network: nothing
+    /// has arrived that script has not seen (headers, body bytes, the end
+    /// of a body), and some request still receiving is younger than `hold`
+    /// (older ones arrive after load instead).
+    pub(crate) fn worth_waiting(&self, hold: std::time::Duration) -> bool {
+        !self.running.values().any(Entry::has_news) && self.running.values().any(|e| e.flow().end.is_none() && e.started.elapsed() < hold)
     }
 
     /// `netTake(id)` → `[status, statusText, url, [[name, value]…], text,
@@ -157,65 +382,17 @@ impl Requests {
     /// failure). `text` is the body decoded as UTF-8 (without a byte order
     /// mark); `raw` is the bytes as a binary string when they are not
     /// exactly the UTF-8 of `text`, else `null`.
-    /// Blocks until the response has arrived.
-    /// `netReady(id)`: whether the response (or failure) has arrived, so
-    /// `netTake` will not wait.
-    pub(crate) fn ready(&self, args: &[HostValue]) -> HostValue {
-        let done = match args.first() {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Some(HostValue::Number(n)) => self.running.get(&(*n as u32)).is_none_or(|(_, h)| h.is_finished()),
-            _ => true,
-        };
-        HostValue::Bool(done)
-    }
-
-    /// The response of request `id` with its body as bytes (an image's),
-    /// after the CORS check of a cors-mode request, and whether it was a
-    /// `no-cors` request. Blocks until the response has arrived.
-    pub(crate) fn take_raw(&mut self, base: Option<&Url>, id: u32) -> Result<(chrominos_net::Response, bool), String> {
-        self.started.remove(&id);
-        let (url, handle) = self.running.remove(&id).ok_or("no such request")?;
-        let resp = handle.join().map_err(|_| "request thread panicked".to_owned())??;
-        let no_cors = self.no_cors.remove(&id);
-        let include = self.include.remove(&id);
-        if !no_cors {
-            cors_check(base, &url, &resp, include)?;
-        }
-        Ok((resp, no_cors))
-    }
-
-    /// Whether any request is still in flight.
-    pub(crate) fn busy(&self) -> bool {
-        !self.running.is_empty()
-    }
-
-    /// Whether the page load should keep waiting for the network: no
-    /// response in flight has arrived yet, and some request is younger
-    /// than `hold` (older ones arrive after load instead).
-    pub(crate) fn worth_waiting(&self, hold: std::time::Duration) -> bool {
-        self.running.values().all(|(_, h)| !h.is_finished()) && self.started.values().any(|t| t.elapsed() < hold)
-    }
-
+    /// Blocks until the whole response has arrived.
     pub(crate) fn take(&mut self, base: Option<&Url>, args: &[HostValue]) -> HostValue {
-        let id = match args.first() {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Some(HostValue::Number(n)) => *n as u32,
-            _ => return HostValue::Null,
-        };
-        self.started.remove(&id);
-        let Some((url, handle)) = self.running.remove(&id) else { return HostValue::Null };
-        let error = |msg: String| HostValue::Array(vec![HostValue::Number(0.0), HostValue::String(msg)]);
-        let resp = match handle.join() {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return error(e),
-            Err(_) => return error("request thread panicked".into()),
-        };
-        let include = self.include.remove(&id);
-        if !self.no_cors.remove(&id)
-            && let Err(msg) = cors_check(base, &url, &resp, include)
-        {
-            return error(msg);
+        let Some(id) = Self::id(args) else { return HostValue::Null };
+        if !self.running.contains_key(&id) {
+            return HostValue::Null;
         }
+        let error = |msg: String| HostValue::Array(vec![HostValue::Number(0.0), HostValue::String(msg)]);
+        let resp = match self.finish(base, id) {
+            Ok((r, _)) => r,
+            Err(e) => return error(e),
+        };
         let headers =
             resp.headers.iter().map(|(k, v)| HostValue::Array(vec![HostValue::String(k.clone()), HostValue::String(v.clone())])).collect();
         let bytes = resp.body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&resp.body);
@@ -233,6 +410,17 @@ impl Requests {
             raw,
         ])
     }
+}
+
+/// `CHROMINOS_NET_LOG=1`: also say when script starts reading a streamed
+/// body.
+fn net_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CHROMINOS_NET_LOG").is_some_and(|v| v != "0"))
+}
+
+fn end_reached(state: f64) -> bool {
+    state > 0.0
 }
 
 /// The document's origin, serialised (`null` for opaque origins).

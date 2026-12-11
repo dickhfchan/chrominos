@@ -33,6 +33,7 @@
 //! ```
 
 pub mod engine;
+mod bytecode;
 mod host;
 mod layout;
 mod canvas;
@@ -41,6 +42,36 @@ mod crypto;
 mod mail;
 mod net;
 pub mod quickjs;
+pub mod v8;
+
+/// The engine scripts run on: V8, or QuickJS with
+/// `CHROMINOS_JS_ENGINE=quickjs` (ADR-0030).
+fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
+    if std::env::var_os("CHROMINOS_JS_ENGINE").is_some_and(|v| v == "quickjs") {
+        Ok(Box::new(quickjs::QuickJs::new()?))
+    } else {
+        Ok(Box::new(v8::V8::new()?))
+    }
+}
+pub use bytecode::enable_bytecode_cache;
+
+/// Device pixels per CSS pixel, times 100: what `window.devicePixelRatio`
+/// reports. 1 until the embedder says otherwise (headless runs and the
+/// Chrome comparisons draw at 1).
+static DEVICE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// Sets the device scale pages created from now on report as
+/// `devicePixelRatio`: 2 on Retina displays, as Chrome reports there.
+/// YouTube picks its stream's resolution from the player's size times
+/// this ratio, so at 1 it streamed half the resolution the screen shows.
+pub fn set_device_scale(scale: f32) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    DEVICE_SCALE.store((scale.clamp(1.0, 4.0) * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn device_scale() -> f64 {
+    f64::from(DEVICE_SCALE.load(std::sync::atomic::Ordering::Relaxed)) / 100.0
+}
 pub(crate) mod worker;
 
 pub use mail::{clock, set_mail_waker};
@@ -48,7 +79,7 @@ pub use worker::WorkerInit;
 pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
 
 use chrominos_dom::{Document, NodeId};
-use engine::{HostValue, ScriptEngine};
+use engine::HostValue;
 use host::Host;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -652,6 +683,20 @@ impl ScriptSession {
         }
     }
 
+    /// Starts [`ScriptSession::dispatch`] without waiting for it, as
+    /// [`ScriptSession::poll_start`] starts a poll: for inputs whose
+    /// outcome nothing waits on (pointer moves).
+    pub fn dispatch_start(&self, doc: &mut Document, input: UserInput) -> Option<std::sync::mpsc::Receiver<(Document, InputOutcome)>> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        match self.tx.send(Command::Dispatch(std::mem::take(doc), input, reply_tx)) {
+            Ok(()) => Some(reply_rx),
+            Err(std::sync::mpsc::SendError(Command::Poll(d, _) | Command::Dispatch(d, ..))) => {
+                *doc = d;
+                None
+            }
+        }
+    }
+
     /// Whether another context (a worker, a frame holding one end of a
     /// transferred `MessagePort`) has sent this one a message since its
     /// last task: it needs [`ScriptSession::poll`] now.
@@ -718,7 +763,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
     };
     report.fetch_time += t.elapsed();
 
-    let mut engine = match quickjs::QuickJs::new() {
+    let mut engine = match new_engine() {
         Ok(e) => e,
         Err(e) => {
             report.errors.push(e.0);
@@ -888,7 +933,7 @@ impl ParserView {
 
 /// A page's script context and its budget accounting.
 struct Runner {
-    engine: quickjs::QuickJs,
+    engine: Box<dyn engine::ScriptEngine>,
     host: Rc<RefCell<Host>>,
     report: ScriptReport,
     opts: ScriptOptions,
@@ -1673,6 +1718,78 @@ mod tests {
             assert!(t.contains(part), "{part:?} missing from {t:?}");
         }
         assert!(t.starts_with("sync"), "synchronous XHR completes first: {t}");
+    }
+
+    /// A server whose `/stream` responses send `first` at once and the
+    /// rest only after the page has asked for `/release` (or after 4 s):
+    /// a page sees the first part before the end only if bodies stream.
+    fn serve_streaming(streams: usize) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Arc::new(std::sync::Mutex::new(released));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(streams * 2) {
+                let mut stream = stream.unwrap();
+                let (release, released) = (release.clone(), std::sync::Arc::clone(&released));
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    if line.contains("/release") {
+                        let _ = release.send(());
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                        return;
+                    }
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n");
+                    let _ = stream.flush();
+                    let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(4));
+                    let _ = write!(stream, "5\r\n-rest\r\n0\r\n\r\n");
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// `fetch` resolves at the response's headers and its body streams, and
+    /// `XMLHttpRequest` reports LOADING with the text so far, as in Chrome
+    /// (Fetch §4.6 step 12, XHR §3.6.1; ADR-0033): YouTube's player feeds
+    /// a video's first bytes to its decoder while the rest still arrives.
+    #[test]
+    fn response_bodies_stream_as_they_arrive() {
+        let base = serve_streaming(2);
+        let (doc, r) = run_at(
+            "<body><script>\
+            const out = (s) => document.body.append(s + ';');\
+            (async () => {\
+              const res = await fetch('/stream');\
+              const reader = res.body.getReader();\
+              const dec = new TextDecoder();\
+              const first = await reader.read();\
+              out('fetch first ' + dec.decode(first.value));\
+              await fetch('/release');\
+              let rest = '';\
+              for (;;) { const { value, done } = await reader.read(); if (done) break; rest += dec.decode(value); }\
+              out('fetch rest ' + rest);\
+              await new Promise((done) => {\
+                const x = new XMLHttpRequest(); const seen = [];\
+                x.onprogress = () => { if (!seen.includes(x.responseText)) seen.push(x.responseText); if (x.responseText === 'first' && seen.length === 1) fetch('/release'); };\
+                x.onload = () => { out('xhr ' + seen.join('|') + ' ' + x.responseText); done(); };\
+                x.open('GET', '/stream'); x.send();\
+              });\
+            })();\
+            </script>",
+            &base,
+        );
+        assert!(r.errors.is_empty(), "{:?} {:?}", r.errors, r.console);
+        assert_eq!(output(&doc), "fetch first first;fetch rest -rest;xhr first|first-rest first-rest;");
     }
 
     #[test]
@@ -3012,6 +3129,24 @@ out();
         );
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(output(&doc), "sync:0 listener:1 onmessage:1 window:hello:1 back:2 via port");
+    }
+
+    #[test]
+    fn svg_elements_keep_the_case_of_names() {
+        // DOM §4.5, §4.9: names are lower-cased on HTML elements only
+        // (`viewBox` set by script scales the picture; answers from Chrome).
+        let (doc, r) = run("<body><div id=h></div><script>\
+            const NS = 'http://www.w3.org/2000/svg';\
+            const s = document.createElementNS(NS, 'svg'); s.setAttribute('viewBox', '0 0 36 36');\
+            const c = document.createElementNS(NS, 'clipPath'); c.setAttribute('clipPathUnits', 'userSpaceOnUse'); s.append(c);\
+            const h = document.getElementById('h'); h.setAttribute('DATA-X', '1');\
+            const d = document.createElement('div'); d.innerHTML = '<svg viewBox=\"0 0 1 1\"><foreignObject><p></p></foreignObject></svg>';\
+            const p = d.querySelector('p'); p.setAttribute('viewBox', 'x');\
+            document.body.append([s.getAttribute('viewBox'), s.getAttribute('viewbox'), s.attributes[0].name, c.localName, c.hasAttribute('clipPathUnits'),\
+              h.getAttribute('data-x'), h.attributes[1].name, d.firstChild.hasAttribute('viewBox'), p.attributes[0].name].join(' '));\
+            </script>");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "0 0 36 36  viewBox clipPath true 1 data-x true viewbox");
     }
 
     #[test]

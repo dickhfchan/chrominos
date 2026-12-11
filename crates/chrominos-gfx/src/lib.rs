@@ -406,6 +406,121 @@ struct ClipEntry {
 
 /// What a pushed offscreen layer is composited with.
 /// The cached clip mask, when [`Canvas::prepare_mask`] said one is needed.
+/// Fills the whole-pixel rectangle `r` with `color` over what is there,
+/// through the coverage `mask`.
+fn fill_covered(out: &mut tiny_skia::Pixmap, r: RectF, color: Color, mask: Option<&tiny_skia::Mask>) {
+    fn div255(x: u32) -> u32 {
+        let x = x + 128;
+        (x + (x >> 8)) >> 8
+    }
+    let (w, h) = (out.width() as usize, out.height() as usize);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (x0, y0, x1, y1) = ((r.x.max(0.0) as usize).min(w), (r.y.max(0.0) as usize).min(h), ((r.x + r.w).max(0.0) as usize).min(w), ((r.y + r.h).max(0.0) as usize).min(h));
+    let a = u32::from(color.a);
+    #[allow(clippy::cast_possible_truncation)]
+    let src = [div255(u32::from(color.r) * a) as u8, div255(u32::from(color.g) * a) as u8, div255(u32::from(color.b) * a) as u8, color.a];
+    let mask = mask.map(tiny_skia::Mask::data);
+    let data = out.data_mut();
+    for y in y0..y1 {
+        let line = &mut data[(y * w + x0) * 4..(y * w + x1) * 4];
+        let cover = mask.map(|m| &m[y * w + x0..y * w + x1]);
+        for (i, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let c = cover.map_or(255, |m| u32::from(m[i]));
+            if c == 0 {
+                continue;
+            }
+            if c == 255 && a == 255 {
+                *px = src;
+                continue;
+            }
+            let keep = 255 - div255(a * c);
+            for k in 0..4 {
+                #[allow(clippy::cast_possible_truncation)]
+                let v = (div255(u32::from(src[k]) * c) + div255(u32::from(px[k]) * keep)).min(255) as u8;
+                px[k] = v;
+            }
+        }
+    }
+}
+
+/// Scaled images covering at least this many device pixels (a video in
+/// a large window) are drawn by [`scale_into`].
+const FAST_SCALE_AREA: f32 = 400_000.0;
+
+/// Draws `src` scaled into `dst` (device px) with bilinear sampling at
+/// pixel centres and edge clamping, source-over, within `clip` and the
+/// coverage `mask`: what the pattern fill does, on every core and in
+/// fixed point. A full-screen video frame is millions of pixels, thirty
+/// times a second (NFR-PERF-20).
+fn scale_into(out: &mut tiny_skia::Pixmap, clip: RectF, dst: RectF, src: tiny_skia::PixmapRef<'_>, mask: Option<&tiny_skia::Mask>) {
+    let (ow, oh) = (out.width() as usize, out.height() as usize);
+    #[allow(clippy::cast_precision_loss)]
+    let area = dst.intersect(&clip).intersect(&RectF::new(0.0, 0.0, ow as f32, oh as f32));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (x0, y0, x1, y1) = (area.x.round() as usize, area.y.round() as usize, ((area.x + area.w).round() as usize).min(ow), ((area.y + area.h).round() as usize).min(oh));
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    if x1 <= x0 || y1 <= y0 || sw == 0 || sh == 0 {
+        return;
+    }
+    // For an output coordinate: the two source texels and the weight of
+    // the second, in 1/256.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let taps = |o: usize, origin: f32, size: f32, n: usize| {
+        let s = ((o as f32 + 0.5 - origin) * n as f32 / size - 0.5).clamp(0.0, (n - 1) as f32);
+        let i = s.floor() as usize;
+        (i, (i + 1).min(n - 1), ((s - i as f32) * 256.0) as u32)
+    };
+    let xs: Vec<(usize, usize, u32)> = (x0..x1).map(|x| taps(x, dst.x, dst.w, sw)).collect();
+    let data = src.data();
+    let mask = mask.map(tiny_skia::Mask::data);
+    let rows = y1 - y0;
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(8).min(rows.div_ceil(64));
+    let per = rows.div_ceil(threads.max(1));
+    let body = &mut out.data_mut()[y0 * ow * 4..y1 * ow * 4];
+    std::thread::scope(|scope| {
+        for (chunk, part) in body.chunks_mut(per * ow * 4).enumerate() {
+            let xs = &xs;
+            let mut work = move || {
+                for (row, line) in part.chunks_mut(ow * 4).enumerate() {
+                    let y = y0 + chunk * per + row;
+                    let (ya, yb, fy) = taps(y, dst.y, dst.h, sh);
+                    let (top, bot) = (&data[ya * sw * 4..(ya + 1) * sw * 4], &data[yb * sw * 4..(yb + 1) * sw * 4]);
+                    for (i, &(xa, xb, fx)) in xs.iter().enumerate() {
+                        let x = x0 + i;
+                        let cover = mask.map_or(255, |m| u32::from(m[y * ow + x]));
+                        if cover == 0 {
+                            continue;
+                        }
+                        let px = &mut line[x * 4..x * 4 + 4];
+                        let mut s = [0u32; 4];
+                        for c in 0..4 {
+                            let t = u32::from(top[xa * 4 + c]) * (256 - fx) + u32::from(top[xb * 4 + c]) * fx;
+                            let b = u32::from(bot[xa * 4 + c]) * (256 - fx) + u32::from(bot[xb * 4 + c]) * fx;
+                            s[c] = (t * (256 - fy) + b * fy + 0x8000) >> 16;
+                        }
+                        if cover < 255 {
+                            for v in &mut s {
+                                *v = (*v * cover + 127) / 255;
+                            }
+                        }
+                        let keep = 255 - s[3];
+                        for c in 0..4 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let v = (s[c] + (u32::from(px[c]) * keep + 127) / 255).min(255) as u8;
+                            px[c] = v;
+                        }
+                    }
+                }
+            };
+            if threads <= 1 {
+                work();
+            } else {
+                scope.spawn(work);
+            }
+        }
+    });
+}
+
 fn cached_mask(cache: &Option<(u64, tiny_skia::Mask)>, needed: bool) -> Option<&tiny_skia::Mask> {
     cache.as_ref().filter(|_| needed).map(|(_, m)| m)
 }
@@ -604,6 +719,86 @@ pub struct DisplayList {
     pub items: Vec<DisplayItem>,
 }
 
+/// Where drawing `new` differs from drawing `old`, both with
+/// [`Canvas::draw_scrolled_with`] at `(dx, dy)` and `scroll_y` into a
+/// view of `view` CSS px: rectangles in CSS px on the canvas, enough to
+/// repaint (NFR-PERF-20). Embedded content (video frames, frames) is
+/// taken to have changed. `None` when the lists differ in more than what
+/// their drawing items draw (structure, clips, offsets, layers), or inside
+/// a transform: repaint everything.
+#[must_use]
+pub fn damage(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, scroll_y: f32, view: (f32, f32)) -> Option<Vec<RectF>> {
+    if old.items.len() != new.items.len() {
+        return None;
+    }
+    let mut out: Vec<RectF> = Vec::new();
+    let mut add = |r: RectF| {
+        let r = r.intersect(&RectF::new(0.0, 0.0, view.0, view.1));
+        if r.is_empty() {
+            return;
+        }
+        // Rectangles that touch are repainted as one.
+        let mut r = r;
+        while let Some(i) = out.iter().position(|o| !o.intersect(&r).is_empty()) {
+            let o = out.swap_remove(i);
+            let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
+            r = RectF::new(x0, y0, (o.x + o.w).max(r.x + r.w) - x0, (o.y + o.h).max(r.y + r.h) - y0);
+        }
+        out.push(r);
+    };
+    let mut fixed = 0u32;
+    let mut transforms = 0u32;
+    let mut offsets: Vec<(f32, f32)> = Vec::new();
+    let (mut ox, mut oy) = (0.0, 0.0);
+    for (a, b) in old.items.iter().zip(&new.items) {
+        let (ex, ey) = (dx + ox, oy + if fixed > 0 { dy } else { dy - scroll_y });
+        match b {
+            DisplayItem::Embed { rect, .. } => {
+                if a != b || transforms > 0 {
+                    return None;
+                }
+                add(RectF::new(rect.x + ex, rect.y + ey, rect.w, rect.h));
+                continue;
+            }
+            _ if a == b => {}
+            _ => {
+                if transforms > 0 {
+                    return None;
+                }
+                // Only what an item draws may differ.
+                add(Canvas::item_bounds(a, ex, ey, 1.0)?);
+                add(Canvas::item_bounds(b, ex, ey, 1.0)?);
+                continue;
+            }
+        }
+        match b {
+            DisplayItem::PushFixed => fixed += 1,
+            DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+            DisplayItem::PushOffset { dx, dy } => {
+                offsets.push((*dx, *dy));
+                ox += dx;
+                oy += dy;
+            }
+            DisplayItem::PushSticky(c) => {
+                let (sx, sy) = c.offset(RectF::new(0.0, scroll_y, view.0 - dx, view.1 - dy));
+                offsets.push((sx, sy));
+                ox += sx;
+                oy += sy;
+            }
+            DisplayItem::PopOffset => {
+                if let Some((x, y)) = offsets.pop() {
+                    ox -= x;
+                    oy -= y;
+                }
+            }
+            DisplayItem::PushTransform(_) => transforms += 1,
+            DisplayItem::PopTransform => transforms = transforms.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 impl DisplayList {
     /// Appends an item.
     pub fn push(&mut self, item: DisplayItem) {
@@ -735,6 +930,22 @@ impl Canvas {
             return;
         }
         if self.has_shaped_clip() {
+            // Whole pixels under a rounded clip (a player's background):
+            // the clip's coverage is all the anti-aliasing there is.
+            let r = rect.intersect(&self.clip());
+            let whole = |v: f32| v.fract() == 0.0;
+            if whole(r.x) && whole(r.y) && whole(r.w) && whole(r.h) && r.w * r.h >= 4096.0 {
+                if !r.is_empty() {
+                    let use_mask = self.prepare_mask(Some(r));
+                    let mask = cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
+                    if mask.is_some() || !use_mask {
+                        fill_covered(&mut self.pixmap, r, color, mask);
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
             if let Some(sk) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
                 let p = tiny_skia::PathBuilder::from_rect(sk);
                 self.fill_path(&p, color);
@@ -978,9 +1189,13 @@ impl Canvas {
                 DisplayItem::Embed { id, rect } => {
                     let (ex, ey) = (dx + ox, oy + if fixed > 0 { dy } else { dy - scroll_y });
                     let area = RectF::new(rect.x + ex, rect.y + ey, rect.w, rect.h);
+                    let k = self.scale;
+                    let device = RectF::new(area.x * k, area.y * k, area.w * k, area.h * k);
+                    if device.intersect(&self.clip()).is_empty() {
+                        continue;
+                    }
                     if !self.layers.is_empty() {
-                        let k = self.scale;
-                        self.mark_dirty(RectF::new(area.x * k, area.y * k, area.w * k, area.h * k));
+                        self.mark_dirty(device);
                     }
                     embed(self, *id, area);
                 }
@@ -1098,14 +1313,37 @@ impl Canvas {
                     let (x0, x1) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
                     let (y0, y1) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.1), b.max(c.1)));
                     let target = RectF::new(x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0);
+                    // Lands outside the clip (the damaged area being
+                    // repainted): nothing to composite.
+                    if target.intersect(&self.clip()).is_empty() {
+                        self.finish_layer(layer, region);
+                        return;
+                    }
                     let use_mask = self.prepare_mask(Some(target));
+                    // A transform that moves nothing (`translateZ(0)`,
+                    // as video players set for their own layer) needs
+                    // no resampling.
+                    if t.is_identity() && !use_mask {
+                        let shown = r.intersect(&self.clip());
+                        if !shown.is_empty() {
+                            composite_over(&mut self.pixmap, &layer, shown, 1.0);
+                            self.mark_dirty(shown);
+                        }
+                        self.finish_layer(layer, region);
+                        return;
+                    }
                     let paint = layer_paint(&layer, 1.0, tiny_skia::FilterQuality::Bilinear);
                     self.pixmap.fill_rect(rect, &paint, t, cached_mask(&self.mask_cache, use_mask));
                     self.mark_dirty(target);
                 }
             }
         }
-        // Back to the pool, cleared where it was drawn on.
+        self.finish_layer(layer, region);
+    }
+
+    /// Returns a composited layer to the pool, cleared where it was drawn
+    /// on.
+    fn finish_layer(&mut self, mut layer: tiny_skia::Pixmap, region: Option<RectF>) {
         if let Some(r) = region {
             let w = layer.width() as usize;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1191,10 +1429,15 @@ impl Canvas {
 
     fn draw_item(&mut self, item: &DisplayItem, fonts: &FontContext, dx: f32, dy: f32) {
         let k = self.scale;
-        if !self.layers.is_empty()
-            && let Some(b) = Self::item_bounds(item, dx, dy, k)
-        {
-            self.mark_dirty(b);
+        if let Some(b) = Self::item_bounds(item, dx, dy, k) {
+            // Nothing of it shows through the clip: a repaint of one
+            // damaged area walks the whole list (NFR-PERF-20).
+            if b.intersect(&self.clip()).is_empty() {
+                return;
+            }
+            if !self.layers.is_empty() {
+                self.mark_dirty(b);
+            }
         }
         let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
         let pt = |x: f32, y: f32| ((x + dx) * k, (y + dy) * k);
@@ -1278,7 +1521,22 @@ impl Canvas {
             DisplayItem::ImageTiles { area, tile, repeat, bitmap } => {
                 let area = off(area);
                 let use_mask = self.prepare_mask(Some(area));
-                fill_tiles(&mut self.pixmap.as_mut(), area, off(tile), *repeat, bitmap, cached_mask(&self.mask_cache, use_mask));
+                // One large scaled tile (a `background-size: cover`
+                // picture behind a video): the fast scaler.
+                let tile = off(tile);
+                let once = area.intersect(&tile);
+                #[allow(clippy::cast_precision_loss)]
+                let scaled = (tile.w - bitmap.width() as f32).abs() > 1e-3 || (tile.h - bitmap.height() as f32).abs() > 1e-3;
+                let mask = cached_mask(&self.mask_cache, use_mask);
+                if *repeat == (false, false)
+                    && scaled
+                    && once.w * once.h >= FAST_SCALE_AREA
+                    && mask.is_none_or(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height())
+                {
+                    scale_into(&mut self.pixmap, once, tile, bitmap.pixmap.as_ref(), mask);
+                    return;
+                }
+                fill_tiles(&mut self.pixmap.as_mut(), area, tile, *repeat, bitmap, mask);
             }
             DisplayItem::PushFixed
             | DisplayItem::PopFixed
@@ -1315,6 +1573,14 @@ impl Canvas {
         );
         let paint = tiny_skia::Paint { shader: pattern, anti_alias: false, ..tiny_skia::Paint::default() };
         let use_mask = self.prepare_mask(Some(dst));
+        if !unscaled && dst.intersect(&self.clip()).w * dst.intersect(&self.clip()).h >= FAST_SCALE_AREA {
+            let mask = cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
+            if mask.is_some() || !use_mask {
+                let clip = self.clip();
+                scale_into(&mut self.pixmap, clip, dst, bitmap.pixmap.as_ref(), mask);
+                return;
+            }
+        }
         if let Some(r) = tiny_skia::Rect::from_xywh(dst.x, dst.y, dst.w, dst.h) {
             self.pixmap.fill_rect(r, &paint, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
         }
@@ -1707,6 +1973,74 @@ mod tests {
         assert_eq!(img.pixel(20, 20), [0, 0, 255, 255]);
         assert_eq!(img.pixel(0, 0), [255, 255, 255, 255], "outside the rounded corner");
         assert_eq!(img.pixel(6, 6), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn damage_is_where_two_lists_draw_differently() {
+        let list = |w: f32| {
+            let mut dl = DisplayList::default();
+            dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 200.0, 200.0), color: Color::WHITE });
+            dl.push(DisplayItem::PushOffset { dx: 10.0, dy: 20.0 });
+            dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 100.0, w, 4.0), color: Color::BLACK });
+            dl.push(DisplayItem::PopOffset);
+            dl.push(DisplayItem::Embed { id: 1, rect: RectF::new(100.0, 0.0, 50.0, 50.0) });
+            dl
+        };
+        let d = damage(&list(30.0), &list(40.0), 0.0, 0.0, 50.0, (200.0, 200.0)).expect("same structure");
+        // The bar (offset, scrolled, 2px of anti-aliasing) and the embed
+        // (scrolled half out of view).
+        assert_eq!(d, [RectF::new(8.0, 68.0, 44.0, 8.0), RectF::new(100.0, 0.0, 50.0, 0.0).intersect(&RectF::new(0.0, 0.0, 200.0, 200.0))].into_iter().filter(|r| !r.is_empty()).collect::<Vec<_>>());
+        let mut longer = list(30.0);
+        longer.push(DisplayItem::PopOffset);
+        assert_eq!(damage(&list(30.0), &longer, 0.0, 0.0, 0.0, (200.0, 200.0)), None);
+        // A repaint of the damage alone gives the same pixels as a full one.
+        let fonts = FontContext::global();
+        let mut full = Canvas::new(200, 200).unwrap();
+        full.draw_scrolled(&list(40.0), fonts, 0.0, 0.0, 50.0);
+        let mut part = Canvas::new(200, 200).unwrap();
+        part.draw_scrolled(&list(30.0), fonts, 0.0, 0.0, 50.0);
+        for r in d {
+            part.push_clip(r);
+            part.draw_scrolled(&list(40.0), fonts, 0.0, 0.0, 50.0);
+            part.pop_clip();
+        }
+        assert_eq!(full.data(), part.data());
+    }
+
+    #[test]
+    fn large_images_scale_as_the_pattern_fill_does() {
+        // The fast scaler against tiny-skia's bilinear pattern, under a
+        // rounded clip: within rounding.
+        let mut rgba = Vec::new();
+        for y in 0..90u32 {
+            for x in 0..160u32 {
+                rgba.extend_from_slice(&[(x * 255 / 159) as u8, (y * 255 / 89) as u8, ((x + y) % 256) as u8, 255]);
+            }
+        }
+        let bitmap = std::sync::Arc::new(Bitmap::from_rgba(160, 90, rgba).unwrap());
+        let rect = RectF::new(10.5, 20.0, 800.0, 600.0);
+        let draw = |fast: bool| {
+            let mut c = Canvas::new(900, 700).unwrap();
+            c.clear(Color::WHITE);
+            let mut dl = DisplayList::default();
+            dl.push(DisplayItem::PushClipRRect(RRect::new(RectF::new(10.0, 20.0, 780.0, 500.0), [(40.0, 40.0); 4])));
+            dl.push(DisplayItem::Image { rect, bitmap: std::sync::Arc::clone(&bitmap) });
+            dl.push(DisplayItem::PopClip);
+            if fast {
+                c.draw_display_list(&dl, FontContext::global(), 0.0, 0.0);
+            } else {
+                // Below the fast scaler's threshold, in four clipped parts.
+                for i in 0..4u8 {
+                    c.push_clip(RectF::new(0.0, f32::from(i) * 175.0, 900.0, 175.0));
+                    c.draw_display_list(&dl, FontContext::global(), 0.0, 0.0);
+                    c.pop_clip();
+                }
+            }
+            c
+        };
+        let (a, b) = (draw(true), draw(false));
+        let worst = a.data().iter().zip(b.data()).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert!(worst <= 3, "differs by {worst}");
     }
 
     #[test]

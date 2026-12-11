@@ -22,6 +22,12 @@ winit.workspace = true
 softbuffer.workspace = true
 arboard.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-core-foundation.workspace = true
+objc2-io-surface.workspace = true
+objc2-quartz-core.workspace = true
+
 [[bin]]
 name = "chrominos"
 path = "src/main.rs"

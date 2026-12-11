@@ -179,7 +179,8 @@ Two switches help locate a site's script problems:
   in flight), `GET(cache)` (served from the HTTP cache) or `GET(disk)` /
   `GET(preload,disk)` (from the disk cache, which only the `chrominos`
   binary enables; `CHROMINOS_CACHE=0` measures a cold load, and
-  `CHROMINOS_CACHE_DIR` points it at a scratch directory). Sort the lines by
+  `CHROMINOS_CACHE_DIR` points it at a scratch directory; the bytecode
+  cache of ADR-0029 lives in its `bytecode/` and follows both switches). Sort the lines by
   start time to see a load's waterfall.
 * `chrominos render --timings` reports `first paint` (when the progressive
   preview was ready) and `loaded` in seconds, then per-stage times.
@@ -275,6 +276,16 @@ follow Chrome's order (recorded from headless Chrome with
 `--autoplay-policy=no-user-gesture-required`: loadstart, durationchange,
 resize, loadedmetadata, progress, suspend, loadeddata, canplay, play,
 playing, canplaythrough), and the last frame shows at `ended`.
+
+Media Source Extensions (FR-MEDIA-4, ADR-0031) use the same clip cut into
+an initialization segment and half-second media segments, video and sound
+apart: `tests/pages/assets/frames-320x240-high.{video,audio}.frag.mp4`,
+written by `cargo test -p chrominos-media write_fragmented -- --ignored`.
+`appended_segments_become_frames_and_ranges` checks the parser and the
+buffered ranges, `plays_appended_segments` that playback stalls where the
+data ends and goes on when more is appended, and the engine's
+`media_sources_play_appended_segments` drives it all from script
+(`MediaSource`, two `SourceBuffer`s, `endOfStream`) to the last frame.
 
 Sound (FR-MEDIA-3) uses `tests/pages/assets/tone-aac.m4a` and
 `frames-320x240-high-aac.mp4` (the same generator with an audio length: AAC-LC,
@@ -378,6 +389,8 @@ All are off by default and write to stderr (or files) only:
 |---|---|
 | `CHROMINOS_JS_LOG=0` | silences the `[js]` console log (on by default in the shell) |
 | `CHROMINOS_JS_STACK=1` | full stacks in script errors |
+| `CHROMINOS_LAYOUT_LOG=1` | logs each layout a script forced (`[layout] … ms, after <cause>`) and, for those of 50 ms or more, where the time went (`[layout-parts]`: stylesheets, style with elements reused/computed, layout with boxes reused, the rest); in the window also frames that took 12 ms or more (`[paint] N ms, of which M ms to draw and C ms to copy; WxH px`: the display list drawn into the retained canvas, then copied to the screen's surface) |
+| `CHROMINOS_JS_ENGINE=quickjs` | runs scripts on QuickJS instead of V8 (ADR-0030); run the suite and `chrominos-compare pages --check` with it too while both engines are kept |
 | `CHROMINOS_LAYOUT_CHECK=1` | checks every layout that could reuse kept subtrees against a layout from nothing (ADR-0027) and logs `[layout-check] ok: N boxes reused, …` or `MISMATCH: …` with the first differing box |
 | `CHROMINOS_STYLE_CHECK=1` | checks every cached style pass against a full one (ADR-0026) and logs `[style-check] ok: N reused, M computed` or `MISMATCH at node …`; a mismatch is a bug in the cache's fingerprints |
 | `CHROMINOS_SAVE_DIR=<dir>` | where ⌘S (Save page) writes; default `~/Downloads/chrominos/` |

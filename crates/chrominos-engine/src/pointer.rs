@@ -46,7 +46,7 @@ impl Page {
         let left = self.leave_hovered_frame();
         let target = self.hit_during_press(x, y);
         let left = merge(left, self.hover(target));
-        merge(left, self.pointer_script(UserInput::PointerMove { target, x, y, buttons, moved: true }))
+        merge(left, self.pointer_move_script(UserInput::PointerMove { target, x, y, buttons, moved: true }))
     }
 
     /// The pointer left the page (into the browser's own UI, or out of the
@@ -158,6 +158,31 @@ impl Page {
 
     /// Sends a pointer input to this page's scripts: what to do after it
     /// (a repaint if they changed the document).
+    /// Delivers a pointer move to the page's scripts without waiting for
+    /// them in the window (NFR-PERF-12): a site's move handlers measure
+    /// and restyle, and the pointer must not stall the window while they
+    /// do. The page shows its copy of the document meanwhile, as during
+    /// a timer task; what the handlers changed arrives with
+    /// [`Page::poll_scripts`]. Headless, the move is waited for.
+    fn pointer_move_script(&mut self, input: UserInput) -> PageAction {
+        if self.script.is_none() {
+            return PageAction::Ignored;
+        }
+        if !crate::script::interactive_loads() || self.script_task.is_some() {
+            return self.pointer_script(input);
+        }
+        self.share_layout_inputs();
+        let Some(session) = self.script.as_ref() else { return PageAction::Ignored };
+        let copy = self.document.clone();
+        self.script_task = session.dispatch_start(&mut self.document, input);
+        if self.script_task.is_some() {
+            self.document = copy;
+            self.script_wake = None; // the task's outcome says when next
+            self.task_check = std::time::Instant::now() + crate::forms::TASK_CHECK;
+        }
+        PageAction::Ignored
+    }
+
     fn pointer_script(&mut self, input: UserInput) -> PageAction {
         if self.script.is_none() {
             return PageAction::Ignored;

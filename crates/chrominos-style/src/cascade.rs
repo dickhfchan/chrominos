@@ -286,6 +286,8 @@ pub fn compute_styles_cached(doc: &Document, ctx: &StyleContext<'_>, cache: &mut
 #[derive(Default)]
 pub struct StyleCache {
     key: Option<CacheKey>,
+    /// The index of the document's rules, the same while the key is.
+    index: Option<Arc<RuleIndex>>,
     features: chrominos_css::ContextFeatures,
     entries: Vec<Option<CacheEntry>>,
     /// The number of the last pass; an entry counts only if it is from it.
@@ -330,6 +332,8 @@ struct CacheEntry {
     shown_to_others: u64,
     /// Of its parent and its place among its siblings.
     place: u64,
+    /// The element it is a child of: under another, other ancestors.
+    under: Option<NodeId>,
     parent: Option<Arc<ComputedStyle>>,
     /// Of the query containers above it, with their sizes, and its own
     /// size as one (`@container` rules).
@@ -387,7 +391,19 @@ fn print_for_others(doc: &Document, node: NodeId, el: &chrominos_dom::ElementDat
         h = fnv(h, &[u8::from(is_empty_element(doc, node))]);
     }
     if f.states {
-        h = fnv(h, &[crate::dom_adapter::interaction_state(doc, node)]);
+        // Only the states some selector reads on an element like this one.
+        let mut mask = f.state_any | f.state_types.get(el.local_name.as_str()).copied().unwrap_or(0);
+        if !f.state_ids.is_empty() {
+            mask |= el.attr("id").and_then(|id| f.state_ids.get(id)).copied().unwrap_or(0);
+        }
+        if !f.state_classes.is_empty()
+            && let Some(classes) = el.attr("class")
+        {
+            mask |= classes.split_ascii_whitespace().fold(0, |m, c| m | f.state_classes.get(c).copied().unwrap_or(0));
+        }
+        if mask != 0 {
+            h = fnv(h, &[crate::dom_adapter::interaction_state(doc, node) & mask]);
+        }
     }
     h
 }
@@ -463,7 +479,29 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     let adopted_doc: Vec<Arc<Stylesheet>> = doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
     let doc_sheets: Vec<&Stylesheet> = ctx.author_sheets.iter().chain(adopted_doc.iter()).map(|s| &**s).collect();
     push_author_rules(&mut rules, &doc_sheets, &media);
-    let mut scopes = vec![Scope::new(rules)];
+    // What every style of the pass depends on: with the same key as the
+    // last pass, the rules are the same and so is their index.
+    let mut key = cache.is_some().then(|| {
+        let mut sets = FNV_SEED;
+        // Order-independent: the sets are unordered.
+        for n in &doc.defined_custom_elements {
+            sets ^= fnv(FNV_SEED, n.as_bytes());
+        }
+        for n in &doc.open_popovers {
+            sets ^= fnv(1, &n.index().to_le_bytes());
+        }
+        CacheKey {
+            sheets: ctx.author_sheets.iter().chain(adopted_doc.iter()).cloned().collect(),
+            viewport: env,
+            flags: [ctx.scripting, ctx.undisplayed, doc.quirks_mode],
+            sets,
+        }
+    });
+    let kept_index = match (cache.as_deref(), &key) {
+        (Some(c), Some(k)) if c.key.as_ref().is_some_and(|ck| ck.same(k)) => c.index.clone(),
+        _ => None,
+    };
+    let mut scopes = vec![Scope::with(rules, kept_index)];
     // Each shadow tree's `<style>`s and adopted sheets apply only inside
     // it (CSS Scoping 1 §3.1); trees with the same sheets share a scope.
     let shadow_sheets: Vec<(NodeId, Vec<Arc<Stylesheet>>)> = if doc.has_shadow_trees() { shadow_tree_sheets(doc) } else { Vec::new() };
@@ -497,23 +535,9 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     {
         *c = StyleCache::default();
     }
-    if let Some(c) = cache.as_deref_mut() {
-        let mut sets = FNV_SEED;
-        // Order-independent: the sets are unordered.
-        for n in &doc.defined_custom_elements {
-            sets ^= fnv(FNV_SEED, n.as_bytes());
-        }
-        for n in &doc.open_popovers {
-            sets ^= fnv(1, &n.index().to_le_bytes());
-        }
-        let key = CacheKey {
-            sheets: ctx.author_sheets.iter().chain(adopted_doc.iter()).cloned().collect(),
-            viewport: env,
-            flags: [ctx.scripting, ctx.undisplayed, doc.quirks_mode],
-            sets,
-        };
+    if let (Some(c), Some(key)) = (cache.as_deref_mut(), key.take()) {
         if !c.key.as_ref().is_some_and(|k| k.same(&key)) {
-            *c = StyleCache { key: Some(key), ..StyleCache::default() };
+            *c = StyleCache { key: Some(key), index: Some(Arc::clone(&scopes[0].index)), ..StyleCache::default() };
             for (_, rule, _) in &scopes[0].rules {
                 for s in &rule.selectors {
                     c.features.add(s);
@@ -566,9 +590,24 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         let own = if cache.is_some() { own_print(doc, node, el) } else { 0 };
         let own_size = if any_container_rule { ctx.container_sizes.and_then(|s| s.get(&node)).map(|&(w, h)| (w.to_bits(), h.to_bits())) } else { None };
         let kept = cache.as_deref_mut().and_then(|c| c.entries[node.index()].take()).filter(|e| e.pass == last_pass && last_pass > 0);
-        let same_context = !all_stale && kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.place == place);
+        // A new place among the siblings is the element's own affair
+        // unless some selector reads an ancestor's place.
+        let same_place = kept.as_ref().is_some_and(|e| e.place == place);
+        let child_of = doc.node(node).parent();
+        let place_read = || {
+            features.as_ref().is_none_or(|f| {
+                f.place_in_context
+                    && (f.place_any
+                        || f.place_types.contains(el.local_name.as_str())
+                        || el.attr("id").is_some_and(|id| f.place_ids.contains(id))
+                        || el.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|c| f.place_classes.contains(c)))
+                        || (!f.place_attrs.is_empty() && el.attributes.iter().any(|a| f.place_attrs.contains(a.name.as_str()))))
+            })
+        };
+        let same_context = !all_stale && kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.under == child_of) && (same_place || !place_read());
         let kids_clean = clean && same_context;
         let reusable = kids_clean
+            && same_place
             && kept.as_ref().is_some_and(|e| {
                 e.own == own
                     && e.containers == containers
@@ -725,13 +764,13 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             }
             if let Some(c) = cache.as_deref_mut() {
                 c.entries[node.index()] =
-                    Some(CacheEntry { pass: last_pass + 1, own, shown_to_others, place, parent: parent_style, containers, own_size, undisplayed, style, rendered: false, placeholder: None, generated: [None, None] });
+                    Some(CacheEntry { pass: last_pass + 1, own, shown_to_others, place, under: child_of, parent: parent_style, containers, own_size, undisplayed, style, rendered: false, placeholder: None, generated: [None, None] });
                 c.computed += 1;
             }
             continue;
         }
         let style = share(style);
-        let mut entry = CacheEntry { pass: last_pass + 1, own, shown_to_others, place, parent: parent_style.clone(), containers, own_size, undisplayed, style: Arc::clone(&style), rendered: true, placeholder: None, generated: [None, None] };
+        let mut entry = CacheEntry { pass: last_pass + 1, own, shown_to_others, place, under: child_of, parent: parent_style.clone(), containers, own_size, undisplayed, style: Arc::clone(&style), rendered: true, placeholder: None, generated: [None, None] };
         map.styles[node.index()] = Some(Arc::clone(&style));
         if matches!(el.local_name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some_and(|p| !p.is_empty()) {
             let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
@@ -789,12 +828,19 @@ fn push_author_rules<'a>(rules: &mut Vec<(Origin, &'a chrominos_css::StyleRule, 
 /// One tree's rules (the user agent's and its author rules), indexed.
 struct Scope<'a> {
     rules: Vec<(Origin, &'a chrominos_css::StyleRule, u32)>,
-    index: RuleIndex,
+    index: Arc<RuleIndex>,
 }
 
 impl<'a> Scope<'a> {
     fn new(rules: Vec<(Origin, &'a chrominos_css::StyleRule, u32)>) -> Self {
-        let index = RuleIndex::new(&rules);
+        Self::with(rules, None)
+    }
+
+    /// With the index an earlier pass made of the same rules, if any:
+    /// indexing a large site's rules costs more than a pass that keeps
+    /// most styles.
+    fn with(rules: Vec<(Origin, &'a chrominos_css::StyleRule, u32)>, index: Option<Arc<RuleIndex>>) -> Self {
+        let index = index.unwrap_or_else(|| Arc::new(RuleIndex::new(&rules)));
         Self { rules, index }
     }
 }
@@ -1376,7 +1422,7 @@ fn compute(
 
     // Custom properties first: any other value may reference them.
     resolve_custom_properties(&mut style, winners, parent_or_initial);
-    let customs = Arc::clone(&style.custom_properties);
+    let customs = style.custom_properties.clone();
     let mut lookup = |name: &str| customs.get(&custom_property_id(name)).cloned();
 
     let mut ordered: Vec<(PropertyId, Cow<'_, DeclaredValue>)> = winners
@@ -1508,7 +1554,7 @@ fn resolve_custom_properties(style: &mut ComputedStyle, winners: &PropMap<&Decla
     for id in ids {
         r.resolve(id);
     }
-    style.custom_properties = Arc::new(r.map);
+    style.custom_properties = crate::computed::CustomProperties::new(r.map);
 }
 
 /// Resolution state of one element's custom properties.
@@ -2722,7 +2768,10 @@ mod tests {
             td { color: navy } .q::before { content: 'x'; color: red } .a .q::after { content: attr(data-x) }
             input::placeholder { color: pink } .a input::placeholder { color: brown }
             .a:hover .b { margin-top: 13px } li:hover { color: maroon } div:focus-within > span { padding-top: 6px }
-            :target { width: 77px } p:active + p { height: 9px } input:focus { width: 31px } :focus-visible { height: 17px }";
+            :target { width: 77px } p:active + p { height: 9px } input:focus { width: 31px } :focus-visible { height: 17px }
+            .a:first-child .b { top: 1px } li:not(:last-child) span { top: 2px } .c + .d .f { left: 3px } :is(.a + .b) .q { left: 4px }
+[data-x]:last-child .f { top: 9px } [placeholder] + p span { left: 10px }
+            .e:not(:hover) > .f { right: 5px } #one:nth-child(2) td { bottom: 6px } ul:only-child li { right: 7px } :not(.c ~ .d) > .big { bottom: 8px }";
         const PLAIN: &str = "
             html { font-size: 12px } .big { font-size: 2rem } .a .b { color: blue } .a > .c { margin-left: 3px }
             li:first-child { margin-left: 9px } p:last-child { margin-bottom: 1px } .hide { display: none } .em { font-size: 1.5em }

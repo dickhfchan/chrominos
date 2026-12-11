@@ -10,7 +10,7 @@ use chrominos_css::selectors::{Selector, parse_selector_list};
 use chrominos_css::tokenizer::tokenize;
 use chrominos_dom::{Attribute, Document, NodeData, NodeId};
 use chrominos_style::DomElement;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use url::Url;
 
@@ -119,6 +119,14 @@ pub(crate) struct Host {
     pub media: Option<chrominos_media::Media>,
     /// The last layout, until the document changes or the task ends.
     laid_out: Option<Box<dyn crate::PageLayout>>,
+    /// The computed styles scripts read from the current layout, by
+    /// element: a script reads one property at a time, and resolving and
+    /// handing over all of them for each read made `getComputedStyle` in
+    /// a loop the whole cost of YouTube's watch page (NFR-PERF-20).
+    computed: HashMap<NodeId, HashMap<&'static str, String>>,
+    /// Elements made with `createElementNS` in the SVG namespace: their
+    /// attribute names keep their case wherever they are ([`Self::attr_name`]).
+    svg_made: HashSet<NodeId>,
     /// The document's version and the layout provider's generation when
     /// the last task ended: a layout kept from it is still good if the
     /// next task starts with the same.
@@ -129,8 +137,30 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    /// The attribute name a script's `name` means on `node`: lower case on
+    /// an HTML element, as written on an SVG one (DOM §4.9 "set an
+    /// attribute value": `viewBox` is not `viewbox`). The document keeps no
+    /// namespaces: an element is SVG's if a script made it so or it is in
+    /// an `<svg>`, outside any `<foreignObject>`.
+    fn attr_name(&self, node: NodeId, name: &str) -> String {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return name.to_owned();
+        }
+        let mut svg = self.svg_made.contains(&node);
+        let mut at = Some(node);
+        while let (false, Some(n)) = (svg, at) {
+            match self.doc.node(n).as_element().map(|e| e.local_name.as_str()) {
+                Some("svg") => svg = true,
+                Some("foreignObject") if n != node => break,
+                _ => {}
+            }
+            at = self.doc.node(n).parent();
+        }
+        if svg { name.to_owned() } else { name.to_ascii_lowercase() }
+    }
+
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -224,6 +254,7 @@ impl Host {
             self.transition_starts.extend(laid.transition_starts());
             self.wants_transitions = laid.wants_transitions();
             self.laid_out = Some(laid);
+            self.computed.clear();
             self.style_stale = false;
             // Unasked restyles take at most a quarter of the thread.
             self.next_style_check = std::time::Instant::now() + (t.elapsed() * 3).max(std::time::Duration::from_millis(16));
@@ -296,7 +327,7 @@ impl Host {
             "setAttr" | "removeAttr" => {
                 let Some(n) = node(0) else { return Reach::Nothing };
                 let Some(e) = self.doc.node(n).as_element() else { return Reach::Nothing };
-                let now = e.attr(&text(1).to_ascii_lowercase());
+                let now = e.attr(&self.attr_name(n, &text(1)));
                 let same = if op == "setAttr" { now == Some(text(2).as_str()) } else { now.is_none() };
                 if same { Reach::Nothing } else { placed(Some(n)) }
             }
@@ -428,11 +459,18 @@ impl Host {
                 opt(at)
             }
             "create" => {
-                let name = s(0).to_ascii_lowercase();
+                // create(name, svg): an SVG element's name keeps its case
+                // (`clipPath`), an HTML element's is lower case (DOM §4.5).
+                let svg = matches!(arg(1), Some(HostValue::Bool(true)));
+                let name = if svg { s(0) } else { s(0).to_ascii_lowercase() };
                 if name.is_empty() || name.contains(|c: char| c.is_ascii_whitespace() || c == '<' || c == '>') {
                     return HostValue::Null;
                 }
-                id(self.doc.create_element(&name, Vec::new()))
+                let made = if svg { self.doc.create_foreign_element(&name, Vec::new()) } else { self.doc.create_element(&name, Vec::new()) };
+                if svg {
+                    self.svg_made.insert(made);
+                }
+                id(made)
             }
             "fragment" => id(self.doc.create_element(FRAGMENT, Vec::new())),
             // ---- shadow trees, slots, templates, custom elements ----
@@ -564,22 +602,27 @@ impl Host {
                 HostValue::Undefined
             }
             "getAttr" => match self.node(arg(0)).and_then(|n| self.doc.node(n).as_element()) {
-                Some(e) => e.attr(&s(1).to_ascii_lowercase()).map_or(HostValue::Null, |v| HostValue::String(v.to_owned())),
+                Some(e) => {
+                    let name = self.node(arg(0)).map_or_else(|| s(1), |n| self.attr_name(n, &s(1)));
+                    e.attr(&name).map_or(HostValue::Null, |v| HostValue::String(v.to_owned()))
+                }
                 None => HostValue::Null,
             },
             "setAttr" => {
-                if let Some(n) = self.node(arg(0))
-                    && let NodeData::Element(e) = self.doc.data_mut(n)
-                {
-                    e.set_attr(&s(1).to_ascii_lowercase(), &s(2));
+                if let Some(n) = self.node(arg(0)) {
+                    let name = self.attr_name(n, &s(1));
+                    if let NodeData::Element(e) = self.doc.data_mut(n) {
+                        e.set_attr(&name, &s(2));
+                    }
                 }
                 HostValue::Undefined
             }
             "removeAttr" => {
-                if let Some(n) = self.node(arg(0))
-                    && let NodeData::Element(e) = self.doc.data_mut(n)
-                {
-                    e.remove_attr(&s(1).to_ascii_lowercase());
+                if let Some(n) = self.node(arg(0)) {
+                    let name = self.attr_name(n, &s(1));
+                    if let NodeData::Element(e) = self.doc.data_mut(n) {
+                        e.remove_attr(&name);
+                    }
                 }
                 HostValue::Undefined
             }
@@ -721,6 +764,8 @@ impl Host {
             "url" => HostValue::String(self.base.as_ref().map_or_else(|| "about:blank".to_owned(), ToString::to_string)),
             "ua" => HostValue::String(chrominos_net::USER_AGENT.to_owned()),
             "viewport" => HostValue::Array(vec![HostValue::Number(self.viewport.0), HostValue::Number(self.viewport.1)]),
+            "devicePixelRatio" => HostValue::Number(crate::device_scale()),
+            "highMediaEngagement" => HostValue::Bool(self.base.as_ref().and_then(Url::host_str).is_some_and(high_media_engagement)),
             // `matchMedia(q).matches`: the query against the viewport, as
             // the style system evaluates `@media`.
             "mediaMatches" => {
@@ -740,6 +785,10 @@ impl Host {
             "netStart" => self.net.start(self.base.as_ref(), args),
             "netTake" => self.net.take(self.base.as_ref(), args),
             "netReady" => self.net.ready(args),
+            "netDone" => self.net.done(args),
+            "netHead" => self.net.head(self.base.as_ref(), args),
+            "netRead" => self.net.read(args),
+            "netAbort" => self.net.abort(args),
             "framed" => HostValue::Bool(self.framed),
             op if op.starts_with("crypto") => crate::crypto::call(op, args),
             "compress" | "decompress" => crate::compression::call(op, args),
@@ -768,6 +817,60 @@ impl Host {
                     .filter(|r| (200..300).contains(&r.status))
                     .and_then(|r| chrominos_text::FontContext::global().load_web_font(&r.body));
                 HostValue::Bool(ok.is_some())
+            }
+            // ---- Media Source Extensions (FR-MEDIA-4) ----
+            "mediaClose" => {
+                if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
+                    m.close(n.index());
+                }
+                HostValue::Undefined
+            }
+            "mseOpen" => {
+                let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Bool(false) };
+                m.open_source(n.index(), matches!(arg(1), Some(HostValue::Bool(true))));
+                m.pin(n.index());
+                HostValue::Bool(m.has(n.index()))
+            }
+            "mseAddBuffer" => {
+                let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Null };
+                #[allow(clippy::cast_precision_loss)]
+                m.source_add_buffer(n.index(), matches!(arg(1), Some(HostValue::Bool(true)))).map_or(HostValue::Null, |i| HostValue::Number(i as f64))
+            }
+            // mseAppend(el, buffer, bytes, timestampOffset) → null, or why
+            // the bytes could not be taken.
+            "mseAppend" => {
+                let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::String("no media source".into()) };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let buffer = arg(1).and_then(HostValue::as_number).unwrap_or(0.0) as usize;
+                let bytes: Vec<u8> = s(2).chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(0)).collect();
+                match m.source_append(n.index(), buffer, &bytes, arg(3).and_then(HostValue::as_number).unwrap_or(0.0)) {
+                    Ok(()) => HostValue::Null,
+                    Err(e) => HostValue::String(e),
+                }
+            }
+            "mseRemove" => {
+                if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let buffer = arg(1).and_then(HostValue::as_number).unwrap_or(0.0) as usize;
+                    let t = |i: usize| arg(i).and_then(HostValue::as_number).unwrap_or(0.0);
+                    m.source_remove(n.index(), buffer, t(2), if t(3) >= 1e17 { f64::INFINITY } else { t(3) });
+                }
+                HostValue::Undefined
+            }
+            // mseRanges(el, buffer|null) → [start, end, …] in seconds.
+            "mseRanges" => {
+                let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Array(Vec::new()) };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let buffer = arg(1).and_then(HostValue::as_number).map(|b| b as usize);
+                HostValue::Array(m.source_ranges(n.index(), buffer).into_iter().flat_map(|(a, b)| [HostValue::Number(a), HostValue::Number(b)]).collect())
+            }
+            // mseState(el, duration|null, ended).
+            "mseState" => {
+                if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
+                    let d = arg(1).and_then(HostValue::as_number).map(|d| if d >= 1e17 { f64::INFINITY } else { d });
+                    m.source_state(n.index(), d, matches!(arg(2), Some(HostValue::Bool(true))));
+                }
+                HostValue::Undefined
             }
             "mediaVolume" => {
                 if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
@@ -946,6 +1049,20 @@ impl Host {
                     Some(props) => HostValue::Array(props.into_iter().flat_map(|(k, v)| [HostValue::String(k.to_owned()), HostValue::String(v)]).collect()),
                     None => HostValue::Null,
                 }
+            }
+            // computedValue(el, property) → the resolved value, null for
+            // a property the engine does not compute (or no box to ask),
+            // undefined without a layout provider.
+            "computedValue" => {
+                let Some(n) = self.node(arg(0)).filter(|&n| self.is_element(n) && self.is_connected(n)) else { return HostValue::Null };
+                self.lay_out();
+                let Some(layout) = self.laid_out.as_deref() else { return HostValue::Undefined };
+                if !self.computed.contains_key(&n) {
+                    let Some(props) = layout.computed_style(&self.doc, n) else { return HostValue::Null };
+                    self.computed.insert(n, props.into_iter().collect());
+                }
+                let name = arg(1).map(HostValue::as_str).unwrap_or_default();
+                self.computed.get(&n).and_then(|m| m.get(&*name)).map_or(HostValue::Null, |v| HostValue::String(v.clone()))
             }
             "geomAt" => {
                 let (sx, sy) = self.viewport_scroll();
@@ -1273,4 +1390,15 @@ mod tests {
         assert_eq!(h.call("getAttr", &[HostValue::String("x".into())]), HostValue::Null);
         assert_eq!(h.call("nonsense", &[]), HostValue::Undefined);
     }
+}
+
+/// Sites Chrome lets play media with sound without a user gesture on a new
+/// profile: its Media Engagement preload list (a component Chrome
+/// downloads; sites where people usually play media) seeds the engagement
+/// score that a fresh profile has not built up yet. Only the entries pages
+/// here need are listed; a site matches with its subdomains.
+const MEDIA_ENGAGEMENT_PRELOAD: &[&str] = &["youtube.com", "youtube-nocookie.com"];
+
+fn high_media_engagement(host: &str) -> bool {
+    MEDIA_ENGAGEMENT_PRELOAD.iter().any(|site| host == *site || host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.')))
 }

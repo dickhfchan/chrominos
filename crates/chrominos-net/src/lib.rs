@@ -334,6 +334,14 @@ fn retry_idempotent<T>(idempotent: bool, mut f: impl FnMut() -> Result<T, NetErr
     }
 }
 
+/// Whether `e` is a connection that went away before the response began
+/// (the errors Chrome resends a request after), not a refusal or a
+/// timeout.
+fn dropped_connection(e: &NetError) -> bool {
+    let NetError::Http(msg) = e else { return false };
+    ["connection reset", "connection closed", "close_notify", "broken pipe", "http2 error", "handshake eof", "unexpected eof", "connection error"].iter().any(|m| msg.contains(m))
+}
+
 /// One network fetch: the resource and its HTTP freshness lifetime.
 fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Option<&NavigationContext>) -> Result<(Resource, Duration), NetError> {
     let _permit = limiter::acquire(&host_key(url), priority);
@@ -398,10 +406,23 @@ type RequestBody = (Vec<u8>, Vec<(String, String)>);
 fn send_following(
     method: &str,
     url: &Url,
-    mut body: Option<RequestBody>,
+    body: Option<RequestBody>,
     headers_for: &dyn Fn(&Url) -> Vec<(String, String)>,
     credentials: bool,
 ) -> Result<(Url, transport::Raw), NetError> {
+    let (url, open) = open_following(method, url, body, headers_for, credentials)?;
+    Ok((url, open.read_all()?))
+}
+
+/// [`send_following`], returning when the last response's headers are
+/// here, with its body still to read.
+fn open_following(
+    method: &str,
+    url: &Url,
+    mut body: Option<RequestBody>,
+    headers_for: &dyn Fn(&Url) -> Vec<(String, String)>,
+    credentials: bool,
+) -> Result<(Url, transport::Open), NetError> {
     let mut method = method.to_owned();
     let mut url = url.clone();
     for _ in 0..=20 {
@@ -412,9 +433,9 @@ fn send_following(
         if credentials && let Some(c) = cookies::header_for(&url) {
             headers.push(("cookie".to_owned(), c));
         }
-        let resp = transport::send(&method, &url, &headers, body.as_ref().map(|(b, _)| b.as_slice()))?;
+        let resp = transport::open(&method, &url, &headers, body.as_ref().map(|(b, _)| b.as_slice()))?;
         if credentials {
-            store_cookies(&url, &resp);
+            store_cookies(&url, &resp.headers);
         }
         let status = resp.status;
         let next = matches!(status, 301 | 302 | 303 | 307 | 308)
@@ -432,8 +453,8 @@ fn send_following(
 }
 
 /// Keeps the cookies a response sets, for the URL it answered.
-fn store_cookies(url: &Url, resp: &transport::Raw) {
-    for (_, line) in resp.headers.iter().filter(|(k, _)| k == "set-cookie") {
+fn store_cookies(url: &Url, headers: &[(String, String)]) {
+    for (_, line) in headers.iter().filter(|(k, _)| k == "set-cookie") {
         cookies::set_from_header(url, line);
     }
 }
@@ -504,29 +525,157 @@ impl Response {
 /// A network failure, or a scheme other than `http`, `https` or `data`
 /// (Fetch §4.3 "scheme fetch").
 pub fn request(req: &Request) -> Result<Response, NetError> {
+    let mut s = request_streaming(req)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = s.next_chunk()? {
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Response { url: s.url, status: s.status, status_text: s.status_text, headers: s.headers, body })
+}
+
+/// A script request's response whose headers have arrived, with its body
+/// read as the server sends it: what `fetch()` resolves with (Fetch §4.6
+/// step 12) and what `XMLHttpRequest` reports progress from.
+pub struct StreamingResponse {
+    /// The URL that answered (after redirects).
+    pub url: Url,
+    /// HTTP status.
+    pub status: u16,
+    /// Reason phrase (`OK`).
+    pub status_text: String,
+    /// Headers with lower-cased names, in response order.
+    pub headers: Vec<(String, String)>,
+    body: StreamBody,
+    /// For the request log and the recording, when the body ends.
+    method: String,
+    request_url: Url,
+    request_body: Option<Vec<u8>>,
+    started: std::time::Instant,
+    received: usize,
+    recorded: Option<Vec<u8>>,
+}
+
+enum StreamBody {
+    /// All of it at once (`data:` URLs, replayed responses), until taken.
+    Whole(Option<Vec<u8>>),
+    /// From the network; the permit holds the connection slot until the
+    /// body ends or the response is dropped.
+    Live { open: transport::Open, _permit: limiter::Permit },
+    Done,
+}
+
+impl StreamingResponse {
+    /// The next piece of the body as it arrives (blocking until there is
+    /// one), `None` at its end.
+    ///
+    /// # Errors
+    /// The connection failed or went quiet mid-body.
+    pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, NetError> {
+        let next = match &mut self.body {
+            StreamBody::Whole(b) => Ok(b.take()),
+            StreamBody::Live { open, .. } => open.chunk(),
+            StreamBody::Done => Ok(None),
+        };
+        match &next {
+            Ok(Some(c)) => {
+                if self.received == 0 && matches!(self.body, StreamBody::Live { .. }) {
+                    log_request(&format!("{}(xhr, first bytes)", self.method), &self.request_url, self.started, Ok(c.len()));
+                }
+                self.received += c.len();
+                if let Some(r) = &mut self.recorded {
+                    r.extend_from_slice(c);
+                }
+            }
+            Ok(None) if !matches!(self.body, StreamBody::Done) => {
+                self.body = StreamBody::Done;
+                log_request(&format!("{}(xhr)", self.method), &self.request_url, self.started, Ok(self.received));
+                if let Some(body) = self.recorded.take() {
+                    let rec = replay::Recorded { url: self.url.clone(), status: self.status, headers: self.headers.clone(), body };
+                    replay::record(&self.method, &self.request_url, self.request_body.as_deref(), &rec);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log_request(&format!("{}(xhr)", self.method), &self.request_url, self.started, Err(e));
+                self.body = StreamBody::Done;
+            }
+        }
+        next
+    }
+}
+
+/// [`request`], returning once the response headers are here; the body
+/// is read from the result as it arrives.
+///
+/// # Errors
+/// As [`request`], for failures before the headers.
+pub fn request_streaming(req: &Request) -> Result<StreamingResponse, NetError> {
+    let started = std::time::Instant::now();
+    let reason = |s: u16| reqwest::StatusCode::from_u16(s).ok().and_then(|c| c.canonical_reason()).unwrap_or("").to_owned();
+    let whole = |url: Url, status: u16, headers: Vec<(String, String)>, body: Vec<u8>| StreamingResponse {
+        url,
+        status,
+        status_text: reason(status),
+        headers,
+        body: StreamBody::Whole(Some(body)),
+        method: req.method.clone(),
+        request_url: req.url.clone(),
+        request_body: None,
+        started,
+        received: 0,
+        recorded: None,
+    };
     match req.url.scheme() {
         "data" => {
             let r = fetch_data_url(&req.url)?;
-            return Ok(Response {
-                url: r.url,
-                status: 200,
-                status_text: "OK".into(),
-                headers: vec![("content-type".into(), r.mime_type)],
-                body: r.body,
-            });
+            let mut s = whole(r.url, 200, vec![("content-type".into(), r.mime_type)], r.body);
+            s.status_text = "OK".into();
+            return Ok(s);
         }
         "http" | "https" => {}
         other => return Err(NetError::UnsupportedScheme(other.to_owned())),
     }
+    if replay::offline() {
+        let r = replay::replay(&req.method, &req.url, req.body.as_deref())?;
+        return Ok(whole(r.url, r.status, r.headers, r.body));
+    }
     let idempotent = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE");
-    let t = std::time::Instant::now();
-    let r = retry_idempotent(idempotent, || request_once(req));
-    log_request(&format!("{}(xhr)", req.method), &req.url, t, r.as_ref().map(|r| r.body.len()));
-    r
+    // Chrome resends any request, whatever its method, that failed on a
+    // dropped connection before its response began
+    // (`HttpNetworkTransaction::HandleIOError`: a reused socket reset or
+    // closed, an HTTP/2 connection error): the server never saw it. Here
+    // YouTube's player POSTs failed that way on a flaky link, and the
+    // player waited seconds to try again.
+    let opened = match open_request(req) {
+        Err(e) if idempotent || dropped_connection(&e) => open_request(req),
+        other => other,
+    };
+    let (url, open, permit) = match opened {
+        Ok(o) => o,
+        Err(e) => {
+            log_request(&format!("{}(xhr)", req.method), &req.url, started, Err(&e));
+            return Err(e);
+        }
+    };
+    Ok(StreamingResponse {
+        url,
+        status: open.status,
+        status_text: reason(open.status),
+        headers: open.headers.clone(),
+        body: StreamBody::Live { open, _permit: permit },
+        method: req.method.clone(),
+        request_url: req.url.clone(),
+        request_body: req.body.clone(),
+        started,
+        received: 0,
+        recorded: replay::recording().then(Vec::new),
+    })
 }
 
-fn request_once(req: &Request) -> Result<Response, NetError> {
-    let _permit = limiter::acquire(&host_key(&req.url), Priority::High);
+/// Sends a script request and follows its redirects, up to the final
+/// response's headers.
+fn open_request(req: &Request) -> Result<(Url, transport::Open, limiter::Permit), NetError> {
+    let permit = limiter::acquire(&host_key(&req.url), Priority::High);
     let has = |name: &str| req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     // Author headers that describe the body go with it.
     let body_header = |k: &str| k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-language") || k.eq_ignore_ascii_case("content-encoding");
@@ -552,15 +701,8 @@ fn request_once(req: &Request) -> Result<Response, NetError> {
         }
         h
     };
-    let reason = |s: u16| reqwest::StatusCode::from_u16(s).ok().and_then(|c| c.canonical_reason()).unwrap_or("").to_owned();
-    if replay::offline() {
-        let r = replay::replay(&req.method, &req.url, req.body.as_deref())?;
-        return Ok(Response { status_text: reason(r.status), url: r.url, status: r.status, headers: r.headers, body: r.body });
-    }
-    let (url, resp) = send_following(&req.method, &req.url, body, &headers_for, req.credentials)?;
-    let rec = replay::Recorded { url, status: resp.status, headers: resp.headers, body: resp.body };
-    replay::record(&req.method, &req.url, req.body.as_deref(), &rec);
-    Ok(Response { url: rec.url, status: rec.status, status_text: reason(rec.status), headers: rec.headers, body: rec.body })
+    let (url, open) = open_following(&req.method, &req.url, body, &headers_for, req.credentials)?;
+    Ok((url, open, permit))
 }
 
 fn fetch_data_url(url: &Url) -> Result<Resource, NetError> {

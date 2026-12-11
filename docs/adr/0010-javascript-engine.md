@@ -1,6 +1,6 @@
 # ADR-0010: QuickJS (via rquickjs) behind an engine-agnostic host boundary
 
-* Status: accepted
+* Status: accepted; the default engine is V8 since [ADR-0030](0030-v8-engine.md), QuickJS selectable
 * Date: 2026-12-05
 
 ## Context

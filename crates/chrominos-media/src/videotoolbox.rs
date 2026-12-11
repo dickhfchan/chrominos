@@ -91,7 +91,9 @@ impl Decoder {
     /// Decodes one sample (length-prefixed NAL units) with these times, in
     /// track units. Returns the picture it completes, if any: a sample can
     /// fail on its own (a damaged picture) without ending the stream.
-    pub fn decode(&mut self, data: &[u8], dts: i64, pts: i64, duration: i64) -> Result<Option<Picture>, String> {
+    /// Without `show` the sample only updates the decoder's references (a
+    /// frame before a seek's target): no picture is converted or copied.
+    pub fn decode(&mut self, data: &[u8], dts: i64, pts: i64, duration: i64, show: bool) -> Result<Option<Picture>, String> {
         let len = data.len();
         let Some(src) = NonNull::new(data.as_ptr().cast_mut()) else { return Ok(None) };
         let mut block: *mut CMBlockBuffer = null_mut();
@@ -123,7 +125,7 @@ impl Decoder {
         let handler = block2::RcBlock::new(move |status: i32, _info: VTDecodeInfoFlags, image: *mut CVImageBuffer, pts: CMTime, _duration: CMTime| {
             // SAFETY: VideoToolbox passes a pixel buffer that is valid for
             // the duration of the handler, or null on failure.
-            let picture = if status == 0 { unsafe { image.as_ref() }.and_then(|img| unsafe { read_bgra(img) }).map(|(width, height, rgba)| Picture { pts: pts.value, width, height, rgba }) } else { None };
+            let picture = if status == 0 && show { unsafe { image.as_ref() }.and_then(|img| unsafe { read_bgra(img) }).map(|(width, height, rgba)| Picture { pts: pts.value, width, height, rgba }) } else { None };
             if let Ok(mut o) = out.lock() {
                 o.push(picture.ok_or(status));
             }
@@ -132,7 +134,7 @@ impl Decoder {
         // handler runs before the call returns; `handler` is a live block
         // whose signature matches `VTDecompressionOutputHandler`, and
         // VideoToolbox copies (retains) it.
-        let status = unsafe { self.session.decode_frame_with_output_handler(&sample, VTDecodeFrameFlags::empty(), null_mut(), (&raw const *handler).cast_mut()) };
+        let status = unsafe { self.session.decode_frame_with_output_handler(&sample, if show { VTDecodeFrameFlags::empty() } else { VTDecodeFrameFlags::Frame_DoNotOutputFrame }, null_mut(), (&raw const *handler).cast_mut()) };
         if status != 0 {
             return Err(format!("decode failed ({status})"));
         }
@@ -170,19 +172,38 @@ unsafe fn read_bgra(img: &CVImageBuffer) -> Option<(u32, u32, Vec<u8>)> {
     let base = CVPixelBufferGetBaseAddress(img).cast::<u8>().cast_const();
     let mut rgba = Vec::new();
     if !base.is_null() && stride >= w * 4 {
-        rgba.reserve_exact(w * h * 4);
-        for y in 0..h {
+        rgba = vec![0u8; w * h * 4];
+        for (y, out) in rgba.chunks_exact_mut(w * 4).enumerate() {
             // SAFETY: a locked BGRA buffer holds `h` rows of `stride`
             // bytes, each with `w * 4` bytes of pixels.
             let row = unsafe { std::slice::from_raw_parts(base.add(y * stride), w * 4) };
-            for [b, g, r, _] in row.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[*r, *g, *b, 255]);
-            }
+            swizzle_row(row, out);
         }
     }
     // SAFETY: unlocks the lock taken above, with the same flags.
     unsafe { CVPixelBufferUnlockBaseAddress(img, CVPixelBufferLockFlags::ReadOnly) };
     (!rgba.is_empty()).then(|| (u32::try_from(w).ok(), u32::try_from(h).ok())).and_then(|(w, h)| Some((w?, h?, rgba)))
+}
+
+/// BGRA pixels to opaque RGBA: one 32-bit word at a time, which the
+/// compiler vectorises (byte-wise pushes ran at a fraction of the speed,
+/// a large share of the CPU a 1080p video took).
+fn swizzle_row(bgra: &[u8], rgba: &mut [u8]) {
+    for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0) {
+        let p = u32::from_le_bytes(*src);
+        let q = (p & 0x0000_ff00) | ((p >> 16) & 0xff) | ((p & 0xff) << 16) | 0xff00_0000;
+        *dst = q.to_le_bytes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn swizzles_bgra_to_opaque_rgba() {
+        let mut out = [0u8; 8];
+        super::swizzle_row(&[1, 2, 3, 0, 10, 20, 30, 7], &mut out);
+        assert_eq!(out, [3, 2, 1, 255, 30, 20, 10, 255]);
+    }
 }
 
 // The session and format description are thread-safe CF objects, used by

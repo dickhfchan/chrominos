@@ -10,6 +10,8 @@
 mod app;
 mod browser;
 mod frame;
+#[cfg(target_os = "macos")]
+mod present;
 
 use chrominos_engine::{Page, Viewport};
 use chrominos_layout::{BoxFragment, Fragment};
@@ -92,6 +94,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(dir) = cache_dir() {
         chrominos_net::enable_disk_cache(&dir);
+        chrominos_engine::enable_bytecode_cache(Some(&dir));
     }
     let result = match cli.command {
         None => {

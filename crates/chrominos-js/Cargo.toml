@@ -17,6 +17,7 @@ chrominos-style.workspace = true
 chrominos-net.workspace = true
 chrominos-media.workspace = true
 rquickjs.workspace = true
+v8.workspace = true
 url.workspace = true
 getrandom.workspace = true
 ring.workspace = true

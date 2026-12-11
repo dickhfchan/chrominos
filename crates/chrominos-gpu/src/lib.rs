@@ -1,0 +1,1048 @@
+//! GPU rasterisation of display lists (ADR-0036, stage 1).
+//!
+//! [`GpuRaster`] draws a [`DisplayList`] with wgpu the way Skia's GPU
+//! backend draws: shapes with analytic coverage, text from an atlas of the
+//! CPU glyph cache's masks, images as textures, opacity and transform
+//! groups in offscreen textures. Items it does not draw natively yet are
+//! drawn by the CPU rasteriser into a patch the size of their bounds, then
+//! composited like an image, so every list renders.
+
+use chrominos_gfx::{Canvas, Color, DisplayItem, DisplayList, PositionedGlyph, RRect, RectF, glyph_cache};
+use chrominos_text::FontContext;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Side of the glyph atlas (an 8-bit texture).
+const ATLAS: u32 = 4096;
+
+/// How items were drawn in the last frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Items drawn by the GPU's own pipelines.
+    pub native: usize,
+    /// Items drawn by the CPU into patches, by kind.
+    pub fallback: HashMap<&'static str, usize>,
+    /// Embedded content (frames, videos) left out.
+    pub embeds: usize,
+    /// Groups composited from offscreen textures.
+    pub layers: usize,
+}
+
+/// Paints an embed (its id) into an area (CSS px) of a canvas.
+pub type EmbedPainter<'a> = dyn Fn(&mut Canvas, usize, RectF) + Sync + 'a;
+
+/// One display list to draw into a frame, at an offset and scale.
+pub struct Pass<'a> {
+    /// The list.
+    pub list: &'a DisplayList,
+    /// Device px per CSS px.
+    pub scale: f32,
+    /// Offset of the list's origin (CSS px).
+    pub dx: f32,
+    /// Offset of the list's origin (CSS px).
+    pub dy: f32,
+    /// Scroll offset subtracted from all but fixed content (CSS px).
+    pub scroll_y: f32,
+    /// Device rectangle the pass is clipped to, if any.
+    pub clip: Option<RectF>,
+    /// Paints embedded content (`DisplayItem::Embed`: a video, a frame's
+    /// document) into an area (CSS px) of a canvas; drawn on the CPU into
+    /// a patch. Without it, embeds are left out.
+    pub embed: Option<&'a EmbedPainter<'a>>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShapeInstance {
+    bounds: [f32; 4],
+    color: [f32; 4],
+    outer: [f32; 4],
+    outer_rx: [f32; 4],
+    outer_ry: [f32; 4],
+    inner: [f32; 4],
+    inner_rx: [f32; 4],
+    inner_ry: [f32; 4],
+    clip: [f32; 4],
+    clip_rx: [f32; 4],
+    clip_ry: [f32; 4],
+    flags: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct QuadInstance {
+    rect: [f32; 4],
+    m0: [f32; 4],
+    m1: [f32; 4],
+    uv: [f32; 4],
+    color: [f32; 4],
+    clip: [f32; 4],
+    clip_rx: [f32; 4],
+    clip_ry: [f32; 4],
+    flags: [f32; 4],
+}
+
+/// Which texture a quad samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Tex {
+    Atlas,
+    /// An image or patch texture, by index into the frame's textures.
+    Image(usize),
+    /// A finished layer, by index into the frame's layers.
+    Layer(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cmd {
+    Shape(ShapeInstance, [u32; 4]),
+    /// A textured quad; `keep` blends destination-in (a mask: what is
+    /// drawn stays as much as the texture's alpha says).
+    Quad { tex: Tex, linear: bool, quad: QuadInstance, scissor: [u32; 4], keep: bool },
+}
+
+impl PartialEq for ShapeInstance {
+    fn eq(&self, other: &Self) -> bool {
+        bytemuck::bytes_of(self) == bytemuck::bytes_of(other)
+    }
+}
+impl PartialEq for QuadInstance {
+    fn eq(&self, other: &Self) -> bool {
+        bytemuck::bytes_of(self) == bytemuck::bytes_of(other)
+    }
+}
+impl std::fmt::Debug for ShapeInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shape({:?})", self.bounds)
+    }
+}
+impl std::fmt::Debug for QuadInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Quad({:?})", self.rect)
+    }
+}
+
+/// A clip in effect: its device rectangle and, if rounded, its shape.
+#[derive(Clone, Copy)]
+struct Clip {
+    rect: RectF,
+    round: Option<RRect>,
+}
+
+/// A target being recorded: the frame or an offscreen group.
+struct Target {
+    cmds: Vec<Cmd>,
+    /// Device bounds of what was drawn.
+    drawn: Option<RectF>,
+}
+
+/// How a finished group is composited into its parent.
+enum Group {
+    Opacity(f32),
+    /// The device-space map from the layer's pixels to its parent's, and
+    /// the clips in effect outside it.
+    Transform([f32; 6], Vec<Clip>),
+    /// The mask's pixels (its alpha), and where its top left lands.
+    Mask(Option<(tiny_skia::Pixmap, usize, usize)>),
+}
+
+/// A finished group, rendered before the targets that composite it.
+struct Layer {
+    cmds: Vec<Cmd>,
+    /// Device pixels the layer texture covers.
+    area: [u32; 4],
+}
+
+/// The GPU rasteriser.
+pub struct GpuRaster {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter: String,
+    shape_pipeline: wgpu::RenderPipeline,
+    tex_pipeline: wgpu::RenderPipeline,
+    keep_pipeline: wgpu::RenderPipeline,
+    target_layout: wgpu::BindGroupLayout,
+    tex_layout: wgpu::BindGroupLayout,
+    nearest: wgpu::Sampler,
+    linear: wgpu::Sampler,
+    atlas: wgpu::Texture,
+    atlas_view: wgpu::TextureView,
+    /// Glyphs in the atlas, by cache key: their place in it.
+    glyphs: HashMap<glyph_cache::Key, [u32; 4]>,
+    /// The atlas shelf being filled: x, y and height.
+    shelf: (u32, u32, u32),
+    /// Image textures kept across frames, by the address of the pixels
+    /// they were made from (kept alive with them).
+    images: HashMap<usize, (ImageSource, wgpu::Texture, wgpu::TextureView, u64)>,
+    frame_no: u64,
+    stats: Stats,
+    /// Render targets kept for reuse, by size (the frame's, layers').
+    targets: HashMap<(u32, u32), Vec<wgpu::Texture>>,
+    /// The read-back buffer, kept while the frame size stays.
+    readback: Option<(u64, wgpu::Buffer)>,
+}
+
+/// What an image texture was made from, kept alive while it is cached.
+#[allow(dead_code)]
+enum ImageSource {
+    Bitmap(Arc<chrominos_gfx::Bitmap>),
+    Scaled(Arc<tiny_skia::Pixmap>),
+}
+
+impl GpuRaster {
+    /// A rasteriser on the system's GPU, or `None` without one.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("chrominos-gpu"), ..Default::default() })).ok()?;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("raster"), source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()) });
+        let target_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("target"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let shape_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shape"), bind_group_layouts: &[&target_layout], immediate_size: 0 });
+        let tex_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tex"), bind_group_layouts: &[&target_layout, &tex_layout], immediate_size: 0 });
+        // Premultiplied source-over, as the CPU rasteriser blends.
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        // Destination-in: d·αs.
+        let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
+        let keep = wgpu::BlendState { color: keep, alpha: keep };
+        let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, attrs: &[wgpu::VertexAttribute], stride: usize, blend: wgpu::BlendState| {
+            let target = [Some(wgpu::ColorTargetState { format: FORMAT, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(vs),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: attrs }],
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(fs), compilation_options: wgpu::PipelineCompilationOptions::default(), targets: &target }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let shape_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4];
+        let quad_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
+        let shape_pipeline = pipeline("shape", &shape_layout, "shape_vs", "shape_fs", &shape_attrs, std::mem::size_of::<ShapeInstance>(), over);
+        let tex_pipeline = pipeline("tex", &tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, std::mem::size_of::<QuadInstance>(), over);
+        let keep_pipeline = pipeline("keep", &tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, std::mem::size_of::<QuadInstance>(), keep);
+        let sampler = |filter| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: None,
+                mag_filter: filter,
+                min_filter: filter,
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                ..Default::default()
+            })
+        };
+        let (nearest, linear) = (sampler(wgpu::FilterMode::Nearest), sampler(wgpu::FilterMode::Linear));
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glyph atlas"),
+            size: wgpu::Extent3d { width: ATLAS, height: ATLAS, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let info = adapter.get_info();
+        Some(Self {
+            device,
+            queue,
+            adapter: format!("{} ({:?})", info.name, info.backend),
+            shape_pipeline,
+            tex_pipeline,
+            keep_pipeline,
+            target_layout,
+            tex_layout,
+            nearest,
+            linear,
+            atlas,
+            atlas_view,
+            glyphs: HashMap::new(),
+            shelf: (0, 0, 0),
+            images: HashMap::new(),
+            frame_no: 0,
+            stats: Stats::default(),
+            targets: HashMap::new(),
+            readback: None,
+        })
+    }
+
+    /// The GPU and graphics API in use.
+    #[must_use]
+    pub fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    /// How the items of the last frame were drawn.
+    #[must_use]
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// Draws `passes` over `background` into a `width`×`height` frame and
+    /// returns its premultiplied RGBA pixels, as [`Canvas::data`] has them.
+    pub fn render(&mut self, passes: &[Pass<'_>], fonts: &FontContext, width: u32, height: u32, background: Color) -> Vec<u8> {
+        self.frame_no += 1;
+        self.stats = Stats::default();
+        let mut rec = Recorder { raster: self, fonts, width, height, targets: vec![Target { cmds: Vec::new(), drawn: None }], layers: Vec::new(), textures: Vec::new() };
+        for pass in passes {
+            rec.pass(pass);
+        }
+        let Recorder { targets, layers, textures, .. } = rec;
+        let root = targets.into_iter().next().map_or_else(Vec::new, |t| t.cmds);
+        self.execute(&root, &layers, &textures, width, height, background)
+    }
+
+    fn execute(&mut self, root: &[Cmd], layers: &[Layer], textures: &[wgpu::TextureView], width: u32, height: u32, background: Color) -> Vec<u8> {
+        let mut pool = std::mem::take(&mut self.targets);
+        let mut make_target = |w: u32, h: u32, label: &str| {
+            let (w, h) = (w.max(1), h.max(1));
+            if let Some(t) = pool.get_mut(&(w, h)).and_then(Vec::pop) {
+                return t;
+            }
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let layer_textures: Vec<wgpu::Texture> = layers.iter().map(|l| make_target(l.area[2] - l.area[0], l.area[3] - l.area[1], "layer")).collect();
+        let layer_views: Vec<wgpu::TextureView> = layer_textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect();
+        let frame = make_target(width, height, "frame");
+        drop(make_target);
+        let frame_view = frame.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let transparent = wgpu::Color::TRANSPARENT;
+        for (i, layer) in layers.iter().enumerate() {
+            self.encode(&mut encoder, &layer_views[i], [layer.area[0], layer.area[1]], [layer.area[2] - layer.area[0], layer.area[3] - layer.area[1]], &layer.cmds, &layer_views, textures, transparent);
+        }
+        let bg = wgpu::Color { r: f64::from(background.r) / 255.0, g: f64::from(background.g) / 255.0, b: f64::from(background.b) / 255.0, a: f64::from(background.a) / 255.0 };
+        let bg = wgpu::Color { r: bg.r * bg.a, g: bg.g * bg.a, b: bg.b * bg.a, a: bg.a };
+        self.encode(&mut encoder, &frame_view, [0, 0], [width, height], root, &layer_views, textures, bg);
+        // Read the frame back, rows padded as copies require.
+        let row = width * 4;
+        let padded = row.div_ceil(256) * 256;
+        let size = u64::from(padded) * u64::from(height);
+        let buffer = match self.readback.take() {
+            Some((s, b)) if s == size => b,
+            _ => self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }),
+        };
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &frame, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) } },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let data = slice.get_mapped_range();
+        let mut out = Vec::with_capacity((row * height) as usize);
+        for y in 0..height as usize {
+            let start = y * padded as usize;
+            out.extend_from_slice(&data[start..start + row as usize]);
+        }
+        drop(data);
+        buffer.unmap();
+        self.readback = Some((size, buffer));
+        // The targets go back to the pool, the frame's first.
+        for t in std::iter::once(frame).chain(layer_textures) {
+            let key = (t.width(), t.height());
+            let list = pool.entry(key).or_default();
+            if list.len() < 4 {
+                list.push(t);
+            }
+        }
+        self.targets = pool;
+        // Images not drawn for a while are dropped.
+        let now = self.frame_no;
+        self.images.retain(|_, (_, _, _, used)| now - *used < 120);
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, origin: [u32; 2], size: [u32; 2], cmds: &[Cmd], layers: &[wgpu::TextureView], textures: &[wgpu::TextureView], clear: wgpu::Color) {
+        #[allow(clippy::cast_precision_loss)]
+        let uniform = [size[0] as f32, size[1] as f32, origin[0] as f32, origin[1] as f32];
+        let ubuf = wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("target"), contents: bytemuck::cast_slice(&uniform), usage: wgpu::BufferUsages::UNIFORM });
+        let target_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.target_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }] });
+        // Consecutive commands of one kind, texture and scissor are one draw.
+        let mut shapes: Vec<ShapeInstance> = Vec::new();
+        let mut quads: Vec<QuadInstance> = Vec::new();
+        enum Batch {
+            Shapes(std::ops::Range<u32>, [u32; 4]),
+            Quads(std::ops::Range<u32>, Tex, bool, [u32; 4], bool),
+        }
+        let mut batches: Vec<Batch> = Vec::new();
+        for c in cmds {
+            match *c {
+                Cmd::Shape(s, sc) => {
+                    let i = u32::try_from(shapes.len()).unwrap_or(u32::MAX);
+                    shapes.push(s);
+                    match batches.last_mut() {
+                        Some(Batch::Shapes(r, b)) if *b == sc && r.end == i => r.end += 1,
+                        _ => batches.push(Batch::Shapes(i..i + 1, sc)),
+                    }
+                }
+                Cmd::Quad { tex, linear, quad, scissor, keep } => {
+                    let i = u32::try_from(quads.len()).unwrap_or(u32::MAX);
+                    quads.push(quad);
+                    match batches.last_mut() {
+                        Some(Batch::Quads(r, t, l, b, k)) if *t == tex && *l == linear && *b == scissor && *k == keep && r.end == i => r.end += 1,
+                        _ => batches.push(Batch::Quads(i..i + 1, tex, linear, scissor, keep)),
+                    }
+                }
+            }
+        }
+        let buffer = |data: &[u8]| (!data.is_empty()).then(|| wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: None, contents: data, usage: wgpu::BufferUsages::VERTEX }));
+        let shape_buf = buffer(bytemuck::cast_slice(&shapes));
+        let quad_buf = buffer(bytemuck::cast_slice(&quads));
+        let mut groups: HashMap<(Tex, bool), wgpu::BindGroup> = HashMap::new();
+        for b in &batches {
+            if let Batch::Quads(_, tex, linear, _, _) = b {
+                groups.entry((*tex, *linear)).or_insert_with(|| {
+                    let view = match tex {
+                        Tex::Atlas => &self.atlas_view,
+                        Tex::Image(i) => &textures[*i],
+                        Tex::Layer(i) => &layers[*i],
+                    };
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.tex_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(if *linear { &self.linear } else { &self.nearest }) },
+                        ],
+                    })
+                });
+            }
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("raster"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &target_group, &[]);
+        // Scissors are device rectangles: into the target's pixels.
+        let scissor = |pass: &mut wgpu::RenderPass<'_>, s: [u32; 4]| {
+            let x0 = s[0].max(origin[0]).min(origin[0] + size[0]);
+            let y0 = s[1].max(origin[1]).min(origin[1] + size[1]);
+            let x1 = s[2].max(origin[0]).min(origin[0] + size[0]);
+            let y1 = s[3].max(origin[1]).min(origin[1] + size[1]);
+            if x1 <= x0 || y1 <= y0 {
+                return false;
+            }
+            pass.set_scissor_rect(x0 - origin[0], y0 - origin[1], x1 - x0, y1 - y0);
+            true
+        };
+        for b in &batches {
+            match b {
+                Batch::Shapes(r, s) => {
+                    if let Some(buf) = &shape_buf
+                        && scissor(&mut pass, *s)
+                    {
+                        pass.set_pipeline(&self.shape_pipeline);
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        pass.draw(0..4, r.clone());
+                    }
+                }
+                Batch::Quads(r, tex, linear, s, keep) => {
+                    if let Some(buf) = &quad_buf
+                        && scissor(&mut pass, *s)
+                        && let Some(g) = groups.get(&(*tex, *linear))
+                    {
+                        pass.set_pipeline(if *keep { &self.keep_pipeline } else { &self.tex_pipeline });
+                        pass.set_bind_group(1, g, &[]);
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        pass.draw(0..4, r.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The glyph's place in the atlas, uploading it the first time.
+    fn atlas_glyph(&mut self, key: glyph_cache::Key, mask: &glyph_cache::GlyphMask) -> Option<[u32; 4]> {
+        if let Some(r) = self.glyphs.get(&key) {
+            return Some(*r);
+        }
+        let (w, h) = (mask.width, mask.height);
+        if w == 0 || h == 0 || w > ATLAS || h > ATLAS {
+            return None;
+        }
+        let (mut x, mut y, mut shelf_h) = self.shelf;
+        if x + w > ATLAS {
+            (x, y, shelf_h) = (0, y + shelf_h, 0);
+        }
+        if y + h > ATLAS {
+            // Full: start again (glyphs of the frame being drawn are
+            // uploaded again as they are met).
+            self.glyphs.clear();
+            (x, y, shelf_h) = (0, 0, 0);
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.atlas, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            &mask.coverage,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let r = [x, y, w, h];
+        self.glyphs.insert(key, r);
+        self.shelf = (x + w + 1, y, shelf_h.max(h + 1));
+        Some(r)
+    }
+
+    /// A texture of premultiplied RGBA pixels.
+    fn upload(&self, data: &[u8], w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+}
+
+/// 8-bit RGBA without sRGB conversion: blending on the stored values, as
+/// the CPU rasteriser blends.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Records one frame's commands.
+struct Recorder<'a> {
+    raster: &'a mut GpuRaster,
+    fonts: &'a FontContext,
+    width: u32,
+    height: u32,
+    targets: Vec<Target>,
+    layers: Vec<Layer>,
+    /// Image and patch textures used this frame.
+    textures: Vec<wgpu::TextureView>,
+}
+
+/// A group being recorded, and what restores its parent.
+struct Open {
+    group: Group,
+    clips: Vec<Clip>,
+}
+
+impl Recorder<'_> {
+    #[allow(clippy::cast_precision_loss)]
+    fn canvas_rect(&self) -> RectF {
+        RectF::new(0.0, 0.0, self.width as f32, self.height as f32)
+    }
+
+    fn pass(&mut self, pass: &Pass<'_>) {
+        let k = pass.scale;
+        let mut clips: Vec<Clip> = pass.clip.map(|r| vec![Clip { rect: r, round: None }]).unwrap_or_default();
+        let mut open: Vec<Open> = Vec::new();
+        let mut fixed = 0u32;
+        let mut offsets: Vec<(f32, f32)> = Vec::new();
+        let (mut ox, mut oy) = (0.0f32, 0.0f32);
+        // Offsets nested in a group, to pop with it: a pop of the offset
+        // pushes `PopOffset`, matching each push in list order.
+        for item in &pass.list.items {
+            let (ex, ey) = (pass.dx + ox, oy + if fixed > 0 { pass.dy } else { pass.dy - pass.scroll_y });
+            match item {
+                DisplayItem::PushFixed => fixed += 1,
+                DisplayItem::PopFixed => fixed = fixed.saturating_sub(1),
+                DisplayItem::PushOffset { dx, dy } => {
+                    offsets.push((*dx, *dy));
+                    ox += dx;
+                    oy += dy;
+                }
+                DisplayItem::PopOffset => {
+                    if let Some((x, y)) = offsets.pop() {
+                        ox -= x;
+                        oy -= y;
+                    }
+                }
+                DisplayItem::PushSticky(c) => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (w, h) = (self.width as f32 / k - pass.dx, self.height as f32 / k - pass.dy);
+                    let (sx, sy) = c.offset(RectF::new(0.0, pass.scroll_y, w, h));
+                    offsets.push((sx, sy));
+                    ox += sx;
+                    oy += sy;
+                }
+                DisplayItem::PushClip(r) => {
+                    let rect = RectF::new((r.x + ex) * k, (r.y + ey) * k, r.w * k, r.h * k);
+                    push_clip(&mut clips, rect, None);
+                }
+                DisplayItem::PushClipRRect(rr) => {
+                    let d = rr.to_device(ex, ey, k);
+                    push_clip(&mut clips, d.rect, (!d.is_rect()).then_some(d));
+                }
+                DisplayItem::PopClip => {
+                    clips.pop();
+                }
+                DisplayItem::PushOpacity(a) => {
+                    open.push(Open { group: Group::Opacity(*a), clips: clips.clone() });
+                    self.targets.push(Target { cmds: Vec::new(), drawn: None });
+                }
+                DisplayItem::PushMask(layers) => {
+                    // The mask's pixels as the CPU path makes them.
+                    let mask = Canvas::mask_pixels(layers, ex, ey, k, self.width, self.height);
+                    open.push(Open { group: Group::Mask(mask), clips: clips.clone() });
+                    self.targets.push(Target { cmds: Vec::new(), drawn: None });
+                }
+                DisplayItem::PushTransform(m) => {
+                    // As the CPU path: content drawn untransformed, then
+                    // composited with k·(M·(q/k − d) + d).
+                    let [a, b, c, d, e, f] = *m;
+                    let t = [a, b, c, d, k * (e - a * ex - c * ey + ex), k * (f - b * ex - d * ey + ey)];
+                    let outer = std::mem::take(&mut clips);
+                    open.push(Open { group: Group::Transform(t, outer.clone()), clips: outer });
+                    self.targets.push(Target { cmds: Vec::new(), drawn: None });
+                }
+                DisplayItem::PopOpacity | DisplayItem::PopTransform | DisplayItem::PopMask => {
+                    if let Some(o) = open.pop() {
+                        clips = o.clips.clone();
+                        self.finish_group(o.group, &clips);
+                    }
+                }
+                DisplayItem::Embed { id, rect } => match pass.embed {
+                    Some(paint) => {
+                        let area = RectF::new(rect.x + ex, rect.y + ey, rect.w, rect.h);
+                        let device = RectF::new(area.x * k, area.y * k, area.w * k, area.h * k);
+                        let (clip, round) = clip_state(&clips, self.canvas_rect());
+                        let visible = device.intersect(&clip);
+                        self.patch_with(visible, k, pixel_area(clip), round, "Embed", |c, ox, oy| {
+                            paint(c, *id, RectF::new(area.x - ox, area.y - oy, area.w, area.h));
+                        });
+                    }
+                    None => self.raster.stats.embeds += 1,
+                },
+                _ => self.draw(item, ex, ey, k, &clips),
+            }
+        }
+        while let Some(o) = open.pop() {
+            clips = o.clips.clone();
+            self.finish_group(o.group, &clips);
+        }
+    }
+
+    /// Pops the group being recorded into a layer, and composites it into
+    /// its parent.
+    fn finish_group(&mut self, group: Group, parent_clips: &[Clip]) {
+        let Some(mut t) = self.targets.pop() else { return };
+        let Some(drawn) = t.drawn else { return };
+        let area = pixel_area(drawn.intersect(&self.canvas_rect()));
+        if area[2] <= area[0] || area[3] <= area[1] {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let rect = [area[0] as f32, area[1] as f32, area[2] as f32, area[3] as f32];
+        if let Group::Mask(mask) = &group {
+            // What the layer drew stays as much as the mask's alpha says,
+            // nothing outside it: the mask texture has a transparent
+            // border, which clamping repeats beyond its edge.
+            let Some((m, mx, my)) = mask else { return };
+            let (w, h) = (m.width() + 2, m.height() + 2);
+            let mut padded = vec![0u8; (w * h * 4) as usize];
+            for (y, row) in m.data().chunks((m.width() * 4) as usize).enumerate() {
+                let at = ((y + 1) * w as usize + 1) * 4;
+                padded[at..at + row.len()].copy_from_slice(row);
+            }
+            let (_, view) = self.raster.upload(&padded, w, h);
+            self.textures.push(view);
+            #[allow(clippy::cast_precision_loss)]
+            let (ox, oy, fw, fh) = (*mx as f32 - 1.0, *my as f32 - 1.0, w as f32, h as f32);
+            let uv = [(rect[0] - ox) / fw, (rect[1] - oy) / fh, (rect[2] - ox) / fw, (rect[3] - oy) / fh];
+            t.cmds.push(Cmd::Quad { tex: Tex::Image(self.textures.len() - 1), linear: false, quad: quad_instance(rect, IDENTITY, uv, [1.0; 4], false, None), scissor: area, keep: true });
+        }
+        let index = self.layers.len();
+        self.layers.push(Layer { cmds: t.cmds, area });
+        self.raster.stats.layers += 1;
+        let (m, alpha, clips, linear): ([f32; 6], f32, &[Clip], bool) = match &group {
+            Group::Opacity(a) => (IDENTITY, *a, &[], false),
+            Group::Mask(_) => (IDENTITY, 1.0, &[], false),
+            Group::Transform(m, outer) => {
+                let whole = m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 && m[4].fract() == 0.0 && m[5].fract() == 0.0;
+                (*m, 1.0, outer.as_slice(), !whole)
+            }
+        };
+        let _ = parent_clips;
+        let (scissor, round) = clip_state(clips, self.canvas_rect());
+        // Where the composited layer lands: its corners mapped.
+        let mapped = map_bounds(m, RectF::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]));
+        let quad = quad_instance(rect, m, [0.0, 0.0, 1.0, 1.0], [alpha, alpha, alpha, alpha], false, round);
+        self.push(Cmd::Quad { tex: Tex::Layer(index), linear, quad, scissor: pixel_area(scissor), keep: false }, mapped.intersect(&scissor));
+    }
+
+    fn push(&mut self, cmd: Cmd, bounds: RectF) {
+        if bounds.w <= 0.0 || bounds.h <= 0.0 {
+            return;
+        }
+        if let Some(t) = self.targets.last_mut() {
+            t.cmds.push(cmd);
+            t.drawn = Some(t.drawn.map_or(bounds, |d| d.union(&bounds)));
+        }
+    }
+
+    fn draw(&mut self, item: &DisplayItem, ex: f32, ey: f32, k: f32, clips: &[Clip]) {
+        let (clip, round) = clip_state(clips, self.canvas_rect());
+        let Some(bounds) = Canvas::device_bounds(item, ex, ey, k) else { return };
+        let visible = bounds.intersect(&clip);
+        if visible.w <= 0.0 || visible.h <= 0.0 {
+            return;
+        }
+        let scissor = pixel_area(clip);
+        let shape = |outer: RRect, inner: Option<RRect>, color: Color| -> ShapeInstance {
+            let (o, orx, ory) = rrect_parts(&outer);
+            let (i, irx, iry) = inner.as_ref().map_or(([0.0; 4], [0.0; 4], [0.0; 4]), rrect_parts);
+            let (c, crx, cry) = round.as_ref().map_or(([0.0; 4], [0.0; 4], [0.0; 4]), rrect_parts);
+            ShapeInstance {
+                bounds: [visible.x.floor(), visible.y.floor(), (visible.x + visible.w).ceil(), (visible.y + visible.h).ceil()],
+                color: premul(color),
+                outer: o,
+                outer_rx: orx,
+                outer_ry: ory,
+                inner: i,
+                inner_rx: irx,
+                inner_ry: iry,
+                clip: c,
+                clip_rx: crx,
+                clip_ry: cry,
+                flags: [f32::from(u8::from(inner.is_some())), f32::from(u8::from(round.is_some())), 0.0, 0.0],
+            }
+        };
+        let dev = |r: &RectF| RectF::new((r.x + ex) * k, (r.y + ey) * k, r.w * k, r.h * k);
+        let native = match item {
+            DisplayItem::FillRect { rect, color } => Some(shape(RRect::new(dev(rect), [(0.0, 0.0); 4]), None, *color)),
+            DisplayItem::FillRoundedRect { rect, radius, color } => Some(shape(RRect::new(*rect, [(*radius, *radius); 4]).to_device(ex, ey, k), None, *color)),
+            DisplayItem::FillRRect { rrect, color } => Some(shape(rrect.to_device(ex, ey, k), None, *color)),
+            DisplayItem::FillCircle { cx, cy, r, color } => Some(shape(RRect::new(RectF::new(cx - r, cy - r, 2.0 * r, 2.0 * r), [(*r, *r); 4]).to_device(ex, ey, k), None, *color)),
+            DisplayItem::FillRing { outer, inner, color, wedge: None } => {
+                let i = inner.to_device(ex, ey, k);
+                Some(shape(outer.to_device(ex, ey, k), (i.rect.w > 0.0 && i.rect.h > 0.0).then_some(i), *color))
+            }
+            _ => None,
+        };
+        if let Some(s) = native {
+            self.raster.stats.native += 1;
+            self.push(Cmd::Shape(s, scissor), visible);
+            return;
+        }
+        match item {
+            DisplayItem::Glyphs { glyphs, size, color } => self.glyphs(glyphs, *size * k, *color, ex, ey, k, scissor, round, clip),
+            DisplayItem::Image { rect, bitmap } => self.image(dev(rect), bitmap, scissor, round, clip),
+            _ => self.patch(item, ex, ey, k, visible, scissor, round),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn glyphs(&mut self, glyphs: &[PositionedGlyph], size: f32, color: Color, ex: f32, ey: f32, k: f32, scissor: [u32; 4], round: Option<RRect>, clip: RectF) {
+        if color.a == 0 {
+            return;
+        }
+        self.raster.stats.native += 1;
+        let tint = premul(color);
+        for g in glyphs {
+            let at = PositionedGlyph { x: (g.x + ex) * k, y: (g.y + ey) * k, ..*g };
+            let Some((key, mask, (x, y))) = glyph_cache::glyph_mask(self.fonts, &at, size) else { continue };
+            let Some([ax, ay, w, h]) = self.raster.atlas_glyph(key, &mask) else { continue };
+            #[allow(clippy::cast_precision_loss)]
+            let rect = [x as f32, y as f32, (x + w as i32) as f32, (y + h as i32) as f32];
+            #[allow(clippy::cast_precision_loss)]
+            let a = ATLAS as f32;
+            #[allow(clippy::cast_precision_loss)]
+            let uv = [ax as f32 / a, ay as f32 / a, (ax + w) as f32 / a, (ay + h) as f32 / a];
+            let bounds = RectF::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]).intersect(&clip);
+            self.push(Cmd::Quad { tex: Tex::Atlas, linear: false, quad: quad_instance(rect, IDENTITY, uv, tint, true, round), scissor, keep: false }, bounds);
+        }
+    }
+
+    fn image(&mut self, dst: RectF, bitmap: &Arc<chrominos_gfx::Bitmap>, scissor: [u32; 4], round: Option<RRect>, clip: RectF) {
+        #[allow(clippy::cast_precision_loss)]
+        let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
+        if dst.w <= 0.0 || dst.h <= 0.0 || bw == 0.0 || bh == 0.0 {
+            return;
+        }
+        self.raster.stats.native += 1;
+        let unscaled = (dst.w / bw - 1.0).abs() < 1e-4 && (dst.h / bh - 1.0).abs() < 1e-4;
+        let snapped = dst.snapped();
+        // As the CPU path: an unscaled image sampled nearest; a scaled one
+        // from its copy scaled to the snapped size; else resampled.
+        let (rect, index, linear) = if !unscaled && snapped.w >= 1.0 && snapped.h >= 1.0 && snapped.w * snapped.h <= 4_000_000.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (w, h) = (snapped.w.round() as u32, snapped.h.round() as u32);
+            let Some(scaled) = bitmap.scaled_to(w, h) else { return };
+            let index = self.texture(ImageSource::Scaled(Arc::clone(&scaled)), scaled.data(), w, h);
+            (snapped, index, false)
+        } else {
+            let index = self.texture(ImageSource::Bitmap(Arc::clone(bitmap)), bitmap.premultiplied(), bitmap.width(), bitmap.height());
+            (dst, index, !unscaled)
+        };
+        let r = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
+        self.push(Cmd::Quad { tex: Tex::Image(index), linear, quad: quad_instance(r, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, keep: false }, rect.intersect(&clip));
+    }
+
+    /// The frame's texture of an image, made or reused.
+    fn texture(&mut self, source: ImageSource, data: &[u8], w: u32, h: u32) -> usize {
+        let key = data.as_ptr() as usize;
+        let now = self.raster.frame_no;
+        let view = if let Some(e) = self.raster.images.get_mut(&key) {
+            e.3 = now;
+            e.2.clone()
+        } else {
+            let (t, v) = self.raster.upload(data, w, h);
+            self.raster.images.insert(key, (source, t, v.clone(), now));
+            v
+        };
+        self.textures.push(view);
+        self.textures.len() - 1
+    }
+
+    /// Draws `item` with the CPU rasteriser into a patch over `visible`,
+    /// composited like an image.
+    #[allow(clippy::too_many_arguments)]
+    fn patch(&mut self, item: &DisplayItem, ex: f32, ey: f32, k: f32, visible: RectF, scissor: [u32; 4], round: Option<RRect>) {
+        let fonts = self.fonts;
+        self.patch_with(visible, k, scissor, round, kind(item), |canvas, ox, oy| {
+            let mut one = DisplayList::default();
+            one.push(item.clone());
+            canvas.draw_display_list(&one, fonts, ex - ox, ey - oy);
+        });
+    }
+
+    /// Draws with the CPU rasteriser into a patch over `visible` (device
+    /// px) and composites it like an image. `paint` gets the patch, at
+    /// scale `k`, and the CSS position of its top left.
+    fn patch_with(&mut self, visible: RectF, k: f32, scissor: [u32; 4], round: Option<RRect>, what: &'static str, paint: impl FnOnce(&mut Canvas, f32, f32)) {
+        let area = pixel_area(visible);
+        let (w, h) = (area[2].saturating_sub(area[0]), area[3].saturating_sub(area[1]));
+        if w == 0 || h == 0 {
+            return;
+        }
+        *self.raster.stats.fallback.entry(what).or_default() += 1;
+        let Ok(mut canvas) = Canvas::new(w, h) else { return };
+        canvas.set_scale(k);
+        #[allow(clippy::cast_precision_loss)]
+        paint(&mut canvas, area[0] as f32 / k, area[1] as f32 / k);
+        let (_, view) = self.raster.upload(canvas.data(), w, h);
+        self.textures.push(view);
+        let index = self.textures.len() - 1;
+        #[allow(clippy::cast_precision_loss)]
+        let rect = [area[0] as f32, area[1] as f32, area[2] as f32, area[3] as f32];
+        self.push(Cmd::Quad { tex: Tex::Image(index), linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, keep: false }, visible);
+    }
+}
+
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn push_clip(clips: &mut Vec<Clip>, rect: RectF, round: Option<RRect>) {
+    let rect = clips.last().map_or(rect, |c| c.rect.intersect(&rect));
+    // The innermost rounded clip applies (one in the shader).
+    let round = round.or_else(|| clips.last().and_then(|c| c.round));
+    clips.push(Clip { rect, round });
+}
+
+/// The clip rectangle in effect (within the canvas) and its rounded shape.
+fn clip_state(clips: &[Clip], canvas: RectF) -> (RectF, Option<RRect>) {
+    clips.last().map_or((canvas, None), |c| (c.rect.intersect(&canvas), c.round))
+}
+
+/// Whole device pixels covering `r`: x0, y0, x1, y1.
+fn pixel_area(r: RectF) -> [u32; 4] {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return [0; 4];
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let px = |v: f32| v.max(0.0) as u32;
+    [px(r.x.floor()), px(r.y.floor()), px((r.x + r.w).ceil()), px((r.y + r.h).ceil())]
+}
+
+fn map_bounds(m: [f32; 6], r: RectF) -> RectF {
+    let [a, b, c, d, e, f] = m;
+    let pts = [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)].map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
+    let (x0, x1) = pts.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+    let (y0, y1) = pts.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+    RectF::new(x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0)
+}
+
+fn rrect_parts(r: &RRect) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let q = r.rect;
+    let [tl, tr, br, bl] = r.radii;
+    ([q.x, q.y, q.x + q.w, q.y + q.h], [tl.0, tr.0, br.0, bl.0], [tl.1, tr.1, br.1, bl.1])
+}
+
+fn premul(c: Color) -> [f32; 4] {
+    let a = f32::from(c.a) / 255.0;
+    [f32::from(c.r) / 255.0 * a, f32::from(c.g) / 255.0 * a, f32::from(c.b) / 255.0 * a, a]
+}
+
+fn quad_instance(rect: [f32; 4], m: [f32; 6], uv: [f32; 4], color: [f32; 4], mask: bool, round: Option<RRect>) -> QuadInstance {
+    let (c, crx, cry) = round.as_ref().map_or(([0.0; 4], [0.0; 4], [0.0; 4]), rrect_parts);
+    QuadInstance {
+        rect,
+        m0: [m[0], m[1], m[2], m[3]],
+        m1: [m[4], m[5], 0.0, 0.0],
+        uv,
+        color,
+        clip: c,
+        clip_rx: crx,
+        clip_ry: cry,
+        flags: [f32::from(u8::from(mask)), f32::from(u8::from(round.is_some())), 0.0, 0.0],
+    }
+}
+
+fn kind(item: &DisplayItem) -> &'static str {
+    match item {
+        DisplayItem::FillRect { .. } => "FillRect",
+        DisplayItem::FillRoundedRect { .. } => "FillRoundedRect",
+        DisplayItem::StrokeRoundedRect { .. } => "StrokeRoundedRect",
+        DisplayItem::FillCircle { .. } => "FillCircle",
+        DisplayItem::FillPolygon { .. } => "FillPolygon",
+        DisplayItem::StrokePolyline { .. } => "StrokePolyline",
+        DisplayItem::Glyphs { .. } => "Glyphs",
+        DisplayItem::Image { .. } => "Image",
+        DisplayItem::ImageTiles { .. } => "ImageTiles",
+        DisplayItem::FillRRect { .. } => "FillRRect",
+        DisplayItem::FillGradient { .. } => "FillGradient",
+        DisplayItem::FillRing { .. } => "FillRing (wedge)",
+        _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The CPU rasteriser's pixels for `list`.
+    fn cpu(list: &DisplayList, w: u32, h: u32, scale: f32) -> Vec<u8> {
+        let mut c = Canvas::new(w, h).unwrap();
+        c.set_scale(scale);
+        c.clear(Color::WHITE);
+        c.draw_display_list(list, FontContext::global(), 0.0, 0.0);
+        c.data().to_vec()
+    }
+
+    /// Pixels differing by more than `tolerance` in any channel.
+    fn differing(a: &[u8], b: &[u8], tolerance: u8) -> usize {
+        a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > tolerance)).count()
+    }
+
+    /// A frame like a video site's: cards with rounded thumbnails, text
+    /// and borders (`cargo test --release -p chrominos-gpu bench -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench() {
+        let Some(mut gpu) = GpuRaster::new() else { return };
+        let fonts = FontContext::global();
+        let face = Some(fonts.select(&[chrominos_text::FamilyName::SansSerif], 400, false));
+        let mut l = DisplayList::default();
+        l.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 1200.0, 860.0), color: Color::WHITE });
+        let thumb = Arc::new(chrominos_gfx::Bitmap::from_rgba(320, 180, (0..320 * 180 * 4).map(|i| (i % 251) as u8 | 0x80).collect()).unwrap());
+        for row in 0..12 {
+            for col in 0..4 {
+                let (x, y) = (20.0 + col as f32 * 290.0, 10.0 + row as f32 * 72.0);
+                l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(x, y, 280.0, 66.0), [(8.0, 8.0); 4]), color: Color::rgb(242, 242, 242) });
+                l.push(DisplayItem::PushClipRRect(RRect::new(RectF::new(x + 4.0, y + 4.0, 100.0, 56.0), [(6.0, 6.0); 4])));
+                l.push(DisplayItem::Image { rect: RectF::new(x + 4.0, y + 4.0, 100.0, 56.25), bitmap: Arc::clone(&thumb) });
+                l.push(DisplayItem::PopClip);
+                if let Some(face) = face {
+                    for line in 0..3 {
+                        let glyphs = (0..24).map(|i| PositionedGlyph { face, glyph_id: 36 + ((i * 7 + line * 3 + row) % 40) as u16, x: x + 110.0 + i as f32 * 6.6, y: y + 16.0 + line as f32 * 16.0 }).collect();
+                        l.push(DisplayItem::Glyphs { glyphs, size: 12.0, color: Color::rgb(15, 15, 15) });
+                    }
+                }
+                l.push(DisplayItem::FillRect { rect: RectF::new(x, y + 66.0, 280.0, 1.0), color: Color::rgb(220, 220, 220) });
+            }
+        }
+        let (w, h, k) = (2400, 1720, 2.0);
+        let time = |f: &mut dyn FnMut()| {
+            f();
+            let mut t: Vec<u128> = (0..15).map(|_| { let s = std::time::Instant::now(); f(); s.elapsed().as_micros() }).collect();
+            t.sort_unstable();
+            t[t.len() / 2]
+        };
+        let mut c = Canvas::new(w, h).unwrap();
+        c.set_scale(k);
+        let cpu_us = time(&mut || { c.clear(Color::WHITE); c.draw_display_list(&l, fonts, 0.0, 0.0); });
+        let gpu_us = time(&mut || { let _ = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None }], fonts, w, h, Color::WHITE); });
+        let g = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None }], fonts, w, h, Color::WHITE);
+        eprintln!("{} items: CPU {} us, GPU {} us (with read-back); {} px differ; {:?}", l.items.len(), cpu_us, gpu_us, differing(&g, c.data(), 24), gpu.stats());
+    }
+
+    #[test]
+    fn shapes_layers_and_patches_match_the_cpu_rasteriser() {
+        let Some(mut gpu) = GpuRaster::new() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut l = DisplayList::default();
+        l.push(DisplayItem::FillRect { rect: RectF::new(10.0, 10.0, 80.5, 40.25), color: Color::rgb(200, 30, 30) });
+        l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(100.0, 10.0, 80.0, 50.0), [(12.0, 12.0), (4.0, 8.0), (20.0, 20.0), (0.0, 0.0)]), color: Color::rgb(30, 120, 200) });
+        l.push(DisplayItem::PushOpacity(0.5));
+        l.push(DisplayItem::FillRect { rect: RectF::new(40.0, 30.0, 100.0, 60.0), color: Color::rgb(0, 160, 0) });
+        l.push(DisplayItem::PopOpacity);
+        l.push(DisplayItem::PushClip(RectF::new(0.0, 100.0, 120.0, 40.0)));
+        l.push(DisplayItem::FillPolygon { points: vec![(10.0, 95.0), (110.0, 100.0), (60.0, 150.0)], color: Color::BLACK });
+        l.push(DisplayItem::PopClip);
+        l.push(DisplayItem::FillRing {
+            outer: RRect::new(RectF::new(140.0, 90.0, 50.0, 50.0), [(10.0, 10.0); 4]),
+            inner: RRect::new(RectF::new(145.0, 95.0, 40.0, 40.0), [(5.0, 5.0); 4]),
+            color: Color::rgb(90, 0, 90),
+            wedge: None,
+        });
+        let (w, h, k) = (400, 300, 2.0);
+        let pass = Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None };
+        let g = gpu.render(&[pass], FontContext::global(), w, h, Color::WHITE);
+        let c = cpu(&l, w, h, k);
+        let bad = differing(&g, &c, 24);
+        eprintln!("{} on {}: {bad} px differ by more than 24; stats {:?}", gpu.adapter(), w * h, gpu.stats());
+        assert!(bad < 200, "{bad} pixels differ");
+        assert_eq!(gpu.stats().fallback.get("FillPolygon"), Some(&1));
+    }
+}

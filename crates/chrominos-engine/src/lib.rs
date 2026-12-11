@@ -1560,15 +1560,26 @@ impl Painter<'_> {
     /// Draws the page at `(origin_x, origin_y)`, scrolled by `scroll_y`
     /// (CSS px): [`Page::paint_into`].
     pub fn paint_into(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
-        canvas.draw_scrolled_with(self.list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| {
-            if !media::paint_video(self.media, self.posters, c, id, area)
-                && let Some((_, frame)) = self.frames.iter().find(|(n, _)| *n == id)
-            {
-                c.push_clip(area);
-                frame.paint_into(c, area.x, area.y, 0.0);
-                c.pop_clip();
-            }
-        });
+        canvas.draw_scrolled_with(self.list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| self.paint_embed(c, id, area));
+    }
+
+    /// The display list.
+    #[must_use]
+    pub fn list(&self) -> &DisplayList {
+        self.list
+    }
+
+    /// Paints the content embedded at `id` (a video, an `<iframe>`'s
+    /// document) into `area` of `canvas` (CSS px): what the display list's
+    /// [`chrominos_gfx::DisplayItem::Embed`] stands for.
+    pub fn paint_embed(&self, canvas: &mut Canvas, id: usize, area: chrominos_gfx::RectF) {
+        if !media::paint_video(self.media, self.posters, canvas, id, area)
+            && let Some((_, frame)) = self.frames.iter().find(|(n, _)| *n == id)
+        {
+            canvas.push_clip(area);
+            frame.paint_into(canvas, area.x, area.y, 0.0);
+            canvas.pop_clip();
+        }
     }
 }
 

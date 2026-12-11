@@ -96,5 +96,5 @@ redraws slow:
   redraw by a few anti-aliasing levels in a few dozen pixels:
   `CHROMINOS_CHECK_DAMAGE` reports them.
 * The rasterisation is still on the CPU. A GPU compositor with tiled
-  layers remains the long-term route (ADR-0003); this keeps the CPU path
+  layers remains the long-term route (ADR-0002: a GPU backend behind the same `DisplayList`); this keeps the CPU path
   usable until then.

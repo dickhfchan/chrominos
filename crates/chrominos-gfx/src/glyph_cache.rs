@@ -38,15 +38,51 @@ fn coverage_lut() -> &'static [u8; 256] {
 const DEFAULT_TEXT_GAMMA_MAC: f32 = 1.3;
 
 /// A rasterised glyph: 8-bit coverage plus its offset from the pen position.
-struct GlyphMask {
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-    coverage: Vec<u8>,
+#[derive(Debug)]
+pub struct GlyphMask {
+    /// Offset of the mask's left edge from the (whole-pixel) pen x.
+    pub left: i32,
+    /// Offset of the mask's top edge from the baseline.
+    pub top: i32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Coverage, row-major, gamma-adjusted as drawn.
+    pub coverage: Vec<u8>,
 }
 
-type Key = (FaceId, u16, u32, u8);
+/// What identifies a rasterised glyph: face, glyph, device size (bits)
+/// and sub-pixel phase.
+pub type Key = (FaceId, u16, u32, u8);
+
+/// The coverage mask a glyph at device position `(g.x, g.y)` and device
+/// `size` is drawn with, its cache key, and the device pixel its top left
+/// lands on: what [`draw_glyph`] blends, for another rasteriser to draw
+/// the same pixels.
+pub fn glyph_mask(fonts: &FontContext, g: &PositionedGlyph, size: f32) -> Option<(Key, Arc<GlyphMask>, (i32, i32))> {
+    let (ix, phase) = pen(g.x);
+    let key = (g.face, g.glyph_id, size.to_bits(), phase);
+    let mask = {
+        let mut c = cache().lock().expect("glyph cache poisoned");
+        c.entry(key).or_insert_with(|| rasterize(fonts, g.face, g.glyph_id, size, phase).map(Arc::new)).clone()
+    }?;
+    #[allow(clippy::cast_possible_truncation)]
+    let at = (ix as i32 + mask.left, g.y.round() as i32 + mask.top);
+    Some((key, mask, at))
+}
+
+/// The whole pixel a pen at device `x` starts at, and its sub-pixel phase.
+fn pen(x: f32) -> (f32, u8) {
+    let mut ix = x.floor();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut phase = ((x - ix) * SUBPIXEL_STEPS).round() as u8;
+    if f32::from(phase) >= SUBPIXEL_STEPS {
+        phase = 0;
+        ix += 1.0;
+    }
+    (ix, phase)
+}
 
 fn cache() -> &'static Mutex<HashMap<Key, Option<Arc<GlyphMask>>>> {
     static CACHE: OnceLock<Mutex<HashMap<Key, Option<Arc<GlyphMask>>>>> = OnceLock::new();
@@ -105,15 +141,8 @@ pub(crate) fn draw_glyph(pixmap: &mut tiny_skia::Pixmap, fonts: &FontContext, g:
     if color.a == 0 {
         return;
     }
-    let x = g.x;
     let y = g.y.round();
-    let mut ix = x.floor();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let mut phase = ((x - ix) * SUBPIXEL_STEPS).round() as u8;
-    if f32::from(phase) >= SUBPIXEL_STEPS {
-        phase = 0;
-        ix += 1.0;
-    }
+    let (ix, phase) = pen(g.x);
     let key = (g.face, g.glyph_id, size.to_bits(), phase);
     let mask = {
         let mut c = cache().lock().expect("glyph cache poisoned");

@@ -1,0 +1,18 @@
+[package]
+name = "chrominos-gpu"
+description = "GPU rasterisation of display lists with wgpu (ADR-0036)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-gfx.workspace = true
+chrominos-text.workspace = true
+tiny-skia.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true

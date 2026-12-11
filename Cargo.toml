@@ -32,6 +32,7 @@ chrominos-style = { path = "crates/chrominos-style" }
 chrominos-text = { path = "crates/chrominos-text" }
 chrominos-layout = { path = "crates/chrominos-layout" }
 chrominos-gfx = { path = "crates/chrominos-gfx" }
+chrominos-gpu = { path = "crates/chrominos-gpu" }
 chrominos-paint = { path = "crates/chrominos-paint" }
 chrominos-net = { path = "crates/chrominos-net" }
 chrominos-media = { path = "crates/chrominos-media" }
@@ -82,6 +83,10 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 # The system clipboard, for the address bar and form fields (FR-UI-19).
 arboard = { version = "3", default-features = false }
 block2 = "0.6"
+# GPU rasterisation (ADR-0036).
+wgpu = "28"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
 symphonia-core = "0.5"
 symphonia-codec-aac = "0.5"
 cpal = "0.15"

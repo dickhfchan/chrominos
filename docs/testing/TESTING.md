@@ -30,6 +30,11 @@ Global options: `--width 800 --height 600` (viewport), `--tolerance 24`
 (per-channel difference treated as equal), `--chrome PATH` (or `CHROME_PATH`),
 `--out target/compare`.
 
+`CHROMINOS_GPU=1` rasterises Chrominos's side on the GPU (`chrominos-gpu`,
+ADR-0036) instead of the CPU, so both rasterisers are held to the same
+budgets. It prints the adapter, and for each page what the GPU path drew
+through CPU patches (`[gpu] page: … fallback {…}`).
+
 For each page the harness:
 
 1. Runs Chrome with `--headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=1 --default-background-color=ffffffff --virtual-time-budget=3000 --window-size=W,H --screenshot` and a throwaway `--user-data-dir`.

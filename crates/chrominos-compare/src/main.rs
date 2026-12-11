@@ -222,19 +222,20 @@ fn run_case(opts: &Opts, chrome: &Path, name: &str, url: &str, budget: f64) -> C
         return result;
     }
     let t = Instant::now();
-    let rendered = chrominos_engine::fixup_url(url)
-        .map_err(|e| e.to_string())
-        .and_then(|u| Page::load(&u, Viewport::new(opts.width, opts.height)).map_err(|e| e.to_string()))
-        .and_then(|p| p.render_viewport(0.0).map_err(|e| e.to_string()));
+    let page = chrominos_engine::fixup_url(url).map_err(|e| e.to_string()).and_then(|u| Page::load(&u, Viewport::new(opts.width, opts.height)).map_err(|e| e.to_string()));
+    // `CHROMINOS_GPU=1`: rasterised on the GPU (ADR-0036).
+    let rendered = page.and_then(|p| match gpu() {
+        Some(g) => Ok(gpu_render(g, &p, name, opts.width, opts.height)),
+        None => p.render_viewport(0.0).map(|c| Image::from_canvas(&c)).map_err(|e| e.to_string()),
+    });
     result.render_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let canvas = match rendered {
+    let ours = match rendered {
         Ok(c) => c,
         Err(e) => {
             result.outcome = Err(format!("Chrominos failed: {e}"));
             return result;
         }
     };
-    let ours = Image::from_canvas(&canvas);
     let _ = ours.save_png(&opts.out.join(&ours_png));
     result.outcome = Image::load_png(&opts.out.join(&chrome_png)).map_err(|e| e.to_string()).map(|reference| {
         let (stats, vis) = diff::diff(&reference, &ours, opts.tolerance);
@@ -242,6 +243,44 @@ fn run_case(opts: &Opts, chrome: &Path, name: &str, url: &str, budget: f64) -> C
         stats
     });
     result
+}
+
+/// The GPU rasteriser, when `CHROMINOS_GPU=1` asks for it.
+fn gpu() -> Option<&'static std::sync::Mutex<chrominos_gpu::GpuRaster>> {
+    static GPU: std::sync::OnceLock<Option<std::sync::Mutex<chrominos_gpu::GpuRaster>>> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| {
+        if std::env::var_os("CHROMINOS_GPU").is_none_or(|v| v == "0") {
+            return None;
+        }
+        let g = chrominos_gpu::GpuRaster::new();
+        eprintln!("GPU rasterisation: {}", g.as_ref().map_or("no GPU found", chrominos_gpu::GpuRaster::adapter));
+        g.map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// The page's viewport rasterised on the GPU, as `render_viewport` draws
+/// it on the CPU.
+fn gpu_render(gpu: &std::sync::Mutex<chrominos_gpu::GpuRaster>, page: &Page, name: &str, width: u32, height: u32) -> Image {
+    let mut g = gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let painter = page.painter();
+    let embed = |c: &mut chrominos_gfx::Canvas, id: usize, area: chrominos_gfx::RectF| painter.paint_embed(c, id, area);
+    let pass = chrominos_gpu::Pass { list: page.display_list(), scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed) };
+    let mut rgba = g.render(&[pass], chrominos_text::FontContext::global(), width, height, chrominos_gfx::Color::WHITE);
+    let s = g.stats();
+    if !s.fallback.is_empty() || s.embeds > 0 {
+        eprintln!("[gpu] {name}: {} native, fallback {:?}, {} embeds left out", s.native, s.fallback, s.embeds);
+    }
+    // Straight alpha, as `Image` holds it.
+    for px in rgba.chunks_mut(4) {
+        let a = u16::from(px[3]);
+        if a > 0 && a < 255 {
+            for c in &mut px[..3] {
+                *c = u8::try_from((u16::from(*c) * 255 + a / 2) / a).unwrap_or(255);
+            }
+        }
+    }
+    Image { width, height, rgba }
 }
 
 fn run_diff(opts: &Opts, reference: &Path, candidate: &Path) -> ExitCode {

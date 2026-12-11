@@ -13,7 +13,7 @@
 //!
 //! [tiny-skia]: https://github.com/linebender/tiny-skia
 
-mod glyph_cache;
+pub mod glyph_cache;
 #[cfg(target_os = "macos")]
 mod imageio;
 
@@ -371,7 +371,9 @@ impl RRect {
     }
 
     /// Maps the shape into device space (`(x + dx) · k`).
-    fn to_device(self, dx: f32, dy: f32, k: f32) -> Self {
+    /// In device px: offset by `(dx, dy)` CSS px, then scaled by `k`.
+    #[must_use]
+    pub fn to_device(self, dx: f32, dy: f32, k: f32) -> Self {
         let r = self.rect;
         Self { rect: RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k), radii: self.radii.map(|(h, v)| (h * k, v * k)) }
     }
@@ -1580,7 +1582,14 @@ impl Canvas {
     /// `(dx, dy)`) into a pixmap covering their device bounds within the
     /// canvas.
     fn render_mask(&self, layers: &[MaskLayer], dx: f32, dy: f32) -> Option<(tiny_skia::Pixmap, usize, usize)> {
-        let k = self.scale;
+        Self::mask_pixels(layers, dx, dy, self.scale, self.pixmap.width(), self.pixmap.height())
+    }
+
+    /// The mask `layers` make (document coordinates drawn at offset
+    /// `(dx, dy)` and scale `k`), within a `width`×`height` device canvas:
+    /// a pixmap whose alpha is the mask, and where its top left lands.
+    #[must_use]
+    pub fn mask_pixels(layers: &[MaskLayer], dx: f32, dy: f32, k: f32, width: u32, height: u32) -> Option<(tiny_skia::Pixmap, usize, usize)> {
         let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
         let mut bounds: Option<RectF> = None;
         for l in layers {
@@ -1594,7 +1603,7 @@ impl Canvas {
             });
         }
         #[allow(clippy::cast_precision_loss)]
-        let b = pixel_bounds(bounds?, self.pixmap.width() as f32, self.pixmap.height() as f32);
+        let b = pixel_bounds(bounds?, width as f32, height as f32);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let mut pixmap = tiny_skia::Pixmap::new(b.w as u32, b.h as u32)?;
         let shift = |r: RectF| RectF::new(r.x - b.x, r.y - b.y, r.w, r.h);
@@ -1740,6 +1749,14 @@ impl Canvas {
                 RectF::new(x0, y0, (d.x + d.w).max(r.x + r.w) - x0, (d.y + d.h).max(r.y + r.h) - y0)
             }
         });
+    }
+
+    /// A conservative device-space bound of what `item` draws at offset
+    /// `(dx, dy)` (CSS px) and scale `k`, anti-aliasing included; `None`
+    /// for items that draw nothing themselves (pushes, pops, embeds).
+    #[must_use]
+    pub fn device_bounds(item: &DisplayItem, dx: f32, dy: f32, k: f32) -> Option<RectF> {
+        Self::item_bounds(item, dx, dy, k)
     }
 
     /// A conservative device-space bound of what `item` draws, for layer
@@ -1950,20 +1967,7 @@ impl Canvas {
             let dst = snapped;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let (w, h) = (dst.w.round() as u32, dst.h.round() as u32);
-            let mut slot = bitmap.scaled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let scaled = match slot.as_ref() {
-                Some(p) if p.width() == w && p.height() == h => Some(std::sync::Arc::clone(p)),
-                _ => tiny_skia::Pixmap::new(w, h).map(|mut p| {
-                    #[allow(clippy::cast_precision_loss)]
-                    let full = RectF::new(0.0, 0.0, w as f32, h as f32);
-                    scale_into(&mut p, full, full, bitmap.pixmap.as_ref(), None);
-                    let p = std::sync::Arc::new(p);
-                    *slot = Some(std::sync::Arc::clone(&p));
-                    p
-                }),
-            };
-            drop(slot);
-            if let Some(src) = scaled {
+            if let Some(src) = bitmap.scaled_to(w, h) {
                 let clip = self.clip();
                 let mask = cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
                 if mask.is_some() || !use_mask {
@@ -2070,6 +2074,30 @@ impl PartialEq for Bitmap {
 impl Eq for Bitmap {}
 
 impl Bitmap {
+    /// The bitmap scaled to `w`×`h` device px, as it is drawn there: kept
+    /// until it is drawn at another size.
+    #[must_use]
+    pub fn scaled_to(&self, w: u32, h: u32) -> Option<std::sync::Arc<tiny_skia::Pixmap>> {
+        let mut slot = self.scaled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some(p) if p.width() == w && p.height() == h => Some(std::sync::Arc::clone(p)),
+            _ => tiny_skia::Pixmap::new(w, h).map(|mut p| {
+                #[allow(clippy::cast_precision_loss)]
+                let full = RectF::new(0.0, 0.0, w as f32, h as f32);
+                scale_into(&mut p, full, full, self.pixmap.as_ref(), None);
+                let p = std::sync::Arc::new(p);
+                *slot = Some(std::sync::Arc::clone(&p));
+                p
+            }),
+        }
+    }
+
+    /// Premultiplied RGBA pixels, row-major, as drawn.
+    #[must_use]
+    pub fn premultiplied(&self) -> &[u8] {
+        self.pixmap.data()
+    }
+
     /// Decodes an encoded image, sniffing the format from its bytes.
     ///
     /// # Errors

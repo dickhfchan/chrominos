@@ -7,7 +7,11 @@
 //! goes back to input and scripts. This thread owns the GPU rasteriser,
 //! its page tiles and the window's surfaces: it draws the newest commit
 //! (older ones waiting are skipped), waits for the GPU and shows it, and
-//! tells the main thread which videos it shows through layers.
+//! tells the main thread which videos it shows through layers. A scroll
+//! of the viewport comes as an offset alone: the last commit is drawn
+//! again there (its display list is in document coordinates; tiles move,
+//! fixed and sticky content is placed for the offset), without waiting
+//! for the main thread to paint.
 #![allow(unsafe_code)]
 
 use crate::app::UserEvent;
@@ -26,6 +30,9 @@ enum Msg {
     /// New frames of the videos shown through layers: only the layers
     /// change.
     Videos(Frames),
+    /// The viewport scrolled to this offset (CSS px): the last frame is
+    /// drawn again there.
+    Scroll(f32),
 }
 
 /// The presenter and rasteriser, moved to the compositor thread.
@@ -71,6 +78,12 @@ impl Compositor {
     pub fn videos(&self, frames: Frames) {
         let _ = self.tx.send(Msg::Videos(frames));
     }
+
+    /// The viewport scrolled to `scroll_y` (CSS px): the compositor draws
+    /// the last frame it was handed there, without a new commit.
+    pub fn scroll(&self, scroll_y: f32) {
+        let _ = self.tx.send(Msg::Scroll(scroll_y));
+    }
 }
 
 fn run(rx: &mpsc::Receiver<Msg>, owned: Owned, proxy: &EventLoopProxy<UserEvent>) {
@@ -80,23 +93,39 @@ fn run(rx: &mpsc::Receiver<Msg>, owned: Owned, proxy: &EventLoopProxy<UserEvent>
     let mut frames: Frames = Vec::new();
     let mut layered: Vec<usize> = Vec::new();
     let log = std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some();
+    // The last frame handed over, at the scroll offset last asked for.
+    let mut last: Option<Box<Commit>> = None;
     while let Ok(first) = rx.recv() {
-        // The newest of what is waiting.
-        let mut commit = None;
+        // All that is waiting: the newest frame, at the newest offset.
+        let mut redraw = false;
         let mut take = |m: Msg| match m {
             Msg::Frame(c) => {
                 frames.clone_from(&c.videos);
-                commit = Some(c);
+                last = Some(c);
+                redraw = true;
             }
-            Msg::Videos(v) => frames = v,
+            Msg::Videos(v) => {
+                if let Some(l) = &mut last {
+                    l.videos.clone_from(&v);
+                }
+                frames = v;
+            }
+            Msg::Scroll(y) => {
+                if let Some(l) = &mut last
+                    && l.scroll_y != y
+                {
+                    l.scroll_y = y;
+                    redraw = true;
+                }
+            }
         };
         take(first);
         while let Ok(m) = rx.try_recv() {
             take(m);
         }
         let started = std::time::Instant::now();
-        if let Some(c) = commit {
-            let f = frame::draw_gpu(&mut gpu, &mut kept, &c, true);
+        if let Some(c) = last.as_deref().filter(|_| redraw) {
+            let f = frame::draw_gpu(&mut gpu, &mut kept, c, true);
             holes.clone_from(&f.holes);
             let shown = presenter.present_gpu(&mut gpu, f.width, f.height, f.damage.as_deref(), |g, target, rects| {
                 g.copy_into(target, rects);

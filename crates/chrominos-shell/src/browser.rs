@@ -439,28 +439,31 @@ impl Browser {
     /// Wheel scrolling at viewport position `(x, y)`: the innermost scroll
     /// container under the pointer that can move takes it, otherwise the
     /// viewport scrolls (Chrome's scroll chaining).
-    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> Scrolled {
         let tab = &mut self.tabs[self.active];
         let doc_y = y + tab.scroll_y;
         if let Some(page) = tab.page.as_mut()
             && page.scroll_at(x, doc_y, dx, dy)
         {
-            return;
+            return Scrolled::Element;
         }
-        self.scroll_by(dy);
+        if self.scroll_by(dy) { Scrolled::Viewport } else { Scrolled::Nothing }
     }
 
-    /// Scrolls the active tab, clamped to the document.
-    pub fn scroll_by(&mut self, dy: f32) {
+    /// Scrolls the active tab, clamped to the document; whether its offset
+    /// changed.
+    pub fn scroll_by(&mut self, dy: f32) -> bool {
         #[allow(clippy::cast_precision_loss)]
         let vh = self.viewport.height as f32;
         let tab = &mut self.tabs[self.active];
         let max = tab.page.as_ref().filter(|p| p.viewport_scrolls()).map_or(0.0, |p| (p.document_height() - vh).max(0.0));
+        let before = tab.scroll_y;
         tab.scroll_y = (tab.scroll_y + dy).clamp(0.0, max);
         // Scripts measure against the viewport (`scrollY`, client rects).
         if let Some(p) = tab.page.as_mut() {
             p.set_viewport_scroll(0.0, tab.scroll_y);
         }
+        tab.scroll_y != before
     }
 
     /// Synchronises the UI model with browser state (keeps omnibox edits
@@ -487,6 +490,18 @@ impl Browser {
             };
         }
     }
+}
+
+/// What a wheel turn scrolled ([`Browser::wheel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scrolled {
+    /// Nothing: at the end already.
+    Nothing,
+    /// The viewport: the page's display list is unchanged, and a
+    /// compositor can move what it drew (ADR-0036).
+    Viewport,
+    /// A scrollable element: the page painted again.
+    Element,
 }
 
 #[cfg(test)]

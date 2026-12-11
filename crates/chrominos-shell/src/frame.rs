@@ -592,6 +592,51 @@ mod tests {
         )
     }
 
+    /// The compositor thread scrolls by drawing the last commit at a new
+    /// offset (ADR-0036, stage 3): each such frame equals one drawn from
+    /// scratch at that offset.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_commit_drawn_at_new_offsets_matches_frames_drawn_afresh() {
+        let Some(mut gpu) = chrominos_gpu::GpuRaster::new() else { return };
+        let (w, h, scale) = (400.0, 300.0, 2.0);
+        let mut b = Browser::new(Viewport::new(400, 300 - BrowserUi::top_height() as u32));
+        let req = b.new_tab(chrominos_net::Url::parse("about:blank").unwrap());
+        // Fixed and sticky content over scrolling rows, no transform: drawn
+        // in tiles.
+        let html = page_html().replace("<div class=t>", "<div style='margin-top:50px'>");
+        let page = Page::from_html(&html, Some(req.url.clone()), req.viewport);
+        assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
+        let ui = BrowserUi::default();
+        let mut commit = Commit::new(&b, &ui, w, h, scale);
+        assert!(chrominos_gpu::can_tile(commit.page.as_ref().unwrap()));
+        let mut kept = None;
+        draw_gpu(&mut gpu, &mut kept, &commit, false);
+        for y in [37.5, 57.5, 61.0, 21.0, 431.0] {
+            commit.scroll_y = y;
+            draw_gpu(&mut gpu, &mut kept, &commit, false);
+            let scrolled = gpu.read_frame();
+            let mut fresh_gpu = chrominos_gpu::GpuRaster::new().unwrap();
+            draw_gpu(&mut fresh_gpu, &mut None, &commit, false);
+            let fresh = fresh_gpu.read_frame();
+            let bad = scrolled.chunks(4).zip(fresh.chunks(4)).filter(|(a, f)| a.iter().zip(f.iter()).any(|(p, q)| p.abs_diff(*q) > 1)).count();
+            assert_eq!(bad, 0, "scrolled to {y}");
+        }
+    }
+
+    #[test]
+    fn a_wheel_says_what_it_scrolled() {
+        let mut b = Browser::new(Viewport::new(400, 300));
+        let req = b.new_tab(chrominos_net::Url::parse("about:blank").unwrap());
+        let html = "<!doctype html><body style='margin:0'><div style='overflow:auto;width:200px;height:100px'><div style='height:500px'></div></div><div style='height:2000px'></div>";
+        let page = Page::from_html(html, Some(req.url.clone()), req.viewport);
+        assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
+        assert_eq!(b.wheel(300.0, 50.0, 0.0, -40.0), crate::browser::Scrolled::Nothing, "at the top already");
+        assert_eq!(b.wheel(50.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Element, "the scrollable box under the pointer");
+        assert_eq!(b.wheel(300.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Viewport);
+        assert!((b.active_tab().scroll_y - 40.0).abs() < 0.01);
+    }
+
     #[test]
     fn scrolling_moves_pixels_and_repaints_exactly_what_it_must() {
         // ADR-0035: a scroll moves what is drawn and repaints the rest; the

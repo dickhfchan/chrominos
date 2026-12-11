@@ -203,6 +203,7 @@ test or a comparison page that guards it:
  with CHROMINOS_GPU=1 (macOS, ADR-0036):
  RedrawRequested ─▶ frame::Commit (shared page list, EmbedSnapshot,     compositor thread
                     UI list, size, scroll, video frames) ──────────▶ frame::draw_gpu: page tiles + overlay
+ wheel/keys scrolling the viewport ─▶ Compositor::scroll(offset) ───▶ last commit drawn at the offset
                                                                        on the GPU ─▶ present_gpu (IOSurface,
  UserEvent::VideoLayers ◀── ids of videos shown through layers ──────  video layers)
        ─▶ Page::set_video_layers

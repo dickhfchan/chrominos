@@ -92,9 +92,9 @@ control over how each kind of item is drawn.
 * − A renderer of our own: shaders, an atlas, offscreen layers. Its
   anti-aliasing differs slightly from tiny-skia's and must stay within the
   comparison's tolerances.
-* − Until stage 3 is done, scrolling waits for the main thread: the
-  wheel reaches the compositor as a commit, after the main thread's
-  layout and paint.
+* − Input still arrives on the main thread (the window's event loop), so
+  a scroll waits while the main thread lays out or paints; Chrome's
+  browser process forwards input to the compositor thread directly.
 
 ## Stage 3, first step: the compositor thread
 The GPU rasteriser, its tiles and the window's presenter move to a
@@ -108,7 +108,19 @@ frames' display lists and their own embeds). The compositor draws the
 newest commit waiting, waits for the GPU and shows it, and reports which
 videos it shows through layers, so the page stops asking for repaints for
 their new frames. Core Animation layers are changed there in explicit
-transactions, flushed. Next: the wheel and scroll offset handled on the
-compositor thread from the last commit, with the main thread told after
-(Chrome's threaded scrolling), and animations of opacity and transform
-run there.
+transactions, flushed.
+
+Then, as Chrome scrolls on its compositor thread: a wheel turn or key that
+scrolls the viewport (`Scrolled::Viewport`) sends the compositor the new
+offset alone. It draws its last commit there (the display list is in
+document coordinates: tiles move, fixed and sticky content is placed for
+the offset), with no new commit, layout or paint on the main thread. The
+page is told the offset as before (scroll events, `scrollY`) and commits
+again only if it paints differently. Scrolling a scrollable element
+(`Scrolled::Element`) changes the display list and goes through a commit,
+as Chrome's main-thread scrolling does for scrollers without a layer.
+
+Not done: input handled off the main thread (the remaining main-thread
+wait), scrollable elements as layers of their own, and animations on the
+compositor (the engine starts transitions as events but does not yet
+interpolate values, so there is nothing to animate).

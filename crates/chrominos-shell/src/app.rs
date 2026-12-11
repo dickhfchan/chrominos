@@ -196,6 +196,19 @@ impl App {
         });
     }
 
+    /// The viewport scrolled: the compositor thread moves what it drew from
+    /// the last frame it was handed, without a new one (ADR-0036, stage 3:
+    /// the page's display list is in document coordinates); otherwise the
+    /// window repaints.
+    fn viewport_scrolled(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(c) = self.state.as_ref().and_then(|s| s.compositor.as_ref()) {
+            c.scroll(self.browser.active_tab().scroll_y);
+            return;
+        }
+        self.refresh();
+    }
+
     fn refresh(&mut self) {
         let active = self.browser.active;
         if let Some(tab) = self.browser.tabs.get_mut(active) {
@@ -377,7 +390,7 @@ impl App {
     fn set_zoom(&mut self, steps: i32) {
         self.browser.step_zoom(steps);
         self.update_viewport();
-        self.browser.scroll_by(0.0);
+        let _ = self.browser.scroll_by(0.0);
         self.refresh();
     }
 
@@ -714,9 +727,10 @@ impl App {
             }
             _ => None,
         };
-        if let Some(dy) = scroll {
-            self.browser.scroll_by(dy);
-            self.refresh();
+        if let Some(dy) = scroll
+            && self.browser.scroll_by(dy)
+        {
+            self.viewport_scrolled();
         }
     }
 }
@@ -917,9 +931,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if y >= BrowserUi::top_height() && !self.ui.menu_open {
                     let z = self.browser.zoom;
                     let (px, py) = self.to_page(x, y);
-                    self.browser.wheel(px, py - self.browser.active_tab().scroll_y, dx / z, dy / z);
+                    match self.browser.wheel(px, py - self.browser.active_tab().scroll_y, dx / z, dy / z) {
+                        crate::browser::Scrolled::Viewport => self.viewport_scrolled(),
+                        crate::browser::Scrolled::Element => self.refresh(),
+                        crate::browser::Scrolled::Nothing => {}
+                    }
+                } else {
+                    self.refresh();
                 }
-                self.refresh();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(&event, event_loop);

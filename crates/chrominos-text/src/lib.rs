@@ -286,8 +286,19 @@ impl FontContext {
                 FamilyName::Cursive => fontdb::Family::Cursive,
                 FamilyName::Fantasy => fontdb::Family::Fantasy,
             };
-            let query = fontdb::Query { families: &[q_fam], weight: fontdb::Weight(weight), stretch: fontdb::Stretch::Normal, style };
-            if let Some(found) = self.db.query(&query).and_then(|db_id| self.load(db_id)) {
+            let substitutes = match &resolved {
+                FamilyName::Named(n) => platform::substitutes(n),
+                _ => &[],
+            };
+            let mut found = None;
+            for q_fam in std::iter::once(q_fam).chain(substitutes.iter().map(|n| fontdb::Family::Name(n))) {
+                let query = fontdb::Query { families: &[q_fam], weight: fontdb::Weight(weight), stretch: fontdb::Stretch::Normal, style };
+                found = self.db.query(&query).and_then(|db_id| self.load(db_id));
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(found) = found {
                 id = Some(found);
                 break;
             }

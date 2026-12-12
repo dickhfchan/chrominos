@@ -42,7 +42,7 @@ mod crypto;
 mod mail;
 mod net;
 mod storage;
-mod webui;
+pub mod webui;
 pub mod quickjs;
 pub mod v8;
 
@@ -430,6 +430,9 @@ pub enum Navigation {
     /// `form.submit()`, an accepted `form.requestSubmit()` or user
     /// submission: the form and its submitter.
     SubmitForm(NodeId, Option<NodeId>),
+    /// A script-clicked link with a `download` attribute: the URL, and
+    /// the name the attribute gave (`None` when empty).
+    Download(Url, Option<String>),
 }
 
 /// A key for [`UserInput::KeyDown`] / [`UserInput::KeyUp`].

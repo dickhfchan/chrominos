@@ -15,6 +15,8 @@ pub const NEW_TAB_URL: &str = "chrominos://newtab/";
 
 /// chrominos://settings: Settings, with Delete browsing data (ADR-0042).
 const SETTINGS_HTML: &str = include_str!("webui/settings.html");
+/// `chrominos://downloads` (ADR-0043).
+const DOWNLOADS_HTML: &str = include_str!("webui/downloads.html");
 
 const NEW_TAB_HTML: &str = r#"<!DOCTYPE html>
 <html><head><title>New Tab</title>
@@ -48,18 +50,46 @@ pub struct LoadRequest {
     pub context: chrominos_engine::NavigationContext,
 }
 
+/// Why a load gave no page.
+#[derive(Debug)]
+pub enum Failure {
+    /// It failed: the error page says why.
+    Error(String),
+    /// Its response is a download, for the download manager
+    /// (`chrominos_net::download::take`, ADR-0043).
+    Download(u64),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Error(e) => f.write_str(e),
+            Self::Download(_) => f.write_str("the response is a download"),
+        }
+    }
+}
+
 /// Executes a load request (blocking). Run on a background thread.
-pub fn execute(req: &LoadRequest) -> Result<Page, String> {
+///
+/// # Errors
+/// As [`execute_progressive`].
+pub fn execute(req: &LoadRequest) -> Result<Page, Failure> {
     execute_progressive(req, |_| {})
 }
 
 /// [`execute`], handing an early preview (the page before its scripts,
 /// images and web fonts finish) to `first_paint` while it loads.
-pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Send) -> Result<Page, String> {
+///
+/// # Errors
+/// A failed load, or a response that is a download.
+pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Send) -> Result<Page, Failure> {
     if req.url.scheme() == "chrominos" {
         return Ok(internal_page(&req.url, req.viewport));
     }
-    Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| e.to_string())
+    Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| match e {
+        chrominos_engine::EngineError::Net(chrominos_net::NetError::Download(id)) => Failure::Download(id),
+        e => Failure::Error(e.to_string()),
+    })
 }
 
 /// One of the browser's own pages (`chrominos://`, Chrome's WebUI,
@@ -68,6 +98,7 @@ pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Se
 pub fn internal_page(url: &Url, viewport: Viewport) -> Page {
     let html = match url.host_str() {
         Some("settings") => SETTINGS_HTML,
+        Some("downloads") => DOWNLOADS_HTML,
         Some("newtab") => NEW_TAB_HTML,
         _ => return error_page(url, "ERR_INVALID_URL", viewport),
     };
@@ -411,6 +442,25 @@ impl Browser {
         true
     }
 
+    /// Navigation `nav_id` turned out to be a download: the tab stays on
+    /// the page it shows and its history as it was, as in Chrome (a
+    /// download commits no navigation). Returns whether it was the tab's
+    /// current navigation.
+    pub fn abandon(&mut self, tab_id: u64, nav_id: u64, url: &Url) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return false };
+        if tab.pending_nav != nav_id {
+            return false;
+        }
+        tab.loading = false;
+        tab.pending_url = None;
+        let shown = tab.page.as_ref().and_then(|h| h.view().url.clone());
+        if tab.index > 0 && tab.history.get(tab.index) == Some(url) && shown.as_ref() != Some(url) {
+            tab.history.truncate(tab.index);
+            tab.index -= 1;
+        }
+        true
+    }
+
     /// Delivers a finished load. Returns `true` if it was applied.
     pub fn complete(&mut self, tab_id: u64, nav_id: u64, result: Result<Page, String>, url: &Url) -> bool {
         let viewport = self.viewport;
@@ -488,7 +538,13 @@ impl Browser {
     /// open, else in the active tab if it shows the New Tab page, else in a
     /// new tab.
     pub fn show_settings(&mut self, url: Url) -> LoadRequest {
-        let settings = self.tabs.iter().position(|t| t.url().is_some_and(|u| u.scheme() == "chrominos" && u.host_str() == Some("settings")));
+        self.show_singleton(url)
+    }
+
+    /// Shows the browser page `url` in the tab that already shows that
+    /// page (same host), else as [`Browser::show_settings`] describes.
+    pub fn show_singleton(&mut self, url: Url) -> LoadRequest {
+        let settings = self.tabs.iter().position(|t| t.url().is_some_and(|u| u.scheme() == "chrominos" && u.host_str() == url.host_str()));
         if let Some(i) = settings {
             self.select(i);
             return self.navigate(url);
@@ -642,6 +698,25 @@ mod tests {
         let r = b.navigate(url("data:text/html,c"));
         load_now(&mut b, &r);
         assert!(!b.active_tab().can_go_forward());
+    }
+
+    // FR-UI-21: a navigation that is a download commits nothing.
+    #[test]
+    fn downloads_leave_the_tab_as_it_was() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let r = b.new_tab(url("https://a.test/"));
+        load_now(&mut b, &r);
+        let d = b.navigate(url("https://a.test/file.zip"));
+        assert!(b.active_tab().loading);
+        assert!(b.abandon(d.tab_id, d.nav_id, &d.url));
+        let tab = b.active_tab();
+        assert!(!tab.loading);
+        assert_eq!(tab.url().map(Url::as_str), Some("https://a.test/"));
+        assert!(!tab.can_go_back(), "no history entry for the download");
+        // A superseded navigation is not the tab's to abandon.
+        let first = b.navigate(url("https://a.test/x.zip"));
+        let _second = b.navigate(url("https://a.test/next"));
+        assert!(!b.abandon(first.tab_id, first.nav_id, &first.url));
     }
 
     #[test]

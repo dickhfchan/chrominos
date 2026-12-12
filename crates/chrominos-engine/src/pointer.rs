@@ -203,8 +203,8 @@ impl Page {
 /// repaint over nothing.
 pub(crate) fn merge(a: PageAction, b: PageAction) -> PageAction {
     match (&a, &b) {
-        (PageAction::Navigate(_) | PageAction::Post { .. }, _) => a,
-        (_, PageAction::Navigate(_) | PageAction::Post { .. }) | (PageAction::Ignored, _) => b,
+        (PageAction::Navigate(_) | PageAction::Post { .. } | PageAction::Download { .. }, _) => a,
+        (_, PageAction::Navigate(_) | PageAction::Post { .. } | PageAction::Download { .. }) | (PageAction::Ignored, _) => b,
         _ => a,
     }
 }

@@ -4,7 +4,19 @@
 //! URL get `chrominos`; web pages cannot navigate there (ADR-0042).
 
 use serde_json::{Value, json};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Answers messages the browser handles itself (its downloads, …), before
+/// the ones answered here; `None` passes a message on.
+pub type Handler = fn(&str, &Value) -> Option<Value>;
+
+static HANDLER: OnceLock<Handler> = OnceLock::new();
+
+/// Sets the browser's [`Handler`]. The first call wins.
+pub fn set_handler(handler: Handler) {
+    let _ = HANDLER.set(handler);
+}
 
 /// The time `args.since` names: milliseconds since the epoch, 0 for all
 /// time.
@@ -14,6 +26,16 @@ fn since(args: &Value) -> SystemTime {
 
 /// Answers the message `name` with `args`; `null` for an unknown one.
 pub(crate) fn call(name: &str, args: &Value) -> Value {
+    if let Some(answer) = HANDLER.get().and_then(|h| h(name, args)) {
+        return answer;
+    }
+    builtin(name, args)
+}
+
+/// The messages answered here (the browser's [`Handler`] may build on
+/// them).
+#[must_use]
+pub fn builtin(name: &str, args: &Value) -> Value {
     match name {
         // Delete browsing data's counters: the sites with cookies or site
         // data, and the bytes of cache, from `since` on.

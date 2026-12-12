@@ -91,6 +91,8 @@ pub enum UiAction {
     Bookmark,
     /// The profile (avatar) button.
     Profile,
+    /// The downloads button (shown once there was a download).
+    Downloads,
     /// The app menu (⋮): opens or closes it.
     Menu,
     /// A command chosen in the app menu.
@@ -121,6 +123,10 @@ pub struct BrowserUi {
     /// DevTools docked beside the page, when the active tab has it open
     /// (ADR-0041).
     pub devtools: Option<DevToolsPane>,
+    /// The toolbar's downloads button, once the window has downloaded
+    /// something (as Chrome shows it): `Some(None)` idle, `Some(Some(f))`
+    /// with the share `f` of what is downloading received (ADR-0043).
+    pub downloads: Option<Option<f32>>,
 }
 
 /// DevTools docked to the right of the page, as Chrome docks it by
@@ -167,6 +173,7 @@ impl Default for BrowserUi {
             submenu: None,
             zoom_percent: 100,
             devtools: None,
+            downloads: None,
         }
     }
 }
@@ -194,6 +201,8 @@ pub struct UiLayout {
     pub bookmark: RectF,
     /// Profile button.
     pub profile: RectF,
+    /// Downloads button, when shown.
+    pub downloads: Option<RectF>,
     /// App menu button.
     pub menu: RectF,
     /// Total height of the chrome; page content starts below it.
@@ -241,11 +250,14 @@ impl BrowserUi {
         let reload = RectF::new(forward.x + pitch, by, b, b);
         let menu = RectF::new(width - m::TOOLBAR_TRAILING - b, by, b, b);
         let profile = RectF::new(menu.x - pitch, by, b, b);
+        // Chrome puts the downloads button before the profile button.
+        let downloads = self.downloads.map(|_| RectF::new(profile.x - pitch, by, b, b));
+        let before_buttons = downloads.unwrap_or(profile);
         let ox = m::OMNIBOX_X;
         let omnibox = RectF::new(
             ox,
             ty + (m::TOOLBAR_HEIGHT - m::OMNIBOX_HEIGHT) / 2.0,
-            (profile.x - m::OMNIBOX_TRAILING_GAP - ox).max(40.0),
+            (before_buttons.x - m::OMNIBOX_TRAILING_GAP - ox).max(40.0),
             m::OMNIBOX_HEIGHT,
         );
         let bs = m::OMNIBOX_ICON_BUTTON_SIZE;
@@ -261,6 +273,7 @@ impl BrowserUi {
             omnibox,
             bookmark,
             profile,
+            downloads,
             menu,
             top_height: Self::top_height(),
         }
@@ -291,6 +304,7 @@ impl BrowserUi {
             (l.menu, UiAction::Menu),
         ]
         .into_iter()
+        .chain(l.downloads.map(|r| (r, UiAction::Downloads)))
         .find_map(|(r, a)| r.contains(x, y).then_some(a))
     }
 }

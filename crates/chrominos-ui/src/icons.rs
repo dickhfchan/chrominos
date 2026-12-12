@@ -165,6 +165,25 @@ pub fn download(dl: &mut DisplayList, r: RectF, c: Color) {
     line(dl, vec![(cx - 6.5, cy + 3.0), (cx - 6.5, cy + 6.5), (cx + 6.5, cy + 6.5), (cx + 6.5, cy + 3.0)], STROKE, c);
 }
 
+/// The toolbar's downloads button: the arrow, in a ring that fills with
+/// `progress` while something downloads (Chrome's download toolbar button).
+pub fn download_progress(dl: &mut DisplayList, r: RectF, c: Color, track: Color, accent: Color, progress: Option<f32>) {
+    let (cx, cy) = center(r);
+    match progress {
+        Some(f) => {
+            ring(dl, cx, cy, 9.0, 9.0, 2.0, track);
+            let sweep = 360.0 * f.clamp(0.0, 1.0);
+            if sweep > 0.5 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                line(dl, arc(cx, cy, 9.0, -90.0, sweep, (sweep / 8.0).ceil().max(2.0) as u16), 2.0, accent);
+            }
+            line(dl, vec![(cx, cy - 4.5), (cx, cy + 3.0)], STROKE, c);
+            line(dl, vec![(cx - 3.0, cy), (cx, cy + 3.0), (cx + 3.0, cy)], STROKE, c);
+        }
+        None => download(dl, r, c),
+    }
+}
+
 /// Four rounded squares (tab groups).
 pub fn grid(dl: &mut DisplayList, r: RectF, c: Color) {
     let (cx, cy) = center(r);

@@ -64,6 +64,14 @@ pub enum PageAction {
         /// The encoded form data set.
         body: String,
     },
+    /// A link with a `download` attribute was followed (HTML §4.6.5):
+    /// download `url`, named `name` if the attribute gave one.
+    Download {
+        /// The link's URL.
+        url: Url,
+        /// The `download` attribute's value, if not empty.
+        name: Option<String>,
+    },
 }
 
 /// The focused text control and its caret (a character index).
@@ -98,7 +106,7 @@ impl Page {
     pub fn click(&mut self, x: f32, y: f32) -> PageAction {
         self.settle_scripts();
         let down = self.pointer_down(x, y);
-        if let PageAction::Navigate(_) | PageAction::Post { .. } = down {
+        if let PageAction::Navigate(_) | PageAction::Post { .. } | PageAction::Download { .. } = down {
             return down;
         }
         self.pointer_up(x, y)
@@ -115,8 +123,11 @@ impl Page {
             self.interact(|i| i.focus = to);
         }
         let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
-            if let Some(url) = self.link_at(x, y) {
-                return PageAction::Navigate(url);
+            if let Some((url, download)) = self.link_target_at(x, y) {
+                return match download {
+                    Some(name) => PageAction::Download { url, name },
+                    None => PageAction::Navigate(url),
+                };
             }
             if had_focus {
                 self.repaint();
@@ -521,6 +532,7 @@ impl Page {
         }
         let action = match outcome.navigation {
             Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
+            Some(Navigation::Download(url, name)) => Some(PageAction::Download { url, name }),
             Some(Navigation::SubmitForm(form, submitter)) => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
             None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
         };

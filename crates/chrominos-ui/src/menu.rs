@@ -122,6 +122,7 @@ impl MenuCommand {
                 | Self::CopyLink
                 | Self::DevTools
                 | Self::DeleteBrowsingData
+                | Self::Downloads
                 | Self::Open(_)
         )
     }

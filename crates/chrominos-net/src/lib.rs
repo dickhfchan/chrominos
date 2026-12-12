@@ -9,6 +9,7 @@
 mod cache;
 pub mod cookies;
 mod disk;
+pub mod download;
 pub mod encoding;
 mod limiter;
 mod replay;
@@ -76,6 +77,9 @@ pub enum NetError {
     Http(String),
     /// A malformed `data:` URL.
     BadDataUrl,
+    /// The navigation's response is a download, handed over as
+    /// [`download::take`]`(id)` (ADR-0043).
+    Download(u64),
 }
 
 impl fmt::Display for NetError {
@@ -86,6 +90,7 @@ impl fmt::Display for NetError {
             NetError::Io(e) => write!(f, "file error: {e}"),
             NetError::Http(e) => write!(f, "network error: {e}"),
             NetError::BadDataUrl => f.write_str("malformed data: URL"),
+            NetError::Download(_) => f.write_str("the response is a download"),
         }
     }
 }
@@ -358,11 +363,10 @@ fn dropped_connection(e: &NetError) -> bool {
 }
 
 /// One network fetch: the resource and its HTTP freshness lifetime.
-fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Option<&NavigationContext>) -> Result<(Resource, Duration), NetError> {
-    let _permit = limiter::acquire(&host_key(url), priority);
-    // The headers of each request in the redirect chain: `sec-fetch-site`
-    // and `referer` depend on the URL being requested.
-    let headers_for = |at: &Url| {
+/// The headers of one request of a document's redirect chain:
+/// `sec-fetch-site` and `referer` depend on the URL being requested.
+fn document_headers(at: &Url, nav: Option<&NavigationContext>) -> Vec<(String, String)> {
+    {
         let mut headers: Vec<(String, String)> = CLIENT_HINTS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         headers.push(("accept".into(), ACCEPT.to_owned()));
         headers.push(("accept-language".into(), "en-US,en;q=0.9".to_owned()));
@@ -379,7 +383,20 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
             }
         }
         headers
-    };
+    }
+}
+
+/// A navigation's GET, returned at its response's headers with the body
+/// still to read, and the connection slot it holds (a download's start).
+pub(crate) fn open_navigation(url: &Url, nav: &NavigationContext) -> Result<(Url, transport::Open, limiter::Permit), NetError> {
+    let permit = limiter::acquire(&host_key(url), Priority::High);
+    let (final_url, open) = open_following("GET", url, None, &|at: &Url| document_headers(at, Some(nav)), true)?;
+    Ok((final_url, open, permit))
+}
+
+fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Option<&NavigationContext>) -> Result<(Resource, Duration), NetError> {
+    let permit = limiter::acquire(&host_key(url), priority);
+    let headers_for = |at: &Url| document_headers(at, nav);
     let body = post.map(|b| {
         let mut h = vec![("content-type".to_owned(), "application/x-www-form-urlencoded".to_owned())];
         if let Some(nav) = nav
@@ -393,7 +410,11 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     if replay::offline() {
         return replay::replay(method, url, post.map(str::as_bytes)).map(|r| (r.into_resource(url), Duration::ZERO));
     }
-    let (final_url, resp) = send_following(method, url, body, &headers_for, true)?;
+    let (final_url, open) = open_following(method, url, body, &headers_for, true)?;
+    // A top-level navigation's response may be a download, decided at its
+    // headers (ADR-0043).
+    let (open, _permit) = if nav.is_some_and(|n| !n.frame) { download::divert(final_url.clone(), open, permit)? } else { (open, permit) };
+    let resp = open.read_all()?;
     let content_type = resp.header("content-type");
     let charset = content_type.and_then(encoding::charset_param);
     let mime_type = content_type.map_or_else(|| mime_from_path(url.path()).to_owned(), |v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
@@ -417,20 +438,7 @@ type RequestBody = (Vec<u8>, Vec<(String, String)>);
 /// answer) goes with the request it redirects to. A 301 or 302 to a POST,
 /// or a 303 to anything but GET or HEAD, continues as a GET without the
 /// body; 307 and 308 keep method and body. Returns the last URL and its
-/// response.
-fn send_following(
-    method: &str,
-    url: &Url,
-    body: Option<RequestBody>,
-    headers_for: &dyn Fn(&Url) -> Vec<(String, String)>,
-    credentials: bool,
-) -> Result<(Url, transport::Raw), NetError> {
-    let (url, open) = open_following(method, url, body, headers_for, credentials)?;
-    Ok((url, open.read_all()?))
-}
-
-/// [`send_following`], returning when the last response's headers are
-/// here, with its body still to read.
+/// response, at its headers, with the body still to read.
 fn open_following(
     method: &str,
     url: &Url,
@@ -720,7 +728,7 @@ fn open_request(req: &Request) -> Result<(Url, transport::Open, limiter::Permit)
     Ok((url, open, permit))
 }
 
-fn fetch_data_url(url: &Url) -> Result<Resource, NetError> {
+pub(crate) fn fetch_data_url(url: &Url) -> Result<Resource, NetError> {
     let s = url.as_str().strip_prefix("data:").ok_or(NetError::BadDataUrl)?;
     let (meta, payload) = s.split_once(',').ok_or(NetError::BadDataUrl)?;
     let is_base64 = meta.ends_with(";base64");

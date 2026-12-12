@@ -825,6 +825,17 @@ impl Host {
                 }
                 HostValue::Undefined
             }
+            "download" => {
+                let from = self.base.clone();
+                if let Ok(u) = Url::parse(&s(0)) {
+                    // Chrome honours `download` only for the document's
+                    // origin, `data:` and `blob:` (else it navigates).
+                    let same = matches!(u.scheme(), "data" | "blob") || from.as_ref().is_some_and(|f| f.origin() == u.origin() || (f.scheme() == "file" && u.scheme() == "file"));
+                    let name = Some(s(1).trim().to_owned()).filter(|n| !n.is_empty());
+                    self.navigation = Some(if same { crate::Navigation::Download(u, name) } else { crate::Navigation::Url(u) });
+                }
+                HostValue::Undefined
+            }
             "scrollToFragment" => {
                 self.fragment_scroll = true;
                 HostValue::Undefined

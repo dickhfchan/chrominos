@@ -109,6 +109,8 @@
       <div><div class="label">Cookies and other site data</div><div class="counter" id="count-cookies">&nbsp;</div></div></div>
     <div class="type on" data-type="cache"><div class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></div>
       <div><div class="label">Cached images and files</div><div class="counter" id="count-cache">&nbsp;</div></div></div>
+    <div class="type on" data-type="downloads"><div class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></div>
+      <div><div class="label">Download history</div><div class="counter" id="count-downloads">&nbsp;</div></div></div>
   </div>
   <div class="buttons"><button class="cancel" id="cancel">Cancel</button><button class="delete" id="delete">Delete from this device</button></div>
 </div>
@@ -136,6 +138,8 @@
     if (!c) return;
     document.getElementById('count-cookies').textContent = c.sites === 0 ? 'None' : `From ${c.sites} site${c.sites === 1 ? '' : 's'}`;
     document.getElementById('count-cache').textContent = sizeText(c.cacheBytes);
+    const d = c.downloads ?? 0;
+    document.getElementById('count-downloads').textContent = d === 0 ? 'None' : `${d} item${d === 1 ? '' : 's'}`;
   };
 
   const render = () => {
@@ -186,7 +190,7 @@
   document.getElementById('cancel').addEventListener('click', close);
   document.getElementById('delete').addEventListener('click', () => {
     const on = (type) => types.some((t) => t.dataset.type === type && t.classList.contains('on'));
-    send('browsingData.delete', { since: since(), cookies: on('cookies'), cache: on('cache') });
+    send('browsingData.delete', { since: since(), cookies: on('cookies'), cache: on('cache'), downloads: on('downloads') });
     close();
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('open')) close(); });

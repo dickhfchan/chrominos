@@ -447,6 +447,25 @@ cookie and `localStorage`, `Page.navigate` opens the dialog,
 `Runtime.evaluate` reads the counters and clicks Delete, and the cookie
 and `Local Storage.json` files are read back empty.
 
+**Downloads against Chrome** (ADR-0043). A small local server
+(Python's `http.server`, scratch) serves a 1 MB zip as an attachment
+(quickly, and slowly in 20 parts half a second apart), an
+`application/octet-stream` file and a page linking to them, one link with
+`download=saved.html`. Chrome headless with a scratch profile downloads
+them (`Browser.setDownloadBehavior` into a scratch folder) and
+`chrome://downloads` is screenshot at 2×, finished and mid-download.
+Chrominos runs in a window with a scratch profile and
+`CHROMINOS_DOWNLOAD_DIR`; over CDP, `Page.navigate` to the attachment and
+the binary file, and `Runtime.evaluate` clicks the `download` links (the
+page needs a script for an execution context). Checked: the tab's URL
+does not change; the folder holds `report 2026.zip`, `report 2026
+(1).zip`, `blob.bin`, `saved.html` as Chrome names them, and a
+`.crdownload` while the slow one runs; `chrominos://downloads` lists them
+newest first with Chrome's status line, and the window screenshot
+(`screencapture -l`) matches Chrome's page within 2 px; after a restart
+the list is read back from `Downloads.json`, and deleting download history
+(All time) empties it and leaves the files.
+
 **DevTools against Chrome.** The DevTools Protocol (ADR-0041) is checked
 by running one sequence of calls against Chrominos and against headless
 Chrome on the same page and diffing what comes back: console messages and

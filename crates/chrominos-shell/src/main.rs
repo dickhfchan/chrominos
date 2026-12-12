@@ -13,6 +13,7 @@ mod browser;
 mod compositor;
 mod devtools;
 mod dock;
+mod downloads;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
@@ -128,7 +129,9 @@ fn main() -> ExitCode {
                 // localStorage beside the cookies, kept or not with them.
                 chrominos_engine::enable_local_storage(&file.with_file_name("Local Storage.json"));
             }
-            let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs).map_err(|e| e.to_string()));
+            // The download list beside them too (none in Incognito).
+            let downloads = cookie_file().map(|f| f.with_file_name("Downloads.json"));
+            let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs, downloads).map_err(|e| e.to_string()));
             chrominos_net::save_cookies();
             chrominos_engine::save_local_storage();
             r
@@ -191,7 +194,7 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
     let top = chrominos_ui::BrowserUi::top_height() as u32;
     let mut b = browser::Browser::new(Viewport::new(width, height.saturating_sub(top).max(1)));
     let req = b.new_tab(url.clone());
-    let result = browser::execute(&req);
+    let result = browser::execute(&req).map_err(|e| e.to_string());
     b.complete(req.tab_id, req.nav_id, result, &req.url);
     use chrominos_ui::Submenu;
     let submenu = match submenu {

@@ -598,7 +598,10 @@
   function activate(el) {
     for (let n = el; n; n = n.parentNode) {
       if (!(n instanceof Element)) break;
-      if (n.localName === 'a' && aHas(n, 'href')) { navigate(aGet(n, 'href')); return; }
+      if (n.localName === 'a' && aHas(n, 'href')) {
+        if (aHas(n, 'download')) { const r = H('resolve', String(aGet(n, 'href'))); if (r) H('download', r, aGet(n, 'download')); return; }
+        navigate(aGet(n, 'href')); return;
+      }
       const type = (aGet(n, 'type') || '').toLowerCase();
       if ((n.localName === 'button' && type !== 'button' && type !== 'reset') || (n.localName === 'input' && (type === 'submit' || type === 'image'))) {
         const form = n.closest('form');

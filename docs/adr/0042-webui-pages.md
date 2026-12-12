@@ -45,9 +45,11 @@ get. Chrome is the oracle for how they look and behave.
   * *Cached images and files*: cached files (responses and compiled
     scripts) **written** in the range, and the memory cache whole (it keeps
     no times). Counter: the bytes in the range ("Less than 1 MB", "N MB").
-  Rows Chrome has for data Chrominos does not keep yet (browsing and
-  download history, passwords, autofill, site settings) are left out until
-  those exist; "Manage other Google data" is Google's and left out.
+  * *Download history* (added with downloads, ADR-0043): downloads
+    started in the range are forgotten, their files kept. Counter: "None"
+    or "N items".
+  Rows Chrome has for data Chrominos does not keep yet (browsing history,
+  passwords, autofill, site settings) are left out until those exist; "Manage other Google data" is Google's and left out.
 
 ## Consequences
 * History, Downloads, Bookmarks and Settings follow as `chrominos://`

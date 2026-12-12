@@ -34,6 +34,8 @@ pub use chrominos_net::{NavigationContext, fixup_url};
 /// Keeps compiled scripts on disk between runs (ADR-0029).
 pub use chrominos_js::enable_bytecode_cache;
 pub use chrominos_js::{enable_local_storage, save_local_storage};
+/// `chrominos.send` for the browser's own pages (ADR-0042).
+pub use chrominos_js::webui;
 /// A decoded video frame (ADR-0034).
 pub use chrominos_media::Frame as VideoFrame;
 /// Where a video was left transparent for a layer to show it (ADR-0034).
@@ -374,6 +376,8 @@ impl Page {
         let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session, media);
         page.load_navigation = match load_navigation {
             Some(chrominos_js::Navigation::Url(u)) => Some(u),
+            // A download started during load is not a navigation.
+            Some(chrominos_js::Navigation::Download(..)) => None,
             // A form submitted by script during load: GET forms only.
             Some(chrominos_js::Navigation::SubmitForm(form, submitter)) => match page.submit(form, submitter) {
                 Some(PageAction::Navigate(u)) => Some(u),
@@ -915,6 +919,14 @@ impl Page {
     /// against the document URL.
     #[must_use]
     pub fn link_at(&self, x: f32, y: f32) -> Option<Url> {
+        self.link_target_at(x, y).map(|(u, _)| u)
+    }
+
+    /// The link at `(x, y)` and, when it is to be downloaded (a `download`
+    /// attribute on a link to the document's own origin, a `data:` or a
+    /// `blob:` URL, as Chrome allows; HTML §4.6.5), the name the attribute
+    /// gives it (`None` when empty).
+    pub(crate) fn link_target_at(&self, x: f32, y: f32) -> Option<(Url, Option<Option<String>>)> {
         let root = self.layout.root.as_ref()?;
         let mut node: Option<NodeId> = hit_test(root, x, y, &self.scroll_offsets);
         while let Some(n) = node {
@@ -922,12 +934,23 @@ impl Page {
                 && el.local_name == "a"
                 && let Some(href) = el.attr("href")
             {
-                return resolve(doc_base(&self.document, self.url.as_ref()).as_ref(), href);
+                let url = resolve(doc_base(&self.document, self.url.as_ref()).as_ref(), href)?;
+                let download = el.attr("download").filter(|_| download_allowed(self.url.as_ref(), &url)).map(|n| Some(n.trim().to_owned()).filter(|n| !n.is_empty()));
+                return Some((url, download));
             }
             node = self.document.node(n).parent();
         }
         None
     }
+}
+
+/// Whether a link's `download` attribute is honoured: Chrome ignores it on
+/// a link to another origin (it navigates, and the response decides).
+pub(crate) fn download_allowed(from: Option<&Url>, to: &Url) -> bool {
+    matches!(to.scheme(), "data" | "blob") || from.is_some_and(|f| f.origin() == to.origin() || (f.scheme() == "file" && to.scheme() == "file"))
+}
+
+impl Page {
 }
 
 /// Parses a `<meta http-equiv=refresh>` `content` value (HTML §4.2.5.3,
@@ -3083,6 +3106,35 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(p.title(), "frame got reply");
+    }
+
+    /// `<a download>` (HTML §4.6.5) downloads a link to the page's own
+    /// origin, named by the attribute; Chrome ignores it on other origins,
+    /// as for a script's `click()`.
+    #[test]
+    fn links_with_download_attributes_download() {
+        let html = "<!doctype html><style>a{display:block;height:20px}</style>\
+            <a id=named href=/r.zip download=' q3.zip '>a</a><a id=bare href=/r.zip download>b</a>\
+            <a id=other href=https://elsewhere.test/r.zip download=x.zip>c</a><a id=plain href=/p>d</a>";
+        let base = Url::parse("https://site.test/dir/").unwrap();
+        let mut p = Page::from_html(html, Some(base.clone()), Viewport::new(400, 200));
+        let at = |p: &Page, id| centre(p, id);
+        let r = Url::parse("https://site.test/r.zip").unwrap();
+        let (x, y) = at(&p, "named");
+        assert_eq!(p.click(x, y), PageAction::Download { url: r.clone(), name: Some("q3.zip".into()) });
+        let (x, y) = at(&p, "bare");
+        assert_eq!(p.click(x, y), PageAction::Download { url: r.clone(), name: None });
+        let (x, y) = at(&p, "other");
+        assert_eq!(p.click(x, y), PageAction::Navigate(Url::parse("https://elsewhere.test/r.zip").unwrap()));
+        let (x, y) = at(&p, "plain");
+        assert_eq!(p.click(x, y), PageAction::Navigate(Url::parse("https://site.test/p").unwrap()));
+
+        // A script's click() on such a link.
+        let scripted = format!("{html}<div id=go style=height:20px onclick=\"document.getElementById('bare').click()\">e</div><script>0</script>");
+        let mut p = Page::from_html(&scripted, Some(base), Viewport::new(400, 200));
+        let (x, y) = at(&p, "go");
+        let action = p.click(x, y);
+        assert_eq!(action, PageAction::Download { url: r, name: None });
     }
 
     #[test]

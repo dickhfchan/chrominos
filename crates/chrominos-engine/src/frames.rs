@@ -150,7 +150,7 @@ impl Page {
                 match page.poll_scripts() {
                     PageAction::Repaint => changed = true,
                     PageAction::Navigate(u) => navigations.push((node, u)),
-                    PageAction::Post { .. } | PageAction::Ignored => {}
+                    PageAction::Post { .. } | PageAction::Download { .. } | PageAction::Ignored => {}
                 }
             }
         }

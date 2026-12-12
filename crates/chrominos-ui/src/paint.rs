@@ -92,6 +92,10 @@ impl BrowserUi {
     }
 
     fn paint_toolbar(&self, dl: &mut DisplayList, l: &UiLayout, t: &Theme) {
+        if let (Some(r), Some(progress)) = (l.downloads, self.downloads) {
+            self.hover_circle(dl, UiAction::Downloads, r, t);
+            icons::download_progress(dl, r, t.icon, t.toolbar_separator, t.accent, progress);
+        }
         for (r, action, enabled) in [
             (l.back, UiAction::Back, self.can_go_back),
             (l.forward, UiAction::Forward, self.can_go_forward),

@@ -76,6 +76,8 @@ pub struct PageView {
     pub meta_refresh: Option<(f32, Url)>,
     /// Where a wheel turn may scroll an element.
     pub scroll_regions: Vec<ScrollRegion>,
+    /// Find in page, while open: the active match and the count.
+    pub find: Option<chrominos_engine::FindResult>,
 }
 
 impl PageView {
@@ -91,6 +93,7 @@ impl PageView {
             favicon_url: page.favicon_url(),
             meta_refresh: page.meta_refresh(),
             scroll_regions: page.scroll_regions(),
+            find: page.find_result(),
         }
     }
 

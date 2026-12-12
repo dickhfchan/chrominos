@@ -136,6 +136,9 @@ struct App {
     /// The page whose title history has, and that title: a later title
     /// the page sets goes to history too.
     titled: Option<(u64, Url, String)>,
+    /// The last query searched for, offered when the find bar opens again
+    /// (Chrome's find pasteboard).
+    last_find: String,
 }
 
 /// Runs the browser until the window closes, with a tab for each of
@@ -185,6 +188,7 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         dock: crate::dock::Dock::new(event_loop.create_proxy()),
         downloaded: false,
         titled: None,
+        last_find: String::new(),
     };
     if let Some(port) = debugging_port {
         app.start_devtools(port);
@@ -332,6 +336,9 @@ impl App {
         }
         self.browser.sync_ui(&mut self.ui);
         self.record_title();
+        if let Some(bar) = &mut self.ui.find {
+            bar.result = self.browser.active_page().and_then(|h| h.view().find).map(|r| (r.active, r.total));
+        }
         self.ui.downloads = crate::downloads::button(self.downloaded);
         let tabs: Vec<u64> = self.browser.tabs.iter().map(|t| t.id).collect();
         self.dock.retain(&tabs);
@@ -413,6 +420,26 @@ impl App {
             // Chrome opens its download bubble; Chrominos, the page it
             // links to.
             UiAction::Downloads => Some(self.browser.show_singleton(Url::parse("chrominos://downloads").expect("valid"))),
+            UiAction::FindField => {
+                if let Some(bar) = &mut self.ui.find {
+                    bar.field.focused = true;
+                }
+                self.ui.omnibox.focused = false;
+                self.blur_page();
+                None
+            }
+            UiAction::FindPrevious => {
+                self.find_step(-1);
+                None
+            }
+            UiAction::FindNext => {
+                self.find_step(1);
+                None
+            }
+            UiAction::FindClose => {
+                self.close_find();
+                None
+            }
             UiAction::Back => self.browser.back(),
             UiAction::Forward => self.browser.forward(),
             UiAction::Reload => self.browser.reload(),
@@ -423,6 +450,10 @@ impl App {
                 None
             }
             UiAction::SelectTab(i) => {
+                // The find bar belongs to the tab it was opened in.
+                if i != self.browser.active {
+                    self.close_find();
+                }
                 self.browser.select(i);
                 self.ui.omnibox.focused = false;
                 None
@@ -477,6 +508,10 @@ impl App {
     /// Runs an app-menu command; a navigation it starts is returned.
     fn menu_command(&mut self, c: MenuCommand, event_loop: &ActiveEventLoop) -> Option<LoadRequest> {
         match c {
+            MenuCommand::Find => {
+                self.open_find();
+                None
+            }
             MenuCommand::History => Some(self.browser.show_singleton(Url::parse("chrominos://history").expect("valid"))),
             MenuCommand::Downloads => Some(self.browser.show_singleton(Url::parse("chrominos://downloads").expect("valid"))),
             MenuCommand::DeleteBrowsingData => Some(self.browser.show_settings(Url::parse("chrominos://settings/clearBrowserData").expect("valid"))),
@@ -678,6 +713,42 @@ impl App {
         true
     }
 
+    /// Whether the find bar's field has the keyboard.
+    fn find_focused(&self) -> bool {
+        self.ui.find.as_ref().is_some_and(|b| b.field.focused)
+    }
+
+    /// ⌘F: opens the find bar (with the last query, selected, as Chrome
+    /// offers it) or focuses it again, and searches.
+    fn open_find(&mut self) {
+        let last = self.last_find.clone();
+        let bar = self.ui.find.get_or_insert_with(|| chrominos_ui::FindBar { field: chrominos_ui::Omnibox { text: last, ..Default::default() }, result: None });
+        bar.field.focused = true;
+        bar.field.select_all = true;
+        self.ui.omnibox.focused = false;
+        self.ui.menu_open = false;
+        self.blur_page();
+        self.find_step(0);
+    }
+
+    /// Searches the active page for the bar's query: `step` 0 for a new
+    /// or changed query, 1 for the next match, -1 for the previous.
+    fn find_step(&mut self, step: i32) {
+        let Some(bar) = &self.ui.find else { return };
+        let query = bar.field.text.clone();
+        self.last_find.clone_from(&query);
+        self.to_active_page(move |p, _| p.find(&query, step));
+        self.refresh();
+    }
+
+    /// Closes the find bar; the page's marks go.
+    fn close_find(&mut self) {
+        if self.ui.find.take().is_some() {
+            self.to_active_page(|p, _| p.stop_finding());
+        }
+        self.refresh();
+    }
+
     /// A tab committed a page: history gets a visit (ADR-0044).
     fn record_visit(&mut self, tab_id: u64) {
         let Some(tab) = self.browser.tabs.iter().find(|t| t.id == tab_id) else { return };
@@ -749,6 +820,9 @@ impl App {
             return;
         }
         self.ui.omnibox.focused = false;
+        if let Some(bar) = &mut self.ui.find {
+            bar.field.focused = false;
+        }
         let top = BrowserUi::top_height();
         if y >= top {
             let (x, doc_y) = self.to_page(x, y);
@@ -898,6 +972,18 @@ impl App {
                 return;
             }
         }
+        // ⌘F: Find; ⌘G and ⇧⌘G: next and previous match.
+        if cmd && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyF) {
+            self.open_find();
+            return;
+        }
+        if cmd && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyG) {
+            if self.ui.find.is_none() {
+                self.open_find();
+            }
+            self.find_step(if self.modifiers.shift_key() { -1 } else { 1 });
+            return;
+        }
         // ⌘Y: History.
         if cmd && !self.modifiers.alt_key() && !self.modifiers.shift_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyY) {
             if let Some(r) = self.menu_command(MenuCommand::History, event_loop) {
@@ -954,6 +1040,12 @@ impl App {
                         });
                         return;
                     }
+                    "a" if self.find_focused() => {
+                        if let Some(bar) = &mut self.ui.find {
+                            bar.field.select_all = true;
+                        }
+                        None
+                    }
                     "a" if self.ui.omnibox.focused => {
                         self.ui.omnibox.select_all = true;
                         None
@@ -984,7 +1076,12 @@ impl App {
                         if line.is_empty() {
                             return;
                         }
-                        if self.ui.omnibox.focused {
+                        if self.find_focused() {
+                            if let Some(bar) = &mut self.ui.find {
+                                bar.field.insert(line.trim());
+                            }
+                            self.find_step(0);
+                        } else if self.ui.omnibox.focused {
                             self.ui.omnibox.insert(line.trim());
                         } else {
                             // Into the page's focused field, if it has one.
@@ -1006,6 +1103,34 @@ impl App {
         if self.ui.menu_open && event.logical_key == Key::Named(NamedKey::Escape) {
             self.ui.menu_escape();
             self.refresh();
+            return;
+        }
+        if self.find_focused() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Enter) => self.find_step(if self.modifiers.shift_key() { -1 } else { 1 }),
+                Key::Named(NamedKey::Escape) => self.close_find(),
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(bar) = &mut self.ui.find {
+                        bar.field.backspace();
+                    }
+                    self.find_step(0);
+                }
+                _ => {
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        if let Some(bar) = &mut self.ui.find {
+                            bar.field.insert(text);
+                        }
+                        self.find_step(0);
+                    }
+                }
+            }
+            return;
+        }
+        // Esc closes the find bar from the page too.
+        if self.ui.find.is_some() && !self.ui.omnibox.focused && event.logical_key == Key::Named(NamedKey::Escape) {
+            self.close_find();
             return;
         }
         if self.ui.omnibox.focused {
@@ -1200,6 +1325,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.browser.complete(req.tab_id, req.nav_id, result, &req.url) {
                     if committed {
                         self.record_visit(req.tab_id);
+                    }
+                    // The open find bar searches the new page.
+                    if self.ui.find.is_some() && self.browser.active_tab().id == req.tab_id {
+                        self.find_step(0);
                     }
                     self.update_viewport();
                     if std::mem::take(&mut self.open_devtools) {

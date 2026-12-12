@@ -126,6 +126,7 @@ impl MenuCommand {
                 | Self::DeleteBrowsingData
                 | Self::Downloads
                 | Self::History
+                | Self::Find
                 | Self::Open(_)
         )
     }
@@ -609,7 +610,7 @@ impl Lists<'_> {
 }
 
 /// A white panel with a soft shadow and a hairline edge.
-fn paint_panel(dl: &mut DisplayList, p: RectF) {
+pub(crate) fn paint_panel(dl: &mut DisplayList, p: RectF) {
     for (grow, alpha) in [(6.0, 5u8), (3.0, 9), (1.0, 22)] {
         dl.push(DisplayItem::FillRoundedRect {
             rect: RectF::new(p.x - grow, p.y - grow + 1.0, p.w + 2.0 * grow, p.h + 2.0 * grow),

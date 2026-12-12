@@ -72,9 +72,37 @@ fn color(c: Rgba) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a)
 }
 
+/// Marks painted under parts of text runs (find in page): for a run
+/// ([`TextMarks::key`]), `(start x, end x, colour)` relative to the
+/// fragment's origin, drawn from the ascent to the descent.
+#[derive(Clone, Debug, Default)]
+pub struct TextMarks(HashMap<MarkKey, Vec<(f32, f32, Color)>>);
+
+/// Identifies a text fragment within one layout ([`TextMarks::key`]).
+pub type MarkKey = (usize, u32, u32);
+
+impl TextMarks {
+    /// The key of a text fragment: its shaped run's address (shared by
+    /// fragments of the same text, as shaping is cached) and its origin.
+    #[must_use]
+    pub fn key(run: &Arc<chrominos_text::ShapedRun>, origin: (f32, f32)) -> MarkKey {
+        (Arc::as_ptr(run) as usize, origin.0.to_bits(), origin.1.to_bits())
+    }
+
+    /// The marks of fragment `key`, to add to.
+    pub fn entry(&mut self, key: MarkKey) -> std::collections::hash_map::Entry<'_, MarkKey, Vec<(f32, f32, Color)>> {
+        self.0.entry(key)
+    }
+
+    fn of(&self, t: &TextFragment) -> &[(f32, f32, Color)] {
+        self.0.get(&Self::key(&t.run, t.origin)).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Builds the display list for a laid-out document.
 ///
-/// `body` identifies the `<body>` element for background propagation.
+/// `body` identifies the `<body>` element for background propagation;
+/// `marks` are painted under the text they name (find in page).
 #[must_use]
 pub fn paint_document(
     layout: &LayoutResult,
@@ -82,6 +110,7 @@ pub fn paint_document(
     images: &HashMap<NodeId, Arc<Bitmap>>,
     css_images: &CssImages,
     scroll: &HashMap<NodeId, (f32, f32)>,
+    marks: &TextMarks,
 ) -> DisplayList {
     let mut dl = DisplayList::default();
     let doc_rect = RectF::new(0.0, 0.0, layout.document_width, layout.document_height);
@@ -110,7 +139,7 @@ pub fn paint_document(
 
     let icon = broken_image_icon();
     let broken_images = images.values().any(|b| Arc::ptr_eq(b, &icon));
-    let mut painter = Painter { dl, skip_background, images, css_images, scroll, transform_depth: 0, broken_images };
+    let mut painter = Painter { dl, skip_background, images, css_images, scroll, transform_depth: 0, broken_images, marks };
     let translucent = root.style.opacity < 1.0;
     if translucent {
         painter.dl.push(DisplayItem::PushOpacity(root.style.opacity));
@@ -313,6 +342,7 @@ struct Painter<'i> {
     images: &'i HashMap<NodeId, Arc<Bitmap>>,
     css_images: &'i CssImages,
     scroll: &'i HashMap<NodeId, (f32, f32)>,
+    marks: &'i TextMarks,
     /// Transformed stacking contexts being painted (fixed boxes inside one
     /// are positioned against it and scroll with it).
     transform_depth: u32,
@@ -1006,6 +1036,10 @@ impl Painter<'_> {
             return;
         }
         let (x0, baseline) = t.origin;
+        for &(a, b, mark) in self.marks.of(t) {
+            let top = baseline - t.metrics.ascent;
+            self.dl.push(DisplayItem::FillRect { rect: RectF::new(x0 + a, top, b - a, t.metrics.ascent + t.metrics.descent), color: mark });
+        }
         let c = color(t.style.color);
         let glyphs: Vec<PositionedGlyph> = t
             .run

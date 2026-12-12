@@ -35,13 +35,14 @@ impl BrowserUi {
                 dl.push(DisplayItem::PopClip);
             }
         }
+        self.paint_find(&mut dl, width, &t, fonts);
         if self.menu_open {
             self.paint_menu(&mut dl, &l, &t, fonts);
         }
         dl
     }
 
-    fn hover_circle(&self, dl: &mut DisplayList, action: UiAction, r: RectF, t: &Theme) {
+    pub(crate) fn hover_circle(&self, dl: &mut DisplayList, action: UiAction, r: RectF, t: &Theme) {
         if self.hovered == Some(action) {
             dl.push(DisplayItem::FillCircle { cx: r.x + r.w / 2.0, cy: r.y + r.h / 2.0, r: r.w / 2.0, color: t.button_hover });
         }

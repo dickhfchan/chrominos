@@ -66,6 +66,8 @@ pub use chrominos_js::clock as log_clock;
 
 mod animations;
 mod devtools;
+mod find;
+pub use find::FindResult;
 mod preload;
 mod script;
 mod fonts;
@@ -135,6 +137,8 @@ pub struct Page {
     /// The element DevTools highlights (Overlay.highlightNode), drawn over
     /// the page.
     devtools_highlight: Option<NodeId>,
+    /// Find in page, while open (ADR-0045).
+    find: Option<find::FindState>,
     /// DevTools' "select an element" mode: the pointer highlights what it
     /// is over and a press picks it, instead of reaching the page.
     devtools_inspect: bool,
@@ -413,6 +417,7 @@ impl Page {
             animations: animations::Animations::default(),
             devtools: None,
             devtools_highlight: None,
+            find: None,
             devtools_inspect: false,
             images,
             scroll_offsets: HashMap::new(),
@@ -547,11 +552,12 @@ impl Page {
     fn repaint(&mut self) {
         let t = Instant::now();
         self.images.sync_canvases(&self.document);
-        self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets));
+        let marks = self.find_marks();
+        self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.
             self.display_list =
-                Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets));
+                Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
             self.paint_caret();
         }
         self.paint_devtools_highlight();

@@ -12,7 +12,9 @@
 //! and were calibrated against Chrome window captures with
 //! `scripts/compare-ui.sh`.
 
+mod find;
 mod icons;
+pub use find::{FindBar, FindLayout};
 mod menu;
 pub mod metrics;
 mod paint;
@@ -93,6 +95,14 @@ pub enum UiAction {
     Profile,
     /// The downloads button (shown once there was a download).
     Downloads,
+    /// The find bar's query field (or its background).
+    FindField,
+    /// The find bar's previous-match button.
+    FindPrevious,
+    /// The find bar's next-match button.
+    FindNext,
+    /// The find bar's close button.
+    FindClose,
     /// The app menu (⋮): opens or closes it.
     Menu,
     /// A command chosen in the app menu.
@@ -127,6 +137,8 @@ pub struct BrowserUi {
     /// something (as Chrome shows it): `Some(None)` idle, `Some(Some(f))`
     /// with the share `f` of what is downloading received (ADR-0043).
     pub downloads: Option<Option<f32>>,
+    /// The find bar, while open (ADR-0045).
+    pub find: Option<FindBar>,
 }
 
 /// DevTools docked to the right of the page, as Chrome docks it by
@@ -174,6 +186,7 @@ impl Default for BrowserUi {
             zoom_percent: 100,
             devtools: None,
             downloads: None,
+            find: None,
         }
     }
 }
@@ -284,6 +297,9 @@ impl BrowserUi {
     pub fn hit_test(&self, width: f32, x: f32, y: f32) -> Option<UiAction> {
         if self.menu_open {
             return self.menu_hit_test(width, x, y);
+        }
+        if let Some(a) = self.find_layout(width).and_then(|f| f.hit(x, y)) {
+            return Some(a);
         }
         let l = self.layout(width);
         if let Some(i) = l.tab_close.iter().position(|r| r.contains(x, y)) {

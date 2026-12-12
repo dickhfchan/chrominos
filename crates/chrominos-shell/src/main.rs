@@ -94,6 +94,12 @@ enum Cmd {
         /// more-tools or help.
         #[arg(long)]
         submenu: Option<String>,
+        /// Open the find bar searching for this.
+        #[arg(long)]
+        find: Option<String>,
+        /// Then press Enter in it this many times (next match).
+        #[arg(long, default_value_t = 0)]
+        find_next: u32,
     },
     /// Print the DOM tree and the laid-out fragment tree.
     Dump {
@@ -140,7 +146,9 @@ fn main() -> ExitCode {
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
-        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu }) => screenshot_ui(&url, &output, width, height, scale, menu, submenu.as_deref()),
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next }) => {
+            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), find.as_deref().map(|q| (q, find_next)))
+        }
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
     match result {
@@ -191,7 +199,7 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     Ok(())
 }
 
-fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, menu: bool, submenu: Option<&str>) -> Result<(), String> {
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), find: Option<(&str, u32)>) -> Result<(), String> {
     let url = parse_url(url)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let top = chrominos_ui::BrowserUi::top_height() as u32;
@@ -211,6 +219,27 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
     };
     let mut ui = chrominos_ui::BrowserUi { menu_open: menu || submenu.is_some(), submenu, ..chrominos_ui::BrowserUi::default() };
     b.sync_ui(&mut ui);
+    if let Some((query, presses)) = find {
+        // As ⌘F, typing the query, then Enter `presses` times.
+        let q = query.to_owned();
+        let host = b.active_page().ok_or("no page")?;
+        let host_id = host.id();
+        let scroll = host.call(move |p| {
+            p.find(&q, 0);
+            for _ in 0..presses {
+                p.find(&q, 1);
+            }
+            p.take_scroll_request()
+        });
+        // The page's view is published after the job; wait for it.
+        let _ = host.call(|_| ());
+        let result = host.view().find.map(|r| (r.active, r.total));
+        if let Some(Some(y)) = scroll {
+            b.scroll_page_to(host_id, y);
+            let _ = b.active_page().and_then(|h| h.call(|_| ()));
+        }
+        ui.find = Some(chrominos_ui::FindBar { field: chrominos_ui::Omnibox { text: query.to_owned(), focused: true, select_all: false }, result });
+    }
     #[allow(clippy::cast_precision_loss)]
     let canvas = frame::compose(&b, &ui, width as f32, height as f32, scale).map_err(|e| e.to_string())?;
     canvas.save_png(output).map_err(|e| e.to_string())?;

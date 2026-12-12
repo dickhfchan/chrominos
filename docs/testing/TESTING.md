@@ -466,6 +466,14 @@ newest first with Chrome's status line, and the window screenshot
 the list is read back from `Downloads.json`, and deleting download history
 (All time) empties it and leaves the files.
 
+**Find in page** (ADR-0045). `chrominos screenshot-ui URL --find QUERY
+--find-next N --scale 2` renders the window with the find bar open after
+N presses of Enter, scrolled as the window would be; on a local page of
+40 paragraphs with "fox", "Foxes" and "FOX" in each it reports 160
+matches and marks the 11th orange, and a match far down is centred.
+Chrome's find bar itself is browser UI and cannot be captured headless;
+compare it by eye in a visible scratch Chrome.
+
 **History against Chrome** (ADR-0044). Local pages (`http.server` on a
 scratch folder: three titled pages and one whose script sets its title
 after 300 ms) are visited in Chrome headless with a scratch profile,

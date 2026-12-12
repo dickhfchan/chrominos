@@ -488,9 +488,11 @@ fn blit_over(out: &mut tiny_skia::Pixmap, x: i32, y: i32, src: &tiny_skia::Pixma
     let odata = out.data_mut();
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     for oy in y0 as usize..y1 as usize {
-        let sy = oy - y as usize;
+        // `y` and `x` may be negative (the source starts above or left of
+        // the output): subtract in i64.
+        let sy = (oy as i64 - y) as usize;
         for ox in x0 as usize..x1 as usize {
-            let sx = ox - x as usize;
+            let sx = (ox as i64 - x) as usize;
             let s = &sdata[(sy * sw + sx) * 4..(sy * sw + sx) * 4 + 4];
             let cov = mdata.map_or(255u32, |m| u32::from(m[oy * ow + ox]));
             if s[3] == 0 || cov == 0 {

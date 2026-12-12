@@ -138,6 +138,14 @@ test in `chrominos-ui`.
 
 Window capture fails while the screen is locked; the script reports this.
 
+The app menu (ADR-0040) is not drawn by headless Chrome, so it is checked
+against a capture of Chrome's open menu instead:
+`chrominos screenshot-ui page.html --menu --scale 2` (add `--submenu
+more-tools`, `find-and-edit`, `cast-save-share` or `help` for a submenu).
+Its sizes and colours were measured on Chrome's macOS menu: 322 DIP wide,
+32 DIP rows, 42 DIP section headers, 55 DIP tiles; the layout is pinned by
+`menu_opens_under_its_button_and_hit_tests`.
+
 `chrominos screenshot-ui` uses the same `frame::compose` as the live window,
 so the capture is exactly what users see. Calibrate the UI by changing
 `crates/chrominos-ui/src/metrics.rs` and `theme.rs`, not the painting code.

@@ -168,7 +168,11 @@ fn paint_active_tab_shape(dl: &mut DisplayList, r: RectF, t: &Theme) {
 }
 
 pub(crate) fn ui_font(fonts: &FontContext, size: f32) -> Font {
-    Font { face: fonts.select(&[FamilyName::SystemUi, FamilyName::SansSerif], 400, false), size }
+    ui_font_weight(fonts, size, 400)
+}
+
+pub(crate) fn ui_font_weight(fonts: &FontContext, size: f32, weight: u16) -> Font {
+    Font { face: fonts.select(&[FamilyName::SystemUi, FamilyName::SansSerif], weight, false), size }
 }
 
 /// Shapes and appends single-line text vertically centred on `cy`, elided

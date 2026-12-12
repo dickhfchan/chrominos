@@ -20,7 +20,7 @@ pub mod theme;
 pub mod url_display;
 
 use chrominos_gfx::RectF;
-pub use menu::{MenuCommand, MenuLayout};
+pub use menu::{Group, MenuCommand, MenuLayout, Row, Submenu, SubmenuLayout, Trailing};
 use metrics as m;
 
 /// One tab's model.
@@ -114,6 +114,8 @@ pub struct BrowserUi {
     pub hovered: Option<UiAction>,
     /// Whether the app menu is open.
     pub menu_open: bool,
+    /// The app menu's open submenu.
+    pub submenu: Option<Submenu>,
     /// The page zoom shown in the menu, in percent.
     pub zoom_percent: u32,
 }
@@ -128,6 +130,7 @@ impl Default for BrowserUi {
             can_go_forward: false,
             hovered: None,
             menu_open: false,
+            submenu: None,
             zoom_percent: 100,
         }
     }
@@ -276,9 +279,45 @@ mod tests {
         assert_eq!(ui.hit_test(1000.0, 10.0, 400.0), Some(UiAction::Menu), "a click outside closes it");
         assert_eq!(ui.hit_test(1000.0, m.panel.x + 2.0, m.panel.y + 2.0), None, "the panel's padding does nothing");
         let commands: Vec<_> = m.targets.iter().map(|(_, c)| *c).collect();
-        for c in [MenuCommand::NewTab, MenuCommand::NewWindow, MenuCommand::ZoomIn, MenuCommand::ZoomOut, MenuCommand::FullScreen, MenuCommand::Exit] {
+        for c in [MenuCommand::NewTab, MenuCommand::NewWindow, MenuCommand::Incognito, MenuCommand::ZoomIn, MenuCommand::ZoomOut, MenuCommand::FullScreen, MenuCommand::Settings] {
             assert!(commands.contains(&c), "{c:?}");
         }
+        // Chrome's sizes: 322 wide, 32 px rows.
+        assert_eq!(m.panel.w, 322.0);
+        assert!(m.rows.iter().all(|(r, _, _)| r.h == 32.0));
+        assert_eq!(m.headers.iter().map(|(t, _)| *t).collect::<Vec<_>>(), ["Your Chrominos", "Tools and actions"]);
+    }
+
+    #[test]
+    fn submenus_open_on_hover_and_greyed_commands_do_nothing() {
+        let mut ui = BrowserUi { menu_open: true, ..BrowserUi::default() };
+        let more = UiAction::Command(MenuCommand::Open(Submenu::MoreTools));
+        assert!(ui.set_hovered(Some(more)));
+        assert_eq!(ui.submenu, Some(Submenu::MoreTools));
+        let m = ui.menu_layout(&ui.layout(1000.0));
+        let s = m.submenu.expect("open");
+        assert!(s.panel.x + s.panel.w <= m.panel.x + 2.0, "no room on the right: it opens on the left");
+        let (dev, _) = s.rows.iter().find(|(_, r)| r.command == MenuCommand::DevTools).expect("Developer tools is listed");
+        let hit = ui.hit_test(1000.0, dev.x + 20.0, dev.y + 10.0);
+        assert_eq!(hit, Some(UiAction::Command(MenuCommand::DevTools)));
+        // Moving down the submenu keeps it open; a row of the menu closes it.
+        assert!(!ui.set_hovered(hit) || ui.submenu == Some(Submenu::MoreTools));
+        assert_eq!(ui.submenu, Some(Submenu::MoreTools));
+        ui.set_hovered(Some(UiAction::Command(MenuCommand::History)));
+        assert_eq!(ui.submenu, None);
+        // Greyed out: the click is ignored and the menu stays open.
+        assert_eq!(ui.menu_click(MenuCommand::Print), None);
+        assert!(ui.menu_open);
+        // Clicking a › row opens its submenu; Esc closes it, then the menu.
+        assert_eq!(ui.menu_click(MenuCommand::Open(Submenu::Help)), None);
+        assert_eq!(ui.submenu, Some(Submenu::Help));
+        ui.menu_escape();
+        assert!(ui.menu_open && ui.submenu.is_none());
+        ui.menu_escape();
+        assert!(!ui.menu_open);
+        ui.menu_open = true;
+        assert_eq!(ui.menu_click(MenuCommand::CopyLink), Some(MenuCommand::CopyLink));
+        assert!(!ui.menu_open);
     }
 
     #[test]

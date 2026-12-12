@@ -129,3 +129,181 @@ pub fn kebab(dl: &mut DisplayList, r: RectF, c: Color) {
         dl.push(DisplayItem::FillCircle { cx, cy: cy + dy, r: 1.7, color: c });
     }
 }
+
+// Menu icons (≈ `vector_icons` used by `AppMenuModel`), drawn in a 20 DIP
+// box centred in `r`, with Chrome's 1.6 DIP Material Symbols weight.
+
+/// "›" pointing right (submenu rows).
+pub fn chevron_right(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, vec![(cx - 2.0, cy - 4.5), (cx + 2.5, cy), (cx - 2.0, cy + 4.5)], STROKE, c);
+}
+
+/// A key (passwords).
+pub fn key(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    ring(dl, cx - 4.5, cy, 3.5, 3.5, STROKE, c);
+    line(dl, vec![(cx - 1.0, cy), (cx + 7.0, cy), (cx + 7.0, cy + 3.0)], STROKE, c);
+    line(dl, vec![(cx + 4.0, cy), (cx + 4.0, cy + 2.5)], STROKE, c);
+}
+
+/// A clock with a counter-clockwise arrow (history).
+pub fn history(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, arc(cx, cy, 7.0, 200.0, 300.0, 30), STROKE, c);
+    let a = 200.0f32.to_radians();
+    let tip = (cx + 7.0 * a.cos(), cy + 7.0 * a.sin());
+    line(dl, vec![(tip.0 - 2.5, tip.1 - 2.5), tip, (tip.0 + 2.5, tip.1 - 2.0)], STROKE, c);
+    line(dl, vec![(cx, cy - 4.0), (cx, cy), (cx + 3.0, cy + 2.0)], STROKE, c);
+}
+
+/// An arrow into a tray (downloads).
+pub fn download(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, vec![(cx, cy - 7.0), (cx, cy + 2.0)], STROKE, c);
+    line(dl, vec![(cx - 4.0, cy - 2.0), (cx, cy + 2.0), (cx + 4.0, cy - 2.0)], STROKE, c);
+    line(dl, vec![(cx - 6.5, cy + 3.0), (cx - 6.5, cy + 6.5), (cx + 6.5, cy + 6.5), (cx + 6.5, cy + 3.0)], STROKE, c);
+}
+
+/// Four rounded squares (tab groups).
+pub fn grid(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let rect = RectF::new(cx + dx * 4.0 - 2.8, cy + dy * 4.0 - 2.8, 5.6, 5.6);
+        dl.push(DisplayItem::StrokeRoundedRect { rect, radius: 1.2, width: STROKE, color: c });
+    }
+}
+
+/// A puzzle piece (extensions).
+pub fn puzzle(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    let (x0, y0, x1, y1) = (cx - 6.5, cy - 4.0, cx + 5.0, cy + 7.0);
+    let mut pts = vec![(x0, y0), (cx - 2.0, y0)];
+    pts.extend(arc(cx, y0 - 1.0, 2.0, 180.0, 180.0, 8));
+    pts.extend([(cx + 2.0, y0), (x1, y0), (x1, cy - 1.0)]);
+    pts.extend(arc(x1 + 1.0, cy + 1.5, 2.0, 270.0, 180.0, 8));
+    pts.extend([(x1, cy + 4.0), (x1, y1), (x0, y1), (x0, y0)]);
+    line(dl, pts, STROKE, c);
+}
+
+/// A bin (delete browsing data).
+pub fn trash(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, vec![(cx - 6.5, cy - 5.0), (cx + 6.5, cy - 5.0)], STROKE, c);
+    line(dl, vec![(cx - 2.0, cy - 5.0), (cx - 2.0, cy - 7.0), (cx + 2.0, cy - 7.0), (cx + 2.0, cy - 5.0)], STROKE, c);
+    line(dl, vec![(cx - 5.0, cy - 5.0), (cx - 4.5, cy + 7.0), (cx + 4.5, cy + 7.0), (cx + 5.0, cy - 5.0)], STROKE, c);
+    line(dl, vec![(cx - 1.5, cy - 2.0), (cx - 1.5, cy + 4.0)], STROKE, c);
+    line(dl, vec![(cx + 1.5, cy - 2.0), (cx + 1.5, cy + 4.0)], STROKE, c);
+}
+
+/// A magnifier with a plus (zoom).
+pub fn zoom(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    ring(dl, cx - 1.5, cy - 1.5, 5.5, 5.5, STROKE, c);
+    line(dl, vec![(cx + 2.5, cy + 2.5), (cx + 7.0, cy + 7.0)], STROKE, c);
+    line(dl, vec![(cx - 4.0, cy - 1.5), (cx + 1.0, cy - 1.5)], STROKE, c);
+    line(dl, vec![(cx - 1.5, cy - 4.0), (cx - 1.5, cy + 1.0)], STROKE, c);
+}
+
+/// A printer.
+pub fn print(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, vec![(cx - 4.5, cy - 3.0), (cx - 4.5, cy - 7.0), (cx + 4.5, cy - 7.0), (cx + 4.5, cy - 3.0)], STROKE, c);
+    let body = RectF::new(cx - 7.5, cy - 3.0, 15.0, 7.5);
+    dl.push(DisplayItem::StrokeRoundedRect { rect: body, radius: 1.5, width: STROKE, color: c });
+    line(dl, vec![(cx - 4.5, cy + 1.5), (cx - 4.5, cy + 7.0), (cx + 4.5, cy + 7.0), (cx + 4.5, cy + 1.5)], STROKE, c);
+}
+
+/// Two overlapping speech cards (translate).
+pub fn translate(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    dl.push(DisplayItem::StrokeRoundedRect { rect: RectF::new(cx - 7.5, cy - 7.5, 10.0, 10.0), radius: 1.5, width: STROKE, color: c });
+    dl.push(DisplayItem::StrokeRoundedRect { rect: RectF::new(cx - 1.5, cy - 1.5, 9.0, 9.0), radius: 1.5, width: STROKE, color: c });
+    line(dl, vec![(cx - 5.0, cy - 0.5), (cx - 2.5, cy - 5.5), (cx, cy - 0.5)], 1.3, c);
+    line(dl, vec![(cx + 1.0, cy + 3.0), (cx + 5.0, cy + 3.0)], 1.3, c);
+}
+
+/// A page with a magnifier (find and edit).
+pub fn find_page(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, vec![(cx + 5.5, cy - 3.0), (cx + 5.5, cy + 7.5), (cx - 5.5, cy + 7.5), (cx - 5.5, cy - 7.5), (cx + 1.0, cy - 7.5), (cx + 5.5, cy - 3.0)], STROKE, c);
+    ring(dl, cx - 0.5, cy + 0.5, 2.5, 2.5, 1.4, c);
+    line(dl, vec![(cx + 1.3, cy + 2.3), (cx + 3.0, cy + 4.0)], 1.4, c);
+}
+
+/// A page with a downward arrow (cast, save, and share).
+pub fn save_page(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, vec![(cx + 1.0, cy + 7.5), (cx - 5.5, cy + 7.5), (cx - 5.5, cy - 7.5), (cx + 1.0, cy - 7.5), (cx + 5.5, cy - 3.0), (cx + 5.5, cy + 0.5)], STROKE, c);
+    line(dl, vec![(cx + 4.5, cy + 2.0), (cx + 4.5, cy + 7.5)], STROKE, c);
+    line(dl, vec![(cx + 2.0, cy + 5.0), (cx + 4.5, cy + 7.5), (cx + 7.0, cy + 5.0)], STROKE, c);
+}
+
+/// A toolbox (more tools).
+pub fn toolbox(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    dl.push(DisplayItem::StrokeRoundedRect { rect: RectF::new(cx - 7.5, cy - 4.0, 15.0, 10.5), radius: 1.5, width: STROKE, color: c });
+    line(dl, vec![(cx - 3.0, cy - 4.0), (cx - 3.0, cy - 6.5), (cx + 3.0, cy - 6.5), (cx + 3.0, cy - 4.0)], STROKE, c);
+    line(dl, vec![(cx - 7.5, cy + 0.5), (cx + 7.5, cy + 0.5)], STROKE, c);
+}
+
+/// A gear (settings).
+pub fn gear(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    #[allow(clippy::cast_precision_loss)]
+    let mut pts: Vec<(f32, f32)> = (0..=48)
+        .map(|i| {
+            let a = i as f32 * PI / 24.0;
+            // Eight teeth: outer radius on a quarter of each 45° step.
+            let phase = (i % 6) as f32;
+            let rad = if (1.0..=3.0).contains(&phase) { 7.5 } else { 5.8 };
+            (cx + rad * a.cos(), cy + rad * a.sin())
+        })
+        .collect();
+    pts.push(pts[0]);
+    line(dl, pts, 1.4, c);
+    ring(dl, cx, cy, 2.5, 2.5, 1.4, c);
+}
+
+/// A window (new tab tile).
+pub fn tab_window(dl: &mut DisplayList, r: RectF, c: Color, plus_badge: bool) {
+    let (cx, cy) = center(r);
+    let w = RectF::new(cx - 8.0, cy - 7.0, 16.0, 14.0);
+    dl.push(DisplayItem::StrokeRoundedRect { rect: w, radius: 2.0, width: STROKE, color: c });
+    if plus_badge {
+        // New window: a plus breaking the top right corner.
+        dl.push(DisplayItem::FillRect { rect: RectF::new(w.x + w.w - 6.0, w.y - 2.0, 8.0, 8.0), color: Color::WHITE });
+        line(dl, vec![(w.x + w.w - 2.0, w.y - 2.5), (w.x + w.w - 2.0, w.y + 5.5)], STROKE, c);
+        line(dl, vec![(w.x + w.w - 6.0, w.y + 1.5), (w.x + w.w + 2.0, w.y + 1.5)], STROKE, c);
+    } else {
+        dl.push(DisplayItem::FillRect { rect: RectF::new(w.x + 7.0, w.y, w.w - 7.0, 4.5), color: c });
+    }
+}
+
+/// The incognito figure: a hat over glasses.
+pub fn incognito(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    dl.push(DisplayItem::FillPolygon { points: vec![(cx - 5.0, cy - 2.0), (cx - 3.5, cy - 7.5), (cx + 3.5, cy - 7.5), (cx + 5.0, cy - 2.0)], color: c });
+    line(dl, vec![(cx - 8.0, cy - 1.5), (cx + 8.0, cy - 1.5)], STROKE, c);
+    ring(dl, cx - 4.0, cy + 4.0, 2.8, 2.8, STROKE, c);
+    ring(dl, cx + 4.0, cy + 4.0, 2.8, 2.8, STROKE, c);
+    line(dl, vec![(cx - 1.2, cy + 3.5), (cx + 1.2, cy + 3.5)], STROKE, c);
+}
+
+/// Full-screen corners.
+pub fn full_screen(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let (x0, y0) = (cx + sx * 6.0, cy + sy * 6.0);
+        line(dl, vec![(x0, y0 - sy * 3.5), (x0, y0), (x0 - sx * 3.5, y0)], STROKE, c);
+    }
+}
+
+/// "−" or "+".
+pub fn minus_plus(dl: &mut DisplayList, r: RectF, plus: bool, c: Color) {
+    let (cx, cy) = center(r);
+    line(dl, vec![(cx - 5.5, cy), (cx + 5.5, cy)], STROKE, c);
+    if plus {
+        line(dl, vec![(cx, cy - 5.5), (cx, cy + 5.5)], STROKE, c);
+    }
+}

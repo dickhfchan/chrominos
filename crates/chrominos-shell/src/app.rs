@@ -229,7 +229,8 @@ impl App {
         }
         self.browser.sync_ui(&mut self.ui);
         if let Some(s) = &self.state {
-            s.window.set_title(&format!("{} - Chrominos", self.browser.active_tab().title()));
+            let incognito = if std::env::var_os("CHROMINOS_INCOGNITO").is_some() { " (Incognito)" } else { "" };
+            s.window.set_title(&format!("{} - Chrominos{incognito}", self.browser.active_tab().title()));
             s.window.request_redraw();
         }
     }
@@ -318,11 +319,19 @@ impl App {
                 None
             }
             UiAction::Menu => {
-                self.ui.menu_open = !self.ui.menu_open;
+                if self.ui.menu_open {
+                    self.ui.close_menu();
+                } else {
+                    self.ui.menu_open = true;
+                }
                 None
             }
             UiAction::Command(c) => {
-                self.ui.menu_open = false;
+                // A submenu opens, a greyed-out command does nothing.
+                let Some(c) = self.ui.menu_click(c) else {
+                    self.refresh();
+                    return;
+                };
                 match self.menu_command(c, event_loop) {
                     Some(r) => Some(r),
                     None => {
@@ -359,10 +368,13 @@ impl App {
             }
             MenuCommand::NewWindow => {
                 // One window per process: a new window is a new process.
-                match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[shell] opening a new window failed: {e}"),
-                }
+                spawn_window(&[]);
+                None
+            }
+            MenuCommand::Incognito => {
+                // Nothing kept on disk: cookies, localStorage and the HTTP
+                // cache live in memory and go with the window.
+                spawn_window(&[("CHROMINOS_COOKIES", "0"), ("CHROMINOS_CACHE", "0"), ("CHROMINOS_INCOGNITO", "1")]);
                 None
             }
             MenuCommand::ZoomIn | MenuCommand::ZoomOut | MenuCommand::ZoomReset => {
@@ -384,16 +396,16 @@ impl App {
                 self.save_page();
                 None
             }
-            MenuCommand::Reload => self.browser.reload(),
-            MenuCommand::CloseTab => {
-                let active = self.browser.active;
-                self.ui_action(UiAction::CloseTab(active), event_loop);
+            MenuCommand::CopyLink => {
+                let url = self.browser.active_tab().url().map(ToString::to_string);
+                if let Some(url) = url
+                    && let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(url)) {
+                        eprintln!("[shell] copying the link failed: {e}");
+                    }
                 None
             }
-            MenuCommand::Exit => {
-                event_loop.exit();
-                None
-            }
+            // Greyed out in the menu (`MenuCommand::enabled`).
+            _ => None,
         }
     }
 
@@ -581,12 +593,10 @@ impl App {
                 _ => CursorIcon::Default,
             });
         }
-        if hovered != self.ui.hovered {
-            self.ui.hovered = hovered;
-            if let Some(s) = &self.state {
+        if self.ui.set_hovered(hovered)
+            && let Some(s) = &self.state {
                 s.window.request_redraw();
             }
-        }
     }
 
     /// ⌘S: writes the page as it is now (after its scripts) with the
@@ -702,7 +712,7 @@ impl App {
         }
 
         if self.ui.menu_open && event.logical_key == Key::Named(NamedKey::Escape) {
-            self.ui.menu_open = false;
+            self.ui.menu_escape();
             self.refresh();
             return;
         }
@@ -974,4 +984,13 @@ fn videos(browser: &Browser, holes: &[chrominos_engine::VideoHole]) -> Vec<crate
         PageAction::Ignored
     });
     out
+}
+
+/// Starts another Chrominos process (one window per process) with extra
+/// environment variables.
+fn spawn_window(env: &[(&str, &str)]) {
+    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).envs(env.iter().copied()).spawn());
+    if let Err(e) = started {
+        eprintln!("[shell] opening a new window failed: {e}");
+    }
 }

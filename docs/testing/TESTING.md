@@ -466,6 +466,23 @@ newest first with Chrome's status line, and the window screenshot
 the list is read back from `Downloads.json`, and deleting download history
 (All time) empties it and leaves the files.
 
+**Bookmarks against Chrome** (ADR-0046). The manager was compared with
+a scratch headless Chrome (`--user-data-dir` from `mktemp -d`). Both read
+the same `Default/Bookmarks` file, written in Chrome's format. In each,
+`chrome://bookmarks` and `chrominos://bookmarks` show the same tree
+(collapsed, "Bookmarks Bar" selected, "Other Bookmarks"), the same items
+in the same order, the same header and search pill, and rows 40 px
+apart. To test the store end to end, run Chrominos with
+`CHROMINOS_PROFILE_DIR` on that file and drive `chrominos.send
+('bookmarks.*')` through `--remote-debugging-port`: add, add a folder,
+edit, move, remove and search. Then check that the file on disk keeps
+Chrome's shape. The star is filled on a bookmarked URL and empty after a
+redirect to a different URL. `chrominos screenshot-ui URL --bookmark`
+renders the "Bookmark added" bubble, and `--menu --submenu bookmarks`
+renders the submenu. Chrome's bubble can't be captured headless because
+the star is browser UI, so its geometry follows Chrome's views
+(320 px wide, under the star).
+
 **Find in page** (ADR-0045). `chrominos screenshot-ui URL --find QUERY
 --find-next N --scale 2` renders the window with the find bar open after
 N presses of Enter, scrolled as the window would be; on a local page of

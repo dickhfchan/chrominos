@@ -175,6 +175,13 @@ fn delete_since(since_ms: u64) {
     save(&s);
 }
 
+/// Opens `urls` in new background tabs.
+pub fn open_tabs(urls: Vec<Url>) {
+    if let Some(open) = &store().opener {
+        open(urls);
+    }
+}
+
 /// `chrominos.send` messages for `chrominos://history` and Delete browsing
 /// data's browsing history. The page passes its time zone offset
 /// (`offset`, minutes east of UTC) so days are its local days.

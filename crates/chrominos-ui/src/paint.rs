@@ -36,6 +36,7 @@ impl BrowserUi {
             }
         }
         self.paint_find(&mut dl, width, &t, fonts);
+        self.paint_bookmark_bubble(&mut dl, l.bookmark, &t, fonts);
         if self.menu_open {
             self.paint_menu(&mut dl, &l, &t, fonts);
         }
@@ -164,7 +165,11 @@ impl BrowserUi {
         push_text(dl, fonts, url_font, &shown.text, tx, cy, text_end - tx, t.text);
         if !shown.text.is_empty() {
             self.hover_circle(dl, UiAction::Bookmark, l.bookmark, t);
-            icons::star(dl, l.bookmark, t.icon);
+            if self.bookmarked {
+                icons::star_filled(dl, l.bookmark, t.accent);
+            } else {
+                icons::star(dl, l.bookmark, t.icon);
+            }
         }
     }
 }

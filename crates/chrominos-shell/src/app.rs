@@ -37,6 +37,8 @@ pub enum UserEvent {
     Downloads,
     /// The history page opens these in new background tabs (ADR-0044).
     OpenTabs(Vec<Url>),
+    /// Bookmarks changed (the star follows).
+    Bookmarks,
     /// An early preview of a navigation in progress.
     Preview {
         /// The request being executed.
@@ -152,6 +154,8 @@ pub struct Profile {
     pub downloads: Option<std::path::PathBuf>,
     /// Browsing history (ADR-0044).
     pub history: Option<std::path::PathBuf>,
+    /// Bookmarks, in Chrome's format (ADR-0046).
+    pub bookmarks: Option<std::path::PathBuf>,
 }
 
 pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: bool, profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
@@ -164,7 +168,11 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
     crate::history::init(profile.history, Box::new(move |urls| {
         let _ = opener.send_event(UserEvent::OpenTabs(urls));
     }));
-    chrominos_engine::webui::set_handler(crate::history::webui);
+    let told = event_loop.create_proxy();
+    crate::bookmarks::init(profile.bookmarks, Box::new(move || {
+        let _ = told.send_event(UserEvent::Bookmarks);
+    }));
+    chrominos_engine::webui::set_handler(crate::bookmarks::webui);
     // Mail for scripts wakes the pages' threads, not the browser's.
     chrominos_engine::set_script_waker(crate::renderer::wake_all);
     let mut browser = Browser::new(Viewport::new(1200, 800));
@@ -336,6 +344,7 @@ impl App {
         }
         self.browser.sync_ui(&mut self.ui);
         self.record_title();
+        self.ui.bookmarked = self.browser.active_tab().url().is_some_and(|u| crate::bookmarks::lookup(u.as_str()).is_some());
         if let Some(bar) = &mut self.ui.find {
             bar.result = self.browser.active_page().and_then(|h| h.view().find).map(|r| (r.active, r.total));
         }
@@ -487,7 +496,46 @@ impl App {
                 }
             }
             // Not implemented yet: these controls are drawn for UI parity.
-            UiAction::TabSearch | UiAction::Bookmark | UiAction::Profile => None,
+            UiAction::Bookmark => {
+                if self.ui.bookmark_bubble.is_some() {
+                    self.close_bubble(false);
+                } else {
+                    self.bookmark_tab();
+                }
+                None
+            }
+            UiAction::Bubble => None,
+            UiAction::BubbleName => {
+                if let Some(b) = &mut self.ui.bookmark_bubble {
+                    b.name.focused = true;
+                    b.folder_open = false;
+                }
+                None
+            }
+            UiAction::BubbleFolder => {
+                if let Some(b) = &mut self.ui.bookmark_bubble {
+                    b.folder_open = !b.folder_open;
+                }
+                None
+            }
+            UiAction::BubbleFolderChoice(i) => {
+                if let Some(b) = &mut self.ui.bookmark_bubble {
+                    if let Some(f) = b.folders.get(i) {
+                        b.folder = f.0;
+                    }
+                    b.folder_open = false;
+                }
+                None
+            }
+            UiAction::BubbleRemove => {
+                self.close_bubble(true);
+                None
+            }
+            UiAction::BubbleDone => {
+                self.close_bubble(false);
+                None
+            }
+            UiAction::TabSearch | UiAction::Profile => None,
             UiAction::NewTab => {
                 let url = Url::parse(browser::NEW_TAB_URL).expect("valid built-in URL");
                 let req = self.browser.new_tab(url);
@@ -508,6 +556,11 @@ impl App {
     /// Runs an app-menu command; a navigation it starts is returned.
     fn menu_command(&mut self, c: MenuCommand, event_loop: &ActiveEventLoop) -> Option<LoadRequest> {
         match c {
+            MenuCommand::BookmarkThisTab => {
+                self.bookmark_tab();
+                None
+            }
+            MenuCommand::BookmarkManager => Some(self.browser.show_singleton(Url::parse("chrominos://bookmarks").expect("valid"))),
             MenuCommand::Find => {
                 self.open_find();
                 None
@@ -713,6 +766,46 @@ impl App {
         true
     }
 
+    /// ⌘D or the star: bookmarks the page in the Bookmarks bar ("Bookmark
+    /// added") or, if it is already bookmarked, shows it ("Edit
+    /// bookmark"), in the bubble.
+    fn bookmark_tab(&mut self) {
+        let tab = self.browser.active_tab();
+        let Some(url) = tab.url().cloned() else { return };
+        let title = tab.title();
+        let (id, name, folder, added) = match crate::bookmarks::lookup(url.as_str()) {
+            Some((id, name, folder)) => (id, name, folder, false),
+            None => match crate::bookmarks::add(crate::bookmarks::BAR, &title, url.as_str()) {
+                Some(id) => (id, title, crate::bookmarks::BAR, true),
+                None => return,
+            },
+        };
+        self.ui.menu_open = false;
+        self.ui.omnibox.focused = false;
+        self.ui.bookmark_bubble = Some(chrominos_ui::BookmarkBubble {
+            id,
+            added,
+            name: chrominos_ui::Omnibox { text: name, focused: true, select_all: true },
+            folders: crate::bookmarks::folders(),
+            folder,
+            folder_open: false,
+        });
+        self.refresh();
+    }
+
+    /// Closes the bubble, keeping its name and folder, or removing the
+    /// bookmark.
+    fn close_bubble(&mut self, remove: bool) {
+        let Some(b) = self.ui.bookmark_bubble.take() else { return };
+        if remove {
+            crate::bookmarks::remove(b.id);
+        } else {
+            crate::bookmarks::edit(b.id, &b.name.text, None);
+            crate::bookmarks::move_to(b.id, b.folder);
+        }
+        self.refresh();
+    }
+
     /// Whether the find bar's field has the keyboard.
     fn find_focused(&self) -> bool {
         self.ui.find.as_ref().is_some_and(|b| b.field.focused)
@@ -788,7 +881,17 @@ impl App {
         #[allow(clippy::cast_possible_truncation)]
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
         let (w, _) = self.css_size();
-        if let Some(action) = self.ui.hit_test(w, x, y) {
+        let action = self.ui.hit_test(w, x, y);
+        // A click anywhere else closes the bookmark bubble (keeping it).
+        if self.ui.bookmark_bubble.is_some()
+            && !matches!(
+                action,
+                Some(UiAction::Bubble | UiAction::BubbleName | UiAction::BubbleFolder | UiAction::BubbleFolderChoice(_) | UiAction::BubbleRemove | UiAction::BubbleDone | UiAction::Bookmark)
+            )
+        {
+            self.close_bubble(false);
+        }
+        if let Some(action) = action {
             self.blur_page();
             self.ui_action(action, event_loop);
             return;
@@ -971,6 +1074,38 @@ impl App {
                 }
                 return;
             }
+        }
+        // ⌘D: bookmark this tab; ⌥⌘B: Bookmark manager.
+        if cmd && !self.modifiers.shift_key() && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyD) {
+            self.bookmark_tab();
+            self.refresh();
+            return;
+        }
+        if cmd && self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyB) {
+            if let Some(r) = self.menu_command(MenuCommand::BookmarkManager, event_loop) {
+                self.start(r);
+            }
+            return;
+        }
+        // Typing goes to the bookmark bubble's name while it is open.
+        if !cmd && let Some(b) = &mut self.ui.bookmark_bubble {
+            match &event.logical_key {
+                Key::Named(NamedKey::Enter) => self.close_bubble(false),
+                Key::Named(NamedKey::Escape) => self.close_bubble(false),
+                Key::Named(NamedKey::Backspace) => {
+                    b.name.backspace();
+                    self.refresh();
+                }
+                _ => {
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        b.name.insert(text);
+                        self.refresh();
+                    }
+                }
+            }
+            return;
         }
         // ⌘F: Find; ⌘G and ⇧⌘G: next and previous match.
         if cmd && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyF) {
@@ -1296,7 +1431,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.refresh();
             }
-            UserEvent::Downloads => self.refresh(),
+            UserEvent::Downloads | UserEvent::Bookmarks => self.refresh(),
             UserEvent::OpenTabs(urls) => {
                 // In the background, as Chrome opens them.
                 let active = self.browser.active;

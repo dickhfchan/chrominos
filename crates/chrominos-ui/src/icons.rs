@@ -114,6 +114,20 @@ pub fn star(dl: &mut DisplayList, r: RectF, c: Color) {
     line(dl, pts, 1.5, c);
 }
 
+/// Filled five-point star (the page is bookmarked).
+pub fn star_filled(dl: &mut DisplayList, r: RectF, c: Color) {
+    let (cx, cy) = center(r);
+    #[allow(clippy::cast_precision_loss)]
+    let points: Vec<(f32, f32)> = (0..10)
+        .map(|i| {
+            let rad = if i % 2 == 0 { 8.6 } else { 4.0 };
+            let a = -PI / 2.0 + i as f32 * PI / 5.0;
+            (cx + rad * a.cos(), cy + 0.6 + rad * a.sin())
+        })
+        .collect();
+    dl.push(DisplayItem::FillPolygon { points, color: c });
+}
+
 /// Profile avatar: a head and shoulders inside a circle.
 pub fn avatar(dl: &mut DisplayList, r: RectF, c: Color) {
     let (cx, cy) = center(r);

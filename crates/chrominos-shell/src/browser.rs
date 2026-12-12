@@ -19,6 +19,8 @@ const SETTINGS_HTML: &str = include_str!("webui/settings.html");
 const DOWNLOADS_HTML: &str = include_str!("webui/downloads.html");
 /// `chrominos://history` (ADR-0044).
 const HISTORY_HTML: &str = include_str!("webui/history.html");
+/// `chrominos://bookmarks` (ADR-0046).
+const BOOKMARKS_HTML: &str = include_str!("webui/bookmarks.html");
 
 const NEW_TAB_HTML: &str = r#"<!DOCTYPE html>
 <html><head><title>New Tab</title>
@@ -102,6 +104,7 @@ pub fn internal_page(url: &Url, viewport: Viewport) -> Page {
         Some("settings") => SETTINGS_HTML,
         Some("downloads") => DOWNLOADS_HTML,
         Some("history") => HISTORY_HTML,
+        Some("bookmarks") => BOOKMARKS_HTML,
         Some("newtab") => NEW_TAB_HTML,
         _ => return error_page(url, "ERR_INVALID_URL", viewport),
     };

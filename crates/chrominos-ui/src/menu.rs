@@ -19,6 +19,8 @@ use chrominos_text::FontContext;
 pub enum Submenu {
     /// History (⌘Y).
     History,
+    /// Bookmark this tab, Show bookmarks bar, Bookmark manager, …
+    Bookmarks,
     /// Find…, Cut, Copy, Paste.
     FindAndEdit,
     /// Cast…, Save page as…, Create shortcut…, Copy link, Create QR code.
@@ -102,6 +104,16 @@ pub enum MenuCommand {
     ReportIssue,
     /// Settings.
     Settings,
+    /// Bookmark this tab… (⌘D).
+    BookmarkThisTab,
+    /// Bookmark all tabs… (⇧⌘D).
+    BookmarkAllTabs,
+    /// Show bookmarks bar (⇧⌘B).
+    ShowBookmarksBar,
+    /// Bookmark manager (⌥⌘B).
+    BookmarkManager,
+    /// Import bookmarks and settings…
+    ImportBookmarks,
     /// Open a submenu.
     Open(Submenu),
 }
@@ -127,6 +139,8 @@ impl MenuCommand {
                 | Self::Downloads
                 | Self::History
                 | Self::Find
+                | Self::BookmarkThisTab
+                | Self::BookmarkManager
                 | Self::Open(_)
         )
     }
@@ -189,7 +203,7 @@ const YOURS: [Row; 7] = [
     row(C::Passwords, "Passwords and autofill", Icon::Key, Chevron),
     row(C::Open(Submenu::History), "History", Icon::History, Chevron),
     row(C::Downloads, "Downloads", Icon::Download, Keys("⌥⌘L")),
-    row(C::Bookmarks, "Bookmarks and lists", Icon::Star, Chevron),
+    row(C::Open(Submenu::Bookmarks), "Bookmarks and lists", Icon::Star, Chevron),
     row(C::TabGroups, "Tab groups", Icon::Grid, Chevron),
     row(C::Extensions, "Extensions", Icon::Puzzle, Chevron),
     row(C::DeleteBrowsingData, "Delete browsing data", Icon::Trash, Keys("⇧⌘⌫")),
@@ -233,7 +247,15 @@ fn submenu_rows(s: Submenu) -> &'static [Option<Row>] {
         sub(C::ReportIssue, "Report an issue…", "⌥⇧I"),
     ];
     const HISTORY: [Option<Row>; 1] = [sub(C::History, "History", "⌘Y")];
+    const BOOKMARKS: [Option<Row>; 5] = [
+        sub(C::BookmarkThisTab, "Bookmark this tab…", "⌘D"),
+        sub(C::BookmarkAllTabs, "Bookmark all tabs…", "⇧⌘D"),
+        sub(C::ShowBookmarksBar, "Show bookmarks bar", "⇧⌘B"),
+        sub(C::BookmarkManager, "Bookmark manager", "⌥⌘B"),
+        sub(C::ImportBookmarks, "Import bookmarks and settings…", ""),
+    ];
     match s {
+        Submenu::Bookmarks => &BOOKMARKS,
         Submenu::History => &HISTORY,
         Submenu::FindAndEdit => &FIND,
         Submenu::CastSaveShare => &SHARE,

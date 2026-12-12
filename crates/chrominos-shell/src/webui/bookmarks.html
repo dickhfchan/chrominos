@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bookmarks</title>
+<style>
+  /* chrominos://bookmarks (Chrome's chrome://bookmarks, ADR-0046). Sizes
+     and colours measured from Chrome at 1200×800. */
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px system-ui, sans-serif; color: #1f1f1f; background: #fff; }
+  svg { display: block; }
+  header { height: 56px; display: flex; align-items: center; }
+  .logo { width: 26px; height: 26px; margin: 0 21px 0 20px; }
+  header h1 { width: 323px; margin: 0; font-size: 22px; font-weight: 400; }
+  .search { flex: 0 1 692px; height: 36px; border-radius: 18px; background: #e9eef6; display: flex; align-items: center; color: #474747; }
+  .search svg { width: 20px; height: 20px; margin: 0 6px 0 10px; fill: #474747; }
+  .search input { flex: 1; border: 0; background: transparent; font: 14px system-ui, sans-serif; color: #1f1f1f; outline: none; }
+  .spacer { flex: 1; }
+  .icon-button { width: 40px; height: 40px; border: 0; border-radius: 20px; background: transparent; display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; flex: none; }
+  .icon-button:hover { background: rgba(31, 31, 31, 0.06); }
+  .icon-button svg { width: 20px; height: 20px; fill: #1f1f1f; }
+  header .icon-button { margin-right: 13px; }
+  .page { display: flex; }
+  nav { width: 256px; flex: none; padding-top: 8px; }
+  .folder { display: flex; align-items: center; height: 40px; margin-right: 3px; border-radius: 0 20px 20px 0; font-size: 15px; color: #474747; cursor: pointer; white-space: nowrap; }
+  .folder .arrow { width: 16px; height: 16px; margin: 0 12px 0 17px; fill: #474747; flex: none; visibility: hidden; }
+  .folder.has-sub .arrow { visibility: visible; }
+  .folder.open .arrow { transform: rotate(90deg); }
+  .folder .ficon { width: 20px; height: 20px; margin-right: 10px; fill: #474747; flex: none; }
+  .folder.selected { background: #d3e3fd; color: #0b57d0; }
+  .folder.selected svg { fill: #0b57d0; }
+  main { flex: 1; min-width: 0; padding: 24px 32px 40px; }
+  .card { border-radius: 8px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 3px 1px rgba(0, 0, 0, 0.15); padding: 8px 0; }
+  .item { display: flex; align-items: center; height: 40px; padding: 0 9px 0 22px; cursor: default; }
+  .item.selected { background: #d3e3fd; }
+  .item .kind { width: 16px; height: 16px; fill: #5f6368; flex: none; }
+  .item .kind.folder-icon { width: 20px; height: 20px; margin-left: -2px; }
+  .item .title { margin-left: 22px; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .url { margin-left: 16px; color: #474747; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .item .grow { flex: 1; }
+  .empty { text-align: center; color: #474747; font-size: 15px; padding: 32px 0; }
+  .menu { position: absolute; background: #fff; border-radius: 4px; padding: 8px 0; box-shadow: 0 2px 6px 2px rgba(0, 0, 0, 0.15), 0 1px 2px rgba(0, 0, 0, 0.3); z-index: 2; min-width: 180px; }
+  .menu div { padding: 0 24px; line-height: 32px; font-size: 14px; white-space: nowrap; cursor: pointer; }
+  .menu div:hover { background: #f2f2f2; }
+  .menu hr { border: 0; border-top: 1px solid #e3e3e3; margin: 8px 0; }
+  .backdrop { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.6); display: none; z-index: 3; }
+  .dialog { position: fixed; left: 50%; top: 160px; width: 512px; margin-left: -256px; background: #fff; border-radius: 8px; padding: 20px; display: none; z-index: 4; }
+  .editing .backdrop, .editing .dialog { display: block; }
+  .dialog h3 { margin: 4px 0 20px; font-size: 16px; font-weight: 400; }
+  .dialog label { display: block; font-size: 12px; color: #474747; margin: 0 0 4px 2px; }
+  .dialog input { width: 100%; height: 36px; border: 1px solid #747775; border-radius: 8px; padding: 0 12px; font: 14px system-ui, sans-serif; color: #1f1f1f; outline: none; margin-bottom: 16px; }
+  .dialog input:focus { border: 2px solid #0b57d0; padding: 0 11px; }
+  .dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+  .pill { font: 500 14px system-ui, sans-serif; height: 36px; border-radius: 18px; padding: 0 16px; border: 1px solid #a8c7fa; background: #fff; color: #0b57d0; cursor: pointer; }
+  .pill.primary { background: #0b57d0; border-color: #0b57d0; color: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <svg class="logo" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#db4437"/><path d="M43.05 13A22 22 0 0 1 24 46l9.53-16.5A11 11 0 0 0 33.53 18.5z" fill="#fcc934"/><path d="M24 46A22 22 0 0 1 5.96 13.03l9.52 16.47A11 11 0 0 0 33.53 29.5z" fill="#1e8e3e"/><circle cx="24" cy="24" r="10" fill="#fff"/><circle cx="24" cy="24" r="8" fill="#1a73e8"/></svg>
+  <h1>Bookmarks</h1>
+  <label class="search"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14"/></svg><input id="search" placeholder="Search bookmarks" aria-label="Search bookmarks"></label>
+  <div class="spacer"></div>
+  <button class="icon-button" id="organize" aria-label="Organize"><svg viewBox="0 0 24 24"><path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2m0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2m0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2"/></svg></button>
+</header>
+<div class="page">
+  <nav id="tree"></nav>
+  <main><div class="card" id="list"></div></main>
+</div>
+<div class="backdrop"></div>
+<div class="dialog" role="dialog">
+  <h3 id="dialog-title"></h3>
+  <label for="edit-name">Name</label><input id="edit-name">
+  <div id="url-field"><label for="edit-url">URL</label><input id="edit-url"></div>
+  <div class="buttons"><button class="pill" id="cancel">Cancel</button><button class="pill primary" id="save">Save</button></div>
+</div>
+
+<script>
+(() => {
+  const send = (name, args) => (globalThis.chrominos ? chrominos.send(name, args) : null);
+  const ICON = {
+    folder: '<path d="M20 6h-8l-2-2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2m0 12H4V6h5.17l2 2H20z"/>',
+    globe: '<path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20m-1 17.93A8 8 0 0 1 4 12c0-.62.08-1.21.21-1.79L9 15v1a2 2 0 0 0 2 2zm6.9-2.54A2 2 0 0 0 16 16h-1v-3a1 1 0 0 0-1-1H8v-2h2a1 1 0 0 0 1-1V7h2a2 2 0 0 0 2-2v-.41a7.98 7.98 0 0 1 2.9 12.8"/>',
+    arrow: '<path d="M8 5v14l11-7z" transform="scale(.75) translate(4 4)"/>',
+    more: '<path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2m0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2m0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2"/>',
+  };
+  const svg = (name, cls) => `<svg class="${cls}" viewBox="0 0 24 24">${ICON[name]}</svg>`;
+  // Chrome's titles for the roots in this page.
+  const ROOT_TITLES = { 1: 'Bookmarks Bar', 2: 'Other Bookmarks', 3: 'Mobile Bookmarks' };
+
+  let roots = [];
+  let current = 1;            // the folder shown
+  let selected = null;        // the selected item's id
+  const expanded = new Set();
+  const byId = new Map();
+  const index = (nodes, parent) => { for (const n of nodes) { n.parent = parent; byId.set(n.id, n); if (n.children) index(n.children, n.id); } };
+  const title = (n) => ROOT_TITLES[n.id] || n.title;
+
+  const load = () => {
+    roots = send('bookmarks.tree', {}) || [];
+    byId.clear();
+    index(roots, null);
+    if (!byId.has(current)) current = 1;
+  };
+
+  const closeMenus = () => { for (const m of document.querySelectorAll('.menu')) m.remove(); };
+  const menu = (anchor, items) => {
+    closeMenus();
+    const m = document.createElement('div');
+    m.className = 'menu';
+    for (const item of items) {
+      if (!item) { m.append(document.createElement('hr')); continue; }
+      const it = document.createElement('div');
+      it.textContent = item[0];
+      it.addEventListener('click', (e) => { e.stopPropagation(); closeMenus(); item[1](); });
+      m.append(it);
+    }
+    const r = anchor.getBoundingClientRect();
+    m.style.left = `${r.right + window.scrollX - 200}px`;
+    m.style.top = `${r.bottom + window.scrollY}px`;
+    document.body.append(m);
+  };
+
+  const renderTree = () => {
+    const nav = document.getElementById('tree');
+    nav.textContent = '';
+    const add = (n, depth) => {
+      if (!n.children || (n.id === 3 && !n.children.length)) return;
+      const subs = n.children.filter((c) => c.children);
+      const row = document.createElement('div');
+      row.className = 'folder' + (n.id === current ? ' selected' : '') + (subs.length ? ' has-sub' : '') + (expanded.has(n.id) ? ' open' : '');
+      row.style.paddingLeft = `${depth * 24}px`;
+      row.innerHTML = svg('arrow', 'arrow') + svg('folder', 'ficon');
+      row.append(title(n));
+      row.querySelector('.arrow').addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (expanded.has(n.id)) expanded.delete(n.id); else expanded.add(n.id);
+        renderTree();
+      });
+      row.addEventListener('click', () => { current = n.id; selected = null; document.getElementById('search').value = ''; render(); });
+      nav.append(row);
+      if (expanded.has(n.id)) for (const s of subs) add(s, depth + 1);
+    };
+    for (const r of roots) add(r, 0);
+  };
+
+  const open = (n) => {
+    if (n.children) { current = n.id; expanded.add(n.parent); selected = null; render(); }
+    else location.href = n.url;
+  };
+
+  const itemMenu = (n, anchor) => {
+    const items = n.children
+      ? [['Rename', () => edit(n)], ['Delete', () => remove(n)], null, ['Open all in new tabs', () => send('bookmarks.openInNewTab', { id: n.id })]]
+      : [['Edit', () => edit(n)], ['Copy URL', () => send('bookmarks.copyUrl', { id: n.id })], ['Delete', () => remove(n)], null, ['Open in new tab', () => send('bookmarks.openInNewTab', { id: n.id })]];
+    menu(anchor, items);
+  };
+
+  const renderList = () => {
+    const list = document.getElementById('list');
+    list.textContent = '';
+    const query = document.getElementById('search').value.trim();
+    const nodes = query ? (send('bookmarks.search', { query }) || []).map((n) => byId.get(n.id) || n) : (byId.get(current)?.children || []);
+    if (!nodes.length) {
+      const e = document.createElement('div');
+      e.className = 'empty';
+      e.textContent = query ? 'No matching bookmarks' : 'No bookmarks';
+      list.append(e);
+      return;
+    }
+    for (const n of nodes) {
+      const row = document.createElement('div');
+      row.className = 'item' + (n.id === selected ? ' selected' : '');
+      row.innerHTML = n.children ? svg('folder', 'kind folder-icon') : svg('globe', 'kind');
+      const t = document.createElement('div');
+      t.className = 'title';
+      t.textContent = title(n);
+      row.append(t);
+      const u = document.createElement('div');
+      u.className = n.url && query ? 'url' : 'grow';
+      if (n.url && query) u.textContent = n.url;
+      row.append(u);
+      const more = document.createElement('button');
+      more.className = 'icon-button';
+      more.setAttribute('aria-label', `More actions for ${title(n)}`);
+      more.innerHTML = `<svg viewBox="0 0 24 24">${ICON.more}</svg>`;
+      more.addEventListener('click', (e) => { e.stopPropagation(); selected = n.id; renderList(); itemMenu(n, more); });
+      row.append(more);
+      row.addEventListener('click', () => { selected = n.id; renderList(); });
+      row.addEventListener('dblclick', () => open(n));
+      list.append(row);
+    }
+  };
+
+  const render = () => { load(); renderTree(); renderList(); };
+
+  // The edit dialog: Edit bookmark, Rename folder, Add bookmark, Add folder.
+  let onSave = null;
+  const dialog = (heading, name, url, save) => {
+    document.getElementById('dialog-title').textContent = heading;
+    document.getElementById('edit-name').value = name;
+    document.getElementById('url-field').style.display = url === null ? 'none' : 'block';
+    document.getElementById('edit-url').value = url ?? '';
+    onSave = save;
+    document.body.classList.add('editing');
+    document.getElementById('edit-name').focus();
+  };
+  const closeDialog = () => { document.body.classList.remove('editing'); onSave = null; };
+  const edit = (n) => dialog(n.children ? 'Rename folder' : 'Edit bookmark', n.title, n.children ? null : n.url, (name, url) => send('bookmarks.edit', { id: n.id, title: name, url: n.children ? undefined : url }));
+  const remove = (n) => { send('bookmarks.remove', { id: n.id }); if (selected === n.id) selected = null; render(); };
+  document.getElementById('cancel').addEventListener('click', closeDialog);
+  document.getElementById('save').addEventListener('click', () => {
+    if (onSave) onSave(document.getElementById('edit-name').value, document.getElementById('edit-url').value.trim());
+    closeDialog();
+    render();
+  });
+  document.getElementById('organize').addEventListener('click', (e) => {
+    e.stopPropagation();
+    menu(e.currentTarget, [
+      ['Sort by name', () => { send('bookmarks.sortByName', { id: current }); render(); }],
+      null,
+      ['Add new bookmark', () => dialog('Add bookmark', '', '', (name, url) => send('bookmarks.add', { parent: current, title: name, url }))],
+      ['Add new folder', () => dialog('Add folder', 'New folder', null, (name) => send('bookmarks.addFolder', { parent: current, title: name }))],
+    ]);
+  });
+  document.getElementById('search').addEventListener('input', () => { selected = null; renderList(); });
+  document.addEventListener('click', closeMenus);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { closeMenus(); closeDialog(); return; }
+    if (document.body.classList.contains('editing')) { if (e.key === 'Enter') document.getElementById('save').click(); return; }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selected !== null && document.activeElement?.id !== 'search') remove(byId.get(selected));
+    if (e.key === 'Enter' && selected !== null) open(byId.get(selected));
+  });
+  render();
+})();
+</script>
+</body>
+</html>

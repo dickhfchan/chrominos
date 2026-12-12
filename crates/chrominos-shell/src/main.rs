@@ -15,6 +15,7 @@ mod devtools;
 mod dock;
 mod downloads;
 mod history;
+mod bookmarks;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
@@ -100,6 +101,9 @@ enum Cmd {
         /// Then press Enter in it this many times (next match).
         #[arg(long, default_value_t = 0)]
         find_next: u32,
+        /// Show the bookmark bubble, as after ⌘D on the page.
+        #[arg(long)]
+        bookmark: bool,
     },
     /// Print the DOM tree and the laid-out fragment tree.
     Dump {
@@ -139,15 +143,15 @@ fn main() -> ExitCode {
             // The download list beside them too (none in Incognito).
             // The download list and history beside them too (none in
             // Incognito).
-            let profile = app::Profile { downloads: cookie_file().map(|f| f.with_file_name("Downloads.json")), history: cookie_file().map(|f| f.with_file_name("History.json")) };
+            let profile = app::Profile { downloads: cookie_file().map(|f| f.with_file_name("Downloads.json")), history: cookie_file().map(|f| f.with_file_name("History.json")), bookmarks: cookie_file().map(|f| f.with_file_name("Bookmarks")) };
             let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs, profile).map_err(|e| e.to_string()));
             chrominos_net::save_cookies();
             chrominos_engine::save_local_storage();
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
-        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next }) => {
-            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), find.as_deref().map(|q| (q, find_next)))
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark }) => {
+            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark))
         }
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
@@ -199,7 +203,7 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     Ok(())
 }
 
-fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), find: Option<(&str, u32)>) -> Result<(), String> {
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark): (Option<(&str, u32)>, bool)) -> Result<(), String> {
     let url = parse_url(url)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let top = chrominos_ui::BrowserUi::top_height() as u32;
@@ -215,6 +219,7 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
         Some("more-tools") => Some(Submenu::MoreTools),
         Some("help") => Some(Submenu::Help),
         Some("history") => Some(Submenu::History),
+        Some("bookmarks") => Some(Submenu::Bookmarks),
         Some(other) => return Err(format!("unknown submenu {other}")),
     };
     let mut ui = chrominos_ui::BrowserUi { menu_open: menu || submenu.is_some(), submenu, ..chrominos_ui::BrowserUi::default() };
@@ -239,6 +244,21 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
             let _ = b.active_page().and_then(|h| h.call(|_| ()));
         }
         ui.find = Some(chrominos_ui::FindBar { field: chrominos_ui::Omnibox { text: query.to_owned(), focused: true, select_all: false }, result });
+    }
+    if bookmark {
+        // As ⌘D: bookmarked in the Bookmarks bar (in memory: headless
+        // keeps no profile), the bubble open with the name selected.
+        let title = b.active_tab().title();
+        let id = bookmarks::add(bookmarks::BAR, &title, url.as_str()).ok_or("bookmarking failed")?;
+        ui.bookmarked = true;
+        ui.bookmark_bubble = Some(chrominos_ui::BookmarkBubble {
+            id,
+            added: true,
+            name: chrominos_ui::Omnibox { text: title, focused: true, select_all: true },
+            folders: bookmarks::folders(),
+            folder: bookmarks::BAR,
+            folder_open: false,
+        });
     }
     #[allow(clippy::cast_precision_loss)]
     let canvas = frame::compose(&b, &ui, width as f32, height as f32, scale).map_err(|e| e.to_string())?;

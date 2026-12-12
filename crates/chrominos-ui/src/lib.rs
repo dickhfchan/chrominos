@@ -12,7 +12,9 @@
 //! and were calibrated against Chrome window captures with
 //! `scripts/compare-ui.sh`.
 
+mod bookmark;
 mod find;
+pub use bookmark::{BookmarkBubble, BubbleLayout};
 mod icons;
 pub use find::{FindBar, FindLayout};
 mod menu;
@@ -103,6 +105,18 @@ pub enum UiAction {
     FindNext,
     /// The find bar's close button.
     FindClose,
+    /// The bookmark bubble, off its controls.
+    Bubble,
+    /// The bubble's name field.
+    BubbleName,
+    /// The bubble's folder drop-down.
+    BubbleFolder,
+    /// Folder `i` in the open drop-down.
+    BubbleFolderChoice(usize),
+    /// The bubble's Remove button.
+    BubbleRemove,
+    /// The bubble's Done button.
+    BubbleDone,
     /// The app menu (⋮): opens or closes it.
     Menu,
     /// A command chosen in the app menu.
@@ -139,6 +153,10 @@ pub struct BrowserUi {
     pub downloads: Option<Option<f32>>,
     /// The find bar, while open (ADR-0045).
     pub find: Option<FindBar>,
+    /// Whether the page shown is bookmarked (the star is filled).
+    pub bookmarked: bool,
+    /// The bookmark bubble, while open (ADR-0046).
+    pub bookmark_bubble: Option<BookmarkBubble>,
 }
 
 /// DevTools docked to the right of the page, as Chrome docks it by
@@ -187,6 +205,8 @@ impl Default for BrowserUi {
             devtools: None,
             downloads: None,
             find: None,
+            bookmarked: false,
+            bookmark_bubble: None,
         }
     }
 }
@@ -297,6 +317,11 @@ impl BrowserUi {
     pub fn hit_test(&self, width: f32, x: f32, y: f32) -> Option<UiAction> {
         if self.menu_open {
             return self.menu_hit_test(width, x, y);
+        }
+        if let Some(b) = &self.bookmark_bubble
+            && let Some(a) = b.hit(self.layout(width).bookmark, x, y)
+        {
+            return Some(a);
         }
         if let Some(a) = self.find_layout(width).and_then(|f| f.hit(x, y)) {
             return Some(a);

@@ -104,6 +104,14 @@ enum Cmd {
         /// Show the bookmark bubble, as after ⌘D on the page.
         #[arg(long)]
         bookmark: bool,
+        /// Show the bookmarks bar with the bookmarks in this Chrome
+        /// `Bookmarks` file.
+        #[arg(long)]
+        bookmarks: Option<PathBuf>,
+        /// Open the bar's drop-down for this button (0-based), or the
+        /// » with `overflow`, or `all`.
+        #[arg(long)]
+        bar_menu: Option<String>,
     },
     /// Print the DOM tree and the laid-out fragment tree.
     Dump {
@@ -150,8 +158,11 @@ fn main() -> ExitCode {
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
-        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark }) => {
-            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark))
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark, bookmarks, bar_menu }) => {
+            if let Some(file) = bookmarks {
+                bookmarks::init(Some(file), Box::new(|| ()));
+            }
+            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark, bar_menu.as_deref()))
         }
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
@@ -203,10 +214,26 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     Ok(())
 }
 
-fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark): (Option<(&str, u32)>, bool)) -> Result<(), String> {
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark, bar_menu): (Option<(&str, u32)>, bool, Option<&str>)) -> Result<(), String> {
     let url = parse_url(url)?;
+    // The bar, as the window shows it: on all pages once there are
+    // bookmarks to show.
+    let (items, all_bookmarks, any) = bookmarks::bar();
+    let mut bar = any.then_some(chrominos_ui::BookmarkBar { items, all_bookmarks, menu: None });
+    if let (Some(b), Some(which)) = (&mut bar, bar_menu) {
+        use chrominos_ui::BarTarget;
+        b.menu = Some(match which {
+            "all" => (BarTarget::AllBookmarks, bookmarks::all_bookmarks()),
+            "overflow" => (BarTarget::Overflow, b.overflowed(width as f32)),
+            i => {
+                let i: usize = i.parse().map_err(|_| "--bar-menu takes a button number, overflow or all")?;
+                (BarTarget::Item(i), bookmarks::children(b.items.get(i).ok_or("no such button")?.id))
+            }
+        });
+    }
+    let top_ui = chrominos_ui::BrowserUi { bookmark_bar: bar.clone(), ..chrominos_ui::BrowserUi::default() };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let top = chrominos_ui::BrowserUi::top_height() as u32;
+    let top = top_ui.content_top() as u32;
     let mut b = browser::Browser::new(Viewport::new(width, height.saturating_sub(top).max(1)));
     let req = b.new_tab(url.clone());
     let result = browser::execute(&req).map_err(|e| e.to_string());
@@ -222,7 +249,7 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
         Some("bookmarks") => Some(Submenu::Bookmarks),
         Some(other) => return Err(format!("unknown submenu {other}")),
     };
-    let mut ui = chrominos_ui::BrowserUi { menu_open: menu || submenu.is_some(), submenu, ..chrominos_ui::BrowserUi::default() };
+    let mut ui = chrominos_ui::BrowserUi { menu_open: menu || submenu.is_some(), submenu, bookmark_bar: bar, ..chrominos_ui::BrowserUi::default() };
     b.sync_ui(&mut ui);
     if let Some((query, presses)) = find {
         // As ⌘F, typing the query, then Enter `presses` times.

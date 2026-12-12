@@ -47,8 +47,8 @@ pub struct FindLayout {
 impl FindLayout {
     /// For a page whose right edge is at `right`.
     #[must_use]
-    pub fn new(right: f32) -> Self {
-        let bar = RectF::new((right - RIGHT_MARGIN - WIDTH).max(0.0), BrowserUi::top_height() + TOP_MARGIN, WIDTH, HEIGHT);
+    pub fn new(right: f32, top: f32) -> Self {
+        let bar = RectF::new((right - RIGHT_MARGIN - WIDTH).max(0.0), top + TOP_MARGIN, WIDTH, HEIGHT);
         let cy = bar.y + (HEIGHT - BUTTON) / 2.0;
         let close = RectF::new(bar.x + bar.w - 10.0 - BUTTON, cy, BUTTON, BUTTON);
         let next = RectF::new(close.x - 4.0 - BUTTON, cy, BUTTON, BUTTON);
@@ -88,8 +88,9 @@ impl BrowserUi {
     #[must_use]
     pub fn find_layout(&self, width: f32) -> Option<FindLayout> {
         self.find.as_ref()?;
-        let right = self.devtools.as_ref().map_or(width, |d| d.rect(width).x);
-        Some(FindLayout::new(right))
+        let top = self.content_top();
+        let right = self.devtools.as_ref().map_or(width, |d| d.rect(width, top).x);
+        Some(FindLayout::new(right, top))
     }
 
     pub(crate) fn paint_find(&self, dl: &mut DisplayList, width: f32, t: &Theme, fonts: &FontContext) {
@@ -140,7 +141,7 @@ mod tests {
 
     #[test]
     fn the_bar_sits_at_the_pages_top_right_and_hit_tests() {
-        let l = FindLayout::new(1200.0);
+        let l = FindLayout::new(1200.0, BrowserUi::top_height());
         assert!((l.bar.x + l.bar.w - (1200.0 - RIGHT_MARGIN)).abs() < 0.01);
         assert!((l.bar.y - (BrowserUi::top_height() + TOP_MARGIN)).abs() < 0.01);
         let c = |r: RectF| (r.x + r.w / 2.0, r.y + r.h / 2.0);

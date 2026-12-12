@@ -38,6 +38,8 @@ struct Store {
     file: Option<PathBuf>,
     /// Told when bookmarks change (the star, the bar).
     changed: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Chrome's `bookmark_bar.show_on_all_tabs` (⇧⌘B).
+    show_bar: bool,
 }
 
 fn store() -> std::sync::MutexGuard<'static, Store> {
@@ -124,8 +126,95 @@ pub fn init(file: Option<PathBuf>, changed: Box<dyn Fn() + Send + Sync>) {
             s.next = next;
         }
     }
+    s.show_bar = file.as_deref().and_then(read_prefs).is_some_and(|p| p["bookmark_bar"]["show_on_all_tabs"] == true);
     s.file = file;
     s.changed = Some(changed);
+}
+
+/// The profile's `Preferences` (Chrome's file, beside `Bookmarks`).
+fn prefs_path(bookmarks: &std::path::Path) -> PathBuf {
+    bookmarks.with_file_name("Preferences")
+}
+
+fn read_prefs(bookmarks: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(prefs_path(bookmarks)).ok()?).ok()
+}
+
+/// Whether the bar is shown on every page (⇧⌘B; Chrome's
+/// `bookmark_bar.show_on_all_tabs`).
+#[must_use]
+pub fn show_bar() -> bool {
+    store().show_bar
+}
+
+/// Shows or hides the bar on every page, kept in `Preferences` with the
+/// profile's other keys left as they are.
+pub fn set_show_bar(show: bool) {
+    let mut s = store();
+    s.show_bar = show;
+    if let Some(path) = &s.file {
+        let prefs = with_show_bar(read_prefs(path), show);
+        let target = prefs_path(path);
+        let tmp = target.with_extension("tmp");
+        if serde_json::to_string(&prefs).is_ok_and(|text| std::fs::write(&tmp, text).is_ok()) {
+            let _ = std::fs::rename(&tmp, target);
+        }
+    }
+    if let Some(f) = &s.changed {
+        f();
+    }
+}
+
+/// `prefs` with `bookmark_bar.show_on_all_tabs` set, its other keys kept.
+fn with_show_bar(prefs: Option<Value>, show: bool) -> Value {
+    let mut prefs = prefs.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if !prefs["bookmark_bar"].is_object() {
+        prefs["bookmark_bar"] = json!({});
+    }
+    prefs["bookmark_bar"]["show_on_all_tabs"] = json!(show);
+    prefs
+}
+
+fn bar_item(n: &Node) -> chrominos_ui::BarItem {
+    // A bookmark without a title shows its URL, as Chrome's do.
+    let title = if n.name.is_empty() { n.url.clone().unwrap_or_default() } else { n.name.clone() };
+    chrominos_ui::BarItem { id: n.id, title, folder: n.url.is_none() }
+}
+
+/// What folder `id` holds, for the bar and its drop-downs.
+#[must_use]
+pub fn children(id: u64) -> Vec<chrominos_ui::BarItem> {
+    find(&store().roots, id).map(|n| n.children.iter().map(bar_item).collect()).unwrap_or_default()
+}
+
+/// What "All Bookmarks" opens: Other bookmarks' items, then Mobile
+/// bookmarks as a folder when it holds anything.
+#[must_use]
+pub fn all_bookmarks() -> Vec<chrominos_ui::BarItem> {
+    let s = store();
+    let mut out: Vec<_> = s.roots[1].children.iter().map(bar_item).collect();
+    if !s.roots[2].children.is_empty() {
+        out.push(chrominos_ui::BarItem { id: MOBILE, title: s.roots[2].name.clone(), folder: true });
+    }
+    out
+}
+
+/// The bar's contents: the Bookmarks bar folder's items, whether there
+/// are bookmarks elsewhere (for "All Bookmarks"), and whether there are
+/// any at all (the New Tab page shows the bar then).
+#[must_use]
+pub fn bar() -> (Vec<chrominos_ui::BarItem>, bool, bool) {
+    let s = store();
+    let items: Vec<_> = s.roots[0].children.iter().map(bar_item).collect();
+    let elsewhere = s.roots[1..].iter().any(|r| !r.children.is_empty());
+    let any = elsewhere || !items.is_empty();
+    (items, elsewhere, any)
+}
+
+/// The URL of bookmark `id` (`None` for a folder).
+#[must_use]
+pub fn url_of(id: u64) -> Option<String> {
+    find(&store().roots, id).and_then(|n| n.url.clone())
 }
 
 fn save_and_tell(s: &Store) {
@@ -394,6 +483,19 @@ mod tests {
         let back: Vec<Node> = ["bookmark_bar", "other", "synced"].iter().map(|k| from_json(&v["roots"][k], &mut next)).collect();
         assert_eq!(back, roots);
         assert_eq!(next, 7, "new ids continue after the highest");
+    }
+
+    /// ⇧⌘B is kept where Chrome keeps it, the profile's other preferences
+    /// untouched.
+    #[test]
+    fn the_bar_setting_is_chromes_preference() {
+        let prefs = with_show_bar(Some(json!({"bookmark_bar": {"other": 1}, "browser": {"x": 2}})), true);
+        assert_eq!(prefs, json!({"bookmark_bar": {"other": 1, "show_on_all_tabs": true}, "browser": {"x": 2}}));
+        assert_eq!(with_show_bar(None, false), json!({"bookmark_bar": {"show_on_all_tabs": false}}));
+        let mut roots = tree();
+        roots[0].children[0].name.clear();
+        assert_eq!(bar_item(&roots[0].children[0]).title, "https://a.test/", "untitled bookmarks show their URL");
+        assert!(bar_item(&roots[0].children[1]).folder);
     }
 
     #[test]

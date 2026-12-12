@@ -140,6 +140,7 @@ impl MenuCommand {
                 | Self::History
                 | Self::Find
                 | Self::BookmarkThisTab
+                | Self::ShowBookmarksBar
                 | Self::BookmarkManager
                 | Self::Open(_)
         )

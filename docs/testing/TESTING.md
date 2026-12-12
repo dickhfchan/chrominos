@@ -466,6 +466,28 @@ newest first with Chrome's status line, and the window screenshot
 the list is read back from `Downloads.json`, and deleting download history
 (All time) empties it and leaves the files.
 
+**Bookmarks bar against Chrome** (ADR-0047).
+1. Seed a scratch Chrome profile with a `Default/Bookmarks` file and a
+   `Default/Preferences` containing `{"bookmark_bar":
+   {"show_on_all_tabs": true}}`.
+2. Open it in a headed Chrome, in a 1000×700 window, as
+   `scripts/compare-ui.sh` does, and capture the window with
+   `screencapture -l`.
+3. Render Chrominos with `chrominos screenshot-ui PAGE --width 1000
+   --height 700 --scale 2 --bookmarks <that file>`.
+4. In both, measure the runs of ink along the bar (columns with
+   non-white pixels at y 86–118) and the separator row.
+
+They agree to 1 px: apps 13–27, separator 42–44, the first favicon
+59–73, the labels' starts and widths, the elided "Rust Programming…",
+"All Bookmarks" at 905–985, and the bottom separator at 120 with the page
+at 121. `--bar-menu N|overflow|all` renders a drop-down.
+
+End to end, run a scratch profile with that `Preferences` and read
+`innerHeight` over `--remote-debugging-port`. Expect the window height
+minus 121, and minus 86 again once the setting is off and the tab has
+left the New Tab page, which shows the bar while there are bookmarks.
+
 **Bookmarks against Chrome** (ADR-0046). The manager was compared with
 a scratch headless Chrome (`--user-data-dir` from `mktemp -d`). Both read
 the same `Default/Bookmarks` file, written in Chrome's format. In each,

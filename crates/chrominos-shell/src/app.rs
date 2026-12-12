@@ -235,7 +235,7 @@ impl App {
         let w = w - self.pane_width().unwrap_or(0.0);
         let z = self.browser.zoom;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Viewport::new((w / z).max(1.0) as u32, ((h - BrowserUi::top_height()) / z).max(1.0) as u32)
+        Viewport::new((w / z).max(1.0) as u32, ((h - self.ui.content_top()) / z).max(1.0) as u32)
     }
 
     /// The docked DevTools pane's width, if the active tab has it open.
@@ -251,7 +251,7 @@ impl App {
         let Some(tab) = self.browser.tabs.get(self.browser.active).map(|t| t.id) else { return };
         self.ui.devtools = self.pane_width().map(|width| chrominos_ui::DevToolsPane { width, window_height: h, frame: self.dock.frame(tab) });
         if let Some(pane) = &self.ui.devtools {
-            let c = pane.content(w);
+            let c = pane.content(w, self.ui.content_top());
             self.dock.sync(tab, c.w, c.h, self.scale());
         } else {
             self.dock.sync(tab, 0.0, 0.0, self.scale());
@@ -266,14 +266,14 @@ impl App {
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
         let (w, _) = self.css_size();
         let pane = self.ui.devtools.as_ref()?;
-        let r = pane.rect(w);
+        let r = pane.rect(w, self.ui.content_top());
         if self.ui.menu_open || y < r.y {
             return None;
         }
         if (x - r.x).abs() <= 3.0 {
             return Some(None);
         }
-        let c = pane.content(w);
+        let c = pane.content(w, self.ui.content_top());
         (x >= c.x).then_some(Some((x - c.x, y - c.y)))
     }
 
@@ -345,6 +345,7 @@ impl App {
         self.browser.sync_ui(&mut self.ui);
         self.record_title();
         self.ui.bookmarked = self.browser.active_tab().url().is_some_and(|u| crate::bookmarks::lookup(u.as_str()).is_some());
+        self.sync_bookmark_bar();
         if let Some(bar) = &mut self.ui.find {
             bar.result = self.browser.active_page().and_then(|h| h.view().find).map(|r| (r.active, r.total));
         }
@@ -505,6 +506,10 @@ impl App {
                 None
             }
             UiAction::Bubble => None,
+            UiAction::Bar(_) | UiAction::BarEmpty | UiAction::BarMenuItem(_) => {
+                let (w, _) = self.css_size();
+                self.bar_action(action, w)
+            }
             UiAction::BubbleName => {
                 if let Some(b) = &mut self.ui.bookmark_bubble {
                     b.name.focused = true;
@@ -558,6 +563,11 @@ impl App {
         match c {
             MenuCommand::BookmarkThisTab => {
                 self.bookmark_tab();
+                None
+            }
+            MenuCommand::ShowBookmarksBar => {
+                crate::bookmarks::set_show_bar(!crate::bookmarks::show_bar());
+                self.refresh();
                 None
             }
             MenuCommand::BookmarkManager => Some(self.browser.show_singleton(Url::parse("chrominos://bookmarks").expect("valid"))),
@@ -766,6 +776,76 @@ impl App {
         true
     }
 
+    /// The bookmarks bar: shown on every page after ⇧⌘B, and on the New
+    /// Tab page whenever there are bookmarks (as Chrome shows it).
+    fn sync_bookmark_bar(&mut self) {
+        let ntp = self.browser.active_tab().url().is_none_or(|u| u.as_str() == browser::NEW_TAB_URL);
+        let (items, all_bookmarks, any) = crate::bookmarks::bar();
+        let shown = crate::bookmarks::show_bar() || (ntp && any);
+        let menu = self.ui.bookmark_bar.take().and_then(|b| b.menu);
+        self.ui.bookmark_bar = shown.then_some(chrominos_ui::BookmarkBar { items, all_bookmarks, menu });
+    }
+
+    /// Opens a bookmark from the bar: here, or with ⌘ in a background tab.
+    fn open_bookmark(&mut self, id: u64) -> Option<LoadRequest> {
+        if let Some(bar) = &mut self.ui.bookmark_bar {
+            bar.menu = None;
+        }
+        let url = Url::parse(&crate::bookmarks::url_of(id)?).ok()?;
+        if self.modifiers.super_key() {
+            let active = self.browser.active;
+            let req = self.browser.new_tab(url);
+            self.start(req);
+            self.browser.select(active);
+            self.refresh();
+            return None;
+        }
+        Some(self.browser.navigate(url))
+    }
+
+    /// A click on the bookmarks bar or its drop-down.
+    fn bar_action(&mut self, action: UiAction, width: f32) -> Option<LoadRequest> {
+        use chrominos_ui::BarTarget;
+        let bar = self.ui.bookmark_bar.as_mut()?;
+        match action {
+            UiAction::Bar(target) => {
+                if bar.menu.as_ref().is_some_and(|(open, _)| *open == target) {
+                    bar.menu = None;
+                    return None;
+                }
+                let rows = match target {
+                    BarTarget::Item(i) => match bar.items.get(i)? {
+                        item if item.folder => crate::bookmarks::children(item.id),
+                        item => {
+                            let id = item.id;
+                            return self.open_bookmark(id);
+                        }
+                    },
+                    BarTarget::Overflow => bar.overflowed(width),
+                    BarTarget::AllBookmarks => crate::bookmarks::all_bookmarks(),
+                    // Chrome's apps page has no counterpart here.
+                    BarTarget::Apps => return None,
+                };
+                bar.menu = Some((target, rows));
+                None
+            }
+            UiAction::BarMenuItem(i) => {
+                let (target, rows) = bar.menu.as_ref()?;
+                let item = rows.get(i)?.clone();
+                if item.folder {
+                    // The folder's items take the drop-down's place.
+                    bar.menu = Some((*target, crate::bookmarks::children(item.id)));
+                    return None;
+                }
+                self.open_bookmark(item.id)
+            }
+            _ => {
+                bar.menu = None;
+                None
+            }
+        }
+    }
+
     /// ⌘D or the star: bookmarks the page in the Bookmarks bar ("Bookmark
     /// added") or, if it is already bookmarked, shows it ("Edit
     /// bookmark"), in the bubble.
@@ -891,6 +971,12 @@ impl App {
         {
             self.close_bubble(false);
         }
+        if self.ui.bookmark_bar.as_ref().is_some_and(|b| b.menu.is_some()) && !matches!(action, Some(UiAction::Bar(_) | UiAction::BarMenuItem(_))) {
+            if let Some(bar) = &mut self.ui.bookmark_bar {
+                bar.menu = None;
+            }
+            self.refresh();
+        }
         if let Some(action) = action {
             self.blur_page();
             self.ui_action(action, event_loop);
@@ -926,7 +1012,7 @@ impl App {
         if let Some(bar) = &mut self.ui.find {
             bar.field.focused = false;
         }
-        let top = BrowserUi::top_height();
+        let top = self.ui.content_top();
         if y >= top {
             let (x, doc_y) = self.to_page(x, y);
             // The page handles the click: its scripts, then form controls
@@ -945,7 +1031,7 @@ impl App {
         let k = f64::from(self.scale());
         #[allow(clippy::cast_possible_truncation)]
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
-        let top = BrowserUi::top_height();
+        let top = self.ui.content_top();
         let (px, py) = self.to_page(x, y);
         (px, py, y >= top)
     }
@@ -954,7 +1040,7 @@ impl App {
     /// undoing the zoom.
     fn to_page(&self, x: f32, y: f32) -> (f32, f32) {
         let z = self.browser.zoom;
-        (x / z, (y - BrowserUi::top_height()) / z + self.browser.active_tab().scroll_y)
+        (x / z, (y - self.ui.content_top()) / z + self.browser.active_tab().scroll_y)
     }
 
     /// The primary button came up: the page gets the release if it got
@@ -966,7 +1052,7 @@ impl App {
             #[allow(clippy::cast_possible_truncation)]
             let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
             let (w, _) = self.css_size();
-            if let Some(c) = self.ui.devtools.as_ref().map(|p| p.content(w)) {
+            if let Some(c) = self.ui.devtools.as_ref().map(|p| p.content(w, self.ui.content_top())) {
                 self.dock.mouse(self.browser.active_tab().id, "mouseReleased", x - c.x, y - c.y, self.modifiers);
             }
             return;
@@ -1003,7 +1089,7 @@ impl App {
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
         let (w, _) = self.css_size();
         let hovered = self.ui.hit_test(w, x, y);
-        let top = BrowserUi::top_height();
+        let top = self.ui.content_top();
         let in_page = y >= top && !self.ui.menu_open && self.browser.active_page().is_some();
         let dock = self.over_dock();
         let in_page = in_page && dock.is_none();
@@ -1074,6 +1160,20 @@ impl App {
                 }
                 return;
             }
+        }
+        // ⇧⌘B: show or hide the bookmarks bar.
+        if cmd && self.modifiers.shift_key() && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyB) {
+            if let Some(r) = self.menu_command(MenuCommand::ShowBookmarksBar, event_loop) {
+                self.start(r);
+            }
+            return;
+        }
+        if event.logical_key == Key::Named(NamedKey::Escape)
+            && let Some(bar) = &mut self.ui.bookmark_bar
+            && bar.menu.take().is_some()
+        {
+            self.refresh();
+            return;
         }
         // ⌘D: bookmark this tab; ⌥⌘B: Bookmark manager.
         if cmd && !self.modifiers.shift_key() && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyD) {
@@ -1540,7 +1640,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let k = f64::from(self.scale());
                     #[allow(clippy::cast_possible_truncation)]
                     let (x, y) = ((position.x / k) as f32, (position.y / k) as f32);
-                    if let Some(c) = self.ui.devtools.as_ref().map(|p| p.content(w)) {
+                    if let Some(c) = self.ui.devtools.as_ref().map(|p| p.content(w, self.ui.content_top())) {
                         self.dock.mouse(tab, "mouseMoved", x - c.x, y - c.y, self.modifiers);
                     }
                 } else if let Some(Some((x, y))) = self.over_dock() {
@@ -1572,7 +1672,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
                 if let Some(Some((x, y))) = self.over_dock() {
                     self.dock.wheel(self.browser.active_tab().id, x, y, dx, dy, self.modifiers);
-                } else if y >= BrowserUi::top_height() && !self.ui.menu_open {
+                } else if y >= self.ui.content_top() && !self.ui.menu_open {
                     let z = self.browser.zoom;
                     let (px, py) = self.to_page(x, y);
                     match self.browser.wheel(px, py - self.browser.active_tab().scroll_y, dx / z, dy / z) {

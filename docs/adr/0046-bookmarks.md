@@ -50,8 +50,8 @@ had only a star that did nothing.
   between profiles works both ways. Chrome rewrites the `checksum` we
   leave empty.
 * Not yet done:
-  * Show bookmarks bar (⇧⌘B). It changes the height of the top chrome,
-    which the layout treats as fixed; it gets its own change.
+  * Show bookmarks bar (⇧⌘B): done in
+    [ADR-0047](0047-bookmarks-bar.md).
   * Bookmark all tabs and Import (greyed).
   * Drag and drop in the manager.
   * The Reading list.

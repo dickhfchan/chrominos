@@ -13,6 +13,8 @@
 //! `scripts/compare-ui.sh`.
 
 mod bookmark;
+mod bookmark_bar;
+pub use bookmark_bar::{BAR_HEIGHT, BarItem, BarLayout, BarTarget, BookmarkBar};
 mod find;
 pub use bookmark::{BookmarkBubble, BubbleLayout};
 mod icons;
@@ -117,6 +119,12 @@ pub enum UiAction {
     BubbleRemove,
     /// The bubble's Done button.
     BubbleDone,
+    /// A button on the bookmarks bar (ADR-0047).
+    Bar(BarTarget),
+    /// The bookmarks bar between its buttons.
+    BarEmpty,
+    /// Row `i` of the bookmarks bar's open drop-down.
+    BarMenuItem(usize),
     /// The app menu (⋮): opens or closes it.
     Menu,
     /// A command chosen in the app menu.
@@ -157,6 +165,8 @@ pub struct BrowserUi {
     pub bookmarked: bool,
     /// The bookmark bubble, while open (ADR-0046).
     pub bookmark_bubble: Option<BookmarkBubble>,
+    /// The bookmarks bar, while shown (ADR-0047).
+    pub bookmark_bar: Option<BookmarkBar>,
 }
 
 /// DevTools docked to the right of the page, as Chrome docks it by
@@ -174,18 +184,17 @@ pub struct DevToolsPane {
 }
 
 impl DevToolsPane {
-    /// Where the pane is in a window `window_width` CSS px wide, divider
-    /// included.
+    /// Where the pane is in a window `window_width` CSS px wide whose page
+    /// starts at `top`, divider included.
     #[must_use]
-    pub fn rect(&self, window_width: f32) -> RectF {
-        let top = BrowserUi::top_height();
+    pub fn rect(&self, window_width: f32, top: f32) -> RectF {
         RectF::new(window_width - self.width, top, self.width, (self.window_height - top).max(0.0))
     }
 
     /// Where the front-end is drawn: right of the 1 px divider.
     #[must_use]
-    pub fn content(&self, window_width: f32) -> RectF {
-        let r = self.rect(window_width);
+    pub fn content(&self, window_width: f32, top: f32) -> RectF {
+        let r = self.rect(window_width, top);
         RectF::new(r.x + 1.0, r.y, (r.w - 1.0).max(0.0), r.h)
     }
 }
@@ -207,6 +216,7 @@ impl Default for BrowserUi {
             find: None,
             bookmarked: false,
             bookmark_bubble: None,
+            bookmark_bar: None,
         }
     }
 }
@@ -321,6 +331,9 @@ impl BrowserUi {
         if let Some(b) = &self.bookmark_bubble
             && let Some(a) = b.hit(self.layout(width).bookmark, x, y)
         {
+            return Some(a);
+        }
+        if let Some(a) = self.bookmark_bar.as_ref().and_then(|b| b.hit(width, x, y)) {
             return Some(a);
         }
         if let Some(a) = self.find_layout(width).and_then(|f| f.hit(x, y)) {

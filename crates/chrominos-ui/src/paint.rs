@@ -18,15 +18,18 @@ impl BrowserUi {
         let mut dl = DisplayList::default();
         dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, width, m::TAB_STRIP_HEIGHT), color: t.frame });
         dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, m::TAB_STRIP_HEIGHT, width, m::TOOLBAR_HEIGHT), color: t.toolbar });
-        dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, Self::top_height() - 1.0, width, 1.0), color: t.toolbar_separator });
+        if self.bookmark_bar.is_none() {
+            dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, Self::top_height() - 1.0, width, 1.0), color: t.toolbar_separator });
+        }
+        self.paint_bookmark_bar(&mut dl, width, &t, fonts);
         self.paint_tab_strip(&mut dl, &l, &t, fonts);
         self.paint_toolbar(&mut dl, &l, &t);
         self.paint_omnibox(&mut dl, &l, &t, fonts);
         if let Some(pane) = &self.devtools {
             // Chrome's docked DevTools: a 1 px divider, then the front-end.
-            let r = pane.rect(width);
+            let r = pane.rect(width, self.content_top());
             dl.push(DisplayItem::FillRect { rect: RectF::new(r.x, r.y, 1.0, r.h), color: t.toolbar_separator });
-            let c = pane.content(width);
+            let c = pane.content(width, self.content_top());
             dl.push(DisplayItem::FillRect { rect: c, color: Color::WHITE });
             if let Some((frame, fw, fh)) = &pane.frame {
                 let (fw, fh) = (*fw, *fh);
@@ -36,6 +39,7 @@ impl BrowserUi {
             }
         }
         self.paint_find(&mut dl, width, &t, fonts);
+        self.paint_bookmark_bar_menu(&mut dl, width, &t, fonts);
         self.paint_bookmark_bubble(&mut dl, l.bookmark, &t, fonts);
         if self.menu_open {
             self.paint_menu(&mut dl, &l, &t, fonts);
@@ -212,7 +216,8 @@ pub(crate) fn push_text(dl: &mut DisplayList, fonts: &FontContext, font: Font, t
         let mut chars: Vec<char> = text.chars().collect();
         while !chars.is_empty() {
             chars.pop();
-            let candidate: String = chars.iter().collect::<String>() + "…";
+            // Chrome's eliding drops the spaces before the ellipsis.
+            let candidate: String = chars.iter().collect::<String>().trim_end().to_owned() + "…";
             run = fonts.shape(&candidate, font);
             if run.width <= max_w {
                 break;

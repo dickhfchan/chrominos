@@ -58,13 +58,18 @@ that speaks it is inspected by Chrome's real DevTools.
   `devtools://` URLs from its command line, so a headless Chrome (a
   temporary profile of its own, never the user's; stopped with the window)
   opens one page per tab with DevTools, navigated there over CDP, sized to
-  the pane (`Emulation.setDeviceMetricsOverride`) and started at the
+  the pane in whole CSS px (`Emulation.setDeviceMetricsOverride`; a frame
+  resampled by even one pixel blurs, so the screencast is never asked to
+  fit a size) and started at the
   window's device scale (`--force-device-scale-factor`: Emulation's scale
   does not reach the screencast). Its pictures come back by
   `Page.startScreencast` (PNG, at device pixels, so text stays sharp) and
   the pane shows the latest at the CSS size the frame reports, never
   stretched, so dragging the divider shows the last picture unscaled until
-  the next arrives. The shell that starts Chrome stops it once Chrominos is
+  the next arrives. Checked by capturing the front-end directly
+  (`Page.captureScreenshot`) and the Chrominos window at the same moment:
+  the pane's pixels are identical. Headless and windowed Chrome draw the
+  same text (measured on the same page at 2×). The shell that starts Chrome stops it once Chrominos is
   gone, however it ended, and stale profiles are removed; the pointer, wheel and keys
   over the pane go back as `Input.dispatchMouseEvent`/`dispatchKeyEvent`
   (⌘A/C/X/Z as editing commands, ⌘V as `Input.insertText` from the

@@ -121,14 +121,17 @@ impl Docked {
 
     fn metrics(&self) {
         let (w, h, scale) = *lock(&self.size);
-        self.send("Emulation.setDeviceMetricsOverride", json!({"width": w.round(), "height": h.round(), "deviceScaleFactor": scale, "mobile": false}));
+        // Whole CSS px that fit the pane: a frame larger than the pane
+        // would be cut, never scaled.
+        self.send("Emulation.setDeviceMetricsOverride", json!({"width": w.floor(), "height": h.floor(), "deviceScaleFactor": scale, "mobile": false}));
     }
 
     fn screencast(&self, on: bool) {
         if on {
-            // At device pixels (by default it is CSS px).
-            let (w, h, scale) = *lock(&self.size);
-            self.send("Page.startScreencast", json!({"format": "png", "maxWidth": (w * scale).round(), "maxHeight": (h * scale).round(), "everyNthFrame": 1}));
+            // Never scaled to fit: Chrome draws at the window's device
+            // scale (`--force-device-scale-factor`), and a frame resampled
+            // by even a pixel blurs.
+            self.send("Page.startScreencast", json!({"format": "png", "maxWidth": 16384, "maxHeight": 16384, "everyNthFrame": 1}));
         } else {
             self.send("Page.stopScreencast", json!({}));
         }
@@ -282,7 +285,7 @@ impl Dock {
             if resized {
                 d.metrics();
             }
-            if visible != was || resized {
+            if visible != was {
                 d.screencast(visible);
             }
         }

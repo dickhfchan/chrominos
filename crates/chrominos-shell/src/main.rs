@@ -12,6 +12,7 @@ mod browser;
 #[cfg(target_os = "macos")]
 mod compositor;
 mod devtools;
+mod dock;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;

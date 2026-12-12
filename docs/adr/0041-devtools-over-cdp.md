@@ -49,15 +49,29 @@ that speaks it is inspected by Chrome's real DevTools.
   * Methods that only switch something on or set something Chrominos does
     not have are accepted with `{}`, so the front-end carries on; anything
     else fails with Chrome's `-32601 'X' wasn't found`.
-* **Opening it.** Developer tools (⌥⌘I, ⌥⌘J) starts the server on port 9222
-  (or a free one) and shows `devtools://devtools/bundled/devtools_app.html
-  ?ws=…` — Chrome's own front-end, without the remote screencast pane.
-  Chrome refuses `devtools://` URLs from its command line, so Chrominos
-  starts Chrome with a profile of its own (`<profile>/DevTools`, never the
-  user's) and a debugging port, and navigates its window there over CDP;
-  the window is reused while open. `chrominos --remote-debugging-port N`
-  and `--auto-open-devtools-for-tabs` work as Chrome's flags do; with the
-  server running, chrome://inspect in any Chrome lists Chrominos's tabs.
+* **Opening it: docked.** Developer tools (⌥⌘I, ⌥⌘J) starts the server on
+  port 9222 (or a free one) and docks Chrome's own front-end
+  (`devtools://devtools/bundled/devtools_app.html?ws=…`) to the right of
+  the page, as Chrome docks it by default: a third of the window at first,
+  the divider draggable, the page's viewport narrowed to what is left.
+  Chrominos cannot run that front-end itself yet, and Chrome refuses
+  `devtools://` URLs from its command line, so a headless Chrome (a
+  temporary profile of its own, never the user's; stopped with the window)
+  opens one page per tab with DevTools, navigated there over CDP, sized to
+  the pane (`Emulation.setDeviceMetricsOverride`) and started at the
+  window's device scale (`--force-device-scale-factor`: Emulation's scale
+  does not reach the screencast). Its pictures come back by
+  `Page.startScreencast` (PNG, at device pixels, so text stays sharp) and
+  the pane shows the latest at the CSS size the frame reports, never
+  stretched, so dragging the divider shows the last picture unscaled until
+  the next arrives. The shell that starts Chrome stops it once Chrominos is
+  gone, however it ended, and stale profiles are removed; the pointer, wheel and keys
+  over the pane go back as `Input.dispatchMouseEvent`/`dispatchKeyEvent`
+  (⌘A/C/X/Z as editing commands, ⌘V as `Input.insertText` from the
+  clipboard). Only the active tab's front-end draws; each tab keeps its own.
+  `chrominos --remote-debugging-port N` and `--auto-open-devtools-for-tabs`
+  work as Chrome's flags do; with the server running, chrome://inspect in
+  any Chrome lists Chrominos's tabs.
 
 ## Consequences
 * Chrome's Elements and Console panels work against Chrominos, and the
@@ -70,5 +84,7 @@ that speaks it is inspected by Chrome's real DevTools.
   matched CSS rules (the Styles pane shows only `element.style`); editing
   from the panels; Network, Sources/Debugger, Performance and Memory; the
   screencast; frames' documents; inline scripts' line numbers count from
-  the script, not the document; DevTools is not docked in the Chrominos
-  window (it needs Chrominos to run the front-end itself).
+  the script, not the document. Docked: the pane shows the cursor as an
+  arrow (the front-end's cursor shapes are not passed on), copying from it
+  goes to the headless Chrome's clipboard, there is no undock or
+  dock-to-bottom, and the headless Chrome costs a few hundred MB while open.

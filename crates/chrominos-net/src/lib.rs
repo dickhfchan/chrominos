@@ -736,7 +736,10 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+/// Decodes standard base64 (RFC 4648 §4), ignoring whitespace; `None` for
+/// anything else.
+#[must_use]
+pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         Some(u32::from(match c {
             b'A'..=b'Z' => c - b'A',

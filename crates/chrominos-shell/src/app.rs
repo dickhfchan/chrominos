@@ -69,6 +69,11 @@ pub enum UserEvent {
         /// Where to go; `None` reloads.
         url: Option<Url>,
     },
+    /// A tab's docked DevTools drew a new picture.
+    DevToolsFrame {
+        /// The tab.
+        tab: u64,
+    },
     /// A page's `<meta http-equiv=refresh>` delay ran out.
     Refresh {
         /// The tab.
@@ -119,6 +124,8 @@ struct App {
     /// `--auto-open-devtools-for-tabs`: open DevTools once the first page
     /// has loaded.
     open_devtools: bool,
+    /// DevTools docked beside the page (ADR-0041).
+    dock: crate::dock::Dock,
 }
 
 /// Runs the browser until the window closes, with a tab for each of
@@ -148,11 +155,14 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         page_cursor: CursorIcon::Default,
         devtools: None,
         open_devtools,
+        dock: crate::dock::Dock::new(event_loop.create_proxy()),
     };
     if let Some(port) = debugging_port {
         app.start_devtools(port);
     }
-    event_loop.run_app(&mut app)?;
+    let ran = event_loop.run_app(&mut app);
+    crate::dock::shutdown();
+    ran?;
     Ok(())
 }
 
@@ -173,11 +183,57 @@ impl App {
 
     fn update_viewport(&mut self) {
         chrominos_engine::set_device_scale(self.scale());
+        let vp = self.wanted_viewport();
+        self.browser.set_viewport(vp);
+    }
+
+    /// The page's viewport: the window below the chrome, less docked
+    /// DevTools, at the zoom.
+    fn wanted_viewport(&self) -> Viewport {
         let (w, h) = self.css_size();
+        let w = w - self.pane_width().unwrap_or(0.0);
         let z = self.browser.zoom;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let vp = Viewport::new((w / z).max(1.0) as u32, ((h - BrowserUi::top_height()) / z).max(1.0) as u32);
-        self.browser.set_viewport(vp);
+        Viewport::new((w / z).max(1.0) as u32, ((h - BrowserUi::top_height()) / z).max(1.0) as u32)
+    }
+
+    /// The docked DevTools pane's width, if the active tab has it open.
+    fn pane_width(&self) -> Option<f32> {
+        let (w, _) = self.css_size();
+        let tab = self.browser.tabs.get(self.browser.active)?.id;
+        self.dock.is_open(tab).then(|| self.dock.width(w))
+    }
+
+    /// The pane as the chrome draws it, and its front-end sized to it.
+    fn sync_dock(&mut self) {
+        let (w, h) = self.css_size();
+        let Some(tab) = self.browser.tabs.get(self.browser.active).map(|t| t.id) else { return };
+        self.ui.devtools = self.pane_width().map(|width| chrominos_ui::DevToolsPane { width, window_height: h, frame: self.dock.frame(tab) });
+        if let Some(pane) = &self.ui.devtools {
+            let c = pane.content(w);
+            self.dock.sync(tab, c.w, c.h, self.scale());
+        } else {
+            self.dock.sync(tab, 0.0, 0.0, self.scale());
+        }
+    }
+
+    /// Where the pointer is over docked DevTools: on the divider, or at a
+    /// point (CSS px) in the front-end.
+    fn over_dock(&self) -> Option<Option<(f32, f32)>> {
+        let k = f64::from(self.scale());
+        #[allow(clippy::cast_possible_truncation)]
+        let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
+        let (w, _) = self.css_size();
+        let pane = self.ui.devtools.as_ref()?;
+        let r = pane.rect(w);
+        if self.ui.menu_open || y < r.y {
+            return None;
+        }
+        if (x - r.x).abs() <= 3.0 {
+            return Some(None);
+        }
+        let c = pane.content(w);
+        (x >= c.x).then_some(Some((x - c.x, y - c.y)))
     }
 
     fn start(&mut self, req: LoadRequest) {
@@ -246,6 +302,12 @@ impl App {
             tab.sync_url_from_page();
         }
         self.browser.sync_ui(&mut self.ui);
+        let tabs: Vec<u64> = self.browser.tabs.iter().map(|t| t.id).collect();
+        self.dock.retain(&tabs);
+        self.sync_dock();
+        if self.wanted_viewport() != self.browser.viewport {
+            self.update_viewport();
+        }
         self.publish_targets();
         if let Some(s) = &self.state {
             let incognito = if std::env::var_os("CHROMINOS_INCOGNITO").is_some() { " (Incognito)" } else { "" };
@@ -463,13 +525,18 @@ impl App {
         backend.publish(targets);
     }
 
-    /// More tools → Developer tools (⌥⌘I): Chrome's DevTools front-end,
-    /// in the installed Chrome, connected to the active tab (ADR-0041).
+    /// More tools → Developer tools (⌥⌘I): opens or closes Chrome's
+    /// DevTools front-end, docked beside the active tab's page
+    /// (ADR-0041).
     fn open_devtools(&mut self) {
         self.start_devtools(9222);
         let Some((server, _)) = &self.devtools else { return };
-        let url = server.frontend_url(&crate::devtools::target_id(self.browser.active_tab().id));
-        crate::devtools::open_frontend(&url);
+        let tab = self.browser.active_tab().id;
+        let url = server.frontend_url(&crate::devtools::target_id(tab));
+        self.dock.toggle(tab, url, self.scale());
+        self.dock.focused = self.dock.is_open(tab);
+        self.update_viewport();
+        self.refresh();
     }
 
     /// Zooms the page in (`1`), out (`-1`) or back to 100% (`0`), keeping
@@ -573,6 +640,22 @@ impl App {
         if self.ui.menu_open {
             return; // inside the menu, off any command
         }
+        match self.over_dock() {
+            Some(None) => {
+                self.dock.resizing = true;
+                return;
+            }
+            Some(Some((dx, dy))) => {
+                self.blur_page();
+                self.ui.omnibox.focused = false;
+                self.dock.focused = true;
+                self.dock.pressed = true;
+                self.dock.mouse(self.browser.active_tab().id, "mousePressed", dx, dy, self.modifiers);
+                self.refresh();
+                return;
+            }
+            None => self.dock.focused = false,
+        }
         if y < chrominos_ui::metrics::TAB_STRIP_HEIGHT {
             // Empty tab-strip space acts as the title bar.
             if let Some(s) = &self.state {
@@ -615,6 +698,17 @@ impl App {
     /// The primary button came up: the page gets the release if it got
     /// the press.
     fn release(&mut self) {
+        self.dock.resizing = false;
+        if std::mem::take(&mut self.dock.pressed) {
+            let k = f64::from(self.scale());
+            #[allow(clippy::cast_possible_truncation)]
+            let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
+            let (w, _) = self.css_size();
+            if let Some(c) = self.ui.devtools.as_ref().map(|p| p.content(w)) {
+                self.dock.mouse(self.browser.active_tab().id, "mouseReleased", x - c.x, y - c.y, self.modifiers);
+            }
+            return;
+        }
         if !std::mem::take(&mut self.page_pressed) {
             return;
         }
@@ -626,6 +720,7 @@ impl App {
     /// during a drag that began in it), or that it left.
     fn pointer_to_page(&mut self) {
         let (x, doc_y, over_page) = self.page_point();
+        let over_page = over_page && self.over_dock().is_none() && !self.dock.pressed;
         if over_page || self.page_pressed {
             self.page_hovered = true;
             let buttons = u16::from(self.page_pressed);
@@ -648,8 +743,11 @@ impl App {
         let hovered = self.ui.hit_test(w, x, y);
         let top = BrowserUi::top_height();
         let in_page = y >= top && !self.ui.menu_open && self.browser.active_page().is_some();
+        let dock = self.over_dock();
+        let in_page = in_page && dock.is_none();
         if let Some(s) = &self.state {
             s.window.set_cursor(match hovered {
+                None if dock == Some(None) || self.dock.resizing => CursorIcon::ColResize,
                 Some(UiAction::FocusOmnibox) => CursorIcon::Text,
                 // What the page last said is under the pointer.
                 None if in_page => self.page_cursor,
@@ -699,6 +797,21 @@ impl App {
         {
             self.open_devtools();
             return;
+        }
+        // Docked DevTools has the keyboard, but for the browser's own
+        // shortcuts; paste comes from the clipboard as text.
+        if self.dock.focused && !self.ui.omnibox.focused {
+            let tab = self.browser.active_tab().id;
+            let browser_key = cmd && matches!(&event.logical_key, Key::Character(c) if matches!(c.as_str(), "t" | "w" | "q" | "l" | "r" | "[" | "]" | "s" | "n"));
+            if !browser_key {
+                if cmd && matches!(&event.logical_key, Key::Character(c) if c.as_str() == "v") {
+                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                    self.dock.insert_text(tab, &text);
+                } else {
+                    self.dock.key(tab, event, self.modifiers);
+                }
+                return;
+            }
         }
         if cmd {
             let req = match &event.logical_key {
@@ -988,6 +1101,14 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            UserEvent::DevToolsFrame { tab } => {
+                if tab == self.browser.active_tab().id {
+                    self.sync_dock();
+                    if let Some(s) = &self.state {
+                        s.window.request_redraw();
+                    }
+                }
+            }
             UserEvent::Refresh { tab_id, nav_id, url } => {
                 if let Some(req) = self.browser.follow_refresh(tab_id, nav_id, url) {
                     self.start(req);
@@ -1007,8 +1128,29 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
+                if self.dock.resizing {
+                    let (w, _) = self.css_size();
+                    #[allow(clippy::cast_possible_truncation)]
+                    let x = (position.x / f64::from(self.scale())) as f32;
+                    self.dock.drag_divider(x, w);
+                    self.update_viewport();
+                    self.refresh();
+                    return;
+                }
                 self.hover();
                 self.pointer_to_page();
+                let tab = self.browser.active_tab().id;
+                if self.dock.pressed {
+                    let (w, _) = self.css_size();
+                    let k = f64::from(self.scale());
+                    #[allow(clippy::cast_possible_truncation)]
+                    let (x, y) = ((position.x / k) as f32, (position.y / k) as f32);
+                    if let Some(c) = self.ui.devtools.as_ref().map(|p| p.content(w)) {
+                        self.dock.mouse(tab, "mouseMoved", x - c.x, y - c.y, self.modifiers);
+                    }
+                } else if let Some(Some((x, y))) = self.over_dock() {
+                    self.dock.mouse(tab, "mouseMoved", x, y, self.modifiers);
+                }
             }
             WindowEvent::CursorLeft { .. } if !self.page_pressed => {
                 if std::mem::take(&mut self.page_hovered) {
@@ -1033,7 +1175,9 @@ impl ApplicationHandler<UserEvent> for App {
                 let k = f64::from(self.scale());
                 #[allow(clippy::cast_possible_truncation)]
                 let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
-                if y >= BrowserUi::top_height() && !self.ui.menu_open {
+                if let Some(Some((x, y))) = self.over_dock() {
+                    self.dock.wheel(self.browser.active_tab().id, x, y, dx, dy, self.modifiers);
+                } else if y >= BrowserUi::top_height() && !self.ui.menu_open {
                     let z = self.browser.zoom;
                     let (px, py) = self.to_page(x, y);
                     match self.browser.wheel(px, py - self.browser.active_tab().scroll_y, dx / z, dy / z) {
@@ -1047,6 +1191,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(&event, event_loop);
+            }
+            WindowEvent::KeyboardInput { event, .. } if self.dock.focused => {
+                self.dock.key(self.browser.active_tab().id, &event, self.modifiers);
             }
             _ => {}
         }

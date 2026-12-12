@@ -71,7 +71,7 @@ impl Backend for ShellBackend {
 }
 
 /// Where Chrome is: `CHROMINOS_CHROME`, else the usual places.
-fn chrome_path() -> Option<std::path::PathBuf> {
+pub fn chrome_path() -> Option<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("CHROMINOS_CHROME") {
         return Some(p.into());
     }
@@ -85,69 +85,4 @@ fn chrome_path() -> Option<std::path::PathBuf> {
     ]
     .into_iter()
     .find(|p| p.exists())
-}
-
-/// The Chrome started to show DevTools: its debugging port and process.
-static FRONTEND: Mutex<Option<(u16, std::process::Child)>> = Mutex::new(None);
-
-/// Where that Chrome keeps its profile: apart from the user's own Chrome,
-/// which is never touched.
-fn frontend_profile() -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("CHROMINOS_PROFILE_DIR") {
-        return std::path::PathBuf::from(dir).join("DevTools");
-    }
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    if cfg!(target_os = "macos") { home.join("Library/Application Support/Chrominos/DevTools") } else { home.join(".local/share/chrominos/DevTools") }
-}
-
-/// Opens DevTools' front-end at `url` in a Chrome window of its own,
-/// started with a debugging port and a profile of its own (Chrome takes
-/// `devtools://` URLs from the protocol, not from its command line). The
-/// window is reused while it is open. Runs off the UI thread.
-pub fn open_frontend(url: &str) {
-    let url = url.to_owned();
-    std::thread::spawn(move || {
-        if let Err(e) = show_frontend(&url) {
-            eprintln!("[devtools] could not open DevTools ({e}); in Chrome, chrome://inspect lists this page");
-        }
-    });
-}
-
-fn show_frontend(url: &str) -> std::io::Result<()> {
-    use chrominos_devtools::client;
-    let mut running = FRONTEND.lock().unwrap_or_else(PoisonError::into_inner);
-    if running.as_mut().is_some_and(|(_, child)| child.try_wait().ok().flatten().is_some()) {
-        *running = None; // its window was closed
-    }
-    if running.is_none() {
-        let chrome = chrome_path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Chrome is not installed"))?;
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-        let child = std::process::Command::new(chrome)
-            .arg(format!("--user-data-dir={}", frontend_profile().display()))
-            .arg(format!("--remote-debugging-port={port}"))
-            .args(["--no-first-run", "--no-default-browser-check", "--window-size=1000,720", "--app=data:text/html,<title>DevTools</title>"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        *running = Some((port, child));
-    }
-    let port = running.as_ref().map_or(0, |(p, _)| *p);
-    drop(running);
-    // The window's page, once Chrome is up.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let path = loop {
-        let list = client::http_get(port, "/json/list").unwrap_or_default();
-        let targets: serde_json::Value = serde_json::from_str(&list).unwrap_or_default();
-        let page = targets.as_array().and_then(|a| a.iter().find(|t| t["type"] == "page")).and_then(|t| t["webSocketDebuggerUrl"].as_str());
-        if let Some(ws) = page {
-            break ws.split_once("/devtools/").map(|(_, p)| format!("/devtools/{p}")).unwrap_or_default();
-        }
-        if std::time::Instant::now() > deadline {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Chrome did not start"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    };
-    client::call(port, &path, "Page.navigate", &serde_json::json!({"url": url}))?;
-    client::call(port, &path, "Page.bringToFront", &serde_json::json!({}))?;
-    Ok(())
 }

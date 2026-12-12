@@ -118,6 +118,40 @@ pub struct BrowserUi {
     pub submenu: Option<Submenu>,
     /// The page zoom shown in the menu, in percent.
     pub zoom_percent: u32,
+    /// DevTools docked beside the page, when the active tab has it open
+    /// (ADR-0041).
+    pub devtools: Option<DevToolsPane>,
+}
+
+/// DevTools docked to the right of the page, as Chrome docks it by
+/// default: what its front-end last drew.
+#[derive(Clone, Debug)]
+pub struct DevToolsPane {
+    /// Width in CSS px, the divider included.
+    pub width: f32,
+    /// The window's height in CSS px.
+    pub window_height: f32,
+    /// The front-end as last drawn, and the size in CSS px it was drawn
+    /// for: it is shown at that size, never stretched (while the divider
+    /// moves it may be a size behind).
+    pub frame: Option<(std::sync::Arc<chrominos_gfx::Bitmap>, f32, f32)>,
+}
+
+impl DevToolsPane {
+    /// Where the pane is in a window `window_width` CSS px wide, divider
+    /// included.
+    #[must_use]
+    pub fn rect(&self, window_width: f32) -> RectF {
+        let top = BrowserUi::top_height();
+        RectF::new(window_width - self.width, top, self.width, (self.window_height - top).max(0.0))
+    }
+
+    /// Where the front-end is drawn: right of the 1 px divider.
+    #[must_use]
+    pub fn content(&self, window_width: f32) -> RectF {
+        let r = self.rect(window_width);
+        RectF::new(r.x + 1.0, r.y, (r.w - 1.0).max(0.0), r.h)
+    }
 }
 
 impl Default for BrowserUi {
@@ -132,6 +166,7 @@ impl Default for BrowserUi {
             menu_open: false,
             submenu: None,
             zoom_percent: 100,
+            devtools: None,
         }
     }
 }

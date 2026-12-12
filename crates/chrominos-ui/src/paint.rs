@@ -22,6 +22,19 @@ impl BrowserUi {
         self.paint_tab_strip(&mut dl, &l, &t, fonts);
         self.paint_toolbar(&mut dl, &l, &t);
         self.paint_omnibox(&mut dl, &l, &t, fonts);
+        if let Some(pane) = &self.devtools {
+            // Chrome's docked DevTools: a 1 px divider, then the front-end.
+            let r = pane.rect(width);
+            dl.push(DisplayItem::FillRect { rect: RectF::new(r.x, r.y, 1.0, r.h), color: t.toolbar_separator });
+            let c = pane.content(width);
+            dl.push(DisplayItem::FillRect { rect: c, color: Color::WHITE });
+            if let Some((frame, fw, fh)) = &pane.frame {
+                let (fw, fh) = (*fw, *fh);
+                dl.push(DisplayItem::PushClip(c));
+                dl.push(DisplayItem::Image { rect: RectF::new(c.x, c.y, fw, fh), bitmap: std::sync::Arc::clone(frame) });
+                dl.push(DisplayItem::PopClip);
+            }
+        }
         if self.menu_open {
             self.paint_menu(&mut dl, &l, &t, fonts);
         }

@@ -8,7 +8,7 @@
 | Integration | `crates/chrominos-engine/src/lib.rs` tests | The whole pipeline from HTML to geometry and pixels (for example the h1 margin collapses to y = 21.44) | `cargo test -p chrominos-engine` |
 | Architecture fitness | `crates/chrominos-engine/tests/layering.rs` | Crate layering rules (ARCHITECTURE §3) | `cargo test --test layering` |
 | Doc tests | crate-level examples | Public API examples compile and run | `cargo test --doc` |
-| **Chrome comparison (content)** | `tests/pages/*.html` + `chrominos-compare` | Rendered viewport ≈ Chrome's, within a per-page budget | `cargo run --release -p chrominos-compare -- --check` |
+| **Chrome comparison (content)** | `tests/pages/*.html` + `chrominos-compare` | Rendered viewport ≈ Chrome's, within a per-page budget | `cargo run --release -p chrominos-compare -- pages --check` |
 | **Chrome comparison (UI)** | `scripts/compare-ui.sh` | Browser chrome and viewport ≈ a real Chrome window | `scripts/compare-ui.sh [page]` |
 | Static checks | CI | Formatting, Clippy with no warnings, docs on every public item | `cargo fmt --check && cargo clippy --workspace --all-targets` |
 

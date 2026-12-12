@@ -45,7 +45,7 @@ chrominos dump page.html          # DOM tree and fragment tree with geometry
 ## Comparing with Chrome
 
 ```sh
-cargo run --release -p chrominos-compare -- --check    # content: every page in tests/pages
+cargo run --release -p chrominos-compare -- pages --check    # content: every page in tests/pages
 open target/compare/index.html                         # side-by-side / diff / swipe report
 scripts/compare-ui.sh tests/pages/020-document.html    # UI: real Chrome window vs Chrominos window
 ```

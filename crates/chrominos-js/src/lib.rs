@@ -554,6 +554,9 @@ pub enum UserInput {
         /// The new document URL.
         url: String,
     },
+    /// A Chrome DevTools Protocol message for the page's agent (ADR-0041):
+    /// its replies and events come back in [`InputOutcome::devtools`].
+    DevTools(String),
 }
 
 /// What the page's scripts did with one [`UserInput`].
@@ -582,6 +585,9 @@ pub struct InputOutcome {
     /// Scroll offsets script set on scroll containers (`scrollTop = …`),
     /// for the embedder to apply (it clamps them).
     pub scrolls: Vec<(NodeId, f32, f32)>,
+    /// DevTools protocol replies and events (JSON) for the embedder to
+    /// send to the attached client (ADR-0041).
+    pub devtools: Vec<String>,
 }
 
 /// A `postMessage` to another window (HTML §9.4.3), as structured-clone
@@ -1045,6 +1051,7 @@ impl Runner {
             wake_in,
             messages: std::mem::take(&mut h.outbox),
             scrolls: std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect(),
+            devtools: std::mem::take(&mut h.devtools_out),
         };
         let h = &mut *h;
         h.canvas.flush(&mut h.doc);
@@ -1145,6 +1152,10 @@ impl Runner {
                 self.eval_hook(&format!("__fragment({})", js_string(url)));
                 return true;
             }
+            UserInput::DevTools(message) => {
+                self.devtools(message);
+                return true;
+            }
             UserInput::FrameLoaded { target } => {
                 self.eval_hook(&format!("__scriptDone({}, true)", target.index()));
                 return true;
@@ -1204,7 +1215,41 @@ impl Runner {
         Instant::now() + self.opts.script_budget.min(self.opts.page_budget.saturating_sub(self.used()))
     }
 
+    /// A DevTools protocol message. The console's input (Runtime.evaluate)
+    /// runs as a global script, as Chrome's REPL mode runs it, so its
+    /// declarations stay for later input; the agent in the prelude
+    /// describes the result and answers everything else.
+    fn devtools(&mut self, message: &str) {
+        let m: serde_json::Value = serde_json::from_str(message).unwrap_or_default();
+        let p = &m["params"];
+        let evaluate = m["method"] == "Runtime.evaluate" && p["throwOnSideEffect"] != true;
+        if !evaluate {
+            self.eval_hook(&format!("__devtools({})", js_string(message)));
+            return;
+        }
+        self.eval_hook(&format!("__devtoolsBefore({})", js_string(&p.to_string())));
+        let expression = p["expression"].as_str().unwrap_or_default();
+        let slot = "__chrominosDevtoolsResult";
+        let n = self.host.borrow().devtools_out.len() + 1;
+        let mut threw = match self.engine.eval_keep(expression, &format!("VM{n}"), self.deadline(), slot) {
+            Ok(threw) => threw,
+            Err(e) => {
+                self.error(e.0);
+                true
+            }
+        };
+        // REPL mode lets console input declare a `let` or `const` again
+        // (V8's REPL scripts): the declaration is an assignment then.
+        if threw && p["replMode"] == true && self.eval_hook(&format!("String({slot})")).as_str().contains("has already been declared") {
+            let again = redeclared(expression);
+            threw = self.engine.eval_keep(&again, &format!("VM{n}"), self.deadline(), slot).unwrap_or(true);
+        }
+        self.jobs();
+        self.eval_hook(&format!("__devtoolsEvaluated({}, {}, {threw})", js_string(message), js_string(slot)));
+    }
+
     fn error(&mut self, msg: String) {
+        self.host.borrow_mut().log_entry("error", &format!("Uncaught {msg}"));
         self.host.borrow_mut().log(format!("Uncaught {msg}"));
         self.report.errors.push(msg);
     }
@@ -1450,6 +1495,33 @@ impl Runner {
             self.report.timers_run += 1;
         }
     }
+}
+
+/// Console input with its top-level `let` and `const` declarations turned
+/// into assignments, for REPL mode's redeclaration (ADR-0041). Only
+/// declarations that start a line or follow a `;` are changed.
+fn redeclared(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut at_start = true;
+    let mut rest = source;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        out.push_str(&rest[..rest.len() - trimmed.len()]);
+        rest = trimmed;
+        if at_start {
+            for kw in ["let ", "const "] {
+                if let Some(r) = rest.strip_prefix(kw) {
+                    rest = r;
+                    break;
+                }
+            }
+        }
+        let Some(c) = rest.chars().next() else { break };
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+        at_start = c == ';' || c == '\n';
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3181,3 +3253,4 @@ out();
         assert_eq!(output(&doc), "RangeError|after");
     }
 }
+

@@ -93,6 +93,16 @@ pub trait ScriptEngine {
     /// The uncaught exception, if any.
     fn eval(&mut self, source: &str, name: &str, deadline: std::time::Instant) -> Result<HostValue, ScriptError>;
 
+    /// Runs a classic script as DevTools' console does (ADR-0041): its
+    /// `let`, `const` and `class` declarations stay in the global scope
+    /// for later scripts, and its completion value, or the exception it
+    /// threw, is stored on the global object as `slot`, for script to
+    /// describe. Returns whether it threw.
+    ///
+    /// # Errors
+    /// Interruption at the deadline, and sources the engine cannot take.
+    fn eval_keep(&mut self, source: &str, name: &str, deadline: std::time::Instant, slot: &str) -> Result<bool, ScriptError>;
+
     /// Runs queued promise jobs (microtasks) until none remain or the
     /// deadline passes. Errors are returned, not raised.
     fn run_jobs(&mut self, deadline: std::time::Instant) -> Vec<ScriptError>;

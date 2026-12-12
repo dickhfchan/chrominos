@@ -22,6 +22,10 @@ impl Page {
     /// The pointer moved to document position `(x, y)` with `buttons`
     /// pressed (`MouseEvent.buttons`: 1 the primary).
     pub fn pointer_move(&mut self, x: f32, y: f32, buttons: u16) -> PageAction {
+        if self.devtools_inspect {
+            let n = self.devtools_node_at(x, y);
+            return self.devtools_highlight(n);
+        }
         // Moves are not waited for: the last one during a script task is
         // delivered when the task is over.
         if self.script_task.is_some() {
@@ -62,6 +66,9 @@ impl Page {
     /// `pointerdown`/`mousedown`, and the keyboard focus moves (to a frame
     /// pressed in).
     pub fn pointer_down(&mut self, x: f32, y: f32) -> PageAction {
+        if self.devtools_inspect {
+            return self.devtools_pick(x, y);
+        }
         self.settle_scripts();
         if !self.frames.is_empty() {
             self.trace_press(x, y);

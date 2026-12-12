@@ -112,6 +112,19 @@ impl Resolver<'_> {
         self.root.and_then(|r| self.index.get(r, node))
     }
 
+    /// `node`'s content, padding, border and margin boxes (DevTools' box
+    /// model, ADR-0041), in document coordinates.
+    pub(crate) fn boxes(&self, node: NodeId) -> Option<[Rect; 4]> {
+        let f = self.fragment(node)?;
+        let (b, s) = (f.border_box, &f.style);
+        let cbw = self.containing_block(node).width;
+        let w = s.border_width;
+        let padding = Rect::new(b.x + w[3], b.y + w[0], (b.width - w[1] - w[3]).max(0.0), (b.height - w[0] - w[2]).max(0.0));
+        let m = s.margin.map(|m| m.resolve(cbw).unwrap_or(0.0));
+        let margin = Rect::new(b.x - m[3], b.y - m[0], b.width + m[1] + m[3], b.height + m[0] + m[2]);
+        Some([self.content_box(f, node), padding, b, margin])
+    }
+
     /// The content box of a fragment.
     fn content_box(&self, f: &BoxFragment, node: NodeId) -> Rect {
         let (b, s) = (f.border_box, &f.style);

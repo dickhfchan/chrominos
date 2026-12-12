@@ -472,6 +472,11 @@ impl Page {
     }
 
     fn apply_script_outcome(&mut self, outcome: chrominos_js::InputOutcome) -> ScriptResult {
+        if let Some(tx) = &self.devtools {
+            for m in &outcome.devtools {
+                let _ = tx.send(m.clone());
+            }
+        }
         self.script_wake = outcome.wake_in.map(|d| std::time::Instant::now() + d);
         let mut scrolled = !outcome.scrolls.is_empty();
         self.outbox.extend(outcome.messages.iter().cloned());

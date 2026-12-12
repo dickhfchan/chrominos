@@ -39,6 +39,7 @@ chrominos-media = { path = "crates/chrominos-media" }
 chrominos-js = { path = "crates/chrominos-js" }
 chrominos-engine = { path = "crates/chrominos-engine" }
 chrominos-ui = { path = "crates/chrominos-ui" }
+chrominos-devtools = { path = "crates/chrominos-devtools" }
 
 # Third-party crates
 clap = { version = "4.6", features = ["derive"] }

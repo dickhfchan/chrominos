@@ -1,0 +1,21 @@
+[package]
+name = "chrominos-devtools"
+description = "The Chrome DevTools Protocol server: Chrome's own DevTools inspect Chrominos pages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrominos-engine.workspace = true
+chrominos-dom.workspace = true
+serde_json.workspace = true
+ring.workspace = true
+url.workspace = true
+chrominos-layout.workspace = true
+
+[dev-dependencies]
+chrominos-html.workspace = true

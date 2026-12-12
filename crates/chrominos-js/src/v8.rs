@@ -189,6 +189,28 @@ impl ScriptEngine for V8 {
         })
     }
 
+    fn eval_keep(&mut self, source: &str, name: &str, deadline: Instant, slot: &str) -> Result<bool, ScriptError> {
+        self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            let (Some(code), Some(resource), Some(key)) = (v8::String::new(tc, source), v8::String::new(tc, name), v8::String::new(tc, slot)) else {
+                return Err(ScriptError("RangeError: script too large".into()));
+            };
+            let origin = v8::ScriptOrigin::new(tc, resource.into(), 0, 0, false, 0, None, false, false, false, None);
+            let (value, threw) = match v8::Script::compile(tc, code, Some(&origin)).and_then(|script| script.run(tc)) {
+                Some(value) => (value, false),
+                None if tc.has_terminated() => return Err(caught(tc)),
+                None => match tc.exception() {
+                    Some(e) => (e, true),
+                    None => return Err(caught(tc)),
+                },
+            };
+            tc.reset();
+            let global = tc.get_current_context().global(tc);
+            global.set(tc, key.into(), value);
+            Ok(threw)
+        })
+    }
+
     fn deadline_cell(&self) -> Rc<Cell<Instant>> {
         Rc::clone(&self.shared.deadline)
     }

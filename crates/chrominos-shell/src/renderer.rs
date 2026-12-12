@@ -142,6 +142,14 @@ impl Ctx {
 static HOSTS: Mutex<Vec<(u64, mpsc::Sender<Msg>)>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Runs `job` on the thread of the page with host id `host`, as
+/// [`PageHost::send`] does; false when there is no such page (DevTools,
+/// ADR-0041, reaches pages from threads of its own).
+pub fn run_on(host: u64, job: impl FnOnce(&mut Page, &Ctx) -> PageAction + Send + 'static) -> bool {
+    let hosts = HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    hosts.iter().find(|(id, _)| *id == host).is_some_and(|(_, tx)| tx.send(Msg::Job(Box::new(job))).is_ok())
+}
+
 /// Wakes every page thread: mail arrived for some page's or frame's
 /// scripts (the engine's script waker).
 pub fn wake_all() {

@@ -61,6 +61,14 @@ pub enum UserEvent {
         /// What.
         event: PageEvent,
     },
+    /// DevTools asked for a navigation (Page.navigate) or, without a URL,
+    /// a reload (Page.reload) in a tab.
+    DevToolsNavigate {
+        /// The tab.
+        tab: u64,
+        /// Where to go; `None` reloads.
+        url: Option<Url>,
+    },
     /// A page's `<meta http-equiv=refresh>` delay ran out.
     Refresh {
         /// The tab.
@@ -106,6 +114,11 @@ struct App {
     page_hovered: bool,
     /// The cursor the page last asked for where the pointer is.
     page_cursor: CursorIcon,
+    /// The DevTools server, once started (ADR-0041).
+    devtools: Option<(chrominos_devtools::Server, std::sync::Arc<crate::devtools::ShellBackend>)>,
+    /// `--auto-open-devtools-for-tabs`: open DevTools once the first page
+    /// has loaded.
+    open_devtools: bool,
 }
 
 /// Runs the browser until the window closes, with a tab for each of
@@ -113,7 +126,7 @@ struct App {
 ///
 /// # Errors
 /// Fails if the event loop cannot be created.
-pub fn run(start_urls: Vec<Url>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: bool) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     // Mail for scripts wakes the pages' threads, not the browser's.
     chrominos_engine::set_script_waker(crate::renderer::wake_all);
@@ -133,7 +146,12 @@ pub fn run(start_urls: Vec<Url>) -> Result<(), Box<dyn std::error::Error>> {
         page_pressed: false,
         page_hovered: false,
         page_cursor: CursorIcon::Default,
+        devtools: None,
+        open_devtools,
     };
+    if let Some(port) = debugging_port {
+        app.start_devtools(port);
+    }
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -228,6 +246,7 @@ impl App {
             tab.sync_url_from_page();
         }
         self.browser.sync_ui(&mut self.ui);
+        self.publish_targets();
         if let Some(s) = &self.state {
             let incognito = if std::env::var_os("CHROMINOS_INCOGNITO").is_some() { " (Incognito)" } else { "" };
             s.window.set_title(&format!("{} - Chrominos{incognito}", self.browser.active_tab().title()));
@@ -396,6 +415,10 @@ impl App {
                 self.save_page();
                 None
             }
+            MenuCommand::DevTools => {
+                self.open_devtools();
+                None
+            }
             MenuCommand::CopyLink => {
                 let url = self.browser.active_tab().url().map(ToString::to_string);
                 if let Some(url) = url
@@ -407,6 +430,46 @@ impl App {
             // Greyed out in the menu (`MenuCommand::enabled`).
             _ => None,
         }
+    }
+
+    /// Starts the DevTools server on `port` if it is not running.
+    fn start_devtools(&mut self, port: u16) {
+        if self.devtools.is_some() {
+            return;
+        }
+        match crate::devtools::ShellBackend::start(port, self.proxy.clone()) {
+            Ok(d) => {
+                self.devtools = Some(d);
+                self.publish_targets();
+            }
+            Err(e) => eprintln!("[shell] DevTools could not start: {e}"),
+        }
+    }
+
+    /// Tells the DevTools server which tabs there are and their pages.
+    fn publish_targets(&self) {
+        let Some((_, backend)) = &self.devtools else { return };
+        let targets = self
+            .browser
+            .tabs
+            .iter()
+            .map(|t| chrominos_devtools::Target {
+                id: crate::devtools::target_id(t.id),
+                title: t.title(),
+                url: t.url().map(ToString::to_string).unwrap_or_default(),
+                page: t.page.as_ref().map_or(0, PageHost::id),
+            })
+            .collect();
+        backend.publish(targets);
+    }
+
+    /// More tools → Developer tools (⌥⌘I): Chrome's DevTools front-end,
+    /// in the installed Chrome, connected to the active tab (ADR-0041).
+    fn open_devtools(&mut self) {
+        self.start_devtools(9222);
+        let Some((server, _)) = &self.devtools else { return };
+        let url = server.frontend_url(&crate::devtools::target_id(self.browser.active_tab().id));
+        crate::devtools::open_frontend(&url);
     }
 
     /// Zooms the page in (`1`), out (`-1`) or back to 100% (`0`), keeping
@@ -627,6 +690,16 @@ impl App {
         #[allow(clippy::cast_precision_loss)]
         let page_step = self.browser.viewport.height as f32 * 0.875;
 
+        // ⌥⌘I and ⌥⌘J: Developer tools (by key position: Option changes
+        // the character).
+        if cmd
+            && self.modifiers.alt_key()
+            && event.state.is_pressed()
+            && matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyI | winit::keyboard::KeyCode::KeyJ))
+        {
+            self.open_devtools();
+            return;
+        }
         if cmd {
             let req = match &event.logical_key {
                 Key::Character(c) => match c.as_str() {
@@ -885,6 +958,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.browser.complete(req.tab_id, req.nav_id, *result, &req.url) {
                     self.update_viewport();
+                    if std::mem::take(&mut self.open_devtools) {
+                        self.refresh();
+                        self.open_devtools();
+                    }
                     self.schedule_meta_refresh(req.tab_id, req.nav_id);
                     self.fetch_favicon(req.tab_id, req.nav_id);
                     // CHROMINOS_SAVE_ON_LOAD=1: save each page once loaded (TESTING §4).
@@ -897,6 +974,18 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Favicon { tab_id, nav_id, icon } => {
                 if self.browser.set_favicon(tab_id, nav_id, icon) {
                     self.refresh();
+                }
+            }
+            UserEvent::DevToolsNavigate { tab, url } => {
+                if let Some(i) = self.browser.tabs.iter().position(|t| t.id == tab) {
+                    self.browser.select(i);
+                    let req = match url {
+                        Some(u) => Some(self.browser.navigate(u)),
+                        None => self.browser.reload(),
+                    };
+                    if let Some(r) = req {
+                        self.start(r);
+                    }
                 }
             }
             UserEvent::Refresh { tab_id, nav_id, url } => {

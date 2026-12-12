@@ -423,6 +423,7 @@ All are off by default and write to stderr (or files) only:
 | `CHROMINOS_SAVE_DIR=<dir>` | where ⌘S (Save page) writes; default `~/Downloads/chrominos/` |
 | `CHROMINOS_SAVE_ON_LOAD=1` | saves every page the active tab finishes loading, as ⌘S does |
 | `CHROMINOS_API_LOG=1` | `[js]` lines naming each member a page looks up that Chrominos lacks (window, DOM objects, `navigator`, `screen`), once per context; also `[media]` lines for each `isTypeSupported`, `canPlayType` and `decodingInfo` question and the answer given (put them to Chrome to compare, as ADR-0039 did) |
+| `CHROMINOS_DEVTOOLS_LOG=1` | `[devtools] →` and `←` lines for each DevTools Protocol message received and sent (first 300 characters): which methods the front-end calls and which ones Chrominos answers `'X' wasn't found` (ADR-0041) |
 | `CHROMINOS_NET_LOG=1` | one `[net]` line per request: start time, duration, source (cache, disk, preload), size |
 | `CHROMINOS_MSG_LOG=1` | `[msg]` lines for cross-context messaging: workers, `MessagePort`s, `postMessage` between frames (delivered or dropped and why), frames loading or skipped, each press in a page with frames (the element hit and every frame's box and visibility, bottom to top), each page load's phases (`load phase: scripts done / subresources done / page ready after N ms`) and `tab N finished loading`; `[msg]` and `[js]` lines carry a wall-clock `ss.mmm` stamp and `[js]` lines name their script context (`ctx N`), so delays between contexts can be measured |
 | `CHROMINOS_FRAME_DUMP=<dir>` | a click in a frame writes the frame's DOM to `<dir>/frame-<node>.txt`; a page with frames rewrites its own DOM to `<dir>/frame-parent.txt` after each script change |
@@ -431,6 +432,23 @@ All are off by default and write to stderr (or files) only:
 | `CHROMINOS_RECORD_DIR=<dir>` | the record directory; default `record/` in the disk cache directory |
 
 ## 5. Probes (calibration methods)
+
+**DevTools against Chrome.** The DevTools Protocol (ADR-0041) is checked
+by running one sequence of calls against Chrominos and against headless
+Chrome on the same page and diffing what comes back: console messages and
+their RemoteObjects and previews, `Runtime.evaluate` of a set of
+expressions (numbers, `-0`, `NaN`, bigint, arrays, nodes, functions, maps,
+regexps, symbols, `let` across inputs), `DOM.getDocument`, `DOM.getBoxModel`,
+`CSS.getComputedStyleForNode` and `DOM.getOuterHTML`. Start Chrominos with
+`--remote-debugging-port 9333` and Chrome with `--remote-debugging-port`,
+then run the probe (a ~60-line Python CDP client) on both WebSocket URLs.
+On `dt.html` (a heading, a box with margin, border and padding, logging
+script) everything matched except the box quads (Chrome snaps layout to
+1/64 px) and inline scripts' line numbers. The front-end itself was checked
+by loading `devtools://devtools/bundled/devtools_app.html?ws=…` in headless
+Chrome against Chrominos and screenshotting the Elements and Console panels;
+`CHROMINOS_DEVTOOLS_LOG=1` prints every message both ways and shows the
+methods Chrominos does not have yet.
 
 **Scripted probes.** Before scripts could read layout (SRS FR-JS-5, now
 covered by the `geometry` oracle suite), states reached by script (scroll

@@ -22,6 +22,6 @@ chrominos-net.workspace = true
 chrominos-media.workspace = true
 chrominos-js.workspace = true
 url.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true

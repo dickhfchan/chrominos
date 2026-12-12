@@ -63,6 +63,7 @@ pub use chrominos_js::set_mail_waker as set_script_waker;
 pub use chrominos_js::clock as log_clock;
 
 mod animations;
+mod devtools;
 mod preload;
 mod script;
 mod fonts;
@@ -126,6 +127,15 @@ pub struct Page {
     styles: StyleMap,
     /// CSS animations running on the rendered elements.
     animations: animations::Animations,
+    /// Where DevTools protocol messages for the attached client go
+    /// (ADR-0041).
+    devtools: Option<std::sync::mpsc::Sender<String>>,
+    /// The element DevTools highlights (Overlay.highlightNode), drawn over
+    /// the page.
+    devtools_highlight: Option<NodeId>,
+    /// DevTools' "select an element" mode: the pointer highlights what it
+    /// is over and a press picks it, instead of reaching the page.
+    devtools_inspect: bool,
     images: Images,
     /// Scroll offsets of scroll containers (Blink's `PaintLayerScrollableArea`).
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
@@ -397,6 +407,9 @@ impl Page {
             viewport,
             styles: StyleMap::default(),
             animations: animations::Animations::default(),
+            devtools: None,
+            devtools_highlight: None,
+            devtools_inspect: false,
             images,
             scroll_offsets: HashMap::new(),
             layout: LayoutResult::empty(0.0, 0.0),
@@ -537,6 +550,7 @@ impl Page {
                 Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets));
             self.paint_caret();
         }
+        self.paint_devtools_highlight();
         self.timings.paint = t.elapsed();
     }
 

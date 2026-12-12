@@ -505,6 +505,19 @@ name = "chrominos-css"
 version = "0.1.0"
 
 [[package]]
+name = "chrominos-devtools"
+version = "0.1.0"
+dependencies = [
+ "chrominos-dom",
+ "chrominos-engine",
+ "chrominos-html",
+ "chrominos-layout",
+ "ring",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "chrominos-dom"
 version = "0.1.0"
 
@@ -646,6 +659,7 @@ name = "chrominos-shell"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "chrominos-devtools",
  "chrominos-dom",
  "chrominos-engine",
  "chrominos-gfx",
@@ -660,6 +674,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-io-surface",
  "objc2-quartz-core 0.3.2",
+ "serde_json",
  "softbuffer",
  "winit",
 ]

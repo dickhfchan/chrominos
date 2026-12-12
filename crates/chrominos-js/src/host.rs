@@ -60,6 +60,14 @@ pub(crate) struct Host {
     pub current_script: Option<NodeId>,
     /// Console messages and uncaught errors, in order.
     pub console: Vec<String>,
+    /// DevTools protocol messages (replies and events) for the embedder
+    /// (ADR-0041), handed over with each task's outcome.
+    pub(crate) devtools_out: Vec<String>,
+    /// Log entries (Log.entryAdded) kept until DevTools enables the Log
+    /// domain, as Chrome keeps them (the last 1000).
+    devtools_log: std::collections::VecDeque<String>,
+    /// Whether DevTools has the Log domain enabled.
+    devtools_log_on: bool,
     /// Print console output to stderr as it happens.
     pub echo: bool,
     /// The script and page time limits of this context, which the workers
@@ -170,7 +178,7 @@ impl Host {
     }
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -332,6 +340,27 @@ impl Host {
     /// See [`crate::net::Requests::worth_waiting`].
     pub(crate) fn net_worth_waiting(&self, hold: std::time::Duration) -> bool {
         self.net.busy() && self.net.worth_waiting(hold)
+    }
+
+    /// A Log.entryAdded for DevTools: sent if the Log domain is on, else
+    /// kept for when it is.
+    pub(crate) fn log_entry(&mut self, level: &str, text: &str) {
+        let level = match level {
+            "warn" => "warning",
+            "error" => "error",
+            "debug" => "verbose",
+            _ => "info",
+        };
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let m = serde_json::json!({"method": "Log.entryAdded", "params": {"entry": {"source": "javascript", "level": level, "text": text, "timestamp": ms}}}).to_string();
+        if self.devtools_log_on {
+            self.devtools_out.push(m);
+        } else {
+            if self.devtools_log.len() >= 1000 {
+                self.devtools_log.pop_front();
+            }
+            self.devtools_log.push_back(m);
+        }
     }
 
     pub(crate) fn log(&mut self, line: String) {
@@ -753,7 +782,25 @@ impl Host {
             "log" => {
                 let level = s(0);
                 let msg = s(1);
+                // Messages that are not the page's console calls (those
+                // reach DevTools with their values) are Log entries.
+                if !matches!(args.get(2), Some(HostValue::Bool(true))) {
+                    self.log_entry(&level, &msg);
+                }
                 self.log(format!("console.{level}: {msg}"));
+                HostValue::Undefined
+            }
+            "devtools" => {
+                self.devtools_out.push(s(0));
+                HostValue::Undefined
+            }
+            "devtoolsLog" => {
+                self.devtools_log_on = matches!(args.first(), Some(HostValue::Bool(true)));
+                if self.devtools_log_on {
+                    self.devtools_out.extend(self.devtools_log.drain(..));
+                } else if matches!(args.first(), Some(HostValue::String(c)) if c == "clear") {
+                    self.devtools_log.clear();
+                }
                 HostValue::Undefined
             }
             "navigate" => {

@@ -646,7 +646,10 @@
         cancelled = !ET.dispatchEvent.call(g, ev);
       } catch (x) { /* a failing handler must not hide the original error */ } finally { reportingError = false; }
     }
-    if (!cancelled) H('log', 'error', 'Uncaught ' + (e && e.stack ? `${e.name}: ${e.message}${where}` : String(e)));
+    if (!cancelled) {
+      H('log', 'error', 'Uncaught ' + (e && e.stack ? `${e.name}: ${e.message}${where}` : String(e)), true);
+      devtools.exception(e);
+    }
   }
   // The event being dispatched (`window.event`, HTML §8.1.8.4).
   let currentEvent;
@@ -4825,16 +4828,395 @@
     if (a instanceof Node) return `<${a.nodeName.toLowerCase()}>`;
     try { const s = JSON.stringify(a); return s === undefined ? String(a) : s; } catch (e) { return String(a); }
   };
+
+  // ---- DevTools agent (ADR-0041) -------------------------------------------
+  // The Chrome DevTools Protocol's Runtime domain and the console's half
+  // of it, in the page's context as Chrome's injected script once did it:
+  // messages arrive through the `__devtools` hook as JSON; replies and
+  // events leave through H('devtools', json). The embedder evaluates the
+  // console's input itself (`__devtoolsEvaluated` describes the result).
+  const devtools = (() => {
+    const CTX = 1;
+    let enabled = false;
+    // The console's messages, replayed to each client at Runtime.enable
+    // (Chrome keeps the last 1000).
+    const buffer = [];
+    const objects = new Map(); // objectId -> value
+    const groups = new Map(); // objectGroup -> [objectId]
+    let nextObject = 1;
+    let lastResult;
+    let inspected = []; // $0…$4
+    const send = (m) => H('devtools', JSON.stringify(m));
+    const reply = (id, result) => send({ id, result: result || {} });
+    const fail = (id, message, code = -32000) => send({ id, error: { code, message } });
+    const safe = (f, fallback) => { try { return f(); } catch (e) { return fallback; } };
+    const isNode = (v) => v instanceof Node;
+    function keep(v, group) {
+      const id = String(nextObject++);
+      objects.set(id, v);
+      if (group) (groups.get(group) || groups.set(group, []).get(group)).push(id);
+      return id;
+    }
+    const className = (v) => safe(() => {
+      const c = Object.getPrototypeOf(v);
+      return (c && c.constructor && c.constructor.name) || 'Object';
+    }, 'Object');
+    function nodeDescription(n) {
+      const t = nType(n);
+      if (t === 1) {
+        let d = String(n.localName);
+        const id = safe(() => aGet(n, 'id'), null);
+        if (id) d += '#' + id;
+        const cls = safe(() => aGet(n, 'class'), null);
+        if (cls) for (const c of String(cls).trim().split(/\s+/)) if (c) d += '.' + c;
+        return d;
+      }
+      if (t === 3) return '#text';
+      if (t === 8) return '#comment';
+      if (t === 9) return '#document';
+      if (t === 10) return '<!DOCTYPE ' + safe(() => n.name, 'html') + '>';
+      if (t === 11) return '#document-fragment';
+      return String(n.nodeName);
+    }
+    // Object subtype and description (Runtime.RemoteObject).
+    function kind(v) {
+      if (Array.isArray(v)) return ['array', `Array(${v.length})`];
+      if (isNode(v)) return ['node', nodeDescription(v)];
+      if (v instanceof RegExp) return ['regexp', String(v)];
+      if (v instanceof Date) return ['date', safe(() => v.toString(), 'Invalid Date')];
+      if (v instanceof Map) return ['map', `Map(${v.size})`];
+      if (v instanceof Set) return ['set', `Set(${v.size})`];
+      if (v instanceof WeakMap) return ['weakmap', 'WeakMap'];
+      if (v instanceof WeakSet) return ['weakset', 'WeakSet'];
+      if (v instanceof Error) return ['error', safe(() => v.stack, null) || `${v.name}: ${v.message}`];
+      if (v instanceof Promise) return ['promise', 'Promise'];
+      if (ArrayBuffer.isView(v) && !(v instanceof DataView)) return ['typedarray', `${className(v)}(${v.length})`];
+      if (v instanceof ArrayBuffer) return ['arraybuffer', `ArrayBuffer(${v.byteLength})`];
+      if (v instanceof DataView) return ['dataview', 'DataView'];
+      return [undefined, className(v)];
+    }
+    function primitive(v) {
+      const t = typeof v;
+      if (v === undefined) return { type: 'undefined' };
+      if (v === null) return { type: 'object', subtype: 'null', value: null };
+      if (t === 'number') {
+        if (Number.isNaN(v) || !Number.isFinite(v) || Object.is(v, -0)) {
+          const u = Object.is(v, -0) ? '-0' : String(v);
+          return { type: 'number', unserializableValue: u, description: u };
+        }
+        return { type: 'number', value: v, description: String(v) };
+      }
+      if (t === 'bigint') return { type: 'bigint', unserializableValue: `${v}n`, description: `${v}n` };
+      if (t === 'string' || t === 'boolean') return { type: t, value: v };
+      return null;
+    }
+    // A PropertyPreview's short value.
+    function short(v) {
+      const p = primitive(v);
+      if (p) return { type: p.type, subtype: p.subtype, value: p.type === 'undefined' ? 'undefined' : p.subtype === 'null' ? 'null' : String(p.description !== undefined ? p.description : v) };
+      if (typeof v === 'symbol') return { type: 'symbol', value: String(v) };
+      if (typeof v === 'function') return { type: 'function', value: '' };
+      const [subtype, description] = kind(v);
+      return { type: 'object', subtype, value: description };
+    }
+    function preview(v, subtype, description) {
+      const properties = [];
+      let overflow = false;
+      const max = Array.isArray(v) || subtype === 'typedarray' ? 100 : 5;
+      const keys = safe(() => Reflect.ownKeys(v), []);
+      for (const k of keys) {
+        if (typeof k === 'symbol') continue;
+        if (Array.isArray(v) && k === 'length') continue;
+        const d = safe(() => Object.getOwnPropertyDescriptor(v, k), null);
+        if (!d || !d.enumerable) continue;
+        if (properties.length >= max) { overflow = true; break; }
+        if ('value' in d) properties.push({ name: k, ...short(d.value) });
+        else properties.push({ name: k, type: 'accessor' });
+      }
+      const p = { type: typeof v === 'function' ? 'function' : 'object', description, overflow, properties };
+      if (subtype) p.subtype = subtype;
+      if (subtype === 'map' || subtype === 'set') {
+        p.entries = [];
+        for (const e of safe(() => [...v.entries()].slice(0, 5), [])) {
+          const entry = { value: { type: 'object', description: '', overflow: false, properties: [] } };
+          const [k, val] = subtype === 'map' ? e : [undefined, e[0]];
+          const pv = (x) => { const s = short(x); return { type: s.type, subtype: s.subtype, description: s.value, overflow: false, properties: [] }; };
+          if (subtype === 'map') entry.key = pv(k);
+          entry.value = pv(val);
+          p.entries.push(entry);
+        }
+        p.overflow = p.overflow || safe(() => v.size > 5, false);
+      }
+      return p;
+    }
+    // Runtime.RemoteObject for `v`.
+    function remote(v, group, opts = {}) {
+      const p = primitive(v);
+      if (p) return p;
+      if (opts.returnByValue) {
+        const value = safe(() => JSON.parse(JSON.stringify(v)), undefined);
+        return { type: typeof v === 'function' ? 'function' : 'object', value: value === undefined ? {} : value };
+      }
+      if (typeof v === 'symbol') return { type: 'symbol', description: String(v), objectId: keep(v, group) };
+      if (typeof v === 'function') {
+        return { type: 'function', className: 'Function', description: safe(() => Function.prototype.toString.call(v), 'function'), objectId: keep(v, group) };
+      }
+      const [subtype, description] = kind(v);
+      const o = { type: 'object', className: className(v), description, objectId: keep(v, group) };
+      if (subtype) o.subtype = subtype;
+      if (opts.generatePreview && subtype !== 'node' && subtype !== 'error') o.preview = preview(v, subtype, description);
+      return o;
+    }
+    // A stack trace from an Error's `stack` (V8's "at f (url:line:col)").
+    function stackTrace(stack, skip) {
+      const callFrames = [];
+      for (const line of String(stack || '').split('\n').slice(1 + (skip || 0))) {
+        const m = /^\s*at (?:(.*?) \()?(.*?):(\d+):(\d+)\)?$/.exec(line);
+        if (!m || m[2].startsWith('chrominos:')) continue;
+        callFrames.push({ functionName: m[1] || '', scriptId: '0', url: m[2], lineNumber: Number(m[3]) - 1, columnNumber: Number(m[4]) - 1 });
+      }
+      return { callFrames };
+    }
+    function exceptionDetails(e, text) {
+      const d = { exceptionId: nextObject++, text: text || 'Uncaught', lineNumber: 0, columnNumber: 0, executionContextId: CTX };
+      d.exception = remote(e, 'console', { generatePreview: true });
+      if (e instanceof Error) {
+        const t = stackTrace(e.stack);
+        if (t.callFrames.length) {
+          d.stackTrace = t;
+          Object.assign(d, { url: t.callFrames[0].url, lineNumber: t.callFrames[0].lineNumber, columnNumber: t.callFrames[0].columnNumber });
+        }
+      }
+      return d;
+    }
+    function consoleEvent(type, args, stack) {
+      return {
+        method: 'Runtime.consoleAPICalled',
+        params: { type, args: args.map((a) => remote(a, 'console', { generatePreview: true })), executionContextId: CTX, timestamp: Date.now(), stackTrace: stackTrace(stack, 2) },
+      };
+    }
+    const contextCreated = () => ({
+      method: 'Runtime.executionContextCreated',
+      params: { context: { id: CTX, origin: safe(() => location.origin, ''), name: '', uniqueId: 'chrominos-1', auxData: { isDefault: true, type: 'default', frameId: 'main' } } },
+    });
+    // The console's command-line API (`$0`, `$`, `$$`, `keys`…), on the
+    // global object only while an expression that asked for it runs.
+    let installed = [];
+    function commandLine(on) {
+      for (const k of installed) delete g[k];
+      installed = [];
+      if (!on) return;
+      const api = {
+        $_: lastResult,
+        $: (s, root) => (root || document).querySelector(s),
+        $$: (s, root) => [...(root || document).querySelectorAll(s)],
+        keys: (o) => Object.keys(o),
+        values: (o) => Object.values(o),
+        dir: (o) => g.console.dir(o),
+        clear: () => g.console.clear(),
+      };
+      for (let i = 0; i < 5; i++) api['$' + i] = inspected[i];
+      for (const [k, v] of Object.entries(api)) {
+        if (Object.prototype.hasOwnProperty.call(g, k)) continue;
+        Object.defineProperty(g, k, { value: v, configurable: true, writable: true });
+        installed.push(k);
+      }
+    }
+    // Replies with the RemoteObject for `v`, awaiting it first when asked.
+    function answer(id, v, threw, p) {
+      const opts = { returnByValue: p.returnByValue, generatePreview: p.generatePreview };
+      const group = p.objectGroup;
+      if (threw) return reply(id, { result: remote(v, group, opts), exceptionDetails: exceptionDetails(v, 'Uncaught') });
+      if (p.awaitPromise && v && typeof v.then === 'function') {
+        Promise.resolve(v).then(
+          (r) => reply(id, { result: remote(r, group, opts) }),
+          (e) => reply(id, { result: remote(e, group, opts), exceptionDetails: exceptionDetails(e, 'Uncaught (in promise)') }),
+        );
+        return undefined;
+      }
+      if (group === 'console') lastResult = v;
+      return reply(id, { result: remote(v, group, opts) });
+    }
+    function argument(a) {
+      if (!a) return undefined;
+      if ('objectId' in a) return objects.get(a.objectId);
+      if ('unserializableValue' in a) {
+        const u = a.unserializableValue;
+        return u.endsWith('n') ? BigInt(u.slice(0, -1)) : u === '-0' ? -0 : Number(u);
+      }
+      return a.value;
+    }
+    function properties(p) {
+      const v = objects.get(p.objectId);
+      if (v === undefined || v === null) return { result: [] };
+      const result = [];
+      const seen = new Set();
+      const opts = { generatePreview: p.generatePreview };
+      for (let o = v, own = true; o !== null && o !== undefined; o = safe(() => Object.getPrototypeOf(o), null), own = false) {
+        for (const k of safe(() => Reflect.ownKeys(o), [])) {
+          if (seen.has(k)) continue;
+          const d = safe(() => Object.getOwnPropertyDescriptor(o, k), null);
+          if (!d) continue;
+          const accessor = !('value' in d);
+          if (p.accessorPropertiesOnly && !accessor) continue;
+          if (!own && !accessor) continue;
+          seen.add(k);
+          const r = { name: String(typeof k === 'symbol' ? k.toString() : k), configurable: d.configurable, enumerable: d.enumerable, isOwn: own };
+          if (typeof k === 'symbol') r.symbol = remote(k, p.objectGroup);
+          if (accessor) {
+            if (d.get) r.get = remote(d.get, p.objectGroup);
+            if (d.set) r.set = remote(d.set, p.objectGroup);
+          } else {
+            r.value = remote(d.value, p.objectGroup, opts);
+            r.writable = d.writable;
+          }
+          result.push(r);
+        }
+        if (p.ownProperties) break;
+      }
+      const internalProperties = [];
+      const proto = safe(() => Object.getPrototypeOf(v), null);
+      if (proto !== null && typeof v === 'object') internalProperties.push({ name: '[[Prototype]]', value: remote(proto, p.objectGroup) });
+      return { result, internalProperties };
+    }
+    const handlers = {
+      'Runtime.enable'(p, id) {
+        enabled = true;
+        reply(id);
+        send(contextCreated());
+        // Every client sees what was logged before it came, as in Chrome.
+        for (const m of buffer) send(m);
+      },
+      'Runtime.disable'(p, id) { enabled = false; reply(id); },
+      'Runtime.runIfWaitingForDebugger': (p, id) => reply(id),
+      // Eager evaluation while typing: Chrome evaluates only what has no
+      // side effects; here nothing is, so it declines as Chrome does for
+      // an expression with one.
+      'Runtime.evaluate'(p, id) {
+        const e = new EvalError('Possible side-effect in debug-evaluate');
+        reply(id, { result: remote(e, p.objectGroup), exceptionDetails: exceptionDetails(e, 'Uncaught') });
+      },
+      'Log.enable'(p, id) { reply(id); H('devtoolsLog', true); },
+      'Log.disable'(p, id) { H('devtoolsLog', false); reply(id); },
+      'Log.clear'(p, id) { H('devtoolsLog', 'clear'); reply(id); },
+      'Runtime.getIsolateId': (p, id) => reply(id, { id: 'chrominos' }),
+      'Runtime.getHeapUsage': (p, id) => reply(id, { usedSize: 0, totalSize: 0, embedderHeapUsedSize: 0, backingStorageSize: 0 }),
+      'Runtime.globalLexicalScopeNames': (p, id) => reply(id, { names: [] }),
+      'Runtime.discardConsoleEntries'(p, id) { buffer.length = 0; reply(id); },
+      'Runtime.releaseObject'(p, id) { objects.delete(p.objectId); reply(id); },
+      'Runtime.releaseObjectGroup'(p, id) {
+        for (const o of groups.get(p.objectGroup) || []) objects.delete(o);
+        groups.delete(p.objectGroup);
+        reply(id);
+      },
+      'Runtime.getProperties': (p, id) => reply(id, properties(p)),
+      'Runtime.compileScript'(p, id) {
+        try { new Function(p.expression); reply(id, {}); } catch (e) {
+          try { new Function('return (' + p.expression + '\n)'); reply(id, {}); } catch (e2) { reply(id, { exceptionDetails: exceptionDetails(e, 'Uncaught') }); }
+        }
+      },
+      'Runtime.callFunctionOn'(p, id) {
+        const target = p.objectId !== undefined ? objects.get(p.objectId) : g;
+        if (p.objectId !== undefined && !objects.has(p.objectId)) return fail(id, 'Could not find object with given id');
+        let f;
+        try { f = (0, eval)('(' + p.functionDeclaration + ')'); } catch (e) { return reply(id, { result: remote(e, p.objectGroup), exceptionDetails: exceptionDetails(e, 'Uncaught') }); }
+        if (typeof f !== 'function') return fail(id, 'Given expression does not evaluate to a function');
+        let v;
+        try { v = f.apply(target, (p.arguments || []).map(argument)); } catch (e) { return answer(id, e, true, p); }
+        return answer(id, v, false, p);
+      },
+      // DOM ↔ Runtime: node ids are arena indexes + 1.
+      'DOM.resolveNode'(p, id) {
+        const index = (p.backendNodeId || p.nodeId) - 1;
+        const n = safe(() => wrap(index), null);
+        if (!n) return fail(id, 'No node with given id found');
+        return reply(id, { object: remote(n, p.objectGroup) });
+      },
+      'DOM.requestNode'(p, id) {
+        const n = objects.get(p.objectId);
+        if (!isNode(n)) return fail(id, 'Object id doesn\'t reference a Node');
+        return reply(id, { nodeId: nid(n) + 1 });
+      },
+      'DOM.setInspectedNode'(p, id) {
+        const n = safe(() => wrap(p.nodeId - 1), null);
+        if (n) inspected = [n, ...inspected.filter((x) => x !== n)].slice(0, 5);
+        reply(id);
+      },
+    };
+    return {
+      enabled: () => enabled,
+      // A console call: sent at once, or kept until Runtime.enable.
+      console(type, args) {
+        const m = consoleEvent(type, args, new Error().stack);
+        if (enabled) send(m);
+        buffer.push(m);
+        if (buffer.length > 1000) buffer.shift();
+      },
+      exception(e) {
+        const m = { method: 'Runtime.exceptionThrown', params: { timestamp: Date.now(), exceptionDetails: exceptionDetails(e, 'Uncaught') } };
+        if (enabled) send(m);
+        buffer.push(m);
+        if (buffer.length > 1000) buffer.shift();
+      },
+      handle(json) {
+        const m = JSON.parse(json);
+        const h = handlers[m.method];
+        if (!h) return fail(m.id, `'${m.method}' wasn't found`, -32601);
+        try { h(m.params || {}, m.id); } catch (e) { fail(m.id, String(e && e.message || e)); }
+      },
+      // Before and after the embedder evaluates console input.
+      before(json) {
+        const p = JSON.parse(json);
+        commandLine(!!p.includeCommandLineAPI);
+      },
+      evaluated(json, slot, threw) {
+        const m = JSON.parse(json);
+        const v = g[slot];
+        delete g[slot];
+        commandLine(false);
+        answer(m.id, v, threw, m.params || {});
+      },
+    };
+  })();
   const console = {};
-  for (const level of ['log', 'info', 'warn', 'error', 'debug', 'trace']) {
-    console[level] = (...args) => H('log', level, args.map(fmt).join(' '));
+  // Each call is echoed to the log (CHROMINOS_JS_LOG) and goes to DevTools
+  // as Runtime.consoleAPICalled with the values themselves.
+  const consoleTypes = { log: 'log', info: 'info', warn: 'warning', error: 'error', debug: 'debug', trace: 'trace', dir: 'dir', dirxml: 'dirxml', table: 'table' };
+  for (const [level, type] of Object.entries(consoleTypes)) {
+    console[level] = (...args) => {
+      H('log', level === 'dir' || level === 'dirxml' || level === 'table' ? 'log' : level, args.map(fmt).join(' '), true);
+      devtools.console(type, args);
+    };
   }
-  // The rest of Chrome's console (Console Standard, plus Chrome's own
-  // members): accepted, with nothing to show them in.
-  for (const k of ['group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'count', 'countReset', 'assert', 'table', 'dir', 'dirxml',
-    'clear', 'profile', 'profileEnd', 'timeStamp']) {
-    console[k] = () => {};
-  }
+  console.clear = () => devtools.console('clear', ['console.clear()']);
+  console.group = (...args) => devtools.console('startGroup', args.length ? args : ['console.group']);
+  console.groupCollapsed = (...args) => devtools.console('startGroupCollapsed', args.length ? args : ['console.groupCollapsed']);
+  console.groupEnd = () => devtools.console('endGroup', ['console.groupEnd']);
+  console.assert = (ok, ...args) => {
+    if (ok) return;
+    H('log', 'error', ['Assertion failed:', ...args].map(fmt).join(' '), true);
+    devtools.console('assert', args.length && typeof args[0] === 'string' ? ['Assertion failed: ' + args[0], ...args.slice(1)] : ['Assertion failed:', ...args]);
+  };
+  const consoleCounts = new Map();
+  const label = (l) => (l === undefined ? 'default' : String(l));
+  console.count = (l) => {
+    const k = label(l);
+    consoleCounts.set(k, (consoleCounts.get(k) || 0) + 1);
+    devtools.console('count', [`${k}: ${consoleCounts.get(k)}`]);
+  };
+  console.countReset = (l) => { consoleCounts.delete(label(l)); };
+  const consoleTimers = new Map();
+  console.time = (l) => { consoleTimers.set(label(l), performance.now()); };
+  const elapsed = (l, type, rest) => {
+    const k = label(l);
+    if (!consoleTimers.has(k)) return;
+    devtools.console(type, [`${k}: ${performance.now() - consoleTimers.get(k)} ms`, ...rest]);
+    if (type === 'timeEnd') consoleTimers.delete(k);
+  };
+  console.timeLog = (l, ...rest) => elapsed(l, 'log', rest);
+  console.timeEnd = (l) => elapsed(l, 'timeEnd', []);
+  // Accepted, with nothing to show them in.
+  for (const k of ['profile', 'profileEnd', 'timeStamp']) console[k] = () => {};
   // console.createTask (Chrome's async stack tagging): a task runs its callback.
   console.createTask = function createTask(...args) {
     if (!args.length) throw new TypeError("Failed to execute 'createTask' on 'console': 1 argument required, but only 0 present.");
@@ -7426,6 +7808,11 @@
       }
     },
     __vnow: () => vnow,
+    // DevTools (ADR-0041): a protocol message for the page's agent, and
+    // the console input the embedder evaluates around those two calls.
+    __devtools: (json) => devtools.handle(json),
+    __devtoolsBefore: (json) => devtools.before(json),
+    __devtoolsEvaluated: (json, slot, threw) => devtools.evaluated(json, slot, threw),
     // When the next timer is due (virtual ms), or null.
     __nextDue() {
       let d = null;

@@ -1,0 +1,479 @@
+//! One client's protocol session with one tab: messages are read here and
+//! sent on to where each domain is served; replies and events go out
+//! through one writer. When the tab navigates, the new page is attached
+//! and the client told, as Chrome tells it (contexts cleared and created,
+//! the document updated, the frame navigated).
+
+use crate::{Backend, Job, dom, ws};
+use chrominos_engine::{Page, PageAction};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+/// The socket, written whole frames at a time by the writer thread and
+/// the reader's pongs.
+#[derive(Clone)]
+struct Out(Arc<Mutex<TcpStream>>);
+
+impl Write for Out {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).write(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).write_all(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).flush()
+    }
+}
+
+/// What the client turned on.
+#[derive(Default)]
+struct State {
+    page: u64,
+    runtime: bool,
+    log: bool,
+    page_events: bool,
+    dom: bool,
+    closed: bool,
+}
+
+/// Ids of the requests the session makes of the page's agent itself;
+/// their replies are not the client's.
+const INTERNAL: i64 = -1;
+
+fn log_enabled() -> bool {
+    std::env::var_os("CHROMINOS_DEVTOOLS_LOG").is_some_and(|v| v != "0")
+}
+
+pub(crate) fn run(mut reader: impl Read, socket: TcpStream, target: &str, backend: Arc<dyn Backend>) {
+    let out = Out(Arc::new(Mutex::new(socket)));
+    let (tx, rx) = mpsc::channel::<String>();
+    let log = log_enabled();
+    let mut w = out.clone();
+    std::thread::spawn(move || {
+        for m in rx {
+            if m.starts_with("{\"id\":-") {
+                continue;
+            }
+            if log {
+                eprintln!("[devtools] ← {}", m.chars().take(300).collect::<String>());
+            }
+            if ws::write_text(&mut w, &m).is_err() {
+                break;
+            }
+        }
+    });
+    let page = backend.targets().iter().find(|t| t.id == target).map_or(0, |t| t.page);
+    let state = Arc::new(Mutex::new(State { page, ..State::default() }));
+    let s = Session { target: target.to_owned(), backend: Arc::clone(&backend), tx: tx.clone(), state: Arc::clone(&state) };
+    s.attach();
+    // Navigations: a new page is attached as the tab shows it.
+    {
+        let s = s.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if s.lock().closed {
+                    return;
+                }
+                let Some(t) = s.backend.targets().into_iter().find(|t| t.id == s.target) else { return };
+                let changed = {
+                    let mut st = s.lock();
+                    std::mem::replace(&mut st.page, t.page) != t.page
+                };
+                if changed {
+                    s.navigated(&t.url);
+                }
+            }
+        });
+    }
+    let mut pong = out;
+    while let Ok(ws::Incoming::Text(text)) = ws::read_message(&mut reader, &mut pong) {
+        if log {
+            eprintln!("[devtools] → {}", text.chars().take(300).collect::<String>());
+        }
+        s.dispatch(text);
+    }
+    s.lock().closed = true;
+    // The agent stops sending, so the next client's replay is not
+    // doubled by what it sent meanwhile.
+    s.page(Box::new(|p| {
+        p.devtools_message(json!({"id": INTERNAL, "method": "Runtime.disable"}).to_string());
+        p.devtools_message(json!({"id": INTERNAL, "method": "Log.disable"}).to_string());
+        p.set_devtools(None);
+        p.devtools_inspect(false);
+        p.devtools_highlight(None)
+    }));
+}
+
+#[derive(Clone)]
+struct Session {
+    target: String,
+    backend: Arc<dyn Backend>,
+    tx: Sender<String>,
+    state: Arc<Mutex<State>>,
+}
+
+fn reply(id: &Value, result: Value) -> String {
+    json!({"id": id, "result": result}).to_string()
+}
+
+fn error(id: &Value, code: i64, message: &str) -> String {
+    json!({"id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+fn event(method: &str, params: Value) -> String {
+    json!({"method": method, "params": params}).to_string()
+}
+
+impl Session {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send(&self, m: String) {
+        let _ = self.tx.send(m);
+    }
+
+    /// Runs `job` on the page's thread; false when there is no page.
+    fn page(&self, job: Job) -> bool {
+        self.backend.run(&self.target, job)
+    }
+
+    /// Runs `f` on the page's thread and replies with what it returns.
+    fn on_page(&self, id: Value, f: impl FnOnce(&mut Page) -> Result<Value, String> + Send + 'static) {
+        let tx = self.tx.clone();
+        let fallback = self.tx.clone();
+        let id2 = id.clone();
+        let ran = self.page(Box::new(move |p| {
+            let m = match f(p) {
+                Ok(v) => reply(&id, v),
+                Err(e) => error(&id, -32000, &e),
+            };
+            let _ = tx.send(m);
+            PageAction::Ignored
+        }));
+        if !ran {
+            let _ = fallback.send(error(&id2, -32000, "Target has no page"));
+        }
+    }
+
+    /// Like [`Session::on_page`], for work that may change what is shown.
+    fn on_page_action(&self, id: Value, f: impl FnOnce(&mut Page) -> (Result<Value, String>, PageAction) + Send + 'static) {
+        let tx = self.tx.clone();
+        let ran = self.page(Box::new(move |p| {
+            let (r, action) = f(p);
+            let _ = tx.send(match r {
+                Ok(v) => reply(&id, v),
+                Err(e) => error(&id, -32000, &e),
+            });
+            action
+        }));
+        if !ran {
+            self.send(json!({"error": {"code": -32000, "message": "Target has no page"}}).to_string());
+        }
+    }
+
+    fn attach(&self) {
+        let tx = self.tx.clone();
+        self.page(Box::new(move |p| {
+            p.set_devtools(Some(tx));
+            PageAction::Ignored
+        }));
+    }
+
+    /// The tab shows a new page: attach it and tell the client what
+    /// Chrome tells it.
+    fn navigated(&self, url: &str) {
+        self.attach();
+        let (runtime, log, page_events, dom) = {
+            let st = self.lock();
+            (st.runtime, st.log, st.page_events, st.dom)
+        };
+        if runtime {
+            self.send(event("Runtime.executionContextsCleared", json!({})));
+            self.agent(json!({"id": INTERNAL, "method": "Runtime.enable"}).to_string());
+        }
+        if log {
+            self.agent(json!({"id": INTERNAL, "method": "Log.enable"}).to_string());
+        }
+        if page_events {
+            self.send(event("Page.frameNavigated", json!({"frame": frame(url), "type": "Navigation"})));
+            let ts = timestamp();
+            self.send(event("Page.domContentEventFired", json!({"timestamp": ts})));
+            self.send(event("Page.loadEventFired", json!({"timestamp": ts})));
+        }
+        if dom {
+            self.send(event("DOM.documentUpdated", json!({})));
+        }
+    }
+
+    /// A message for the page's scripts' agent.
+    fn agent(&self, text: String) {
+        let tx = self.tx.clone();
+        let id = serde_json::from_str::<Value>(&text).map(|m| m["id"].clone()).unwrap_or_default();
+        if !self.page(Box::new(move |p| p.devtools_message(text))) {
+            let _ = tx.send(error(&id, -32000, "Cannot find default execution context"));
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch(&self, text: String) {
+        let Ok(m) = serde_json::from_str::<Value>(&text) else { return };
+        let id = m["id"].clone();
+        let method = m["method"].as_str().unwrap_or_default().to_owned();
+        let params = m["params"].clone();
+        let node_param = |p: &Value| p["nodeId"].as_u64().or_else(|| p["backendNodeId"].as_u64());
+        match method.as_str() {
+            "Runtime.enable" => {
+                self.lock().runtime = true;
+                self.agent(text);
+            }
+            "Log.enable" => {
+                self.lock().log = true;
+                self.agent(text);
+            }
+            m if m.starts_with("Runtime.") || m.starts_with("Log.") || matches!(m, "DOM.resolveNode" | "DOM.requestNode" | "DOM.setInspectedNode") => {
+                self.agent(text);
+            }
+            "DOM.enable" => {
+                self.lock().dom = true;
+                self.send(reply(&id, json!({})));
+            }
+            "DOM.getDocument" => {
+                self.lock().dom = true;
+                let depth = params["depth"].as_i64().unwrap_or(1);
+                self.on_page(id, move |p| {
+                    let url = p.url().map(ToString::to_string).unwrap_or_default();
+                    Ok(json!({"root": dom::describe(p.document(), p.document().root(), depth, &url)}))
+                });
+            }
+            "DOM.requestChildNodes" => {
+                let depth = params["depth"].as_i64().unwrap_or(1);
+                let tx = self.tx.clone();
+                let target = node_param(&params);
+                self.on_page(id, move |p| {
+                    let doc = p.document();
+                    let n = target.and_then(|t| dom::node(doc, t)).ok_or("Could not find node with given id")?;
+                    let url = p.url().map(ToString::to_string).unwrap_or_default();
+                    let nodes: Vec<Value> = dom::children(doc, n).into_iter().map(|c| dom::describe(doc, c, depth - 1, &url)).collect();
+                    let _ = tx.send(event("DOM.setChildNodes", json!({"parentId": dom::id(n), "nodes": nodes})));
+                    Ok(json!({}))
+                });
+            }
+            "DOM.describeNode" => {
+                let depth = params["depth"].as_i64().unwrap_or(0);
+                let target = node_param(&params);
+                self.on_page(id, move |p| {
+                    let doc = p.document();
+                    let n = target.and_then(|t| dom::node(doc, t)).ok_or("Could not find node with given id")?;
+                    Ok(json!({"node": dom::describe(doc, n, depth, "")}))
+                });
+            }
+            "DOM.getOuterHTML" => {
+                let target = node_param(&params);
+                self.on_page(id, move |p| {
+                    let doc = p.document();
+                    let n = target.and_then(|t| dom::node(doc, t)).ok_or("Could not find node with given id")?;
+                    Ok(json!({"outerHTML": dom::outer_html(doc, n)}))
+                });
+            }
+            "DOM.pushNodesByBackendIdsToFrontend" => {
+                let ids: Vec<u64> = params["backendNodeIds"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+                let tx = self.tx.clone();
+                self.on_page(id, move |p| {
+                    for &n in &ids {
+                        if let Some(n) = dom::node(p.document(), n) {
+                            push_path(p, n, &tx);
+                        }
+                    }
+                    Ok(json!({"nodeIds": ids}))
+                });
+            }
+            "DOM.pushNodeByPathToFrontend" => self.send(error(&id, -32000, "Node path is not supported")),
+            "DOM.getBoxModel" => {
+                let target = node_param(&params);
+                self.on_page(id, move |p| {
+                    let n = target.and_then(|t| dom::node(p.document(), t)).ok_or("Could not find node with given id")?;
+                    let [content, padding, border, margin] = p.devtools_box_model(n).ok_or("Could not compute box model.")?;
+                    let (sx, sy) = p.devtools_scroll();
+                    let quad = |r: chrominos_layout::Rect| {
+                        let (x0, y0, x1, y1) = (r.x - sx, r.y - sy, r.x + r.width - sx, r.y + r.height - sy);
+                        json!([x0, y0, x1, y0, x1, y1, x0, y1])
+                    };
+                    Ok(json!({"model": {
+                        "content": quad(content), "padding": quad(padding), "border": quad(border), "margin": quad(margin),
+                        "width": border.width.round(), "height": border.height.round(),
+                    }}))
+                });
+            }
+            "DOM.getNodeForLocation" => {
+                let (x, y) = (params["x"].as_f64().unwrap_or(0.0), params["y"].as_f64().unwrap_or(0.0));
+                let tx = self.tx.clone();
+                self.on_page(id, move |p| {
+                    let (sx, sy) = p.devtools_scroll();
+                    #[allow(clippy::cast_possible_truncation)]
+                    let n = p.devtools_node_at(x as f32 + sx, y as f32 + sy).ok_or("No node found at given location")?;
+                    push_path(p, n, &tx);
+                    Ok(json!({"backendNodeId": dom::id(n), "nodeId": dom::id(n), "frameId": "main"}))
+                });
+            }
+            "CSS.enable" => self.send(reply(&id, json!({}))),
+            "CSS.getComputedStyleForNode" => {
+                let target = node_param(&params);
+                self.on_page(id, move |p| {
+                    let n = target.and_then(|t| dom::node(p.document(), t)).ok_or("Could not find node with given id")?;
+                    let style = p.devtools_computed_style(n).unwrap_or_default();
+                    Ok(json!({"computedStyle": style.into_iter().map(|(name, value)| json!({"name": name, "value": value})).collect::<Vec<_>>()}))
+                });
+            }
+            "CSS.getInlineStylesForNode" | "CSS.getMatchedStylesForNode" => {
+                let target = node_param(&params);
+                let matched = method == "CSS.getMatchedStylesForNode";
+                self.on_page(id, move |p| {
+                    let n = target.and_then(|t| dom::node(p.document(), t)).ok_or("Could not find node with given id")?;
+                    let style = p.document().node(n).as_element().and_then(|e| e.attr("style")).unwrap_or_default().to_owned();
+                    let inline = inline_style(dom::id(n), &style);
+                    Ok(if matched {
+                        json!({"inlineStyle": inline, "matchedCSSRules": [], "pseudoElements": [], "inherited": [], "cssKeyframesRules": []})
+                    } else {
+                        json!({"inlineStyle": inline})
+                    })
+                });
+            }
+            "CSS.getPlatformFontsForNode" => self.send(reply(&id, json!({"fonts": []}))),
+            "CSS.getBackgroundColors" => self.send(reply(&id, json!({}))),
+            "Overlay.highlightNode" | "DOM.highlightNode" => {
+                let target = node_param(&params);
+                self.on_page_action(id, move |p| {
+                    let n = target.and_then(|t| dom::node(p.document(), t));
+                    (Ok(json!({})), p.devtools_highlight(n))
+                });
+            }
+            "Overlay.hideHighlight" | "DOM.hideHighlight" => self.on_page_action(id, |p| (Ok(json!({})), p.devtools_highlight(None))),
+            "Overlay.setInspectMode" => {
+                let on = params["mode"].as_str().is_some_and(|m| m != "none");
+                self.on_page_action(id, move |p| (Ok(json!({})), p.devtools_inspect(on)))
+            }
+            "Page.enable" => {
+                self.lock().page_events = true;
+                self.send(reply(&id, json!({})));
+            }
+            "Page.getResourceTree" => self.on_page(id, |p| {
+                let url = p.url().map(ToString::to_string).unwrap_or_default();
+                Ok(json!({"frameTree": {"frame": frame(&url), "resources": []}}))
+            }),
+            "Page.getFrameTree" => self.on_page(id, |p| {
+                let url = p.url().map(ToString::to_string).unwrap_or_default();
+                Ok(json!({"frameTree": {"frame": frame(&url)}}))
+            }),
+            "Page.navigate" => {
+                let url = params["url"].as_str().unwrap_or_default().to_owned();
+                self.backend.navigate(&self.target, &url);
+                self.send(reply(&id, json!({"frameId": "main", "loaderId": "main"})));
+            }
+            "Page.reload" => {
+                self.backend.reload(&self.target);
+                self.send(reply(&id, json!({})));
+            }
+            "Page.getNavigationHistory" => {
+                let t = self.backend.targets().into_iter().find(|t| t.id == self.target);
+                let (url, title) = t.map(|t| (t.url, t.title)).unwrap_or_default();
+                self.send(reply(&id, json!({"currentIndex": 0, "entries": [{"id": 0, "url": url, "userTypedURL": url, "title": title, "transitionType": "typed"}]})));
+            }
+            "Target.getTargets" => {
+                let infos: Vec<Value> = self.backend.targets().iter().map(|t| target_info(&t.id, &t.title, &t.url, t.id == self.target)).collect();
+                self.send(reply(&id, json!({"targetInfos": infos})));
+            }
+            "Target.getTargetInfo" => {
+                let t = self.backend.targets().into_iter().find(|t| t.id == self.target);
+                let (url, title) = t.map(|t| (t.url, t.title)).unwrap_or_default();
+                self.send(reply(&id, json!({"targetInfo": target_info(&self.target, &title, &url, true)})));
+            }
+            "Browser.getVersion" => self.send(reply(
+                &id,
+                json!({"protocolVersion": crate::PROTOCOL_VERSION, "product": crate::PRODUCT, "revision": "", "userAgent": crate::PRODUCT, "jsVersion": ""}),
+            )),
+            "Debugger.enable" => self.send(reply(&id, json!({"debuggerId": "chrominos"}))),
+            "Schema.getDomains" => {
+                let domains: Vec<Value> = ["Runtime", "Log", "DOM", "CSS", "Overlay", "Page", "Target", "Browser"].iter().map(|d| json!({"name": d, "version": "1.3"})).collect();
+                self.send(reply(&id, json!({"domains": domains})));
+            }
+            // Switches and settings with nothing to change here: accepted,
+            // as Chrome accepts them, so the front-end carries on.
+            m if m.ends_with(".enable") || m.ends_with(".disable") || is_setting(m) => self.send(reply(&id, json!({}))),
+            _ => self.send(error(&id, -32601, &format!("'{method}' wasn't found"))),
+        }
+    }
+}
+
+/// Methods the front-end sends to set things up that Chrominos accepts
+/// without acting on them.
+fn is_setting(m: &str) -> bool {
+    let (domain, name) = m.split_once('.').unwrap_or((m, ""));
+    name.starts_with("set")
+        && matches!(
+            domain,
+            "Emulation" | "Network" | "Page" | "Debugger" | "Overlay" | "Target" | "Audits" | "Autofill" | "Profiler" | "Runtime" | "DOMDebugger" | "Log" | "Storage"
+        )
+        || matches!(m, "Target.setAutoAttach" | "Page.startScreencast" | "Page.stopScreencast" | "Page.addScriptToEvaluateOnNewDocument" | "Network.clearAcceptedEncodingsOverride")
+}
+
+/// Tells the front-end about the nodes from the document down to `n`:
+/// each ancestor's children, as Chrome pushes a path.
+fn push_path(p: &Page, n: chrominos_dom::NodeId, tx: &Sender<String>) {
+    let doc = p.document();
+    let mut chain = Vec::new();
+    let mut a = doc.node(n).parent();
+    while let Some(x) = a {
+        chain.push(x);
+        a = doc.node(x).parent();
+    }
+    for parent in chain.into_iter().rev() {
+        let nodes: Vec<Value> = dom::children(doc, parent).into_iter().map(|c| dom::describe(doc, c, 0, "")).collect();
+        let _ = tx.send(event("DOM.setChildNodes", json!({"parentId": dom::id(parent), "nodes": nodes})));
+    }
+}
+
+/// The page's one frame, as Page.getResourceTree describes it.
+fn frame(url: &str) -> Value {
+    let origin = url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+    json!({
+        "id": "main",
+        "loaderId": "main",
+        "url": url,
+        "domainAndRegistry": "",
+        "securityOrigin": origin,
+        "mimeType": "text/html",
+        "secureContextType": if url.starts_with("https:") || url.starts_with("file:") || url.starts_with("http://localhost") { "Secure" } else { "InsecureScheme" },
+        "crossOriginIsolatedContextType": "NotIsolated",
+        "gatedAPIFeatures": [],
+        "adFrameStatus": {"adFrameType": "none"},
+    })
+}
+
+fn target_info(id: &str, title: &str, url: &str, attached: bool) -> Value {
+    json!({"targetId": id, "type": "page", "title": title, "url": url, "attached": attached, "canAccessOpener": false, "browserContextId": "default"})
+}
+
+/// The `style` attribute as a CSS.CSSStyle, its declarations split as
+/// written.
+fn inline_style(node: usize, text: &str) -> Value {
+    let props: Vec<Value> = text
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .map(|(k, v)| {
+            let (v, important) = v.trim().strip_suffix("!important").map_or((v.trim(), false), |v| (v.trim(), true));
+            json!({"name": k.trim().to_ascii_lowercase(), "value": v, "important": important, "implicit": false, "text": format!("{}: {};", k.trim(), v), "disabled": false})
+        })
+        .collect();
+    json!({"styleSheetId": format!("inline-{node}"), "cssProperties": props, "shorthandEntries": [], "cssText": text})
+}
+
+fn timestamp() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}

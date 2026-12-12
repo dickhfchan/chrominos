@@ -11,6 +11,7 @@ mod app;
 mod browser;
 #[cfg(target_os = "macos")]
 mod compositor;
+mod devtools;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
@@ -30,6 +31,14 @@ struct Cli {
     command: Option<Cmd>,
     /// URLs or file paths to open in a window, one tab each.
     urls: Vec<String>,
+    /// Serve the Chrome DevTools Protocol on this port, as Chrome's flag
+    /// of the same name does (ADR-0041).
+    #[arg(long)]
+    remote_debugging_port: Option<u16>,
+    /// Open DevTools for the first tab once it has loaded, as Chrome's
+    /// flag of the same name does.
+    #[arg(long)]
+    auto_open_devtools_for_tabs: bool,
 }
 
 #[derive(Subcommand)]
@@ -118,7 +127,7 @@ fn main() -> ExitCode {
                 // localStorage beside the cookies, kept or not with them.
                 chrominos_engine::enable_local_storage(&file.with_file_name("Local Storage.json"));
             }
-            let r = urls.and_then(|u| app::run(u).map_err(|e| e.to_string()));
+            let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs).map_err(|e| e.to_string()));
             chrominos_net::save_cookies();
             chrominos_engine::save_local_storage();
             r

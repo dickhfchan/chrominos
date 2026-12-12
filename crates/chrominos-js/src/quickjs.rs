@@ -144,6 +144,24 @@ impl ScriptEngine for QuickJs {
         result
     }
 
+    fn eval_keep(&mut self, source: &str, name: &str, deadline: Instant, slot: &str) -> Result<bool, ScriptError> {
+        self.deadline.set(deadline);
+        let result = self.context.with(|ctx| {
+            let mut opts = EvalOptions::default();
+            opts.strict = false;
+            opts.filename = Some(name.to_owned());
+            let (value, threw) = match ctx.eval_with_options::<Value<'_>, _>(source, opts) {
+                Ok(v) => (v, false),
+                Err(rquickjs::Error::Exception) => (ctx.catch(), true),
+                Err(e) => return Err(ScriptError(e.to_string())),
+            };
+            ctx.globals().set(slot, value).map_err(|e| ScriptError(e.to_string()))?;
+            Ok(threw)
+        });
+        self.refill_realms();
+        result
+    }
+
     fn deadline_cell(&self) -> Rc<Cell<Instant>> {
         Rc::clone(&self.deadline)
     }

@@ -120,6 +120,7 @@ impl MenuCommand {
                 | Self::FullScreen
                 | Self::SavePage
                 | Self::CopyLink
+                | Self::DevTools
                 | Self::Open(_)
         )
     }

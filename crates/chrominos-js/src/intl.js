@@ -692,6 +692,9 @@
     'America/Indiana/Indianapolis': 'America/Indianapolis', 'America/Kentucky/Louisville': 'America/Louisville', 'Asia/Thimphu': 'Asia/Thimbu',
     'Asia/Dhaka': 'Asia/Dhaka', 'America/Atikokan': 'America/Coral_Harbour', 'Asia/Ulaanbaatar': 'Asia/Ulaanbaatar',
   };
+  // Legacy name (lower case) -> the modern name the tz database is sure to have.
+  const MODERN = {};
+  for (const k in LEGACY) if (LEGACY[k] !== k) MODERN[LEGACY[k].toLowerCase()] = k;
   const OFFSET_ZONE = /^([+-])(\d{2})(?::?(\d{2}))?$/;
   function canonicalZone(tz) {
     const s = String(tz);
@@ -701,7 +704,10 @@
       return `${m[1]}${m[2]}:${m[3] || '00'}`;
     }
     if (UTC_NAMES.includes(s.toLowerCase())) return 'UTC';
-    const name = H('tzCanon', s);
+    let name = H('tzCanon', s);
+    // A legacy name the database lacks (Debian and Ubuntu ship the
+    // backward links separately, in tzdata-legacy): look up the modern one.
+    if (typeof name !== 'string' && MODERN[s.toLowerCase()]) name = H('tzCanon', MODERN[s.toLowerCase()]);
     if (typeof name !== 'string') throw new RangeError(`Invalid time zone specified: ${s}`);
     if (UTC_NAMES.includes(name.toLowerCase())) return 'UTC';
     return LEGACY[name] || name;
@@ -718,7 +724,7 @@
     if (zone === 'UTC') return [0, false];
     const m = OFFSET_ZONE.exec(zone);
     if (m) return [(m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])), false];
-    const r = H('tzInfo', zone, t);
+    const r = H('tzInfo', MODERN[zone.toLowerCase()] || zone, t);
     return [Math.round(r[0] / 60), !!r[1]];
   }
   // Metazones: [standard, daylight, generic, short standard, short daylight, short generic].

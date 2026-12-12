@@ -1037,9 +1037,17 @@ impl Host {
                 #[allow(clippy::cast_possible_truncation)]
                 let ts = jiff::Timestamp::from_millisecond(ms.clamp(-8.64e15, 8.64e15) as i64).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
                 let info = tz.to_offset_info(ts);
+                // Ireland keeps "negative DST" in the tz database (winter is
+                // its daylight time); ICU, and so Chrome, use the rearguard
+                // form, where summer is. Flip it when the daylight half of
+                // the year has the lower offset.
+                let other = tz.to_offset_info(ts.checked_add(jiff::SignedDuration::from_hours(24 * 182)).unwrap_or(ts));
+                let dst = info.dst().is_dst();
+                let negative =
+                    dst != other.dst().is_dst() && if dst { info.offset() < other.offset() } else { other.offset() < info.offset() };
                 HostValue::Array(vec![
                     HostValue::Number(f64::from(info.offset().seconds())),
-                    HostValue::Bool(info.dst().is_dst()),
+                    HostValue::Bool(dst != negative),
                     HostValue::String(info.abbreviation().to_owned()),
                 ])
             }

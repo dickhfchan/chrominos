@@ -80,6 +80,7 @@ pub(crate) struct Store {
 
 /// Frames further apart than this are not played across: playback waits
 /// at the gap, as Chrome does for all but the smallest gaps.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const GAP: i64 = 500_000;
 
 /// The most coded bytes a buffer keeps before frames well behind the
@@ -457,6 +458,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Tells the player's state what the buffers' initialization segments
 /// say: the element has its metadata once every buffer has one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn sync_metadata(s: &mut State, store: &Store) {
     s.has_video = store.buffers.iter().any(|b| b.video);
     if store.buffers.is_empty() || store.buffers.iter().any(|b| b.init.is_none()) {

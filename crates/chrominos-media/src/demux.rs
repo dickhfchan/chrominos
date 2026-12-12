@@ -5,6 +5,7 @@ use std::io::Cursor;
 
 /// One coded picture, in decoding order.
 #[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only VideoToolbox decodes.
 pub(crate) struct Sample {
     /// Decoding time, in track timescale units.
     pub dts: i64,
@@ -18,6 +19,7 @@ pub(crate) struct Sample {
 }
 
 /// An H.264 video track ready to decode.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only VideoToolbox decodes.
 pub(crate) struct Track {
     reader: mp4::Mp4Reader<Cursor<Vec<u8>>>,
     id: u32,
@@ -40,6 +42,7 @@ pub(crate) struct Track {
     pub samples: Vec<Sample>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Track {
     /// Parses `bytes` as an MP4 file and picks its first H.264 video track
     /// (`None` without one).

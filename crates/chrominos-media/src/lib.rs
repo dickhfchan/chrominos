@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 /// Frames decoded ahead of the clock.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only VideoToolbox decodes.
 const AHEAD: usize = 6;
 
 /// One decoded picture. On macOS it stays in the decoder's IOSurface
@@ -341,7 +342,9 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
         }
         Err(e) => return fail(e),
     };
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let sound_duration = sound.as_ref().map(|t| t.duration);
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables, unused_mut))]
     let Some(mut track) = video else {
         let Some(sound) = sound else { return fail("no H.264 or AAC track".into()) };
         {
@@ -857,6 +860,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn clip() -> Url {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4");
         Url::from_file_path(path.canonicalize().unwrap()).unwrap()
@@ -864,6 +868,7 @@ mod tests {
 
     /// The frame number the test clip draws into its top band (8 blocks,
     /// MSB first; white is a set bit).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn frame_number(b: &Bitmap) -> u32 {
         let (w, h) = (b.width() as usize, b.height() as usize);
         let px = b.pixels();
@@ -963,6 +968,7 @@ mod tests {
         assert_eq!(frame_number(&m.frame(1).unwrap()), 59);
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn asset(name: &str) -> Url {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets").join(name);
         Url::from_file_path(path.canonicalize().unwrap()).unwrap()

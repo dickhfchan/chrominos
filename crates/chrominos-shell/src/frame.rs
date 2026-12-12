@@ -395,6 +395,7 @@ impl Retained {
 
     /// Where videos show through the frame, for layers behind it.
     #[must_use]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only the macOS presenter layers videos.
     pub fn video_holes(&self) -> &[VideoHole] {
         &self.holes
     }

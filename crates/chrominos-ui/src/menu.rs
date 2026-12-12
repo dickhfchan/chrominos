@@ -142,6 +142,8 @@ impl MenuCommand {
                 | Self::BookmarkThisTab
                 | Self::ShowBookmarksBar
                 | Self::BookmarkManager
+                | Self::Settings
+                | Self::About
                 | Self::Open(_)
         )
     }

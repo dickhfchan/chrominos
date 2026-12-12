@@ -54,7 +54,8 @@ get. Chrome is the oracle for how they look and behave.
 
 ## Consequences
 * History, Downloads, Bookmarks and Settings follow as `chrominos://`
-  pages with their own `chrominos.send` messages.
+  pages with their own `chrominos.send` messages (ADR-0043, -0044, -0046,
+  -0048).
 * Gaps: pages already open keep their copy of `localStorage` until they
   load again (Chrome clears live pages too); the Settings page's other
   sections and search are not there yet (Settings in the menu stays

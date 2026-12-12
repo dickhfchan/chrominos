@@ -76,26 +76,17 @@ struct Manager {
     items: Vec<Item>,
     next: u64,
     store: Option<PathBuf>,
-    dir: PathBuf,
     cancel: HashMap<u64, Arc<AtomicBool>>,
     waker: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 fn manager() -> std::sync::MutexGuard<'static, Manager> {
     static M: OnceLock<Mutex<Manager>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(Manager { next: 1, dir: default_dir(), ..Manager::default() })).lock().unwrap_or_else(PoisonError::into_inner)
+    M.get_or_init(|| Mutex::new(Manager { next: 1, ..Manager::default() })).lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// `CHROMINOS_DOWNLOAD_DIR`, else `~/Downloads`, as in Chrome.
-fn default_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("CHROMINOS_DOWNLOAD_DIR") {
-        return d.into();
-    }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads")
 }
 
 /// Starts the manager: the list kept in `store` (none in Incognito), and
@@ -149,15 +140,24 @@ fn wake(m: &Manager) {
     }
 }
 
+/// The name `incoming` would be saved under (`suggested` if it had one).
+#[must_use]
+pub fn name_for(incoming: &Incoming, suggested: Option<&str>) -> String {
+    suggested.filter(|s| !s.trim().is_empty()).map_or_else(|| incoming.file_name(), |s| download::file_name(&incoming.url, Some(&format!("attachment; filename=\"{}\"", s.replace('"', ""))), &incoming.mime))
+}
+
 /// Downloads `incoming` (a navigation's response, or a link's with a
-/// `download` attribute, named `suggested` if it had a name).
-pub fn start(mut incoming: Incoming, suggested: Option<&str>) {
+/// `download` attribute, named `suggested` if it had a name) into the
+/// download folder (ADR-0048), or to `chosen` when the save panel asked.
+pub fn start(mut incoming: Incoming, suggested: Option<&str>, chosen: Option<PathBuf>) {
     let cancel = Arc::new(AtomicBool::new(false));
     let (id, part, path) = {
         let mut m = manager();
-        let name = suggested.filter(|s| !s.trim().is_empty()).map_or_else(|| incoming.file_name(), |s| download::file_name(&incoming.url, Some(&format!("attachment; filename=\"{}\"", s.replace('"', ""))), &incoming.mime));
-        let _ = std::fs::create_dir_all(&m.dir);
-        let path = download::unique_path(&m.dir, &name);
+        let path = chosen.unwrap_or_else(|| {
+            let dir = crate::prefs::download_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            download::unique_path(&dir, &name_for(&incoming, suggested))
+        });
         let part = path.with_file_name(format!("{}.crdownload", path.file_name().unwrap_or_default().to_string_lossy()));
         let id = m.next;
         m.next += 1;

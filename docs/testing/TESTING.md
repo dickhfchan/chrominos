@@ -466,6 +466,32 @@ newest first with Chrome's status line, and the window screenshot
 the list is read back from `Downloads.json`, and deleting download history
 (All time) empties it and leaves the files.
 
+**Settings against Chrome** (ADR-0048).
+
+*Layout.* In a scratch headless Chrome (`mktemp -d` profile,
+1200×800), capture `chrome://settings/appearance`, `/search`,
+`/onStartup`, `/downloads`, `/reset` and `/help`, and dump each text
+node's box through shadow roots. Read the select options from the
+`SELECT` elements in the shadow trees. Open the search engine dialog by
+clicking its Change button. Compare Chrominos's window captures of the
+same routes against these: the nav at x 64 with 40 px items, headings
+at x 337, cards 680 px wide from x 337, rows starting at x 357, radio
+rows 48 px apart, and the drop-down border #c4c7c5.
+
+*Behaviour.* Run a scratch profile with a `Preferences` that holds an
+unrelated key, and drive `chrominos.send('settings.*')` over
+`--remote-debugging-port`. Expect:
+* Page zoom 125% makes `innerWidth` and `innerHeight` (window − 121) ÷
+  1.25, with the bar on all pages.
+* The file holds Chrome's keys, and the unrelated key is still there.
+* After a restart, set startup pages open as the window's tabs.
+* With `restore_on_startup` 1, the last session's tabs open, read from
+  `Session.json`.
+* Reset restores the defaults.
+
+The folder chooser and the save panel are the system's and are tried by
+hand.
+
 **Bookmarks bar against Chrome** (ADR-0047).
 1. Seed a scratch Chrome profile with a `Default/Bookmarks` file and a
    `Default/Preferences` containing `{"bookmark_bar":

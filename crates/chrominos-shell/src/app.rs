@@ -39,6 +39,13 @@ pub enum UserEvent {
     OpenTabs(Vec<Url>),
     /// Bookmarks changed (the star follows).
     Bookmarks,
+    /// A setting changed (ADR-0048).
+    Prefs,
+    /// Settings › Downloads › Change: show the folder chooser.
+    ChooseDownloadDir,
+    /// A link's download got its response: save it, asking where first
+    /// if the setting says so.
+    Download(chrominos_net::download::Incoming, Option<String>),
     /// An early preview of a navigation in progress.
     Preview {
         /// The request being executed.
@@ -172,10 +179,20 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
     crate::bookmarks::init(profile.bookmarks, Box::new(move || {
         let _ = told.send_event(UserEvent::Bookmarks);
     }));
-    chrominos_engine::webui::set_handler(crate::bookmarks::webui);
+    let told = event_loop.create_proxy();
+    crate::prefs::on_change(Box::new(move || {
+        let _ = told.send_event(UserEvent::Prefs);
+    }));
+    let told = event_loop.create_proxy();
+    crate::dialogs::on_request(Box::new(move || {
+        let _ = told.send_event(UserEvent::ChooseDownloadDir);
+    }));
+    chrominos_engine::webui::set_handler(crate::prefs::webui);
     // Mail for scripts wakes the pages' threads, not the browser's.
     chrominos_engine::set_script_waker(crate::renderer::wake_all);
     let mut browser = Browser::new(Viewport::new(1200, 800));
+    browser.default_zoom = crate::prefs::default_zoom();
+    browser.zoom = browser.default_zoom;
     let pages = event_loop.create_proxy();
     browser.set_sink(std::sync::Arc::new(move |host, event| {
         let _ = pages.send_event(UserEvent::Page { host, event });
@@ -346,6 +363,8 @@ impl App {
         self.record_title();
         self.ui.bookmarked = self.browser.active_tab().url().is_some_and(|u| crate::bookmarks::lookup(u.as_str()).is_some());
         self.sync_bookmark_bar();
+        // The tabs open, for "Continue where you left off".
+        crate::prefs::set_session(self.browser.tabs.iter().filter_map(|t| t.url()).filter(|u| u.as_str() != browser::NEW_TAB_URL).map(ToString::to_string).collect());
         if let Some(bar) = &mut self.ui.find {
             bar.result = self.browser.active_page().and_then(|h| h.view().find).map(|r| (r.active, r.total));
         }
@@ -566,7 +585,7 @@ impl App {
                 None
             }
             MenuCommand::ShowBookmarksBar => {
-                crate::bookmarks::set_show_bar(!crate::bookmarks::show_bar());
+                crate::prefs::set_show_bookmarks_bar(!crate::prefs::show_bookmarks_bar());
                 self.refresh();
                 None
             }
@@ -577,6 +596,8 @@ impl App {
             }
             MenuCommand::History => Some(self.browser.show_singleton(Url::parse("chrominos://history").expect("valid"))),
             MenuCommand::Downloads => Some(self.browser.show_singleton(Url::parse("chrominos://downloads").expect("valid"))),
+            MenuCommand::Settings => Some(self.browser.show_settings(Url::parse("chrominos://settings").expect("valid"))),
+            MenuCommand::About => Some(self.browser.show_settings(Url::parse("chrominos://settings/help").expect("valid"))),
             MenuCommand::DeleteBrowsingData => Some(self.browser.show_settings(Url::parse("chrominos://settings/clearBrowserData").expect("valid"))),
             MenuCommand::NewTab => {
                 self.ui_action(UiAction::NewTab, event_loop);
@@ -781,7 +802,7 @@ impl App {
     fn sync_bookmark_bar(&mut self) {
         let ntp = self.browser.active_tab().url().is_none_or(|u| u.as_str() == browser::NEW_TAB_URL);
         let (items, all_bookmarks, any) = crate::bookmarks::bar();
-        let shown = crate::bookmarks::show_bar() || (ntp && any);
+        let shown = crate::prefs::show_bookmarks_bar() || (ntp && any && crate::prefs::bookmarks_bar_on_new_tab_page());
         let menu = self.ui.bookmark_bar.take().and_then(|b| b.menu);
         self.ui.bookmark_bar = shown.then_some(chrominos_ui::BookmarkBar { items, all_bookmarks, menu });
     }
@@ -943,14 +964,33 @@ impl App {
         crate::history::set_title(url, title);
     }
 
+    /// Saves a download: into the download folder, or where the save panel
+    /// says when "Ask where to save each file" is on (cancelling drops it).
+    fn save_download(&mut self, incoming: chrominos_net::download::Incoming, name: Option<&str>) {
+        let chosen = if crate::prefs::prompt_for_download() {
+            let suggested = crate::downloads::name_for(&incoming, name);
+            match crate::dialogs::save_file(&crate::prefs::download_dir(), &suggested) {
+                Some(path) => Some(path),
+                None => return,
+            }
+        } else {
+            None
+        };
+        crate::downloads::start(incoming, name, chosen);
+        self.refresh();
+    }
+
     /// Follows a link with a `download` attribute: the request is made
     /// off the UI thread, and its response downloaded whatever its type.
     fn download_link(&mut self, url: Url, name: Option<String>) {
         let initiator = self.browser.active_tab().url().cloned();
         let nav = chrominos_engine::NavigationContext::from_page(initiator.as_ref());
         self.downloaded = true;
+        let proxy = self.proxy.clone();
         std::thread::spawn(move || match chrominos_net::download::start(&url, &nav) {
-            Ok(incoming) => crate::downloads::start(incoming, name.as_deref()),
+            Ok(incoming) => {
+                let _ = proxy.send_event(UserEvent::Download(incoming, name));
+            }
             Err(e) => eprintln!("[downloads] {url}: {e}"),
         });
         self.refresh();
@@ -1160,6 +1200,13 @@ impl App {
                 }
                 return;
             }
+        }
+        // ⌘,: Settings.
+        if cmd && event.logical_key == Key::Character(",".into()) {
+            if let Some(r) = self.menu_command(MenuCommand::Settings, event_loop) {
+                self.start(r);
+            }
+            return;
         }
         // ⇧⌘B: show or hide the bookmarks bar.
         if cmd && self.modifiers.shift_key() && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyB) {
@@ -1373,11 +1420,7 @@ impl App {
                 Key::Named(NamedKey::Enter) => {
                     let text = self.ui.omnibox.text.clone();
                     self.ui.omnibox.focused = false;
-                    let url = chrominos_engine::fixup_url(&text).unwrap_or_else(|_| {
-                        // Not a URL: show an explanatory error page.
-                        Url::parse(&format!("data:text/html,Not a URL: {}", text.replace('#', "%23")))
-                            .unwrap_or_else(|_| Url::parse("about:blank").expect("valid"))
-                    });
+                    let Some(url) = omnibox_target(&text) else { return };
                     let req = self.browser.navigate(url);
                     self.start(req);
                 }
@@ -1532,6 +1575,24 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh();
             }
             UserEvent::Downloads | UserEvent::Bookmarks => self.refresh(),
+            UserEvent::Prefs => {
+                // Pages at the default zoom follow a new default, as in
+                // Chrome.
+                let zoom = crate::prefs::default_zoom();
+                if (self.browser.zoom - self.browser.default_zoom).abs() < 0.001 && (zoom - self.browser.zoom).abs() >= 0.001 {
+                    self.browser.zoom = zoom;
+                    self.browser.default_zoom = zoom;
+                    self.update_viewport();
+                }
+                self.browser.default_zoom = zoom;
+                self.refresh();
+            }
+            UserEvent::ChooseDownloadDir => {
+                if let Some(dir) = crate::dialogs::choose_folder(&crate::prefs::download_dir()) {
+                    crate::prefs::set_download_dir(&dir);
+                }
+            }
+            UserEvent::Download(incoming, name) => self.save_download(incoming, name.as_deref()),
             UserEvent::OpenTabs(urls) => {
                 // In the background, as Chrome opens them.
                 let active = self.browser.active;
@@ -1547,7 +1608,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.browser.abandon(req.tab_id, req.nav_id, &req.url);
                 if let Some(incoming) = chrominos_net::download::take(id) {
                     self.downloaded = true;
-                    crate::downloads::start(incoming, None);
+                    self.save_download(incoming, None);
                 }
                 self.refresh();
             }
@@ -1723,5 +1784,51 @@ fn spawn_window(env: &[(&str, &str)]) {
     let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).envs(env.iter().copied()).spawn());
     if let Err(e) = started {
         eprintln!("[shell] opening a new window failed: {e}");
+    }
+}
+
+/// Where the omnibox takes `text` (Chrome's `AutocompleteInput`
+/// classification, simplified): a URL or something that looks like a host,
+/// else a search with the chosen engine (ADR-0048). Words with spaces,
+/// a single word without a dot, port or scheme ("rust", but not
+/// "localhost"), and `?`-prefixed text search.
+fn omnibox_target(text: &str) -> Option<Url> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let forced = t.strip_prefix('?');
+    let looks_like_url = forced.is_none()
+        && !t.contains(char::is_whitespace)
+        && (t.contains('.') || t.contains(':') || t.contains('/') || t.eq_ignore_ascii_case("localhost"));
+    // "host:port…" is a host and port, not a scheme (Chrome's fixup).
+    let host_port = t.split_once(':').is_some_and(|(host, rest)| {
+        !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') && rest.chars().take_while(char::is_ascii_digit).count() > 0 && rest.trim_start_matches(|c: char| c.is_ascii_digit()).chars().next().is_none_or(|c| c == '/' || c == '?' || c == '#')
+    });
+    if host_port && let Ok(url) = Url::parse(&format!("http://{t}")) {
+        return Some(url);
+    }
+    if looks_like_url && let Ok(url) = chrominos_engine::fixup_url(t) {
+        return Some(url);
+    }
+    Url::parse(&crate::prefs::search_url(forced.unwrap_or(t))).ok()
+}
+
+#[cfg(test)]
+mod omnibox_tests {
+    use super::omnibox_target;
+
+    /// As Chrome classifies what is typed: hosts and URLs go there, words
+    /// are searched.
+    #[test]
+    fn words_are_searched_and_hosts_are_visited() {
+        let go = |t: &str| omnibox_target(t).map(|u| u.to_string()).unwrap_or_default();
+        assert_eq!(go("example.com"), "https://example.com/");
+        assert_eq!(go("localhost:8000/x"), "http://localhost:8000/x");
+        assert_eq!(go("https://a.test/b?c"), "https://a.test/b?c");
+        assert_eq!(go("rust"), "https://www.google.com/search?q=rust");
+        assert_eq!(go("what is rust"), "https://www.google.com/search?q=what+is+rust");
+        assert_eq!(go("?example.com"), "https://www.google.com/search?q=example.com");
+        assert!(omnibox_target("  ").is_none());
     }
 }

@@ -16,6 +16,8 @@ mod dock;
 mod downloads;
 mod history;
 mod bookmarks;
+mod dialogs;
+mod prefs;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
@@ -135,8 +137,16 @@ fn main() -> ExitCode {
     }
     let result = match cli.command {
         None => {
+            // The settings first: they say what to open (none kept in
+            // Incognito).
+            prefs::init(cookie_file().map(|f| f.with_file_name("Preferences")));
             let urls: Result<Vec<Url>, String> = if cli.urls.is_empty() {
-                Url::parse(browser::NEW_TAB_URL).map(|u| vec![u]).map_err(|e| e.to_string())
+                let (startup, pages) = prefs::startup();
+                let pages: Vec<Url> = match startup {
+                    prefs::Startup::NewTabPage => Vec::new(),
+                    _ => pages.iter().filter_map(|u| Url::parse(u).ok()).collect(),
+                };
+                if pages.is_empty() { Url::parse(browser::NEW_TAB_URL).map(|u| vec![u]).map_err(|e| e.to_string()) } else { Ok(pages) }
             } else {
                 cli.urls.iter().map(|u| parse_url(u)).collect()
             };

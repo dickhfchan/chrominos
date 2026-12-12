@@ -209,6 +209,9 @@ pub struct Browser {
     /// Page zoom: CSS px are drawn this many window px (Chrome's zoom
     /// levels, `zoom::ZOOM_LEVELS`).
     pub zoom: f32,
+    /// The default page zoom (Settings › Appearance, ADR-0048): where ⌘0
+    /// goes.
+    pub default_zoom: f32,
     next_id: u64,
     /// Where pages' threads send their events.
     sink: Sink,
@@ -221,7 +224,7 @@ impl Browser {
     /// Creates a browser with no tabs; call [`Browser::new_tab`].
     #[must_use]
     pub fn new(viewport: Viewport) -> Self {
-        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink() }
+        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, default_zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink() }
     }
 
     /// Sends pages' events (from their threads) to `sink`, for pages
@@ -509,7 +512,7 @@ impl Browser {
     /// The next zoom level in or out (`steps` = 1 or -1), or 100%.
     pub fn step_zoom(&mut self, steps: i32) {
         self.zoom = if steps == 0 {
-            1.0
+            self.default_zoom
         } else {
             let i = ZOOM_LEVELS.iter().position(|&z| (z - self.zoom).abs() < 0.01).unwrap_or(7);
             #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]

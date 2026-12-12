@@ -2,11 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Settings - Privacy and security</title>
+<title>Settings</title>
 <style>
-  /* chrominos://settings (Chrome's chrome://settings, ADR-0042): the
-     Privacy and security page, and its Delete browsing data dialog.
-     Sizes and colours measured from Chrome at 1200×800. */
+  /* chrominos://settings (Chrome's chrome://settings, ADR-0042, ADR-0048):
+     a page per section (/appearance, /search, /onStartup, /downloads,
+     /privacy, /reset, /help; all of them at /), search over the rows, and
+     the Delete browsing data dialog. Sizes and colours measured from
+     Chrome at 1200×800. */
   * { box-sizing: border-box; }
   body { margin: 0; font: 13px system-ui, sans-serif; color: #1f1f1f; background: #fff; }
   svg { display: block; }
@@ -14,10 +16,11 @@
   .logo { width: 26px; height: 26px; margin: 0 21px 0 20px; }
   header h1 { width: 263px; margin: 0; font-size: 22px; font-weight: 400; }
   .search { flex: 0 1 692px; height: 36px; border-radius: 18px; background: #e9eef6; display: flex; align-items: center; color: #474747; }
+  .search input { flex: 1; border: 0; background: transparent; font: 12px system-ui, sans-serif; color: #1f1f1f; outline: none; height: 36px; }
   .search svg { width: 20px; height: 20px; margin: 0 6px 0 10px; fill: #474747; }
   .page { display: flex; }
   nav { width: 266px; flex: none; padding-top: 8px; }
-  nav a { display: flex; align-items: center; height: 40px; margin-right: 2px; padding-left: 24px; border-radius: 0 20px 20px 0; font-size: 14px; color: #1f1f1f; text-decoration: none; }
+  nav a { cursor: pointer; display: flex; align-items: center; height: 40px; margin-right: 2px; padding-left: 24px; border-radius: 0 20px 20px 0; font-size: 14px; color: #1f1f1f; text-decoration: none; }
   nav a svg { width: 20px; height: 20px; margin-right: 20px; fill: #474747; }
   nav a.selected { background: #d3e3fd; color: #0b57d0; }
   nav a.selected svg { fill: #0b57d0; }
@@ -32,6 +35,52 @@
   .row .text { flex: 1; font-size: 14px; }
   .row .sub { color: #474747; margin-top: 2px; font-size: 13px; }
   .row .chevron { width: 20px; height: 20px; fill: #474747; }
+  section { margin-bottom: 32px; }
+  section[hidden], .row[hidden] { display: none; }
+  .setting { min-height: 48px; padding: 0 20px; cursor: default; }
+  .setting .text { font-size: 13px; padding: 14px 0; }
+  .setting .sub { color: #474747; font-size: 13px; margin-top: 0; }
+  .hint { color: #474747; font-size: 13px; line-height: 20px; padding: 14px 20px 6px; }
+  /* Chrome's md-select: a box with the value and a ▾. */
+  .select { position: relative; width: 200px; height: 36px; border: 1px solid #c4c7c5; border-radius: 4px; display: flex; align-items: center; padding: 0 26px 0 10px; font-size: 13px; cursor: pointer; flex: none; white-space: nowrap; }
+  .select > span { overflow: hidden; text-overflow: ellipsis; }
+  .select::after { content: ''; position: absolute; right: 10px; top: 16px; border: 4px solid transparent; border-top: 5px solid #474747; }
+  .options { position: absolute; left: -1px; top: 36px; width: 200px; max-height: 300px; overflow: auto; background: #fff; border-radius: 4px; box-shadow: 0 2px 6px 2px rgba(0, 0, 0, 0.15), 0 1px 2px rgba(0, 0, 0, 0.3); padding: 4px 0; z-index: 2; display: none; }
+  .select.open .options { display: block; }
+  .options div { padding: 0 10px; line-height: 28px; }
+  .options div:hover { background: #f2f2f2; }
+  .options div.chosen { background: #d3e3fd; }
+  /* cr-toggle: a 26×16 track with its knob. */
+  .toggle { width: 26px; height: 16px; border-radius: 8px; border: 2px solid #747775; background: #e3e3e3; position: relative; cursor: pointer; flex: none; }
+  .toggle::after { content: ''; position: absolute; left: 2px; top: 2px; width: 8px; height: 8px; border-radius: 4px; background: #747775; }
+  .toggle.on { background: #0b57d0; border-color: #0b57d0; }
+  .toggle.on::after { left: 12px; width: 10px; height: 10px; top: 1px; border-radius: 5px; background: #fff; }
+  /* Radio rows (On startup). */
+  .row.radio + .row.radio { border-top: 0; }
+  .radio { display: flex; align-items: center; min-height: 48px; height: 48px; padding: 0 20px; cursor: pointer; font-size: 13px; }
+  .radio .dot { width: 18px; height: 18px; border: 2px solid #474747; border-radius: 9px; margin: 0 16px 0 0; position: relative; flex: none; }
+  .radio.on .dot { border-color: #0b57d0; }
+  .radio.on .dot::after { content: ''; position: absolute; left: 3px; top: 3px; width: 8px; height: 8px; border-radius: 4px; background: #0b57d0; }
+  .pages { padding: 0 20px 12px 56px; }
+  .page-url { display: flex; align-items: center; height: 40px; border-top: 1px solid #e3e3e3; font-size: 13px; }
+  .page-url span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .link { color: #0b57d0; cursor: pointer; font-size: 13px; line-height: 40px; }
+  .pill { font: 500 13px system-ui, sans-serif; height: 36px; border-radius: 18px; padding: 0 16px; border: 1px solid #a8c7fa; background: #fff; color: #0b57d0; cursor: pointer; flex: none; }
+  .divider { width: 1px; height: 32px; background: #e3e3e3; margin: 0 16px; flex: none; }
+  .engine { display: flex; align-items: center; height: 48px; padding: 0 20px; font-size: 13px; cursor: pointer; }
+  .engine .dot { width: 18px; height: 18px; border: 2px solid #474747; border-radius: 9px; margin-left: auto; position: relative; }
+  .engine.on .dot { border-color: #0b57d0; }
+  .engine.on .dot::after { content: ''; position: absolute; left: 3px; top: 3px; width: 8px; height: 8px; border-radius: 4px; background: #0b57d0; }
+  .about-title { display: flex; align-items: center; padding: 20px; font-size: 20px; }
+  .about-title svg { width: 40px; height: 40px; margin-right: 20px; }
+  .no-results { color: #474747; text-align: center; padding: 40px 0; font-size: 13px; }
+  .small-dialog { position: fixed; left: 50%; top: 150px; width: 512px; margin-left: -256px; background: #fff; border-radius: 8px; padding: 20px; display: none; z-index: 4; }
+  .small-dialog.shown { display: block; }
+  .small-dialog h3 { margin: 5px 0 16px; font-size: 16px; font-weight: 400; }
+  .small-dialog input { width: 100%; height: 36px; border: 1px solid #747775; border-radius: 8px; padding: 0 12px; font: 13px system-ui, sans-serif; outline: none; }
+  .small-dialog p { margin: 0; color: #474747; line-height: 20px; }
+  .shade { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.6); display: none; z-index: 3; }
+  .shade.shown { display: block; }
 
   /* The dialog. */
   .backdrop { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.6); display: none; }
@@ -67,39 +116,94 @@
 <header>
   <svg class="logo" viewBox="0 0 26 26"><circle cx="13" cy="13" r="12" fill="#0b57d0"/><circle cx="13" cy="13" r="5" fill="#fff"/><circle cx="13" cy="13" r="3.5" fill="#0b57d0"/></svg>
   <h1>Settings</h1>
-  <div class="search"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 9.5 16a6.5 6.5 0 0 0 4.2-1.6l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>Search settings</div>
+  <div class="search"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 9.5 16a6.5 6.5 0 0 0 4.2-1.6l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg><input id="search" placeholder="Search settings" aria-label="Search settings"></div>
 </header>
 <div class="page">
   <nav>
-    <a><svg viewBox="0 0 24 24"><path d="M7 15a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm5.6-4A6 6 0 1 0 12.6 13H17v2h2v-2h2v-2z"/></svg>Autofill and passwords</a>
-    <a class="selected"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5z"/></svg>Privacy and security</a>
-    <a><svg viewBox="0 0 24 24"><path d="M12 4a9 9 0 0 0-7.8 13.5h15.6A9 9 0 0 0 12 4zm1.4 10.4a2 2 0 0 1-2.8-2.8L16 8z"/></svg>Performance</a>
-    <a><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0 0 18c.8 0 1.5-.7 1.5-1.5 0-.4-.2-.7-.4-1a1.5 1.5 0 0 1 1.1-2.5H16a5 5 0 0 0 5-5c0-4.4-4-8-9-8zm-5.5 9a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>Appearance</a>
-    <a><svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 9.5 16a6.5 6.5 0 0 0 4.2-1.6l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>Search engine</a>
-    <a><svg viewBox="0 0 24 24"><path d="M3 5v14h18V5zm16 12H5V9h14z"/></svg>Default browser</a>
-    <a><svg viewBox="0 0 24 24"><path d="M11 3h2v10h-2zm6.6 2.4-1.4 1.4A7 7 0 1 1 7.8 6.8L6.4 5.4a9 9 0 1 0 11.2 0z"/></svg>On startup</a>
+    <a data-route="privacy"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5z"/></svg>Privacy and security</a>
+    <a data-route="appearance"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0 0 18c.8 0 1.5-.7 1.5-1.5 0-.4-.2-.7-.4-1a1.5 1.5 0 0 1 1.1-2.5H16a5 5 0 0 0 5-5c0-4.4-4-8-9-8zm-5.5 9a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>Appearance</a>
+    <a data-route="search"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 9.5 16a6.5 6.5 0 0 0 4.2-1.6l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>Search engine</a>
+    <a data-route="onStartup"><svg viewBox="0 0 24 24"><path d="M11 3h2v10h-2zm6.6 2.4-1.4 1.4A7 7 0 1 1 7.8 6.8L6.4 5.4a9 9 0 1 0 11.2 0z"/></svg>On startup</a>
     <hr>
-    <a><svg viewBox="0 0 24 24"><path d="M12.9 15.1 10.3 12.6l.1-.1A17 17 0 0 0 14 6h3V4h-7V2H8v2H1v2h11.2a16 16 0 0 1-3.2 5.3 15.6 15.6 0 0 1-2.3-3.3h-2a17.6 17.6 0 0 0 3 4.6l-5.1 5 1.4 1.4 5-5 3.1 3.1zm5.6-5.1h-2L12 22h2l1.1-3h4.8l1.1 3h2zm-2.6 7 1.6-4.3 1.6 4.3z"/></svg>Languages</a>
-    <a><svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7zM5 18v2h14v-2z"/></svg>Downloads</a>
-    <a><svg viewBox="0 0 24 24"><path d="M12 2a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm9 7h-6v13h-2v-6h-2v6H9V9H3V7h18z"/></svg>Accessibility</a>
-    <a><svg viewBox="0 0 24 24"><path d="M22.7 19 13.6 9.9c.9-2.3.4-5-1.5-6.9-2-2-5-2.4-7.4-1.3L9 6 6 9 1.6 4.7C.4 7.1.9 10.1 2.9 12.1c1.9 1.9 4.6 2.4 6.9 1.5l9.1 9.1c.4.4 1 .4 1.4 0l2.3-2.3c.5-.4.5-1.1.1-1.4z"/></svg>System</a>
-    <a><svg viewBox="0 0 24 24"><path d="M12 5V2L8 6l4 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg>Reset settings</a>
+    <a data-route="downloads"><svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7zM5 18v2h14v-2z"/></svg>Downloads</a>
+    <a data-route="reset"><svg viewBox="0 0 24 24"><path d="M12 5V2L8 6l4 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg>Reset settings</a>
     <hr>
-    <a><svg viewBox="0 0 24 24"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v3.8h1.5a2.7 2.7 0 0 1 0 5.4H2V20a2 2 0 0 0 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg>Extensions</a>
-    <a><svg viewBox="0 0 26 26"><circle cx="13" cy="13" r="10" fill="none" stroke="#474747" stroke-width="2"/><circle cx="13" cy="13" r="3"/></svg>About Chrominos</a>
+    <a data-route="help"><svg viewBox="0 0 26 26"><circle cx="13" cy="13" r="10" fill="none" stroke="#474747" stroke-width="2"/><circle cx="13" cy="13" r="3"/></svg>About Chrominos</a>
   </nav>
-  <main><div class="column">
-    <h2>Privacy and security</h2>
-    <div class="card">
-      <div class="row" id="open-delete">
-        <svg class="icon" viewBox="0 0 24 24"><path d="M15 4V3H9v1H4v2h1v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6h1V4zm2 15H7V6h10zM9 8h2v9H9zm4 0h2v9h-2z"/></svg>
-        <div class="text">Delete browsing data<div class="sub">Delete cookies, cache, and more</div></div>
-        <svg class="chevron" viewBox="0 0 24 24"><path d="M10 6 8.6 7.4 13.2 12l-4.6 4.6L10 18l6-6z"/></svg>
+  <main><div class="column" id="column">
+    <section data-route="privacy">
+      <h2>Privacy and security</h2>
+      <div class="card">
+        <div class="row" id="open-delete">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M15 4V3H9v1H4v2h1v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6h1V4zm2 15H7V6h10zM9 8h2v9H9zm4 0h2v9h-2z"/></svg>
+          <div class="text">Delete browsing data<div class="sub">Delete cookies, cache, and more</div></div>
+          <svg class="chevron" viewBox="0 0 24 24"><path d="M10 6 8.6 7.4 13.2 12l-4.6 4.6L10 18l6-6z"/></svg>
+        </div>
       </div>
-    </div>
+    </section>
+    <section data-route="appearance">
+      <h2>Appearance</h2>
+      <div class="card">
+        <div class="row setting"><div class="text">Bookmarks bar</div><div class="select" id="bookmarks-bar"></div></div>
+        <div class="row setting"><div class="text">Page zoom</div><div class="select" id="zoom"></div></div>
+      </div>
+    </section>
+    <section data-route="search">
+      <h2>Search engine</h2>
+      <div class="card">
+        <div class="row setting"><div class="text">Search engine<div class="sub">The search engine you choose will be used for features like searching from the address bar.</div><div class="text" style="padding: 10px 0 0" id="engine-name"></div></div><button class="pill" id="change-engine">Change</button></div>
+      </div>
+    </section>
+    <section data-route="onStartup">
+      <h2>On startup</h2>
+      <div class="card" id="startup">
+        <div class="row radio" data-value="5"><div class="dot"></div>Open the new tab page</div>
+        <div class="row radio" data-value="1"><div class="dot"></div>Continue where you left off</div>
+        <div class="row radio" data-value="4"><div class="dot"></div>Open a specific page or set of pages</div>
+        <div class="pages" id="pages"></div>
+      </div>
+    </section>
+    <section data-route="downloads">
+      <h2>Downloads</h2>
+      <div class="card">
+        <div class="row setting"><div class="text">Location<div class="sub" id="download-dir"></div></div><div class="divider"></div><button class="pill" id="change-dir">Change</button></div>
+        <div class="row setting"><div class="text">Ask where to save each file before downloading</div><div class="toggle" id="prompt"></div></div>
+      </div>
+    </section>
+    <section data-route="reset">
+      <h2>Reset settings</h2>
+      <div class="card">
+        <div class="row setting" id="open-reset"><div class="text">Restore settings to their original defaults</div><svg class="chevron" viewBox="0 0 24 24"><path d="M10 6 8.6 7.4 13.2 12l-4.6 4.6L10 18l6-6z"/></svg></div>
+      </div>
+    </section>
+    <section data-route="help">
+      <h2>About Chrominos</h2>
+      <div class="card">
+        <div class="about-title"><svg viewBox="0 0 26 26"><circle cx="13" cy="13" r="12" fill="#0b57d0"/><circle cx="13" cy="13" r="5" fill="#fff"/><circle cx="13" cy="13" r="3.5" fill="#0b57d0"/></svg>Chrominos</div>
+        <div class="row setting"><div class="text">Version <span id="version"></span><div class="sub">A browser built from scratch in Rust, measured against Chrome.</div></div></div>
+      </div>
+    </section>
+    <div class="no-results" id="no-results" hidden>No search results found</div>
   </div></main>
 </div>
 
+<div class="shade" id="shade"></div>
+<div class="small-dialog" id="engine-dialog" role="dialog" aria-label="Search engine">
+  <h3>Search engine</h3>
+  <p style="margin-bottom: 12px">These search engines are popular in your region</p>
+  <div id="engine-list"></div>
+  <div class="buttons"><button class="cancel" data-close>Cancel</button><button class="delete" id="engine-ok">Set as Default</button></div>
+</div>
+<div class="small-dialog" id="page-dialog" role="dialog" aria-label="Add a new page">
+  <h3>Add a new page</h3>
+  <input id="page-url" placeholder="Enter URL" aria-label="Site URL">
+  <div class="buttons"><button class="cancel" data-close>Cancel</button><button class="delete" id="page-ok">Add</button></div>
+</div>
+<div class="small-dialog" id="reset-dialog" role="dialog" aria-label="Reset settings">
+  <h3>Reset settings?</h3>
+  <p>This will reset your startup page, new tab page, search engine, and page zoom, show the bookmarks bar only on the New Tab page, and put downloads back in your Downloads folder.</p>
+  <div class="buttons"><button class="cancel" data-close>Cancel</button><button class="delete" id="reset-ok">Reset settings</button></div>
+</div>
 <div class="backdrop"></div>
 <div class="dialog" role="dialog" aria-label="Delete browsing data">
   <h3>Delete browsing data</h3>
@@ -188,7 +292,7 @@
   const close = () => {
     document.body.classList.remove('open');
     document.title = 'Settings - Privacy and security';
-    history.replaceState(null, '', 'chrominos://settings/privacy');
+    if (location.pathname.startsWith('/clearBrowserData')) history.replaceState(null, '', 'chrominos://settings/privacy');
   };
   document.getElementById('open-delete').addEventListener('click', open);
   document.getElementById('cancel').addEventListener('click', close);
@@ -200,6 +304,165 @@
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('open')) close(); });
   document.addEventListener('click', () => { const menu = document.querySelector('.more-menu'); if (menu) menu.classList.remove('shown'); });
   if (location.pathname.startsWith('/clearBrowserData')) open();
+})();
+</script>
+<script>
+(() => {
+  const send = (name, args) => (globalThis.chrominos ? chrominos.send(name, args) : null);
+  const $ = (id) => document.getElementById(id);
+  let state = send('settings.get', {}) || {};
+  const TITLES = { privacy: 'Privacy and security', appearance: 'Appearance', search: 'Search engine', onStartup: 'On startup', downloads: 'Downloads', reset: 'Reset settings', help: 'About Chrominos' };
+  const BAR = [['always', 'Always show'], ['ntp', 'Only show on New Tab page'], ['never', 'Always hide']];
+
+  // A page per section; / shows them all.
+  const route = () => location.pathname.replace(/^\//, '').split('/')[0].replace('clearBrowserData', 'privacy');
+  const show = () => {
+    const r = route();
+    const all = !TITLES[r];
+    for (const sec of document.querySelectorAll('section')) sec.hidden = !all && sec.dataset.route !== r;
+    for (const a of document.querySelectorAll('nav a')) a.classList.toggle('selected', a.dataset.route === (all ? 'privacy' : r));
+    document.title = all ? 'Settings' : `Settings - ${TITLES[r]}`;
+    $('search').value = '';
+    filter();
+  };
+  for (const a of document.querySelectorAll('nav a')) {
+    a.addEventListener('click', () => {
+      const url = `chrominos://settings/${a.dataset.route}`;
+      try { history.pushState(null, '', url); } catch { history.replaceState(null, '', url); }
+      show();
+    });
+  }
+  window.addEventListener('popstate', show);
+
+  // Search: rows whose text has the query, in every section.
+  const filter = () => {
+    const q = $('search').value.trim().toLowerCase();
+    if (!q) {
+      for (const row of document.querySelectorAll('section .row')) row.hidden = false;
+      $('no-results').hidden = true;
+      if (document.querySelector('section:not([hidden])')) return;
+    }
+    let any = false;
+    for (const sec of document.querySelectorAll('section')) {
+      let hit = false;
+      for (const row of sec.querySelectorAll('.row')) {
+        const yes = !q || row.textContent.toLowerCase().includes(q) || TITLES[sec.dataset.route].toLowerCase().includes(q);
+        row.hidden = !yes;
+        hit = hit || yes;
+      }
+      if (q) sec.hidden = !hit;
+      any = any || hit;
+    }
+    $('no-results').hidden = any || !q;
+  };
+  $('search').addEventListener('input', () => {
+    if ($('search').value.trim()) {
+      for (const sec of document.querySelectorAll('section')) sec.hidden = false;
+      filter();
+    } else show();
+  });
+
+  // Drop-downs.
+  const select = (el, options, value, onPick) => {
+    el.textContent = '';
+    const shown = document.createElement('span');
+    shown.textContent = (options.find(([v]) => v === value) || options[0])[1];
+    const list = document.createElement('div');
+    list.className = 'options';
+    for (const [v, label] of options) {
+      const o = document.createElement('div');
+      o.textContent = label;
+      if (v === value) o.className = 'chosen';
+      o.addEventListener('click', (e) => { e.stopPropagation(); el.classList.remove('open'); onPick(v); });
+      list.append(o);
+    }
+    el.append(shown, list);
+    el.onclick = (e) => { e.stopPropagation(); const was = el.classList.contains('open'); closeSelects(); if (!was) el.classList.add('open'); };
+  };
+  const closeSelects = () => { for (const s of document.querySelectorAll('.select.open')) s.classList.remove('open'); };
+  document.addEventListener('click', closeSelects);
+
+  const dialogs = ['engine-dialog', 'page-dialog', 'reset-dialog'];
+  const openDialog = (id) => { $('shade').classList.add('shown'); $(id).classList.add('shown'); };
+  const closeDialogs = () => { $('shade').classList.remove('shown'); for (const d of dialogs) $(d).classList.remove('shown'); };
+  for (const b of document.querySelectorAll('[data-close]')) b.addEventListener('click', closeDialogs);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeDialogs(); closeSelects(); } });
+
+  const render = () => {
+    select($('bookmarks-bar'), BAR, state.bookmarksBar, (v) => { state = send('settings.setBookmarksBar', { value: v }) || state; render(); });
+    const zooms = (state.zooms || [1]).map((z) => [z, `${Math.round(z * 100)}%`]);
+    select($('zoom'), zooms, zooms.reduce((a, b) => (Math.abs(b[0] - state.zoom) < Math.abs(a[0] - state.zoom) ? b : a))[0], (v) => { state = send('settings.setZoom', { value: v }) || state; render(); });
+    $('engine-name').textContent = (state.engines || [])[state.engine] || '';
+    for (const r of document.querySelectorAll('#startup .radio')) r.classList.toggle('on', Number(r.dataset.value) === state.startup);
+    const pages = $('pages');
+    pages.textContent = '';
+    if (state.startup === 4) {
+      for (const [i, u] of (state.startupUrls || []).entries()) {
+        const row = document.createElement('div');
+        row.className = 'page-url';
+        const span = document.createElement('span');
+        span.textContent = u;
+        const remove = document.createElement('div');
+        remove.className = 'link';
+        remove.textContent = 'Remove';
+        remove.addEventListener('click', () => { const next = state.startupUrls.filter((_, j) => j !== i); state = send('settings.setStartupUrls', { value: next }) || state; render(); });
+        row.append(span, remove);
+        pages.append(row);
+      }
+      const add = document.createElement('div');
+      add.className = 'link';
+      add.textContent = 'Add a new page';
+      add.addEventListener('click', () => { $('page-url').value = ''; openDialog('page-dialog'); $('page-url').focus(); });
+      const current = document.createElement('div');
+      current.className = 'link';
+      current.textContent = 'Use current pages';
+      current.addEventListener('click', () => { state = send('settings.useCurrentPages', {}) || state; render(); });
+      pages.append(add, current);
+    }
+    $('download-dir').textContent = state.downloadDir || '';
+    $('prompt').classList.toggle('on', !!state.promptForDownload);
+    $('version').textContent = state.version || '';
+  };
+  for (const r of document.querySelectorAll('#startup .radio')) r.addEventListener('click', () => { state = send('settings.setStartup', { value: Number(r.dataset.value) }) || state; render(); });
+  $('prompt').addEventListener('click', () => { state = send('settings.setPromptForDownload', { value: !state.promptForDownload }) || state; render(); });
+  // The folder chooser is the system's, shown by the browser: the page
+  // reads the result when the window has it back.
+  $('change-dir').addEventListener('click', () => {
+    send('settings.chooseDownloadDir', {});
+    let tries = 0;
+    const poll = setInterval(() => {
+      const next = send('settings.get', {});
+      if (next && next.downloadDir !== state.downloadDir) { state = next; render(); clearInterval(poll); }
+      if (++tries > 240) clearInterval(poll);
+    }, 500);
+  });
+  let pick = 0;
+  $('change-engine').addEventListener('click', () => {
+    pick = state.engine;
+    const list = $('engine-list');
+    list.textContent = '';
+    for (const [i, name] of (state.engines || []).entries()) {
+      const row = document.createElement('div');
+      row.className = 'engine' + (i === pick ? ' on' : '');
+      row.textContent = name;
+      row.insertAdjacentHTML('beforeend', '<div class="dot"></div>');
+      row.addEventListener('click', () => { pick = i; for (const [j, r] of [...list.children].entries()) r.classList.toggle('on', j === i); });
+      list.append(row);
+    }
+    openDialog('engine-dialog');
+  });
+  $('engine-ok').addEventListener('click', () => { state = send('settings.setEngine', { value: pick }) || state; closeDialogs(); render(); });
+  $('page-ok').addEventListener('click', () => {
+    const u = $('page-url').value.trim();
+    if (u) state = send('settings.setStartupUrls', { value: [...(state.startupUrls || []), u] }) || state;
+    closeDialogs();
+    render();
+  });
+  $('page-url').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('page-ok').click(); });
+  $('open-reset').addEventListener('click', () => openDialog('reset-dialog'));
+  $('reset-ok').addEventListener('click', () => { state = send('settings.reset', {}) || state; closeDialogs(); render(); });
+  render();
+  show();
 })();
 </script>
 </body>

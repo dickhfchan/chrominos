@@ -433,6 +433,20 @@ All are off by default and write to stderr (or files) only:
 
 ## 5. Probes (calibration methods)
 
+**The browser's own pages against Chrome.** A `chrominos://` page
+(ADR-0042) is compared with Chrome's `chrome://` page by screenshot:
+Chrome headless with a scratch profile at 2× (`--force-device-scale-factor=2`,
+`Page.captureScreenshot`), Chrominos with `chrominos render
+chrominos://settings/clearBrowserData --width 1200 --height 800`; edges
+and colours are read off both images along a column and a row (the dialog
+at y 90, chips at 147–176, rows 52 px apart, backdrop #666 over white).
+What the page does is checked end to end over the DevTools Protocol in a
+window with a scratch profile (`CHROMINOS_PROFILE_DIR`,
+`CHROMINOS_CACHE_DIR`, `--remote-debugging-port`): a local page sets a
+cookie and `localStorage`, `Page.navigate` opens the dialog,
+`Runtime.evaluate` reads the counters and clicks Delete, and the cookie
+and `Local Storage.json` files are read back empty.
+
 **DevTools against Chrome.** The DevTools Protocol (ADR-0041) is checked
 by running one sequence of calls against Chrominos and against headless
 Chrome on the same page and diffing what comes back: console messages and

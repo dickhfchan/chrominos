@@ -17,6 +17,23 @@ use std::time::Duration;
 /// Each origin's items, in the order they were first set.
 type Areas = HashMap<String, Vec<(String, String)>>;
 
+/// The key under which the file keeps when each origin's area last
+/// changed (Unix seconds), for Delete browsing data's time range. Not an
+/// origin, so no area can have it; areas from a file written before it was
+/// kept count as old.
+const MODIFIED: &str = "chrominos:modified";
+
+/// Taken after [`lock`] when both are needed.
+fn modified() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
+    static M: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    M.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn touch(origin: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    modified().insert(origin.to_owned(), now);
+}
+
 static STORE: OnceLock<PathBuf> = OnceLock::new();
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
@@ -41,6 +58,7 @@ pub fn enable_local_storage(path: &std::path::Path) {
     }
     if let Ok(text) = std::fs::read_to_string(path) {
         *lock() = parse(&text);
+        *modified() = parse_modified(&text);
     }
     let _ = std::thread::Builder::new().name("local-storage".into()).spawn(|| {
         loop {
@@ -56,7 +74,7 @@ pub fn save_local_storage() {
     if !DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
-    let text = serialise(&lock());
+    let text = serialise(&lock(), &modified());
     // Written whole and renamed into place: a crash leaves the old file.
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
@@ -68,6 +86,7 @@ fn parse(text: &str) -> Areas {
     let Ok(serde_json::Value::Object(origins)) = serde_json::from_str(text) else { return Areas::new() };
     origins
         .into_iter()
+        .filter(|(origin, _)| origin != MODIFIED)
         .map(|(origin, items)| {
             let items = items
                 .as_array()
@@ -78,13 +97,56 @@ fn parse(text: &str) -> Areas {
         .collect()
 }
 
-fn serialise(areas: &Areas) -> String {
-    let map: serde_json::Map<String, serde_json::Value> = areas
+fn parse_modified(text: &str) -> HashMap<String, u64> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return HashMap::new() };
+    v.get(MODIFIED).and_then(serde_json::Value::as_object).map(|m| m.iter().filter_map(|(o, t)| Some((o.clone(), t.as_u64()?))).collect()).unwrap_or_default()
+}
+
+fn serialise(areas: &Areas, modified: &HashMap<String, u64>) -> String {
+    let mut map: serde_json::Map<String, serde_json::Value> = areas
         .iter()
         .filter(|(_, items)| !items.is_empty())
         .map(|(o, items)| (o.clone(), serde_json::Value::Array(items.iter().map(|(k, v)| serde_json::json!([k, v])).collect())))
         .collect();
+    let times: serde_json::Map<String, serde_json::Value> = modified.iter().filter(|(o, _)| map.contains_key(*o)).map(|(o, t)| (o.clone(), serde_json::json!(t))).collect();
+    map.insert(MODIFIED.to_owned(), serde_json::Value::Object(times));
     serde_json::Value::Object(map).to_string()
+}
+
+/// Seconds since the epoch of `t`.
+fn secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The origins whose kept `localStorage` changed at or after `since`
+/// (Delete browsing data's "site data").
+#[must_use]
+pub fn origins_since(since: std::time::SystemTime) -> Vec<String> {
+    let since = secs(since);
+    // Areas before times, everywhere both are held.
+    let areas = lock();
+    let times = modified();
+    areas.iter().filter(|(o, items)| !items.is_empty() && times.get(*o).copied().unwrap_or(0) >= since).map(|(o, _)| o.clone()).collect()
+}
+
+/// Deletes the kept `localStorage` of origins that changed at or after
+/// `since`, from the file too. Pages already open keep their copy until
+/// they load again.
+pub fn delete_since(since: std::time::SystemTime) {
+    let gone = origins_since(since);
+    if gone.is_empty() {
+        return;
+    }
+    {
+        let mut a = lock();
+        let mut times = modified();
+        for o in &gone {
+            a.remove(o);
+            times.remove(o);
+        }
+    }
+    DIRTY.store(true, Ordering::Release);
+    save_local_storage();
 }
 
 /// Whether `origin`'s area is kept (the store is on, and it is a network
@@ -111,6 +173,8 @@ pub(crate) fn set(origin: &str, key: &str, value: &str) {
         Some(item) => value.clone_into(&mut item.1),
         None => items.push((key.to_owned(), value.to_owned())),
     }
+    drop(a);
+    touch(origin);
     DIRTY.store(true, Ordering::Release);
 }
 
@@ -127,6 +191,8 @@ pub(crate) fn remove(origin: &str, key: Option<&str>) {
         None => items.clear(),
     }
     if items.len() != before {
+        drop(a);
+        touch(origin);
         DIRTY.store(true, Ordering::Release);
     }
 }
@@ -140,7 +206,12 @@ mod tests {
         let mut a = Areas::new();
         a.insert("https://www.youtube.com".into(), vec![("yt-player-bandwidth".into(), "{\"data\":\"x\"}".into()), ("b".into(), "é\n".into())]);
         a.insert("https://empty.test".into(), Vec::new());
-        let back = parse(&serialise(&a));
+        let times = HashMap::from([("https://www.youtube.com".to_owned(), 1_700_000_000), ("https://gone.test".to_owned(), 5)]);
+        let text = serialise(&a, &times);
+        let back = parse(&text);
+        assert!(!back.contains_key(MODIFIED), "the times are not an area");
+        assert_eq!(parse_modified(&text), HashMap::from([("https://www.youtube.com".to_owned(), 1_700_000_000)]), "times of areas kept only");
+        assert!(parse_modified("{\"https://a.test\":[]}").is_empty(), "a file from before times were kept");
         assert_eq!(back.get("https://www.youtube.com"), a.get("https://www.youtube.com"));
         assert!(!back.contains_key("https://empty.test"), "empty areas are not written");
         assert!(parse("not json").is_empty());

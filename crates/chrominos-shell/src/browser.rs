@@ -13,6 +13,9 @@ use chrominos_ui::{BrowserUi, TabModel};
 /// The built-in new-tab page.
 pub const NEW_TAB_URL: &str = "chrominos://newtab/";
 
+/// chrominos://settings: Settings, with Delete browsing data (ADR-0042).
+const SETTINGS_HTML: &str = include_str!("webui/settings.html");
+
 const NEW_TAB_HTML: &str = r#"<!DOCTYPE html>
 <html><head><title>New Tab</title>
 <style>
@@ -54,9 +57,21 @@ pub fn execute(req: &LoadRequest) -> Result<Page, String> {
 /// images and web fonts finish) to `first_paint` while it loads.
 pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Send) -> Result<Page, String> {
     if req.url.scheme() == "chrominos" {
-        return Ok(Page::from_html(NEW_TAB_HTML, Some(req.url.clone()), req.viewport));
+        return Ok(internal_page(&req.url, req.viewport));
     }
     Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| e.to_string())
+}
+
+/// One of the browser's own pages (`chrominos://`, Chrome's WebUI,
+/// ADR-0042).
+#[must_use]
+pub fn internal_page(url: &Url, viewport: Viewport) -> Page {
+    let html = match url.host_str() {
+        Some("settings") => SETTINGS_HTML,
+        Some("newtab") => NEW_TAB_HTML,
+        _ => return error_page(url, "ERR_INVALID_URL", viewport),
+    };
+    Page::from_html(html, Some(url.clone()), viewport)
 }
 
 /// An error page for a failed navigation.
@@ -468,6 +483,22 @@ impl Browser {
     }
 
     /// Activates tab `i`.
+    /// Shows a page of Settings (`chrominos://settings/<page>`) as Chrome's
+    /// `ShowSingletonTabOverwritingNTP` does: in the Settings tab if one is
+    /// open, else in the active tab if it shows the New Tab page, else in a
+    /// new tab.
+    pub fn show_settings(&mut self, url: Url) -> LoadRequest {
+        let settings = self.tabs.iter().position(|t| t.url().is_some_and(|u| u.scheme() == "chrominos" && u.host_str() == Some("settings")));
+        if let Some(i) = settings {
+            self.select(i);
+            return self.navigate(url);
+        }
+        if self.active_tab().url().is_none_or(|u| u.as_str() == NEW_TAB_URL) {
+            return self.navigate(url);
+        }
+        self.new_tab(url)
+    }
+
     pub fn select(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.active = i;

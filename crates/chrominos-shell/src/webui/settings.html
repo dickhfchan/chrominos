@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings - Privacy and security</title>
+<style>
+  /* chrominos://settings (Chrome's chrome://settings, ADR-0042): the
+     Privacy and security page, and its Delete browsing data dialog.
+     Sizes and colours measured from Chrome at 1200×800. */
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px system-ui, sans-serif; color: #1f1f1f; background: #fff; }
+  svg { display: block; }
+  header { height: 56px; display: flex; align-items: center; }
+  .logo { width: 26px; height: 26px; margin: 0 21px 0 20px; }
+  header h1 { width: 263px; margin: 0; font-size: 22px; font-weight: 400; }
+  .search { flex: 0 1 692px; height: 36px; border-radius: 18px; background: #e9eef6; display: flex; align-items: center; color: #474747; }
+  .search svg { width: 20px; height: 20px; margin: 0 6px 0 10px; fill: #474747; }
+  .page { display: flex; }
+  nav { width: 266px; flex: none; padding-top: 8px; }
+  nav a { display: flex; align-items: center; height: 40px; margin-right: 2px; padding-left: 24px; border-radius: 0 20px 20px 0; font-size: 14px; color: #1f1f1f; text-decoration: none; }
+  nav a svg { width: 20px; height: 20px; margin-right: 20px; fill: #474747; }
+  nav a.selected { background: #d3e3fd; color: #0b57d0; }
+  nav a.selected svg { fill: #0b57d0; }
+  nav hr { border: 0; border-top: 1px solid #e3e3e3; margin: 8px 0; }
+  main { flex: 1; display: flex; justify-content: center; padding: 0 114px 40px 0; }
+  .column { width: 680px; padding-top: 24px; }
+  h2 { font-size: 15px; font-weight: 400; margin: 0 0 16px 1px; }
+  .card { border-radius: 8px; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 3px 1px rgba(0, 0, 0, 0.15); }
+  .row { display: flex; align-items: center; min-height: 64px; padding: 0 20px; cursor: pointer; }
+  .row + .row { border-top: 1px solid #e3e3e3; }
+  .row .icon { width: 20px; height: 20px; margin-right: 16px; fill: #474747; }
+  .row .text { flex: 1; font-size: 14px; }
+  .row .sub { color: #474747; margin-top: 2px; font-size: 13px; }
+  .row .chevron { width: 20px; height: 20px; fill: #474747; }
+
+  /* The dialog. */
+  .backdrop { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.6); display: none; }
+  .open .backdrop { display: block; }
+  .dialog { position: fixed; left: 50%; top: 90px; width: 512px; margin-left: -256px; background: #fff; border-radius: 8px; padding: 20px 20px 20px; display: none; }
+  .open .dialog { display: block; }
+  .dialog h3 { margin: 5px 0 14px; font-size: 16px; font-weight: 400; }
+  .chips { display: flex; gap: 4px 5px; flex-wrap: wrap; position: relative; }
+  .chip { height: 30px; border: 1px solid #a8c7fa; border-radius: 8px; padding: 0 8px; display: flex; align-items: center; background: #fff; color: #1f1f1f; cursor: pointer; }
+  .chip.selected { background: #d3e3fd; border-color: #d3e3fd; color: #051e49; }
+  .chip svg { width: 16px; height: 16px; fill: currentColor; margin-right: 4px; display: none; }
+  .chip.selected svg.check { display: block; }
+  .chip svg.drop { display: block; width: 18px; height: 18px; margin: 0 -2px 0 2px; }
+  .more-menu { position: absolute; left: 377px; top: 34px; background: #fff; border-radius: 4px; padding: 8px 0; box-shadow: 0 2px 6px 2px rgba(0, 0, 0, 0.15), 0 1px 2px rgba(0, 0, 0, 0.3); display: none; z-index: 1; }
+  .more-menu.shown { display: block; }
+  .more-menu div { padding: 0 24px; line-height: 32px; white-space: nowrap; cursor: pointer; }
+  .types { margin-top: 20px; background: #eff3fa; border-radius: 16px; padding: 10px 0 8px; }
+  .type { display: flex; align-items: flex-start; padding: 6px 20px; cursor: pointer; }
+  .box { width: 16px; height: 16px; margin: 11px 20px 0 0; border: 2px solid #474747; border-radius: 2px; flex: none; }
+  .type.on .box { background: #0b57d0; border-color: #0b57d0; }
+  .box svg { width: 12px; height: 12px; fill: #fff; display: none; }
+  .type.on .box svg { display: block; }
+  .type .label { font-size: 14px; line-height: 20px; }
+  .type .counter { color: #474747; line-height: 20px; }
+  .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+  button { font: 500 14px system-ui, sans-serif; height: 36px; border-radius: 18px; padding: 0 16px; cursor: pointer; }
+  .cancel { background: #fff; color: #0b57d0; border: 1px solid #a8c7fa; }
+  .delete { background: #0b57d0; color: #fff; border: 0; }
+  .delete:disabled { background: #e3e3e3; color: #a8a8a8; cursor: default; }
+</style>
+</head>
+<body>
+<header>
+  <svg class="logo" viewBox="0 0 26 26"><circle cx="13" cy="13" r="12" fill="#0b57d0"/><circle cx="13" cy="13" r="5" fill="#fff"/><circle cx="13" cy="13" r="3.5" fill="#0b57d0"/></svg>
+  <h1>Settings</h1>
+  <div class="search"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 9.5 16a6.5 6.5 0 0 0 4.2-1.6l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>Search settings</div>
+</header>
+<div class="page">
+  <nav>
+    <a><svg viewBox="0 0 24 24"><path d="M7 15a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm5.6-4A6 6 0 1 0 12.6 13H17v2h2v-2h2v-2z"/></svg>Autofill and passwords</a>
+    <a class="selected"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5z"/></svg>Privacy and security</a>
+    <a><svg viewBox="0 0 24 24"><path d="M12 4a9 9 0 0 0-7.8 13.5h15.6A9 9 0 0 0 12 4zm1.4 10.4a2 2 0 0 1-2.8-2.8L16 8z"/></svg>Performance</a>
+    <a><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0 0 18c.8 0 1.5-.7 1.5-1.5 0-.4-.2-.7-.4-1a1.5 1.5 0 0 1 1.1-2.5H16a5 5 0 0 0 5-5c0-4.4-4-8-9-8zm-5.5 9a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm3 4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z"/></svg>Appearance</a>
+    <a><svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 9.5 16a6.5 6.5 0 0 0 4.2-1.6l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>Search engine</a>
+    <a><svg viewBox="0 0 24 24"><path d="M3 5v14h18V5zm16 12H5V9h14z"/></svg>Default browser</a>
+    <a><svg viewBox="0 0 24 24"><path d="M11 3h2v10h-2zm6.6 2.4-1.4 1.4A7 7 0 1 1 7.8 6.8L6.4 5.4a9 9 0 1 0 11.2 0z"/></svg>On startup</a>
+    <hr>
+    <a><svg viewBox="0 0 24 24"><path d="M12.9 15.1 10.3 12.6l.1-.1A17 17 0 0 0 14 6h3V4h-7V2H8v2H1v2h11.2a16 16 0 0 1-3.2 5.3 15.6 15.6 0 0 1-2.3-3.3h-2a17.6 17.6 0 0 0 3 4.6l-5.1 5 1.4 1.4 5-5 3.1 3.1zm5.6-5.1h-2L12 22h2l1.1-3h4.8l1.1 3h2zm-2.6 7 1.6-4.3 1.6 4.3z"/></svg>Languages</a>
+    <a><svg viewBox="0 0 24 24"><path d="M19 9h-4V3H9v6H5l7 7zM5 18v2h14v-2z"/></svg>Downloads</a>
+    <a><svg viewBox="0 0 24 24"><path d="M12 2a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm9 7h-6v13h-2v-6h-2v6H9V9H3V7h18z"/></svg>Accessibility</a>
+    <a><svg viewBox="0 0 24 24"><path d="M22.7 19 13.6 9.9c.9-2.3.4-5-1.5-6.9-2-2-5-2.4-7.4-1.3L9 6 6 9 1.6 4.7C.4 7.1.9 10.1 2.9 12.1c1.9 1.9 4.6 2.4 6.9 1.5l9.1 9.1c.4.4 1 .4 1.4 0l2.3-2.3c.5-.4.5-1.1.1-1.4z"/></svg>System</a>
+    <a><svg viewBox="0 0 24 24"><path d="M12 5V2L8 6l4 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7z"/></svg>Reset settings</a>
+    <hr>
+    <a><svg viewBox="0 0 24 24"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v3.8h1.5a2.7 2.7 0 0 1 0 5.4H2V20a2 2 0 0 0 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/></svg>Extensions</a>
+    <a><svg viewBox="0 0 26 26"><circle cx="13" cy="13" r="10" fill="none" stroke="#474747" stroke-width="2"/><circle cx="13" cy="13" r="3"/></svg>About Chrominos</a>
+  </nav>
+  <main><div class="column">
+    <h2>Privacy and security</h2>
+    <div class="card">
+      <div class="row" id="open-delete">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M15 4V3H9v1H4v2h1v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6h1V4zm2 15H7V6h10zM9 8h2v9H9zm4 0h2v9h-2z"/></svg>
+        <div class="text">Delete browsing data<div class="sub">Delete cookies, cache, and more</div></div>
+        <svg class="chevron" viewBox="0 0 24 24"><path d="M10 6 8.6 7.4 13.2 12l-4.6 4.6L10 18l6-6z"/></svg>
+      </div>
+    </div>
+  </div></main>
+</div>
+
+<div class="backdrop"></div>
+<div class="dialog" role="dialog" aria-label="Delete browsing data">
+  <h3>Delete browsing data</h3>
+  <div class="chips" id="chips"></div>
+  <div class="types">
+    <div class="type on" data-type="cookies"><div class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></div>
+      <div><div class="label">Cookies and other site data</div><div class="counter" id="count-cookies">&nbsp;</div></div></div>
+    <div class="type on" data-type="cache"><div class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></div>
+      <div><div class="label">Cached images and files</div><div class="counter" id="count-cache">&nbsp;</div></div></div>
+  </div>
+  <div class="buttons"><button class="cancel" id="cancel">Cancel</button><button class="delete" id="delete">Delete from this device</button></div>
+</div>
+
+<script>
+(() => {
+  // Chrome's time ranges: four chips, then "More" with the rest.
+  const MIN = 60e3, HOUR = 60 * MIN, DAY = 24 * HOUR;
+  const chips = [['Last 15 min', 15 * MIN], ['Last hour', HOUR], ['Last 24 hours', DAY], ['Last 7 days', 7 * DAY]];
+  const more = [['Last 4 weeks', 28 * DAY], ['All time', 0]];
+  let range = HOUR; // Chrome's default
+  const check = '<svg class="check" viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg>';
+  const chipsEl = document.getElementById('chips');
+  const send = (name, args) => (globalThis.chrominos ? chrominos.send(name, args) : null);
+  const since = () => (range === 0 ? 0 : Date.now() - range);
+
+  const sizeText = (bytes) => {
+    const mb = bytes / (1024 * 1024);
+    if (mb < 1) return 'Less than 1 MB';
+    if (mb < 1024) return `${Math.round(mb)} MB`;
+    return `${(mb / 1024).toFixed(1)} GB`;
+  };
+  const count = () => {
+    const c = send('browsingData.count', { since: since() });
+    if (!c) return;
+    document.getElementById('count-cookies').textContent = c.sites === 0 ? 'None' : `From ${c.sites} site${c.sites === 1 ? '' : 's'}`;
+    document.getElementById('count-cache').textContent = sizeText(c.cacheBytes);
+  };
+
+  const render = () => {
+    chipsEl.textContent = '';
+    for (const [label, ms] of chips) {
+      const el = document.createElement('div');
+      el.className = 'chip' + (ms === range ? ' selected' : '');
+      el.innerHTML = check;
+      el.append(label);
+      el.addEventListener('click', () => { range = ms; render(); count(); });
+      chipsEl.append(el);
+    }
+    const chosen = more.find(([, ms]) => ms === range);
+    const m = document.createElement('div');
+    m.className = 'chip' + (chosen ? ' selected' : '');
+    m.innerHTML = check;
+    m.append(chosen ? chosen[0] : 'More');
+    m.insertAdjacentHTML('beforeend', '<svg class="drop" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5z"/></svg>');
+    const menu = document.createElement('div');
+    menu.className = 'more-menu';
+    for (const [label, ms] of more) {
+      const item = document.createElement('div');
+      item.textContent = label;
+      item.addEventListener('click', (e) => { e.stopPropagation(); range = ms; render(); count(); });
+      menu.append(item);
+    }
+    m.addEventListener('click', (e) => { e.stopPropagation(); menu.classList.toggle('shown'); });
+    chipsEl.append(m, menu);
+  };
+
+  const types = [...document.querySelectorAll('.type')];
+  const update = () => { document.getElementById('delete').disabled = !types.some((t) => t.classList.contains('on')); };
+  for (const t of types) t.addEventListener('click', () => { t.classList.toggle('on'); update(); });
+
+  const open = () => {
+    document.body.classList.add('open');
+    document.title = 'Settings - Delete browsing data';
+    history.replaceState(null, '', 'chrominos://settings/clearBrowserData');
+    render();
+    count();
+  };
+  const close = () => {
+    document.body.classList.remove('open');
+    document.title = 'Settings - Privacy and security';
+    history.replaceState(null, '', 'chrominos://settings/privacy');
+  };
+  document.getElementById('open-delete').addEventListener('click', open);
+  document.getElementById('cancel').addEventListener('click', close);
+  document.getElementById('delete').addEventListener('click', () => {
+    const on = (type) => types.some((t) => t.dataset.type === type && t.classList.contains('on'));
+    send('browsingData.delete', { since: since(), cookies: on('cookies'), cache: on('cache') });
+    close();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('open')) close(); });
+  document.addEventListener('click', () => { const menu = document.querySelector('.more-menu'); if (menu) menu.classList.remove('shown'); });
+  if (location.pathname.startsWith('/clearBrowserData')) open();
+})();
+</script>
+</body>
+</html>

@@ -49,6 +49,19 @@ fn state() -> &'static Mutex<State> {
     STATE.get_or_init(Mutex::default)
 }
 
+/// Bytes the memory cache holds.
+pub(crate) fn memory_bytes() -> usize {
+    state().lock().unwrap_or_else(std::sync::PoisonError::into_inner).bytes
+}
+
+/// Empties the memory cache (Delete browsing data; its entries keep no
+/// time, so any range empties it). Loads in flight finish.
+pub(crate) fn clear_memory() {
+    let mut s = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    s.entries.clear();
+    s.bytes = 0;
+}
+
 /// How a GET was answered, for the request log.
 pub(crate) enum Source {
     Network,

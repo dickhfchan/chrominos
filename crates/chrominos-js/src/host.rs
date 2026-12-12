@@ -68,6 +68,9 @@ pub(crate) struct Host {
     devtools_log: std::collections::VecDeque<String>,
     /// Whether DevTools has the Log domain enabled.
     devtools_log_on: bool,
+    /// The document is one of the browser's own pages (loaded from a
+    /// `chrominos:` URL): it gets `chrominos.send` (ADR-0042).
+    webui: bool,
     /// Print console output to stderr as it happens.
     pub echo: bool,
     /// The script and page time limits of this context, which the workers
@@ -178,7 +181,8 @@ impl Host {
     }
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false }
+        let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -789,6 +793,18 @@ impl Host {
                 }
                 self.log(format!("console.{level}: {msg}"));
                 HostValue::Undefined
+            }
+            // `chrominos.send` for the browser's own pages, top-level only.
+            "webui" => {
+                let allowed = self.webui && !self.framed;
+                if args.is_empty() {
+                    return HostValue::Bool(allowed);
+                }
+                if !allowed {
+                    return HostValue::Undefined;
+                }
+                let input = serde_json::from_str(&s(1)).unwrap_or_default();
+                HostValue::String(crate::webui::call(&s(0), &input).to_string())
             }
             "devtools" => {
                 self.devtools_out.push(s(0));

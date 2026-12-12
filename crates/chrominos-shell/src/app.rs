@@ -443,6 +443,7 @@ impl App {
     /// Runs an app-menu command; a navigation it starts is returned.
     fn menu_command(&mut self, c: MenuCommand, event_loop: &ActiveEventLoop) -> Option<LoadRequest> {
         match c {
+            MenuCommand::DeleteBrowsingData => Some(self.browser.show_settings(Url::parse("chrominos://settings/clearBrowserData").expect("valid"))),
             MenuCommand::NewTab => {
                 self.ui_action(UiAction::NewTab, event_loop);
                 None
@@ -613,6 +614,16 @@ impl App {
     /// Starts the navigation a form submission asked for. Returns whether
     /// there was one.
     fn page_action(&mut self, action: PageAction) -> bool {
+        // Web pages cannot open the browser's own pages, as Chrome refuses
+        // them chrome:// ("Not allowed to load local resource").
+        let target = match &action {
+            PageAction::Navigate(url) | PageAction::Post { url, .. } => Some(url.scheme() == "chrominos"),
+            _ => None,
+        };
+        if target == Some(true) && self.browser.active_tab().url().is_none_or(|u| u.scheme() != "chrominos") {
+            eprintln!("[shell] Not allowed to load local resource: a web page asked for a chrominos:// page");
+            return false;
+        }
         let req = match action {
             PageAction::Navigate(url) if self.browser.already_loading(&url) => return false,
             PageAction::Navigate(url) if self.browser.navigate_fragment(&url) => {
@@ -812,6 +823,13 @@ impl App {
                 }
                 return;
             }
+        }
+        // ⇧⌘⌫: Delete browsing data.
+        if cmd && self.modifiers.shift_key() && event.logical_key == Key::Named(NamedKey::Backspace) {
+            if let Some(r) = self.menu_command(MenuCommand::DeleteBrowsingData, event_loop) {
+                self.start(r);
+            }
+            return;
         }
         if cmd {
             let req = match &event.logical_key {

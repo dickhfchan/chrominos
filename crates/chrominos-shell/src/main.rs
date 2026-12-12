@@ -150,10 +150,14 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     let url = parse_url(url)?;
     let start = std::time::Instant::now();
     let first_paint = std::sync::Mutex::new(None);
-    let mut page = Page::load_progressive(&url, None, Viewport::new(width, height), |_| {
-        first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(start.elapsed());
-    })
-    .map_err(|e| e.to_string())?;
+    let mut page = if url.scheme() == "chrominos" {
+        browser::internal_page(&url, Viewport::new(width, height))
+    } else {
+        Page::load_progressive(&url, None, Viewport::new(width, height), |_| {
+            first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(start.elapsed());
+        })
+        .map_err(|e| e.to_string())?
+    };
     let loaded = start.elapsed();
     if full_page {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

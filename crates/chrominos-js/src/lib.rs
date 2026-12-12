@@ -42,6 +42,7 @@ mod crypto;
 mod mail;
 mod net;
 mod storage;
+mod webui;
 pub mod quickjs;
 pub mod v8;
 
@@ -56,6 +57,10 @@ fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
 }
 pub use bytecode::enable_bytecode_cache;
 pub use storage::{enable_local_storage, save_local_storage};
+/// `localStorage` by time, for Delete browsing data.
+pub mod local_storage {
+    pub use crate::storage::{delete_since, origins_since};
+}
 
 /// Device pixels per CSS pixel, times 100: what `window.devicePixelRatio`
 /// reports. 1 until the embedder says otherwise (headless runs and the
@@ -2294,6 +2299,28 @@ document.getElementById('o').textContent = out.join(' | ');
             </script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(output(&doc), ".js,2y=2x=1;,b,true,true");
+    }
+
+    /// `chrominos.send` is the browser's own pages' (ADR-0042): there on a
+    /// `chrominos:` document, absent from web pages, and a page cannot
+    /// gain it by changing its URL.
+    #[test]
+    fn only_the_browsers_own_pages_reach_it() {
+        let page = "<body><script>\
+            const has = typeof chrominos;\
+            const c = has === 'object' ? chrominos.send('browsingData.count', { since: Date.now() + 1e9 }) : null;\
+            document.body.append([has, c && c.sites, c && c.cacheBytes, has === 'object' && chrominos.send('no.such', {})].join(','));\
+            </script>";
+        let (doc, r) = run_at(page, "chrominos://settings/clearBrowserData");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "object,0,0,", "nothing is newer than the future; an unknown message answers null");
+        for web in ["https://example.test/", "file:///tmp/x.html"] {
+            let (doc, r) = run_at(page, web);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(output(&doc), "undefined,,,false", "{web}");
+        }
+        let (doc, _) = run_at("<body><script>try { history.replaceState(null, '', 'chrominos://settings/'); } catch (e) {} document.body.append(typeof chrominos)</script>", "https://example.test/");
+        assert_eq!(output(&doc), "undefined");
     }
 
     #[test]

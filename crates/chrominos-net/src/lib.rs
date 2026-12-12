@@ -16,6 +16,21 @@ mod transport;
 
 pub use cookies::{enable_cookie_store, save_if_changed as save_cookies};
 pub use disk::enable_disk_cache;
+
+/// Bytes of cached files written at or after `since`, on disk and, for
+/// all time, in memory (Delete browsing data's "Cached images and
+/// files").
+#[must_use]
+pub fn cache_size_since(since: std::time::SystemTime) -> u64 {
+    let memory = if since == std::time::UNIX_EPOCH { cache::memory_bytes() as u64 } else { 0 };
+    disk::size_since(since) + memory
+}
+
+/// Deletes cached files written at or after `since`, and the memory cache.
+pub fn delete_cache_since(since: std::time::SystemTime) {
+    cache::clear_memory();
+    disk::delete_since(since);
+}
 pub use limiter::Priority;
 
 use std::fmt;

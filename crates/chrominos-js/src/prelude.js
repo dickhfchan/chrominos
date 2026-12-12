@@ -18,6 +18,13 @@
     if (op === 'insert' && hostCall('inlineReady')) runInsertedScripts();
     return result;
   };
+  // The browser's own pages (chrominos://, as chrome.send is for
+  // chrome:// WebUI) reach the browser through chrominos.send.
+  if (H('webui')) {
+    Object.defineProperty(g, 'chrominos', {
+      value: Object.freeze({ send: (name, args) => JSON.parse(H('webui', String(name), JSON.stringify(args ?? {})) ?? 'null') }),
+    });
+  }
   // CSS transitions (CSS Transitions 1 §6): the host reports those a style
   // pass started; each gets `transitionrun`, `transitionstart` once its
   // delay has passed and `transitionend` at its end, or `transitioncancel`

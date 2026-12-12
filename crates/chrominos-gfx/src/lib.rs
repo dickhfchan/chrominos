@@ -486,11 +486,11 @@ fn blit_over(out: &mut tiny_skia::Pixmap, x: i32, y: i32, src: &tiny_skia::Pixma
     let sdata = src.data();
     let mdata = mask.map(tiny_skia::Mask::data);
     let odata = out.data_mut();
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     for oy in y0 as usize..y1 as usize {
-        let sy = oy - y as usize;
+        let sy = (oy as i64 - y) as usize;
         for ox in x0 as usize..x1 as usize {
-            let sx = ox - x as usize;
+            let sx = (ox as i64 - x) as usize;
             let s = &sdata[(sy * sw + sx) * 4..(sy * sw + sx) * 4 + 4];
             let cov = mdata.map_or(255u32, |m| u32::from(m[oy * ow + ox]));
             if s[3] == 0 || cov == 0 {
@@ -2731,6 +2731,21 @@ mod tests {
         let img = Image::from_canvas(&c);
         let dark = img.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] < 128).count();
         assert!(dark > 20, "expected some ink, got {dark} dark pixels");
+    }
+
+    /// A source drawn partly above and left of the target (a scrolled image)
+    /// keeps the part inside, without overflowing its offsets.
+    #[test]
+    fn blit_over_draws_from_a_negative_origin() {
+        let mut out = tiny_skia::Pixmap::new(4, 4).unwrap();
+        let mut src = tiny_skia::Pixmap::new(4, 4).unwrap();
+        src.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        src.pixels_mut()[3 * 4 + 3] = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 255, 255).unwrap();
+        blit_over(&mut out, -2, -2, &src, RectF::new(0.0, 0.0, 4.0, 4.0), None);
+        let px = |x: usize, y: usize| <[u8; 4]>::try_from(&out.data()[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4]).unwrap();
+        assert_eq!(px(0, 0), [255, 0, 0, 255]);
+        assert_eq!(px(1, 1), [0, 0, 255, 255], "source (3, 3) lands at (1, 1)");
+        assert_eq!(px(2, 2), [0, 0, 0, 0], "outside the source stays clear");
     }
 
     #[test]

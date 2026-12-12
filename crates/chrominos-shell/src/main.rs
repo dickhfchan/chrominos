@@ -14,6 +14,7 @@ mod compositor;
 mod devtools;
 mod dock;
 mod downloads;
+mod history;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
@@ -130,8 +131,10 @@ fn main() -> ExitCode {
                 chrominos_engine::enable_local_storage(&file.with_file_name("Local Storage.json"));
             }
             // The download list beside them too (none in Incognito).
-            let downloads = cookie_file().map(|f| f.with_file_name("Downloads.json"));
-            let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs, downloads).map_err(|e| e.to_string()));
+            // The download list and history beside them too (none in
+            // Incognito).
+            let profile = app::Profile { downloads: cookie_file().map(|f| f.with_file_name("Downloads.json")), history: cookie_file().map(|f| f.with_file_name("History.json")) };
+            let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs, profile).map_err(|e| e.to_string()));
             chrominos_net::save_cookies();
             chrominos_engine::save_local_storage();
             r
@@ -203,6 +206,7 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
         Some("cast-save-share") => Some(Submenu::CastSaveShare),
         Some("more-tools") => Some(Submenu::MoreTools),
         Some("help") => Some(Submenu::Help),
+        Some("history") => Some(Submenu::History),
         Some(other) => return Err(format!("unknown submenu {other}")),
     };
     let mut ui = chrominos_ui::BrowserUi { menu_open: menu || submenu.is_some(), submenu, ..chrominos_ui::BrowserUi::default() };

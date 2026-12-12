@@ -17,6 +17,8 @@ use chrominos_text::FontContext;
 /// A submenu of the app menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Submenu {
+    /// History (⌘Y).
+    History,
     /// Find…, Cut, Copy, Paste.
     FindAndEdit,
     /// Cast…, Save page as…, Create shortcut…, Copy link, Create QR code.
@@ -123,6 +125,7 @@ impl MenuCommand {
                 | Self::DevTools
                 | Self::DeleteBrowsingData
                 | Self::Downloads
+                | Self::History
                 | Self::Open(_)
         )
     }
@@ -183,7 +186,7 @@ use Trailing::{Chevron, Keys};
 /// "Your Chrominos".
 const YOURS: [Row; 7] = [
     row(C::Passwords, "Passwords and autofill", Icon::Key, Chevron),
-    row(C::History, "History", Icon::History, Chevron),
+    row(C::Open(Submenu::History), "History", Icon::History, Chevron),
     row(C::Downloads, "Downloads", Icon::Download, Keys("⌥⌘L")),
     row(C::Bookmarks, "Bookmarks and lists", Icon::Star, Chevron),
     row(C::TabGroups, "Tab groups", Icon::Grid, Chevron),
@@ -228,7 +231,9 @@ fn submenu_rows(s: Submenu) -> &'static [Option<Row>] {
         None,
         sub(C::ReportIssue, "Report an issue…", "⌥⇧I"),
     ];
+    const HISTORY: [Option<Row>; 1] = [sub(C::History, "History", "⌘Y")];
     match s {
+        Submenu::History => &HISTORY,
         Submenu::FindAndEdit => &FIND,
         Submenu::CastSaveShare => &SHARE,
         Submenu::MoreTools => &TOOLS,

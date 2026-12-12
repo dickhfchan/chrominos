@@ -466,6 +466,20 @@ newest first with Chrome's status line, and the window screenshot
 the list is read back from `Downloads.json`, and deleting download history
 (All time) empties it and leaves the files.
 
+**History against Chrome** (ADR-0044). Local pages (`http.server` on a
+scratch folder: three titled pages and one whose script sets its title
+after 300 ms) are visited in Chrome headless with a scratch profile,
+alpha twice; `chrome://history` is screenshot at 2× and its rows' boxes
+read from its shadow DOM (Chrome lists alpha once, at its latest visit).
+Chrominos visits the same pages over CDP in a window with a scratch
+profile; checked: the history page lists the same rows in the same order
+with the script's title, its window screenshot lines up with Chrome's
+within 1 px; `chrominos.send` answers the Delete browsing data counter,
+search and removal, and `History.json` holds the visits; a second window
+on a copy of the profile shows them after a restart, and deleting
+browsing history (All time) from the dialog empties the page and the
+file.
+
 **DevTools against Chrome.** The DevTools Protocol (ADR-0041) is checked
 by running one sequence of calls against Chrominos and against headless
 Chrome on the same page and diffing what comes back: console messages and

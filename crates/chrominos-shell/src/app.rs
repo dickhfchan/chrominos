@@ -35,6 +35,8 @@ pub enum UserEvent {
     },
     /// A download started, progressed or ended (ADR-0043).
     Downloads,
+    /// The history page opens these in new background tabs (ADR-0044).
+    OpenTabs(Vec<Url>),
     /// An early preview of a navigation in progress.
     Preview {
         /// The request being executed.
@@ -131,6 +133,9 @@ struct App {
     /// A download was started in this window (the toolbar shows its
     /// button from then on, as Chrome does).
     downloaded: bool,
+    /// The page whose title history has, and that title: a later title
+    /// the page sets goes to history too.
+    titled: Option<(u64, Url, String)>,
 }
 
 /// Runs the browser until the window closes, with a tab for each of
@@ -138,13 +143,25 @@ struct App {
 ///
 /// # Errors
 /// Fails if the event loop cannot be created.
-pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: bool, downloads: Option<std::path::PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+/// Where the window keeps what it remembers (none in Incognito).
+pub struct Profile {
+    /// The download list (ADR-0043).
+    pub downloads: Option<std::path::PathBuf>,
+    /// Browsing history (ADR-0044).
+    pub history: Option<std::path::PathBuf>,
+}
+
+pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: bool, profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let waker = event_loop.create_proxy();
-    crate::downloads::init(downloads, Box::new(move || {
+    crate::downloads::init(profile.downloads, Box::new(move || {
         let _ = waker.send_event(UserEvent::Downloads);
     }));
-    chrominos_engine::webui::set_handler(crate::downloads::webui);
+    let opener = event_loop.create_proxy();
+    crate::history::init(profile.history, Box::new(move |urls| {
+        let _ = opener.send_event(UserEvent::OpenTabs(urls));
+    }));
+    chrominos_engine::webui::set_handler(crate::history::webui);
     // Mail for scripts wakes the pages' threads, not the browser's.
     chrominos_engine::set_script_waker(crate::renderer::wake_all);
     let mut browser = Browser::new(Viewport::new(1200, 800));
@@ -167,6 +184,7 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         open_devtools,
         dock: crate::dock::Dock::new(event_loop.create_proxy()),
         downloaded: false,
+        titled: None,
     };
     if let Some(port) = debugging_port {
         app.start_devtools(port);
@@ -313,6 +331,7 @@ impl App {
             tab.sync_url_from_page();
         }
         self.browser.sync_ui(&mut self.ui);
+        self.record_title();
         self.ui.downloads = crate::downloads::button(self.downloaded);
         let tabs: Vec<u64> = self.browser.tabs.iter().map(|t| t.id).collect();
         self.dock.retain(&tabs);
@@ -458,6 +477,7 @@ impl App {
     /// Runs an app-menu command; a navigation it starts is returned.
     fn menu_command(&mut self, c: MenuCommand, event_loop: &ActiveEventLoop) -> Option<LoadRequest> {
         match c {
+            MenuCommand::History => Some(self.browser.show_singleton(Url::parse("chrominos://history").expect("valid"))),
             MenuCommand::Downloads => Some(self.browser.show_singleton(Url::parse("chrominos://downloads").expect("valid"))),
             MenuCommand::DeleteBrowsingData => Some(self.browser.show_settings(Url::parse("chrominos://settings/clearBrowserData").expect("valid"))),
             MenuCommand::NewTab => {
@@ -658,6 +678,27 @@ impl App {
         true
     }
 
+    /// A tab committed a page: history gets a visit (ADR-0044).
+    fn record_visit(&mut self, tab_id: u64) {
+        let Some(tab) = self.browser.tabs.iter().find(|t| t.id == tab_id) else { return };
+        let Some(url) = tab.page.as_ref().and_then(|h| h.view().url.clone()) else { return };
+        let title = tab.page.as_ref().map(|h| h.view().title.clone()).unwrap_or_default();
+        crate::history::add_visit(&url, &title);
+        self.titled = Some((tab_id, url, title));
+    }
+
+    /// The last page recorded changed its title: so does its visit.
+    fn record_title(&mut self) {
+        let Some((tab_id, url, title)) = &mut self.titled else { return };
+        let Some(tab) = self.browser.tabs.iter().find(|t| t.id == *tab_id) else { return };
+        let Some(view) = tab.page.as_ref().map(|h| h.view()) else { return };
+        if tab.loading || view.url.as_ref() != Some(url) || view.title == *title {
+            return;
+        }
+        view.title.clone_into(title);
+        crate::history::set_title(url, title);
+    }
+
     /// Follows a link with a `download` attribute: the request is made
     /// off the UI thread, and its response downloaded whatever its type.
     fn download_link(&mut self, url: Url, name: Option<String>) {
@@ -856,6 +897,13 @@ impl App {
                 }
                 return;
             }
+        }
+        // ⌘Y: History.
+        if cmd && !self.modifiers.alt_key() && !self.modifiers.shift_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyY) {
+            if let Some(r) = self.menu_command(MenuCommand::History, event_loop) {
+                self.start(r);
+            }
+            return;
         }
         // ⌥⌘L: Downloads.
         if cmd && self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyL) {
@@ -1124,6 +1172,16 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh();
             }
             UserEvent::Downloads => self.refresh(),
+            UserEvent::OpenTabs(urls) => {
+                // In the background, as Chrome opens them.
+                let active = self.browser.active;
+                for url in urls {
+                    let req = self.browser.new_tab(url);
+                    self.start(req);
+                }
+                self.browser.select(active);
+                self.refresh();
+            }
             UserEvent::Loaded { req, result } if matches!(*result, Err(crate::browser::Failure::Download(_))) => {
                 let Err(crate::browser::Failure::Download(id)) = *result else { unreachable!() };
                 self.browser.abandon(req.tab_id, req.nav_id, &req.url);
@@ -1135,10 +1193,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Loaded { req, result } => {
                 let result = (*result).map_err(|e| e.to_string());
+                let committed = result.is_ok();
                 if std::env::var_os("CHROMINOS_MSG_LOG").is_some_and(|v| v != "0") {
                     eprintln!("[msg {}] tab {} finished loading {}", chrominos_engine::log_clock(), req.tab_id, req.url.as_str().chars().take(90).collect::<String>());
                 }
                 if self.browser.complete(req.tab_id, req.nav_id, result, &req.url) {
+                    if committed {
+                        self.record_visit(req.tab_id);
+                    }
                     self.update_viewport();
                     if std::mem::take(&mut self.open_devtools) {
                         self.refresh();

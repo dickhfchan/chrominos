@@ -17,6 +17,8 @@ pub const NEW_TAB_URL: &str = "chrominos://newtab/";
 const SETTINGS_HTML: &str = include_str!("webui/settings.html");
 /// `chrominos://downloads` (ADR-0043).
 const DOWNLOADS_HTML: &str = include_str!("webui/downloads.html");
+/// `chrominos://history` (ADR-0044).
+const HISTORY_HTML: &str = include_str!("webui/history.html");
 
 const NEW_TAB_HTML: &str = r#"<!DOCTYPE html>
 <html><head><title>New Tab</title>
@@ -99,6 +101,7 @@ pub fn internal_page(url: &Url, viewport: Viewport) -> Page {
     let html = match url.host_str() {
         Some("settings") => SETTINGS_HTML,
         Some("downloads") => DOWNLOADS_HTML,
+        Some("history") => HISTORY_HTML,
         Some("newtab") => NEW_TAB_HTML,
         _ => return error_page(url, "ERR_INVALID_URL", viewport),
     };

@@ -105,6 +105,8 @@
   <h3>Delete browsing data</h3>
   <div class="chips" id="chips"></div>
   <div class="types">
+    <div class="type on" data-type="history"><div class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></div>
+      <div><div class="label">Browsing history</div><div class="counter" id="count-history">&nbsp;</div></div></div>
     <div class="type on" data-type="cookies"><div class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></div>
       <div><div class="label">Cookies and other site data</div><div class="counter" id="count-cookies">&nbsp;</div></div></div>
     <div class="type on" data-type="cache"><div class="box"><svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg></div>
@@ -134,10 +136,12 @@
     return `${(mb / 1024).toFixed(1)} GB`;
   };
   const count = () => {
-    const c = send('browsingData.count', { since: since() });
+    const c = send('browsingData.count', { since: since(), offset: -new Date().getTimezoneOffset() });
     if (!c) return;
     document.getElementById('count-cookies').textContent = c.sites === 0 ? 'None' : `From ${c.sites} site${c.sites === 1 ? '' : 's'}`;
     document.getElementById('count-cache').textContent = sizeText(c.cacheBytes);
+    const items = (n) => (n === 0 ? 'None' : `${n} item${n === 1 ? '' : 's'}`);
+    document.getElementById('count-history').textContent = items(c.history ?? 0);
     const d = c.downloads ?? 0;
     document.getElementById('count-downloads').textContent = d === 0 ? 'None' : `${d} item${d === 1 ? '' : 's'}`;
   };
@@ -190,7 +194,7 @@
   document.getElementById('cancel').addEventListener('click', close);
   document.getElementById('delete').addEventListener('click', () => {
     const on = (type) => types.some((t) => t.dataset.type === type && t.classList.contains('on'));
-    send('browsingData.delete', { since: since(), cookies: on('cookies'), cache: on('cache'), downloads: on('downloads') });
+    send('browsingData.delete', { since: since(), cookies: on('cookies'), cache: on('cache'), downloads: on('downloads'), history: on('history') });
     close();
   });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('open')) close(); });

@@ -48,8 +48,9 @@ get. Chrome is the oracle for how they look and behave.
   * *Download history* (added with downloads, ADR-0043): downloads
     started in the range are forgotten, their files kept. Counter: "None"
     or "N items".
-  Rows Chrome has for data Chrominos does not keep yet (browsing history,
-  passwords, autofill, site settings) are left out until those exist; "Manage other Google data" is Google's and left out.
+  * *Browsing history* (added with history, ADR-0044), first as in
+    Chrome: visits in the range. Counter: "None" or "N items".
+  Rows Chrome has for data Chrominos does not keep yet (passwords, autofill, site settings) are left out until those exist; "Manage other Google data" is Google's and left out.
 
 ## Consequences
 * History, Downloads, Bookmarks and Settings follow as `chrominos://`

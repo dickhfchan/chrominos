@@ -1,0 +1,312 @@
+// The `chrome` extension API (ADR-0060) for an extension's pages, its
+// background service worker, and its content scripts' isolated worlds
+// (ADR-0061). Calls reach the browser through `H('ext', name, json)`
+// (`extension_api.rs`); answers that come later, messages and events
+// arrive as mail (`mail()`). Evaluated by the prelude on first use; the
+// value is the function below.
+(function (env) {
+  'use strict';
+  const { H, g, isolatedWorld, realmRun, pageChrome } = env;
+  const call = (name, args) => {
+    const r = H('ext', name, JSON.stringify(args === undefined ? {} : args));
+    return r === null || r === undefined ? undefined : JSON.parse(r);
+  };
+  // Messages and stored values travel as JSON, as in Chrome.
+  const json = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  let nextReq = 1;
+  const waiting = new Map();
+  // A call answered later: resolves with `{value}`, `{error}` or `{closed}`.
+  const request = (name, args) => new Promise((resolve) => {
+    const req = nextReq++;
+    waiting.set(req, resolve);
+    call(name, Object.assign({}, args, { req }));
+  });
+  const now = (value) => Promise.resolve({ value });
+  const errorText = (e) => (e && typeof e === 'object' && 'message' in e ? String(e.message) : String(e));
+
+  class ChromeEvent {
+    constructor() { this.listeners = []; }
+    addListener(f) { if (typeof f === 'function' && !this.listeners.includes(f)) this.listeners.push(f); }
+    removeListener(f) { const i = this.listeners.indexOf(f); if (i >= 0) this.listeners.splice(i, 1); }
+    hasListener(f) { return this.listeners.includes(f); }
+    hasListeners() { return this.listeners.length > 0; }
+  }
+
+  // The API of extension `id` for one context: `kind` is `content` (a
+  // world), `page` or `background`.
+  function makeApi(id, kind) {
+    const base = `chrome-extension://${id}/`;
+    const events = new Map();
+    const ev = (name) => {
+      const e = new ChromeEvent();
+      events.set(name, e);
+      return e;
+    };
+    let lastError;
+    let checked = false;
+    const runtime = {};
+    Object.defineProperty(runtime, 'lastError', { get() { checked = true; return lastError; }, enumerable: true, configurable: true });
+    // A callback runs with `runtime.lastError` set; unread, Chrome logs it.
+    const withLastError = (message, fn) => {
+      lastError = { message };
+      checked = false;
+      try { fn(); } finally {
+        if (!checked) console.error('Unchecked runtime.lastError: ' + message);
+        lastError = undefined;
+      }
+    };
+    // A call's answer, to `cb` (errors in `runtime.lastError`) or as a
+    // promise (errors reject; a port closed without a response resolves
+    // with nothing).
+    const settle = (p, cb, map = (v) => v) => {
+      if (typeof cb === 'function') {
+        p.then((r) => (r.error || r.closed ? withLastError(r.error || r.closed, () => cb()) : cb(map(r.value))));
+        return undefined;
+      }
+      return p.then((r) => {
+        if (r.error) throw new Error(r.error);
+        return map(r.value);
+      });
+    };
+    // A response: `has` is false when `sendResponse()` was given nothing.
+    const reply = (r) => (r.has === false ? undefined : r.value);
+    const ext = { ext: id };
+    const at = (args) => Object.assign({}, ext, args);
+    // `(message, options?, callback?)`, with an extension id first.
+    function messageArgs(a) {
+      a = [...a];
+      const cb = typeof a[a.length - 1] === 'function' ? a.pop() : undefined;
+      let target = id;
+      if (a.length >= 3 || (a.length === 2 && (a[0] === null || (typeof a[0] === 'string' && /^[a-p]{32}$/.test(a[0]))))) target = a.shift() || id;
+      return { target, message: a[0], cb };
+    }
+
+    Object.assign(runtime, {
+      id,
+      getURL: (path) => base + String(path).replace(/^\/+/, ''),
+      getManifest: () => call('manifest', ext),
+      sendMessage(...a) {
+        const { target, message, cb } = messageArgs(a);
+        const p = target === id ? request('runtime.sendMessage', at({ message: json(message) })) : Promise.resolve({ error: 'Could not establish connection. Receiving end does not exist.' });
+        return settle(p.then((r) => Object.assign({}, r, { value: reply(r) })), cb);
+      },
+      connect() { throw new Error('runtime.connect is not supported in Chrominos yet.'); },
+      onMessage: ev('runtime.onMessage'),
+      onConnect: ev('runtime.onConnect'),
+    });
+    const area = (name) => ({
+      get(keys, cb) {
+        if (typeof keys === 'function') [cb, keys] = [keys, null];
+        return settle(now(call('storage.get', at({ area: name, keys: keys === undefined ? null : json(keys) }))), cb);
+      },
+      set: (items, cb) => settle(now(call('storage.set', at({ area: name, items: json(items) || {} }))), cb),
+      remove: (keys, cb) => settle(now(call('storage.remove', at({ area: name, keys: json(keys) }))), cb),
+      clear: (cb) => settle(now(call('storage.clear', at({ area: name }))), cb),
+      getBytesInUse(keys, cb) {
+        if (typeof keys === 'function') [cb, keys] = [keys, null];
+        return settle(now(call('storage.getBytesInUse', at({ area: name, keys: keys === undefined ? null : json(keys) }))), cb);
+      },
+      onChanged: ev(`storage.${name}.onChanged`),
+    });
+    const storage = { local: area('local'), sync: area('sync'), session: area('session'), onChanged: ev('storage.onChanged') };
+    Object.assign(storage.local, { QUOTA_BYTES: 10485760 });
+    Object.assign(storage.sync, { QUOTA_BYTES: 102400, QUOTA_BYTES_PER_ITEM: 8192, MAX_ITEMS: 512 });
+    const i18n = {
+      getMessage: () => '',
+      getUILanguage: () => (g.navigator && g.navigator.language) || 'en-US',
+      getAcceptLanguages: (cb) => settle(now([(g.navigator && g.navigator.language) || 'en-US']), cb),
+    };
+    const extension = { inIncognitoContext: false, getURL: runtime.getURL };
+    const api = { events, deliver: null, runtime, storage, i18n, extension, withLastError };
+
+    if (kind === 'content') {
+      const pc = pageChrome() || {};
+      api.chrome = { csi: pc.csi, dom: {}, extension, i18n, loadTimes: pc.loadTimes, runtime, storage };
+      return api;
+    }
+    Object.assign(runtime, {
+      onInstalled: ev('runtime.onInstalled'),
+      onStartup: ev('runtime.onStartup'),
+      onSuspend: ev('runtime.onSuspend'),
+      OnInstalledReason: { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update', SHARED_MODULE_UPDATE: 'shared_module_update' },
+      getPlatformInfo: (cb) => settle(now({ os: 'mac', arch: 'arm64', nacl_arch: 'arm' }), cb),
+      openOptionsPage: (cb) => settle(request('runtime.openOptionsPage', ext), cb),
+      reload() {},
+    });
+    const tabId = (t) => (typeof t === 'number' ? t : undefined);
+    const tabs = {
+      TAB_ID_NONE: -1,
+      query: (q, cb) => settle(now(call('tabs.query', at({ query: json(q) || {} }))), cb),
+      get(t, cb) {
+        const v = call('tabs.get', at({ tabId: t }));
+        return settle(Promise.resolve(v ? { value: v } : { error: `No tab with id: ${t}.` }), cb);
+      },
+      getCurrent: (cb) => settle(now(call('tabs.getCurrent', ext)), cb),
+      create: (props, cb) => settle(request('tabs.create', at({ props: json(props) || {} })), cb),
+      update(t, props, cb) {
+        if (typeof t !== 'number') [t, props, cb] = [undefined, t, props];
+        return settle(request('tabs.update', at({ tabId: tabId(t), props: json(props) || {} })), cb);
+      },
+      remove: (ids, cb) => settle(request('tabs.remove', at({ tabIds: Array.isArray(ids) ? ids : [ids] })), cb, () => undefined),
+      reload(t, props, cb) {
+        if (typeof t !== 'number') [t, props, cb] = [undefined, t, props];
+        if (typeof props === 'function') [props, cb] = [undefined, props];
+        return settle(request('tabs.reload', at({ tabId: tabId(t), props: json(props) || {} })), cb, () => undefined);
+      },
+      sendMessage(t, message, options, cb) {
+        if (typeof options === 'function') [options, cb] = [undefined, options];
+        const p = request('tabs.sendMessage', at({ tabId: t, message: json(message), frameId: options && options.frameId }));
+        return settle(p.then((r) => Object.assign({}, r, { value: reply(r) })), cb);
+      },
+      onCreated: ev('tabs.onCreated'),
+      onUpdated: ev('tabs.onUpdated'),
+      onActivated: ev('tabs.onActivated'),
+      onRemoved: ev('tabs.onRemoved'),
+    };
+    const actionGet = (details, key) => call('action.get', at({ tabId: details && details.tabId }))[key];
+    const action = {
+      setBadgeText: (d, cb) => settle(now(call('action.setBadgeText', at(json(d)))), cb),
+      getBadgeText: (d, cb) => settle(now(actionGet(d, 'text')), cb),
+      setBadgeBackgroundColor: (d, cb) => settle(now(call('action.setBadgeBackgroundColor', at(json(d)))), cb),
+      getBadgeBackgroundColor: (d, cb) => settle(now(actionGet(d, 'color')), cb),
+      setTitle: (d, cb) => settle(now(call('action.setTitle', at(json(d)))), cb),
+      getTitle: (d, cb) => settle(now(actionGet(d, 'title')), cb),
+      setPopup: (d, cb) => settle(now(call('action.setPopup', at(json(d)))), cb),
+      getPopup: (d, cb) => settle(now(actionGet(d, 'popup')), cb),
+      enable: (t, cb) => settle(now(undefined), typeof t === 'function' ? t : cb),
+      disable: (t, cb) => settle(now(undefined), typeof t === 'function' ? t : cb),
+      onClicked: ev('action.onClicked'),
+    };
+    const scripting = {
+      executeScript: (inj, cb) => settle(request('scripting.executeScript', at({ target: json(inj.target), files: inj.files, func: inj.func ? String(inj.func) : undefined, args: json(inj.args) })), cb),
+      insertCSS: (inj, cb) => settle(request('scripting.insertCSS', at({ target: json(inj.target), files: inj.files, css: inj.css })), cb, () => undefined),
+      removeCSS: (inj, cb) => settle(request('scripting.removeCSS', at({ target: json(inj.target), files: inj.files, css: inj.css })), cb, () => undefined),
+    };
+    const manifest = runtime.getManifest() || {};
+    const granted = new Set(manifest.permissions || []);
+    api.chrome = { runtime, storage, tabs, action, i18n, extension };
+    if (granted.has('scripting')) api.chrome.scripting = scripting;
+    if (!granted.has('storage')) delete api.chrome.storage;
+    if (!manifest.action) delete api.chrome.action;
+    if (kind === 'page' && pageChrome()) Object.assign(api.chrome, { loadTimes: pageChrome().loadTimes, csi: pageChrome().csi });
+    return api;
+  }
+
+  // Runs `source` (from `url`) in `w`'s global scope; errors go to the
+  // console and the extension's card.
+  function run(w, source, url, ext) {
+    try {
+      // As a script of the world's (its `const`s stay for the next one);
+      // without `realmRun`, as eval code.
+      if (w && realmRun) return realmRun(w, source, url);
+      return (w || g).eval(`${source}\n//# sourceURL=${url}`);
+    } catch (e) {
+      console.error(`Uncaught ${String(e)}${e && e.stack ? `\n${e.stack}` : ''}`);
+      call('error', { ext, message: `Uncaught ${String(e)}` });
+      throw e;
+    }
+  }
+
+  // Content scripts' worlds here, by extension.
+  const worlds = new Map();
+  function worldFor(ext) {
+    let world = worlds.get(ext);
+    if (!world) {
+      // With no realm to be had, the scripts run in the page's own world.
+      const w = isolatedWorld();
+      const api = makeApi(ext, 'content');
+      if (w) Object.defineProperty(w, 'chrome', { value: api.chrome, writable: true, configurable: true, enumerable: true });
+      world = { w, api, ext };
+      worlds.set(ext, world);
+      H('ext', 'world', ext);
+    }
+    return world;
+  }
+  let own = null;
+
+  // `runtime.onMessage` in a context: the first response wins.
+  function deliverMessage(target, m) {
+    const listeners = target.api.events.get('runtime.onMessage').listeners.slice();
+    let responded = false;
+    let keep = false;
+    const answer = (o) => {
+      if (responded) return;
+      responded = true;
+      call('respond', Object.assign({ ext: target.ext, port: m.port }, o));
+    };
+    const sendResponse = (v) => answer(v === undefined ? {} : { value: json(v) });
+    for (const l of listeners) {
+      let r;
+      try {
+        r = l(json(m.msg), m.sender, sendResponse);
+      } catch (e) {
+        console.error(e);
+        answer({ error: errorText(e) });
+        continue;
+      }
+      if (r === true) keep = true;
+      else if (r && typeof r.then === 'function') {
+        keep = true;
+        r.then(sendResponse, (e) => answer({ error: errorText(e) }));
+      }
+    }
+    if (!keep) answer({ closed: true, listener: listeners.length > 0 });
+  }
+
+  function fire(target, name, args) {
+    const e = target.api.events.get(name);
+    for (const l of e ? e.listeners.slice() : []) {
+      try { l(...args); } catch (err) { console.error(err); call('error', { ext: target.ext, message: `Uncaught ${String(err)}` }); }
+    }
+    if (name === 'storage.onChanged') fire(target, `storage.${args[1]}.onChanged`, [args[0]]);
+  }
+
+  async function exec(target, m) {
+    const frameId = g.top === g ? 0 : 1;
+    try {
+      let result;
+      if (m.func) result = (target.w || g).eval(`(${m.func})`)(...(m.args || []));
+      else for (const [url, src] of m.files || []) result = run(target.w, src, url, target.ext);
+      if (result && typeof result.then === 'function') result = await result;
+      call('respond', { ext: target.ext, port: m.port, value: { documentId: '', frameId, result: result === undefined ? null : json(result) } });
+    } catch (e) {
+      call('respond', { ext: target.ext, port: m.port, value: { documentId: '', frameId, result: null } });
+    }
+  }
+
+  return {
+    // `chrome` for the extension's own page or worker.
+    own(info) {
+      const api = makeApi(info.id, info.kind);
+      own = { w: g, api, ext: info.id };
+      return api.chrome;
+    },
+    mail(m) {
+      if (m.t === 'reply') {
+        const r = waiting.get(m.req);
+        waiting.delete(m.req);
+        if (r) r(m);
+        return;
+      }
+      if (m.t === 'inject') {
+        for (const s of m.scripts) {
+          const world = worldFor(s.ext);
+          for (const [url, src] of s.js) {
+            try { run(world.w, src, url, s.ext); } catch (e) { /* reported */ }
+          }
+        }
+        return;
+      }
+      const target = m.world ? worldFor(m.world) : own;
+      if (!target) return;
+      if (m.t === 'message') deliverMessage(target, m);
+      else if (m.t === 'event') fire(target, m.name, m.args || []);
+      else if (m.t === 'exec') exec(target, m);
+      else if (m.t === 'css') {
+        const sheets = [...(m.css ? [m.css] : []), ...(m.files || []).map(([, text]) => text)];
+        for (const css of sheets) H('ext', 'sheet', css, !!m.remove);
+        call('respond', { ext: target.ext, port: m.port, value: null });
+      }
+    },
+  };
+})

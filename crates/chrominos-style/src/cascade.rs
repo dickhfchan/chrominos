@@ -477,7 +477,10 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     let ua_rules = rules.len();
     // The document's author sheets, then sheets it adopted.
     let adopted_doc: Vec<Arc<Stylesheet>> = doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
-    let doc_sheets: Vec<&Stylesheet> = ctx.author_sheets.iter().chain(adopted_doc.iter()).map(|s| &**s).collect();
+    // Extensions' injected sheets come first: the page's rules win at
+    // equal specificity, as in Chrome.
+    let injected: Vec<Arc<Stylesheet>> = doc.injected_sheets.iter().map(|t| parsed_sheet(t)).collect();
+    let doc_sheets: Vec<&Stylesheet> = injected.iter().chain(ctx.author_sheets.iter()).chain(adopted_doc.iter()).map(|s| &**s).collect();
     push_author_rules(&mut rules, &doc_sheets, &media);
     // What every style of the pass depends on: with the same key as the
     // last pass, the rules are the same and so is their index.
@@ -491,7 +494,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             sets ^= fnv(1, &n.index().to_le_bytes());
         }
         CacheKey {
-            sheets: ctx.author_sheets.iter().chain(adopted_doc.iter()).cloned().collect(),
+            sheets: injected.iter().chain(ctx.author_sheets.iter()).chain(adopted_doc.iter()).cloned().collect(),
             viewport: env,
             flags: [ctx.scripting, ctx.undisplayed, doc.quirks_mode],
             sets,
@@ -2368,6 +2371,20 @@ mod tests {
         let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
+    }
+
+    /// Extensions' injected sheets cascade before the page's: the page
+    /// wins at equal specificity, `!important` wins over it (Chrome, with
+    /// a content script's `css`).
+    #[test]
+    fn injected_sheets_come_before_the_pages() {
+        let mut doc = chrominos_html_for_tests::parse("<html><body><p id=\"t\">T</p><p id=\"u\">U</p></body></html>");
+        doc.injected_sheets.push("#t { color: rgb(255, 0, 0) } #u { color: rgb(255, 0, 0) !important }".into());
+        let sheets = [Arc::new(Stylesheet::parse("#t { color: rgb(0, 0, 255) } #u { color: rgb(0, 0, 255) }"))];
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let map = compute_styles(&doc, &ctx);
+        assert_eq!(by_id(&doc, &map, "t").color, chrominos_css::values::Rgba { r: 0, g: 0, b: 255, a: 255 });
+        assert_eq!(by_id(&doc, &map, "u").color, chrominos_css::values::Rgba { r: 255, g: 0, b: 0, a: 255 });
     }
 
     fn by_id<'a>(doc: &Document, map: &'a StyleMap, id: &str) -> &'a ComputedStyle {

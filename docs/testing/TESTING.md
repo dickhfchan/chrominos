@@ -407,6 +407,17 @@ test's expected strings are that output (FR-INPUT-1); rerun it when changing
 the pointer sequence or after a Chrome upgrade. Leaving the document cannot
 be replayed this way and is checked against the specification only.
 
+### Extensions against Chrome (ADR-0060)
+
+Branded Chrome ignores `--load-extension`. A scratch Chrome loads an unpacked extension over the DevTools pipe instead:
+1. Start Chrome with `--remote-debugging-pipe --enable-unsafe-extension-debugging --headless=new --user-data-dir=$(mktemp -d)`.
+2. Send `Extensions.loadUnpacked {path}` on the pipe: messages are JSON separated by NUL bytes, written to fd 3 and read from fd 4.
+3. The reply is the id, or Chrome's manifest error as the error message.
+4. Open a page with `Target.createTarget`, and read what the extension did from the page (`Runtime.evaluate` on an attached session).
+5. A graceful `Browser.close` writes the profile's `Secure Preferences` (`extensions.settings.<id>`).
+
+The unit tests `manifest_errors_are_chromes`, `content_scripts_run_as_in_chrome` and `messages_and_storage_as_in_chrome` hold Chrome's answers from such runs. Each replays the same extension and page in Chrominos.
+
 ### Debugging live sites: environment switches
 
 All are off by default and write to stderr (or files) only:

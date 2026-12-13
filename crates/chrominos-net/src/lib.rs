@@ -108,6 +108,8 @@ pub(crate) fn mime_from_path(path: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "webp" => "image/webp",
         "txt" | "md" | "rs" | "toml" => "text/plain",
         _ => "application/octet-stream",
     }
@@ -225,8 +227,29 @@ const CLIENT_HINTS: [(&str, &str); 3] = [
     ("sec-ch-ua-platform", "\"macOS\""),
 ];
 
+/// Maps a `chrome-extension://<id>/<path>` URL to the file it names in
+/// the extension's folder (ADR-0060), `None` for an unknown extension or a
+/// path outside the folder.
+pub type ExtensionResolver = fn(&Url) -> Option<std::path::PathBuf>;
+
+static EXTENSION_RESOLVER: std::sync::OnceLock<ExtensionResolver> = std::sync::OnceLock::new();
+
+/// Serves `chrome-extension:` URLs through `resolve`. The first call wins.
+pub fn set_extension_resolver(resolve: ExtensionResolver) {
+    let _ = EXTENSION_RESOLVER.set(resolve);
+}
+
+/// A `chrome-extension:` resource: the file, as Chrome serves it from an
+/// unpacked extension's folder.
+fn fetch_extension(url: &Url) -> Result<Resource, NetError> {
+    let path = EXTENSION_RESOLVER.get().and_then(|r| r(url)).ok_or_else(|| NetError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+    let body = std::fs::read(&path).map_err(NetError::Io)?;
+    Ok(Resource { url: url.clone(), mime_type: mime_from_path(url.path()).to_owned(), body, status: 200, charset: None })
+}
+
 fn fetch_inner(url: &Url, body: Option<&str>, nav: Option<&NavigationContext>) -> Result<Resource, NetError> {
     match url.scheme() {
+        "chrome-extension" => fetch_extension(url),
         "file" => {
             let path = url.to_file_path().map_err(|()| NetError::InvalidUrl(url.to_string()))?;
             let body = std::fs::read(&path).map_err(NetError::Io)?;
@@ -649,6 +672,12 @@ pub fn request_streaming(req: &Request) -> Result<StreamingResponse, NetError> {
         recorded: None,
     };
     match req.url.scheme() {
+        "chrome-extension" => {
+            let r = fetch_extension(&req.url)?;
+            let mut s = whole(r.url, 200, vec![("content-type".into(), r.mime_type)], r.body);
+            s.status_text = "OK".into();
+            return Ok(s);
+        }
         "data" => {
             let r = fetch_data_url(&req.url)?;
             let mut s = whole(r.url, 200, vec![("content-type".into(), r.mime_type)], r.body);

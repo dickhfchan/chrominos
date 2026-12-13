@@ -231,6 +231,10 @@ pub struct Document {
     /// Constructed stylesheets' text adopted by a document (the root
     /// node) or shadow root (`adoptedStyleSheets`), in order.
     pub adopted_sheets: std::collections::HashMap<NodeId, Vec<String>>,
+    /// Stylesheets extensions injected (content scripts' `css`,
+    /// `chrome.scripting.insertCSS`, ADR-0061): author sheets that cascade
+    /// before the document's own and are not in `document.styleSheets`.
+    pub injected_sheets: Vec<String>,
     /// Decoded images of `<img>` elements that scripts loaded after the
     /// page's own image loading (premultiplied RGBA), for the engine to
     /// paint.
@@ -293,6 +297,7 @@ impl Document {
             defined_custom_elements: std::collections::HashSet::new(),
             open_popovers: std::collections::HashSet::new(),
             adopted_sheets: std::collections::HashMap::new(),
+            injected_sheets: Vec::new(),
         }
     }
 

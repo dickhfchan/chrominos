@@ -2,7 +2,8 @@
 //!
 //! Media playback for `<video>` and `<audio>` (SRS FR-MEDIA-2, -3): MP4
 //! files with H.264 video, decoded by the platform decoder (VideoToolbox
-//! on macOS, ADR-0021) and shown at the playback clock's time, and AAC
+//! on macOS, ADR-0021; elsewhere OpenH264, in software) and shown at the
+//! playback clock's time, and AAC
 //! sound, decoded in Rust and played through the default output device
 //! in step with that clock.
 //!
@@ -17,8 +18,15 @@ mod audio;
 mod demux;
 mod mse;
 mod output;
+#[cfg(not(target_os = "macos"))]
+mod soft264;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
+
+#[cfg(not(target_os = "macos"))]
+use soft264 as h264;
+#[cfg(target_os = "macos")]
+use videotoolbox as h264;
 
 /// Whether AV1 video decodes here: in hardware, on Apple M3 and later
 /// (ADR-0039). Sites are offered AV1 only then, as Chrome does on macOS.
@@ -37,7 +45,6 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 /// Frames decoded ahead of the clock.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only VideoToolbox decodes.
 const AHEAD: usize = 6;
 
 /// One decoded picture. On macOS it stays in the decoder's IOSurface
@@ -55,6 +62,13 @@ impl Frame {
     #[cfg(target_os = "macos")]
     fn new(buffer: videotoolbox::PixelBuffer) -> Self {
         Self { buffer, bitmap: std::sync::OnceLock::new() }
+    }
+
+    /// A picture decoded in software: already a bitmap (opaque, so its
+    /// premultiplied form is itself).
+    #[cfg(not(target_os = "macos"))]
+    fn new(p: soft264::Rgba) -> Self {
+        Self { bitmap: std::sync::OnceLock::from(Bitmap::from_premultiplied(p.width, p.height, p.data).ok().map(Arc::new)) }
     }
 
     /// The picture as an RGBA bitmap, made on first use.
@@ -342,9 +356,7 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
         }
         Err(e) => return fail(e),
     };
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let sound_duration = sound.as_ref().map(|t| t.duration);
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables, unused_mut))]
     let Some(mut track) = video else {
         let Some(sound) = sound else { return fail("no H.264 or AAC track".into()) };
         {
@@ -358,14 +370,10 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
         }
         return;
     };
-    #[cfg(target_os = "macos")]
-    let mut decoder = match videotoolbox::Decoder::new(&track.sps, &track.pps, track.nal_length_size, track.timescale) {
+    let mut decoder = match h264::Decoder::new(&track.sps, &track.pps, track.nal_length_size, track.timescale) {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
-    #[cfg(not(target_os = "macos"))]
-    return fail("no H.264 decoder on this platform".into());
-    #[cfg(target_os = "macos")]
     {
         {
             let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -392,6 +400,14 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
                     s.check_end();
                     if s.seek_gen != generation {
                         generation = s.seek_gen;
+                        // OpenH264 holds pictures back for reordering:
+                        // those of the old position must not come out.
+                        #[cfg(not(target_os = "macos"))]
+                        if let Err(e) = decoder.reset() {
+                            s.error = Some(e);
+                            cvar.notify_all();
+                            return;
+                        }
                         next = track.sync_before(s.seek_to);
                         s.frames.clear();
                         s.eof = false;
@@ -416,18 +432,30 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
             // for its references only.
             let show = micros(track.seconds(sample.pts + sample.duration)) > now;
             let picture = data.and_then(|d| decoder.decode(&d, sample.dts, sample.pts, sample.duration, show).ok().flatten());
+            #[cfg_attr(target_os = "macos", allow(unused_mut))]
+            let mut pictures: Vec<_> = picture.into_iter().collect();
+            // The last sample: the pictures still held for reordering.
+            #[cfg(not(target_os = "macos"))]
+            if next >= track.samples.len() {
+                pictures.extend(decoder.flush());
+            }
             let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if s.seek_gen != generation {
                 continue; // a seek started meanwhile: this frame is stale
             }
-            if let Some(p) = picture {
+            for p in pictures {
                 let key = micros(track.seconds(p.pts));
                 s.frames.insert(key, Arc::new(Frame::new(p.buffer)));
                 s.decoded += 1;
             }
             // B-frames reorder within a few pictures: the earliest of the
-            // next samples bounds what is still to come.
+            // next samples bounds what is still to come, and of the
+            // pictures the decoder still holds.
             s.complete_until = track.samples[next.min(track.samples.len())..].iter().take(32).map(|x| micros(track.seconds(x.pts))).min().unwrap_or(i64::MAX);
+            #[cfg(not(target_os = "macos"))]
+            if let Some(held) = decoder.earliest_held() {
+                s.complete_until = s.complete_until.min(micros(track.seconds(held)));
+            }
             if next >= track.samples.len() {
                 s.eof = true;
             }
@@ -860,7 +888,6 @@ mod tests {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn clip() -> Url {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4");
         Url::from_file_path(path.canonicalize().unwrap()).unwrap()
@@ -868,7 +895,6 @@ mod tests {
 
     /// The frame number the test clip draws into its top band (8 blocks,
     /// MSB first; white is a set bit).
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn frame_number(b: &Bitmap) -> u32 {
         let (w, h) = (b.width() as usize, b.height() as usize);
         let px = b.pixels();
@@ -938,7 +964,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn decodes_high_profile_b_frames_in_presentation_order_and_seeks() {
         let m = Media::new(true);
         m.open(1, &clip(), false, false);
@@ -968,14 +993,12 @@ mod tests {
         assert_eq!(frame_number(&m.frame(1).unwrap()), 59);
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn asset(name: &str) -> Url {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets").join(name);
         Url::from_file_path(path.canonicalize().unwrap()).unwrap()
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn video_with_sound_and_sound_only_files_play() {
         let m = Media::new(true);
         m.open(1, &asset("frames-320x240-high-aac.mp4"), false, false);
@@ -1072,7 +1095,6 @@ mod tests {
 
     /// Reaching the end of a looping video starts it again, every time.
     #[test]
-    #[cfg(target_os = "macos")]
     fn looping_videos_keep_playing() {
         let m = Media::new(true);
         m.open(1, &clip(), false, true);

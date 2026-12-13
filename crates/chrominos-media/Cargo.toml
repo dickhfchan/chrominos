@@ -25,3 +25,6 @@ objc2-core-video = { workspace = true, features = ["objc2-io-surface"] }
 objc2-io-surface.workspace = true
 objc2-video-toolbox.workspace = true
 block2.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+openh264.workspace = true

@@ -93,6 +93,7 @@ pollster = "1"
 symphonia-core = "0.5"
 symphonia-codec-aac = "0.5"
 cpal = "0.15"
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
 
 [profile.dev.package."*"]
 # Font rasterisation and PNG encoding are painfully slow unoptimised.

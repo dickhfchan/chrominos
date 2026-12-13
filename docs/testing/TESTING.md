@@ -461,6 +461,10 @@ Branded Chrome ignores `--load-extension`. A scratch Chrome loads an unpacked ex
 
 The unit tests `manifest_errors_are_chromes`, `content_scripts_run_as_in_chrome` and `messages_and_storage_as_in_chrome` hold Chrome's answers from such runs. Each replays the same extension and page in Chrominos.
 
+Later comparisons (ADR-0066) keep the extension and Chrome's answers side by side in `crates/chrominos-js/tests/extensions/<name>/`: the extension's files, and `expected*.txt`, Chrome's output one case per line. The unit test installs the same files and compares line for line, so a difference names its case.
+* `ports`: the content script runs its cases once the page is idle and writes them into `#out`; it asks the worker (`go-bg`) to run the `tabs.connect` cases against its tab. For `expected-multi.txt`, open `chrome-extension://<id>/ep.html` in a second tab first, then load the page with `#multi`. For `expected-close.txt`, load it with `#close`, wait for `#stage` to read `armed`, close the tab (`Target.closeTarget`), and read the worker's `closeLog`. `ports_as_in_chrome` and `port_into_closed_tab_as_in_chrome` replay them; the second removes the tab through `update_tabs`.
+* Timings in Chrome vary from run to run (the worker may be slow to start). Run a comparison twice and keep cases whose answers do not depend on timing, or give their waits a second of slack.
+
 The browser's side (ADR-0062) is compared by eye and by pixel against a headed scratch Chrome:
 1. Start Chrome as above but without `--headless`, at `--window-size=1000,700`. Load the extension over the pipe.
 2. Capture Chrome's window with `screencapture -l <window id>`. Capture the extensions page the same way at 1200 × 800 (`chrome://extensions`, with Developer mode turned on through `developerPrivate` or by hand in the scratch window).

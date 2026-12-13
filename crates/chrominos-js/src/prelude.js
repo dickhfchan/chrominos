@@ -8384,6 +8384,9 @@
       }
     },
     __vnow: () => vnow,
+    // After load the clock is the wall clock's at each task's start, so a
+    // timer set by a message or input handler counts from now (ADR-0066).
+    __setNow: (t) => { if (t > vnow) vnow = t; },
     // DevTools (ADR-0041): a protocol message for the page's agent, and
     // the console input the embedder evaluates around those two calls.
     __devtools: (json) => devtools.handle(json),

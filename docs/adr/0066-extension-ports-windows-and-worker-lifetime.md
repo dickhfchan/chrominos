@@ -1,0 +1,99 @@
+# ADR-0066: Extension ports, windows and the service worker's lifetime
+
+* Status: accepted
+* Date: 2026-12-13
+
+## Context
+ADR-0060 gave extensions one-off messages (`runtime.sendMessage`,
+`tabs.sendMessage`) but no long-lived connections. `runtime.connect`
+threw. Extensions that keep a channel open between a content script, the
+popup and the background worker could not run.
+
+Chrome's behaviour was recorded with test extensions in a scratch headless
+Chrome (TESTING › Extensions against Chrome). The extensions and Chrome's
+answers are kept in `crates/chrominos-js/tests/extensions/`.
+
+## Decision
+
+### Ports
+* **Opening.** `runtime.connect([extensionId], [connectInfo])` offers a
+  port to every other context of the extension: its worker and its pages,
+  as `sendMessage` does. `tabs.connect(tabId, [connectInfo])` offers it to
+  the extension's content scripts in that tab. `frameId` picks one frame
+  and `documentId` one document.
+* **Who receives.** Each context answers whether it had an `onConnect`
+  listener. A context without one drops out. When no one is left, the
+  opener's `onDisconnect` fires with `lastError` "Could not establish
+  connection. Receiving end does not exist." The same happens at once when
+  there is no context at all: no worker, a tab with no content script, an
+  unknown tab or frame, or another extension's id (`onConnectExternal` is
+  not offered).
+* **The browser side.** `extension_api` keeps a channel per port: the
+  opener's end and the receivers' ends. An end is a context, plus the
+  extension's world there for a content script. The channel id is
+  returned to the opener at once.
+* **Messages.** A message from the opener reaches every receiver. A
+  receiver's message reaches the opener only. The ordering holds because
+  each context's mail is a FIFO.
+* **The `Port` object.** It has Chrome's own properties, in Chrome's
+  order: `sender`, `onMessage`, `onDisconnect`, `name`, `disconnect`,
+  `postMessage`. The prototype has nothing but `constructor`.
+  * The opener's `sender` is `undefined`.
+  * A receiver's `sender` is `sendMessage`'s sender: `id`, `url`,
+    `origin`, plus `tab`, `frameId`, `documentId` and
+    `documentLifecycle` from a content script.
+* **What `postMessage` sends.** Messages travel as JSON, as Chrome's do:
+  * `undefined` and `NaN` arrive as `null`, a `Date` as its string, a
+    `Map` or `RegExp` as `{}`, and `toJSON` is used.
+  * A function, a symbol or a cyclic value throws "Could not serialize
+    message."
+  * No argument throws a `TypeError`, "Insufficient number of
+    arguments."
+  * Posting on a closed port throws "Attempting to use a disconnected
+    port object".
+* **Disconnecting.**
+  * `disconnect()` at any end closes the channel for everyone. The other
+    ends' `onDisconnect` fires without an error; the caller's own never
+    does. A second `disconnect()` does nothing.
+  * With two receivers (a worker and an extension page, say), the first
+    to disconnect closes the opener's port. Chrome does the same.
+  * A listener that throws does not disconnect.
+* **When a context ends.**
+  * A document navigated away, a closed tab or a stopped worker is
+    dropped from its channels.
+  * An opener that goes away closes its channels.
+  * A channel whose receivers have all gone disconnects its opener
+    without an error. Chrome does the same for a closed or navigated tab.
+  * A tab's removal (`update_tabs`) drops its documents' ends at once,
+    without waiting for the page thread to end.
+* **Argument checks.** The checks and their wording are Chrome's, as
+  `TypeError`s:
+  * `Error in invocation of runtime.connect(optional string extensionId,
+    optional object connectInfo): No matching signature.`
+  * `… Error at parameter 'connectInfo': Error at property 'name':
+    Invalid type: expected string, found integer.`
+  * `… Unexpected property: 'x'.`
+  * `… Invalid extension id: 'x'`
+
+### The clock after load
+Recording the ports cases showed a fault in the engine's timers. After load,
+the prelude's clock (`vnow`, which `performance.now()` also reads) moved
+forward only when a timer ran. A timer set by a message, input or mail
+handler therefore counted from the last timer's time, not from now. After a
+quiet second, `setTimeout(f, 1000)` fired at once.
+
+Each live task now starts by moving the clock to the wall clock's time,
+using a `__setNow(t)` hook (it never moves the clock back).
+
+## Consequences
+* Extensions that hold a port open now work, and their errors read as
+  Chrome's:
+  * a content script talking to the worker;
+  * a popup talking to its worker;
+  * the worker talking to a tab's content script.
+* **Ports are unordered across contexts.** A message posted on one port is
+  not ordered against a message on another, as in Chrome.
+* **Timers after load count from the moment they are set.** This affects
+  every page, not only extensions.
+* **Not done:** `runtime.onConnectExternal`, `connectNative` and
+  structured-clone messaging, which Chrome has only behind a flag.

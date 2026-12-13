@@ -32,6 +32,81 @@
     hasListeners() { return this.listeners.length > 0; }
   }
 
+  // Open ports here, by id (ids are the browser's, unique across
+  // contexts): `{ port, target }`.
+  const ports = new Map();
+  // Chrome's `Port`: own `sender`, `onMessage`, `onDisconnect`, `name`,
+  // `disconnect` and `postMessage` (in that order), nothing on its
+  // prototype.
+  class Port {}
+  function makePort(target, id, name, sender) {
+    const port = new Port();
+    let open = true;
+    const onDisconnect = new ChromeEvent();
+    const onMessage = new ChromeEvent();
+    const at = (args) => Object.assign({ ext: target.ext, port: id }, args);
+    Object.assign(port, {
+      sender,
+      onMessage,
+      onDisconnect,
+      name,
+      disconnect() {
+        if (!open) return;
+        open = false;
+        ports.delete(id);
+        call('port.close', at());
+      },
+      postMessage(message) {
+        if (arguments.length === 0) throw new TypeError('Insufficient number of arguments.');
+        if (!open) throw new Error('Attempting to use a disconnected port object');
+        // As JSON, `undefined` as null; what JSON can't hold is refused.
+        let text;
+        try { text = message === undefined ? 'null' : JSON.stringify(message); } catch (e) { text = undefined; }
+        if (text === undefined) throw new Error('Could not serialize message.');
+        call('port.post', at({ msg: JSON.parse(text) }));
+      },
+    });
+    ports.set(id, {
+      port,
+      target,
+      closed(error) {
+        if (!open) return;
+        open = false;
+        ports.delete(id);
+        const run = () => {
+          for (const l of onDisconnect.listeners.slice()) {
+            try { l(port); } catch (err) { console.error(err); }
+          }
+        };
+        if (error) target.api.withLastError(error, run);
+        else run();
+      },
+      message(m) {
+        if (!open) return;
+        for (const l of onMessage.listeners.slice()) {
+          try { l(m, port); } catch (err) { console.error(err); }
+        }
+      },
+    });
+    return port;
+  }
+
+  // Chrome's argument checks, as `Error in invocation of <signature>: …`.
+  const typeName = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v === 'number' ? (Number.isInteger(v) ? 'integer' : 'number') : typeof v);
+  function checkInfo(sig, info, props) {
+    if (info === undefined || info === null) return {};
+    for (const k of Object.keys(info)) {
+      if (!(k in props)) throw new TypeError(`${sig}: Error at parameter 'connectInfo': Unexpected property: '${k}'.`);
+      const v = info[k];
+      if (v === undefined || v === null) continue;
+      const t = typeName(v);
+      const want = props[k];
+      if (t !== want && !(want === 'number' && t === 'integer')) throw new TypeError(`${sig}: Error at parameter 'connectInfo': Error at property '${k}': Invalid type: expected ${want}, found ${t}.`);
+    }
+    return info;
+  }
+  const isInfo = (v) => v === undefined || v === null || (typeof v === 'object' && !Array.isArray(v));
+
   // The API of extension `id` for one context: `kind` is `content` (a
   // world), `page` or `background`.
   function makeApi(id, kind) {
@@ -90,7 +165,20 @@
         const p = target === id ? request('runtime.sendMessage', at({ message: json(message) })) : Promise.resolve({ error: 'Could not establish connection. Receiving end does not exist.' });
         return settle(p.then((r) => Object.assign({}, r, { value: reply(r) })), cb);
       },
-      connect() { throw new Error('runtime.connect is not supported in Chrominos yet.'); },
+      connect(...a) {
+        const sig = 'Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo)';
+        while (a.length && a[a.length - 1] === undefined) a.pop();
+        let target, info;
+        if (a.length === 1 && typeof a[0] !== 'string') info = a[0];
+        else [target, info] = a;
+        const ok = a.length <= 2 && (target === undefined || target === null || typeof target === 'string') && isInfo(info);
+        if (!ok) throw new TypeError(`${sig}: No matching signature.`);
+        info = checkInfo(sig, info, { name: 'string', includeTlsChannelId: 'boolean' });
+        if (typeof target === 'string' && !/^[a-p]{32}$/.test(target)) throw new TypeError(`${sig}: Invalid extension id: '${target}'`);
+        const name = info.name == null ? '' : info.name;
+        const port = call('runtime.connect', at({ name, target: target || id }));
+        return makePort(self(), port, name, undefined);
+      },
       onMessage: ev('runtime.onMessage'),
       onConnect: ev('runtime.onConnect'),
     });
@@ -118,6 +206,8 @@
     };
     const extension = { inIncognitoContext: false, getURL: runtime.getURL };
     const api = { events, deliver: null, runtime, storage, i18n, extension, withLastError };
+    // The context these calls are from (its world or the page itself).
+    const self = () => (kind === 'content' ? worlds.get(id) : own);
 
     if (kind === 'content') {
       const pc = pageChrome() || {};
@@ -152,6 +242,16 @@
         if (typeof t !== 'number') [t, props, cb] = [undefined, t, props];
         if (typeof props === 'function') [props, cb] = [undefined, props];
         return settle(request('tabs.reload', at({ tabId: tabId(t), props: json(props) || {} })), cb, () => undefined);
+      },
+      connect(...a) {
+        const sig = 'Error in invocation of tabs.connect(integer tabId, optional object connectInfo)';
+        while (a.length && a[a.length - 1] === undefined) a.pop();
+        const [t, info0] = a;
+        if (a.length < 1 || a.length > 2 || typeName(t) !== 'integer' || !isInfo(info0)) throw new TypeError(`${sig}: No matching signature.`);
+        const info = checkInfo(sig, info0, { name: 'string', frameId: 'integer', documentId: 'string' });
+        const name = info.name == null ? '' : info.name;
+        const port = call('tabs.connect', at({ tabId: t, name, frameId: info.frameId == null ? undefined : info.frameId, documentId: info.documentId == null ? undefined : info.documentId }));
+        return makePort(self(), port, name, undefined);
       },
       sendMessage(t, message, options, cb) {
         if (typeof options === 'function') [options, cb] = [undefined, options];
@@ -300,6 +400,22 @@
       }
       const target = m.world ? worldFor(m.world) : own;
       if (!target) return;
+      if (m.t === 'portMessage' || m.t === 'portClosed') {
+        const p = ports.get(m.port);
+        if (p && m.t === 'portMessage') p.message(m.msg);
+        else if (p) p.closed(m.error);
+        return;
+      }
+      if (m.t === 'connect') {
+        const listeners = target.api.events.get('runtime.onConnect').listeners.slice();
+        call('port.accept', { ext: target.ext, port: m.port, took: listeners.length > 0 });
+        if (!listeners.length) return;
+        const port = makePort(target, m.port, m.name, m.sender);
+        for (const l of listeners) {
+          try { l(port); } catch (err) { console.error(err); call('error', { ext: target.ext, message: `Uncaught ${String(err)}` }); }
+        }
+        return;
+      }
       if (m.t === 'message') deliverMessage(target, m);
       else if (m.t === 'event') fire(target, m.name, m.args || []);
       else if (m.t === 'exec') exec(target, m);

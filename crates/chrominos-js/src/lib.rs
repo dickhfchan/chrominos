@@ -147,6 +147,13 @@ pub struct ScriptOptions {
     /// paint it while scripts and their requests are still running
     /// (Chrome renders between tasks during a load).
     pub progress: Option<Progress>,
+    /// The document's HTML source. With it, the document is parsed again
+    /// as the scripts run, stopping at each one, so `document.write`
+    /// inserts at the parser's position (ADR-0067); the document passed in
+    /// then serves only to find and fetch the scripts up front (Blink's
+    /// preload scanner). Without it, the parsed document is revealed
+    /// script by script instead.
+    pub source: Option<std::sync::Arc<str>>,
 }
 
 /// A callback for [`ScriptOptions::progress`].
@@ -180,6 +187,7 @@ impl Default for ScriptOptions {
             media: None,
             worker_budgets: None,
             progress: None,
+            source: None,
         }
     }
 }
@@ -747,6 +755,16 @@ impl ScriptSession {
     }
 }
 
+/// The HTML serialization of `n` (its `outerHTML`), for tests that compare
+/// documents with Chrome's.
+#[doc(hidden)]
+#[must_use]
+pub fn outer_html(doc: &Document, n: NodeId) -> String {
+    let mut out = String::new();
+    host::serialize(doc, n, &mut out);
+    out
+}
+
 /// A JavaScript string literal for `s`.
 fn js_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -804,7 +822,27 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
             return (doc, report, None);
         }
     };
+    // `document_start` content scripts run before the parser adds anything
+    // to `<html>`: those loads reveal the parsed document instead.
+    let at_start = injections.iter().any(|i| i.run_at == extensions::RunAt::DocumentStart);
+    let incremental = opts.worker.is_none() && !at_start && opts.source.is_some();
+    // External scripts fetched up front, by URL, for the incremental parse.
+    let mut prefetched = Prefetched::new();
+    let (doc, sources) = if incremental {
+        for s in sources {
+            if let Source::External(url, _) = &s {
+                prefetched.entry(url.to_string()).or_default().push_back(s);
+            }
+        }
+        (Document::new(), Vec::new())
+    } else {
+        (doc, sources)
+    };
     let host = Rc::new(RefCell::new(Host::new(doc, base, opts.viewport, opts.echo_console)));
+    if incremental {
+        let src = opts.source.as_deref().unwrap_or_default();
+        host.borrow_mut().parser = Some(chrominos_html::IncrementalParser::new(src, true));
+    }
     host.borrow_mut().limits = opts.worker_budgets.unwrap_or((opts.script_budget, opts.page_budget));
     host.borrow_mut().framed = opts.framed;
     host.borrow_mut().parent_origin = opts.parent_origin.clone();
@@ -814,7 +852,9 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     host.borrow_mut().media.clone_from(&opts.media);
     host.borrow_mut().ctx = ctx;
     host.borrow_mut().worker.clone_from(&opts.worker);
-    host.borrow_mut().started.extend(parser_scripts.iter().copied());
+    if !incremental {
+        host.borrow_mut().started.extend(parser_scripts.iter().copied());
+    }
     let h2 = Rc::clone(&host);
     // Waiting for a response (`netTake` blocks during the load) is not
     // script time: it moves the running code's deadline back and is left
@@ -850,10 +890,13 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     // from it; Taobao's identity check loaded jQuery from the wrong place).
     // `defer` and `async` external scripts run after parsing, with the
     // whole document, in document order.
-    let (blocking, deferred): (Vec<_>, Vec<_>) = runnable.iter().copied().zip(sources).partition(|(n, _)| opts.worker.is_some() || !is_deferred(&host.borrow().doc, *n));
+    let (blocking, deferred): (Vec<_>, Vec<_>) = if incremental {
+        (Vec::new(), Vec::new())
+    } else {
+        runnable.iter().copied().zip(sources).partition(|(n, _)| opts.worker.is_some() || !is_deferred(&host.borrow().doc, *n))
+    };
     // `document_start` scripts see the document before the parser has
     // added anything to `<html>`.
-    let at_start = injections.iter().any(|i| i.run_at == extensions::RunAt::DocumentStart);
     let mut parsing = if at_start {
         let root = host.borrow().doc.document_element();
         ParserView::hold_back_inside(&mut host.borrow_mut().doc, root)
@@ -882,6 +925,9 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
             run.progress();
         }
         parsing.parse_through(&mut run.host.borrow_mut().doc, None);
+        if !incremental {
+            run.eval_hook("__fire('interactive')");
+        }
         for (n, source) in deferred {
             if run.out_of_time() {
                 break;
@@ -890,8 +936,15 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
             run.drain_pending();
             run.progress();
         }
+        if incremental {
+            run.parse_document(&mut prefetched);
+        }
         run.eval_hook("__fire('DOMContentLoaded')");
         run.inject(&injections, extensions::RunAt::DocumentEnd);
+        // `async` scripts not run while the parser waited run after
+        // DOMContentLoaded, before `load` (as Chrome does when they
+        // arrive while it parses).
+        run.run_async(&mut prefetched);
         run.inject(&injections, extensions::RunAt::DocumentIdle);
         if let Some(layout) = run.opts.layout.clone() {
             layout.0.before_load(&run.host.borrow().doc);
@@ -927,6 +980,9 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     }
     (doc, report, booted.then_some(run))
 }
+
+/// External scripts fetched before the incremental parse, by URL.
+type Prefetched = std::collections::HashMap<String, std::collections::VecDeque<Source>>;
 
 /// Whether a parser-inserted script runs after parsing: an external
 /// script with `defer` or `async` (both are ignored on inline scripts).
@@ -1342,6 +1398,111 @@ impl Runner {
         }
     }
 
+    /// Parses the document from its source, running each script as the
+    /// parser reaches it (ADR-0067): parser-blocking ones at once, with the
+    /// insertion point after them; `defer` ones after parsing; `async`
+    /// ones when the parser next waits for the network.
+    fn parse_document(&mut self, prefetched: &mut Prefetched) {
+        self.host.borrow_mut().parser_driven = true;
+        loop {
+            let pause = {
+                let mut h = self.host.borrow_mut();
+                let h = &mut *h;
+                match h.parser.as_mut() {
+                    Some(p) => p.pump(&mut h.doc, false),
+                    None => chrominos_html::Pause::End,
+                }
+            };
+            let chrominos_html::Pause::Script(n) = pause else { break };
+            self.host.borrow_mut().started.insert(n);
+            let (classic, deferred, async_) = {
+                let h = self.host.borrow();
+                let async_ = h.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
+                (is_classic_script(&h.doc, n), is_deferred(&h.doc, n), async_)
+            };
+            if !classic || self.out_of_time() {
+                continue;
+            }
+            if deferred {
+                let mut h = self.host.borrow_mut();
+                if async_ { h.parser_async.push(n) } else { h.parser_deferred.push(n) }
+                continue;
+            }
+            let mut waited = self.run_parser_blocking(n, prefetched);
+            // External scripts `document.write` added block the parser too.
+            loop {
+                let pending = self.host.borrow_mut().parser_pending.take();
+                let Some(p) = pending else { break };
+                self.run_parser_blocking(p, prefetched);
+                waited = true;
+            }
+            if waited {
+                self.run_async(prefetched);
+            }
+            self.progress();
+        }
+        self.host.borrow_mut().parser_driven = false;
+        self.eval_hook("__fire('interactive')");
+        let deferred = std::mem::take(&mut self.host.borrow_mut().parser_deferred);
+        for n in deferred {
+            if self.out_of_time() {
+                break;
+            }
+            let source = self.parser_source(n, prefetched);
+            self.execute(n, source);
+            self.drain_pending();
+            self.progress();
+        }
+    }
+
+    /// Runs a script the parser stopped at, with the insertion point just
+    /// after it; whether it was external (the parser waited for it).
+    fn run_parser_blocking(&mut self, n: NodeId, prefetched: &mut Prefetched) -> bool {
+        let source = self.parser_source(n, prefetched);
+        let external = matches!(source, Source::External(..) | Source::BadSrc);
+        if let Some(p) = self.host.borrow_mut().parser.as_mut() {
+            p.push_insertion_point();
+        }
+        self.execute(n, source);
+        self.drain_pending();
+        if let Some(p) = self.host.borrow_mut().parser.as_mut() {
+            p.pop_insertion_point();
+        }
+        external
+    }
+
+    /// Runs the `async` scripts the parser has reached.
+    fn run_async(&mut self, prefetched: &mut Prefetched) {
+        let ready = std::mem::take(&mut self.host.borrow_mut().parser_async);
+        for n in ready {
+            if self.out_of_time() {
+                break;
+            }
+            let source = self.parser_source(n, prefetched);
+            self.execute(n, source);
+            self.drain_pending();
+        }
+    }
+
+    /// The source of a script the parser made: fetched up front if the
+    /// first parse found it, else now (`document.write` added it).
+    fn parser_source(&mut self, n: NodeId, prefetched: &mut Prefetched) -> Source {
+        let found = {
+            let h = self.host.borrow();
+            script_source(&h.doc, n, h.base.as_ref()).ok_or_else(|| h.doc.text_content(n))
+        };
+        match found {
+            Err(text) => Source::Inline(text),
+            Ok(Err(())) => Source::BadSrc,
+            Ok(Ok(url)) => prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front).unwrap_or_else(|| {
+                let t = Instant::now();
+                let r = fetch(&url);
+                self.report.fetch_time += t.elapsed();
+                Source::External(url, r)
+            }),
+        }
+    }
+
     /// Runs one script element's source.
     fn execute(&mut self, n: NodeId, source: Source) {
         if matches!(source, Source::BadSrc) {
@@ -1353,6 +1514,10 @@ impl Runner {
             Source::Inline(t) => (self.host.borrow().base.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string), Ok(t)),
             Source::External(url, r) => (url.to_string(), r),
         };
+        let external = text.is_ok() && self.host.borrow().doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some());
+        if external {
+            self.host.borrow_mut().ignore_destructive_writes += 1;
+        }
         let ok = match text {
             Ok(text) => {
                 self.host.borrow_mut().current_script = Some(n);
@@ -1384,6 +1549,9 @@ impl Runner {
                 false
             }
         };
+        if external {
+            self.host.borrow_mut().ignore_destructive_writes -= 1;
+        }
         let is_external = self.host.borrow().doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some());
         if is_external {
             self.eval_hook(&format!("__scriptDone({}, {ok})", n.index()));

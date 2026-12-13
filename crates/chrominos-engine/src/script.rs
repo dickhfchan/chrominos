@@ -64,7 +64,9 @@ fn window_limit(var: &str, default: std::time::Duration) -> std::time::Duration 
     std::env::var(var).ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, std::time::Duration::from_secs)
 }
 
-pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media, progress: Option<chrominos_js::Progress>) -> Ran {
+/// `source` is the document's HTML: with it the document is parsed again
+/// as its scripts run, so `document.write` lands where the parser is.
+pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media, progress: Option<chrominos_js::Progress>) -> Ran {
     let interactive = INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed);
     let defaults = chrominos_js::ScriptOptions::default();
     let opts = chrominos_js::ScriptOptions {
@@ -79,6 +81,7 @@ pub fn run(doc: &mut Document, base: Option<&Url>, viewport: Viewport, layout: c
         layout: Some(layout),
         media: Some(media),
         progress,
+        source: source.map(std::sync::Arc::from),
         worker_budgets: interactive.then_some(WINDOW_WORKER_BUDGETS),
         ..chrominos_js::ScriptOptions::default()
     };

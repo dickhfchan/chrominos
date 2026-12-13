@@ -12,7 +12,7 @@
   // Changes to anything layout depends on, counted: observers recompute
   // only after one (or now and then, for changes the embedder made).
   let layoutGeneration = 0;
-  const mutatingOps = new Set(['insert', 'remove', 'setAttr', 'removeAttr', 'setTextContent', 'setInnerHTML', 'touch', 'attachShadow', 'ceDefined', 'adoptSheets', 'popover', 'scrollSet']);
+  const mutatingOps = new Set(['docWrite', 'docWriteResume', 'docOpen', 'docClose', 'insert', 'remove', 'setAttr', 'removeAttr', 'setTextContent', 'setInnerHTML', 'touch', 'attachShadow', 'ceDefined', 'adoptSheets', 'popover', 'scrollSet']);
   const H = (op, ...args) => {
     if (mutatingOps.has(op)) layoutGeneration++;
     const result = hostCall(op, ...args);
@@ -3168,19 +3168,50 @@
       return new cls('');
     }
     hasFocus() { return true; }
-    // `document.write` inserts after the running script (or at the end of
-    // <body> outside a script); the real algorithm feeds the parser.
-    write(...parts) {
-      const frag = wrap(H('parseFragment', parts.join('')));
-      const s = this.currentScript;
-      if (s && s.parentNode) insert(s.parentNode, frag, s.nextSibling);
-      else if (this.body) insert(this.body, frag, null);
+    // HTML §8.4.3 `document.write`: the text goes into the parser's input
+    // at the insertion point and is parsed at once (ADR-0067). Inline
+    // scripts it contains run before `write` returns; an external one
+    // blocks the parser until the running script is done. Without an
+    // insertion point, a write from an external script does nothing and
+    // any other opens the document anew.
+    write(...parts) { docWrite(this, parts.map(String).join('')); }
+    writeln(...parts) { docWrite(this, parts.map(String).join('') + '\n'); }
+    open() {
+      if (this === document && H('docOpen')) docState = 'loading';
+      return this;
     }
-    writeln(...parts) { this.write(...parts, '\n'); }
-    open() { return this; }
-    close() {}
+    close() {
+      if (this !== document) return;
+      runWritten(H('docClose'));
+      if (H('parserFinished') && docState === 'loading') docState = 'complete';
+    }
   }
   defineMixin(Document, parentNodeMixin);
+  // Runs the scripts the parser stops at while parsing written text,
+  // each before the parser goes on (`docWriteResume`).
+  function runWritten(r) {
+    while (r) {
+      const [id, text] = r;
+      const previous = H('setCurrentScript', id);
+      try { (0, eval)(text); } catch (e) { reportError(e); } finally { H('setCurrentScript', previous); }
+      r = H('docWriteResume');
+    }
+  }
+  function docWrite(doc, text) {
+    if (doc !== document) return;
+    const state = H('parserState');
+    if (state === 'ignore') return;
+    if (state === 'legacy') {
+      // A document parsed whole up front (no source): after the script.
+      const frag = wrap(H('parseFragment', text));
+      const s = doc.currentScript;
+      if (s && s.parentNode) insert(s.parentNode, frag, s.nextSibling);
+      else if (doc.body) insert(doc.body, frag, null);
+      return;
+    }
+    if (state === 'open') doc.open();
+    runWritten(H('docWrite', text));
+  }
   Object.defineProperty(Document.prototype, 'cookie', {
     get() { return H('cookieGet'); },
     set(v) { H('cookieSet', String(v)); },
@@ -8696,10 +8727,14 @@
     __transitions: runTransitions,
     __fire(type) {
       if (isWorker) return; // a worker has no document to load
-      if (type === 'DOMContentLoaded') {
+      // HTML §13.2.7 "the end": parsing done, `interactive`, then the
+      // deferred scripts, then DOMContentLoaded.
+      if (type === 'interactive' || (type === 'DOMContentLoaded' && docState === 'loading')) {
         startParserMedia();
         docState = 'interactive';
         document.dispatchEvent(new Event('readystatechange'));
+      }
+      if (type === 'DOMContentLoaded') {
         document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
       } else if (type === 'load') {
         // The parser's stylesheets have loaded before the window has.

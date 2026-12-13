@@ -63,7 +63,7 @@ layer 0   chrominos-css  chrominos-dom   chrominos-text (fontdb, rustybuzz)   ch
 | Crate | Responsibility | Blink/Chromium counterpart |
 |---|---|---|
 | `chrominos-dom` | Arena DOM tree, traversal, `debug_tree` ([ADR-0001](../adr/0001-arena-dom.md)); shadow roots, template contents, slot assignment and the flat tree ([ADR-0019](../adr/0019-custom-elements-and-shadow-dom.md)) | `core/dom` (`TreeScope`, `SlotAssignment`, `FlatTreeTraversal`) |
-| `chrominos-html` | WHATWG tokenizer, entities, tree builder (with SVG foreign content, template contents and declarative shadow roots) | `core/html/parser` |
+| `chrominos-html` | WHATWG tokenizer, entities, tree builder (with SVG foreign content, template contents and declarative shadow roots) | `core/html/parser`; an incremental parser that stops after each `</script>` and takes `document.write` input at its insertion point ([ADR-0067](../adr/0067-incremental-parsing-and-document-write.md)) |
 | `chrominos-css` | CSS Syntax 3 tokenizer, rules, selectors, typed property values, media queries | `core/css/parser`, `core/css/properties` |
 | `chrominos-style` | Cascade (rules indexed by id/class/type, as Blink's `RuleSet`; one rule scope per shadow tree with `:host` and `::slotted()` rules, over the flat tree), inheritance, computed values, UA sheet, `@container` conditions against the container sizes the engine passes in | `core/css/resolver` (`ScopedStyleResolver`), `html.css` |
 | `chrominos-text` | Font database, family resolution, metrics, shaping, glyph outlines; web fonts (WOFF 1.0 here, WOFF 2.0 through the pure-Rust `wuff` crate), variable fonts instanced by weight | `platform/fonts` (+ HarfBuzz) |

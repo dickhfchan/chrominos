@@ -286,7 +286,13 @@ storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
 compilation, imports, link errors and traps, settling order, every
 `compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
 QuickJS, which has no WebAssembly) and
-`formtables` (FR-JS-27, ADR-0065: select.options and the select and
+`docwrite` (FR-JS-1, FR-JS-28, ADR-0067: whole pages rather than
+expressions — `tests/docwrite/pages/*.html` with their `_*.js` scripts,
+loaded from file:// with their source; the document each ends with is
+compared with Chrome's, recorded by `scripts/page-oracle.py docwrite`:
+written markup, synchronous and blocking written scripts, ad chains,
+ignored writes, open/close, and the order of blocking, async and defer
+scripts around DOMContentLoaded; 20 pages), `formtables` (FR-JS-27, ADR-0065: select.options and the select and
 option members, add/remove/length and indexed setters with Chrome's
 errors, tables' sections, rows and cells and their insert/delete members,
 fieldset.elements, datalist.options, map.areas; 60 cases), `collections` (FR-JS-26, ADR-0065: NodeList, HTMLCollection,

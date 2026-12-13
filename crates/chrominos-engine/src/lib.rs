@@ -462,7 +462,7 @@ impl Page {
                     }
                 });
             }
-            let ran = if scripting { script::run(&mut document, base_url.as_ref(), viewport, shared.handle(), media.clone(), progress) } else { script::Ran::default() };
+            let ran = if scripting { script::run(&mut document, Some(html), base_url.as_ref(), viewport, shared.handle(), media.clone(), progress) } else { script::Ran::default() };
             scripts_done.store(true, std::sync::atomic::Ordering::Release);
             ran
         });

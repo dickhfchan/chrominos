@@ -58,6 +58,22 @@ pub(crate) struct Host {
     pub pending: Vec<NodeId>,
     /// The script being run (`document.currentScript`).
     pub current_script: Option<NodeId>,
+    /// The document's parser while it parses incrementally (ADR-0067):
+    /// the load's own, or a script-created one after `document.open`.
+    pub(crate) parser: Option<chrominos_html::IncrementalParser>,
+    /// Whether the load drives `parser` (it runs the external scripts the
+    /// parser stops at); otherwise `document.write` runs them itself.
+    pub(crate) parser_driven: bool,
+    /// An external script `document.write` added, which blocks the
+    /// parser until the load runs it (HTML's "pending parsing-blocking
+    /// script").
+    pub(crate) parser_pending: Option<NodeId>,
+    /// `defer` and `async` external scripts the parser has reached.
+    pub(crate) parser_deferred: Vec<NodeId>,
+    pub(crate) parser_async: Vec<NodeId>,
+    /// HTML's ignore-destructive-writes counter: while an external script
+    /// runs, `document.write` without an insertion point does nothing.
+    pub(crate) ignore_destructive_writes: u32,
     /// Console messages and uncaught errors, in order.
     pub console: Vec<String>,
     /// DevTools protocol messages (replies and events) for the embedder
@@ -187,7 +203,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -793,6 +809,57 @@ impl Host {
                 id(clone_node(&mut self.doc, n, deep))
             }),
             "currentScript" => opt(self.current_script),
+            // document.write and friends (HTML §8.4, ADR-0067).
+            "parserState" => HostValue::String(
+                match &self.parser {
+                    Some(p) if p.has_insertion_point() => "insert",
+                    _ if self.ignore_destructive_writes > 0 => "ignore",
+                    Some(p) if !p.is_finished() => "ignore",
+                    None if !self.live => "legacy",
+                    _ => "open",
+                }
+                .to_owned(),
+            ),
+            "docWrite" => {
+                let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+                if !p.write(&s(0)) || self.parser_pending.is_some() {
+                    return HostValue::Null;
+                }
+                self.pump_written()
+            }
+            "docWriteResume" => {
+                let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+                p.pop_insertion_point();
+                if self.parser_pending.is_some() {
+                    return HostValue::Null;
+                }
+                self.pump_written()
+            }
+            "docOpen" => {
+                if self.parser.as_ref().is_some_and(|p| !p.is_finished()) {
+                    return HostValue::Bool(false);
+                }
+                // HTML §8.4.1 "document open steps": the document's
+                // children go, and a script-created parser takes input.
+                let root = self.doc.root();
+                let kids: Vec<NodeId> = self.doc.children(root).collect();
+                for k in kids {
+                    self.doc.detach(k);
+                }
+                self.parser = Some(chrominos_html::IncrementalParser::open(true));
+                self.parser_driven = false;
+                self.parser_pending = None;
+                HostValue::Bool(true)
+            }
+            "docClose" => {
+                let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+                if p.is_finished() || self.parser_driven {
+                    return HostValue::Null;
+                }
+                p.close();
+                self.pump_written()
+            }
+            "parserFinished" => HostValue::Bool(self.parser.as_ref().is_none_or(chrominos_html::IncrementalParser::is_finished)),
             // Inline scripts an insertion made ready, for the prelude to
             // run before the inserting call returns.
             "inlineReady" => HostValue::Bool(!self.inline_ready.is_empty()),
@@ -1431,6 +1498,50 @@ impl Host {
         self.started.extend(scripts);
     }
 
+    /// Parses what `document.write` inserted, up to the insertion point
+    /// (to the end, once a script-created parser is closed). Stops at an
+    /// inline script, returning `[id, text]` for the prelude to run before
+    /// `write` returns (with the insertion point after it, until
+    /// `docWriteResume`); at an external one, which blocks the parser until
+    /// the load runs it, or runs now (fetched) in a script-created parser.
+    fn pump_written(&mut self) -> HostValue {
+        loop {
+            let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+            let bounded = p.insertion_point().is_some();
+            let chrominos_html::Pause::Script(n) = p.pump(&mut self.doc, bounded) else { return HostValue::Null };
+            self.started.insert(n);
+            if !crate::is_classic_script(&self.doc, n) {
+                continue;
+            }
+            let src = crate::script_source(&self.doc, n, self.base.as_ref());
+            let text = match src {
+                None => self.doc.text_content(n),
+                Some(Err(())) => continue,
+                Some(Ok(url)) => {
+                    if self.parser_driven {
+                        if crate::is_deferred(&self.doc, n) {
+                            let async_ = self.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
+                            if async_ { self.parser_async.push(n) } else { self.parser_deferred.push(n) }
+                        } else {
+                            self.parser_pending = Some(n);
+                            return HostValue::Null;
+                        }
+                        continue;
+                    }
+                    match crate::fetch(&url) {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if let Some(p) = self.parser.as_mut() {
+                p.push_insertion_point();
+            }
+            #[allow(clippy::cast_precision_loss)]
+            return HostValue::Array(vec![HostValue::Number(n.index() as f64), HostValue::String(text)]);
+        }
+    }
+
     /// Queues connected, not-yet-started scripts in `n`'s subtree (HTML
     /// "prepare the script element" on insertion).
     fn queue_scripts(&mut self, n: NodeId) {
@@ -1519,7 +1630,7 @@ fn clone_node(doc: &mut Document, node: NodeId, deep: bool) -> NodeId {
 }
 
 /// HTML fragment serialization (HTML §13.3), simplified: no namespaces.
-fn serialize(doc: &Document, n: NodeId, out: &mut String) {
+pub(crate) fn serialize(doc: &Document, n: NodeId, out: &mut String) {
     match &doc.node(n).data {
         NodeData::Element(e) if e.local_name == FRAGMENT => {
             for c in doc.children(n).collect::<Vec<_>>() {
@@ -1529,7 +1640,7 @@ fn serialize(doc: &Document, n: NodeId, out: &mut String) {
         NodeData::Element(e) => {
             let _ = write!(out, "<{}", e.local_name);
             for a in &e.attributes {
-                let _ = write!(out, " {}=\"{}\"", a.name, a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;"));
+                let _ = write!(out, " {}=\"{}\"", a.name, a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;").replace('<', "&lt;").replace('>', "&gt;"));
             }
             out.push('>');
             if chrominos_html::VOID_ELEMENTS.contains(&e.local_name.as_str()) {

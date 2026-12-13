@@ -53,6 +53,26 @@ enum TextMode {
     RawText,
 }
 
+/// Where a [`Tokenizer`] is, so it can be rebuilt over a longer input
+/// (`document.write` inserts text the parser has not reached yet).
+#[derive(Clone, Debug)]
+pub struct TokenizerState {
+    /// Byte offset of the next input character.
+    pub pos: usize,
+    mode: TextMode,
+    appropriate_end_tag: String,
+    scripting: bool,
+}
+
+impl TokenizerState {
+    /// Whether the tokenizer is inside a raw-text or RCDATA element (a
+    /// `<script>` whose end tag it has not seen).
+    #[must_use]
+    pub fn in_text_element(&self) -> bool {
+        self.mode != TextMode::Data
+    }
+}
+
 /// Streaming HTML tokenizer over a `&str`.
 pub struct Tokenizer<'a> {
     src: &'a str,
@@ -70,6 +90,19 @@ impl<'a> Tokenizer<'a> {
     #[must_use]
     pub fn new(src: &'a str) -> Self {
         Self { src, pos: 0, mode: TextMode::Data, appropriate_end_tag: String::new(), scripting: false }
+    }
+
+    /// A tokenizer over `src` continuing from `state` (taken from a
+    /// tokenizer over a prefix-compatible input).
+    #[must_use]
+    pub fn resume(src: &'a str, state: TokenizerState) -> Self {
+        Self { src, pos: state.pos, mode: state.mode, appropriate_end_tag: state.appropriate_end_tag, scripting: state.scripting }
+    }
+
+    /// Where this tokenizer is.
+    #[must_use]
+    pub fn state(&self) -> TokenizerState {
+        TokenizerState { pos: self.pos, mode: self.mode, appropriate_end_tag: self.appropriate_end_tag.clone(), scripting: self.scripting }
     }
 
     /// Sets the scripting flag: when on, `<noscript>` content is tokenized

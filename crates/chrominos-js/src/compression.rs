@@ -86,13 +86,12 @@ fn gzip_body(d: &[u8]) -> Option<&[u8]> {
 /// Inflates the raw deflate stream at the start of `d`; returns the output
 /// and how many input bytes it used.
 fn inflate_prefix(d: &[u8]) -> Option<(Vec<u8>, usize)> {
-    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
     let mut st = DecompressorOxide::new();
     let mut out = vec![0u8; d.len().saturating_mul(4).max(1024)];
     let (mut inp, mut outp) = (0usize, 0usize);
     loop {
-        let (status, used, wrote) =
-            decompress(&mut st, &d[inp..], &mut out, outp, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+        let (status, used, wrote) = decompress(&mut st, &d[inp..], &mut out, outp, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
         inp += used;
         outp += wrote;
         match status {

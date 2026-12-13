@@ -71,7 +71,13 @@ fn is_row_group(d: Display) -> bool {
 
 fn rows_of(t: &LayoutBox) -> Vec<RowAt> {
     let row_at = |group: Option<usize>, index: usize, r: &LayoutBox, carry: &mut Vec<usize>| {
-        let ks: Vec<usize> = r.children.iter().enumerate().filter(|(_, c)| c.style.display == Display::TableCell && !c.style.is_out_of_flow()).map(|(k, _)| k).collect();
+        let ks: Vec<usize> = r
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.style.display == Display::TableCell && !c.style.is_out_of_flow())
+            .map(|(k, _)| k)
+            .collect();
         let spans: Vec<(u16, u16)> = ks.iter().map(|&k| (r.children[k].colspan, r.children[k].rowspan)).collect();
         let cells = ks.iter().zip(crate::table::place(&spans, carry)).map(|(&k, (col, span, rows))| (k, col, span, rows)).collect();
         RowAt { group, index, cells }
@@ -103,8 +109,13 @@ fn rows_of(t: &LayoutBox) -> Vec<RowAt> {
         carry.clear();
         if is_row_group(d) {
             let mut carry = Vec::new();
-            let mut rows: Vec<RowAt> =
-                c.children.iter().enumerate().filter(|(_, r)| r.style.display == Display::TableRow).map(|(ri, r)| row_at(Some(gi), ri, r, &mut carry)).collect();
+            let mut rows: Vec<RowAt> = c
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.style.display == Display::TableRow)
+                .map(|(ri, r)| row_at(Some(gi), ri, r, &mut carry))
+                .collect();
             clamp(&mut rows);
             match d {
                 Display::TableHeaderGroup if head.is_none() => head = Some(rows),

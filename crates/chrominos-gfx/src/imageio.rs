@@ -35,7 +35,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     // for (8 bits per component, RGBA, premultiplied), and outlives the
     // context, which is dropped at the end of this function, before
     // `pixels` is moved out.
-    let context = unsafe { CGBitmapContextCreate(pixels.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), CGImageAlphaInfo::PremultipliedLast.0) }?;
+    let context =
+        unsafe { CGBitmapContextCreate(pixels.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), CGImageAlphaInfo::PremultipliedLast.0) }?;
     #[allow(clippy::cast_precision_loss)]
     let rect = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w as f64, height: h as f64 } };
     CGContext::draw_image(Some(&context), rect, Some(&image));

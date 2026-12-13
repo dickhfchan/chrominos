@@ -32,17 +32,17 @@
 //! assert!(doc.text_content(body).starts_with("new"));
 //! ```
 
-pub mod engine;
 mod bytecode;
-mod host;
-mod layout;
 mod canvas;
 mod compression;
 mod crypto;
+pub mod engine;
+mod host;
+mod layout;
 mod mail;
 mod net;
-mod storage;
 pub mod quickjs;
+mod storage;
 pub mod v8;
 
 /// The engine scripts run on: V8, or QuickJS with
@@ -76,9 +76,9 @@ pub(crate) fn device_scale() -> f64 {
 }
 pub(crate) mod worker;
 
+pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
 pub use mail::{clock, set_mail_waker};
 pub use worker::WorkerInit;
-pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
 
 use chrominos_dom::{Document, NodeId};
 use engine::HostValue;
@@ -707,7 +707,11 @@ impl ScriptSession {
         mail::has_mail(self.ctx)
     }
 
-    fn round_trip(&self, doc: &mut Document, cmd: impl FnOnce(Document, std::sync::mpsc::Sender<(Document, InputOutcome)>) -> Command) -> InputOutcome {
+    fn round_trip(
+        &self,
+        doc: &mut Document,
+        cmd: impl FnOnce(Document, std::sync::mpsc::Sender<(Document, InputOutcome)>) -> Command,
+    ) -> InputOutcome {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         if self.tx.send(cmd(std::mem::take(doc), reply_tx)).is_err() {
             return InputOutcome { default_allowed: true, ..InputOutcome::default() };
@@ -810,9 +814,20 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
     // from it; Taobao's identity check loaded jQuery from the wrong place).
     // `defer` and `async` external scripts run after parsing, with the
     // whole document, in document order.
-    let (blocking, deferred): (Vec<_>, Vec<_>) = runnable.iter().copied().zip(sources).partition(|(n, _)| opts.worker.is_some() || !is_deferred(&host.borrow().doc, *n));
+    let (blocking, deferred): (Vec<_>, Vec<_>) =
+        runnable.iter().copied().zip(sources).partition(|(n, _)| opts.worker.is_some() || !is_deferred(&host.borrow().doc, *n));
     let mut parsing = ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n));
-    let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new(), last_progress: None };
+    let mut run = Runner {
+        engine,
+        host: Rc::clone(&host),
+        report,
+        opts,
+        live_clock: None,
+        net_wait,
+        load_net_waited: Duration::ZERO,
+        loading: Vec::new(),
+        last_progress: None,
+    };
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
     }
@@ -1417,11 +1432,7 @@ impl Runner {
     /// brought up to date if the page transitions anything, and the
     /// transitions that started get their events and timers.
     fn update_transitions(&mut self) {
-        let due = if self.live_clock.is_some() {
-            None
-        } else {
-            Some(self.eval_hook("__nextDue()").as_number().unwrap_or(f64::INFINITY))
-        };
+        let due = if self.live_clock.is_some() { None } else { Some(self.eval_hook("__nextDue()").as_number().unwrap_or(f64::INFINITY)) };
         if self.host.borrow_mut().check_transitions(due) {
             self.eval_hook("__transitions()");
         }
@@ -1480,7 +1491,11 @@ mod tests {
               new Date(0).toLocaleDateString('en-US', { timeZone: 'UTC' }), 'a'.localeCompare('B'), typeof __host, typeof __intlHost];\
             document.getElementById('o').textContent = out.join('|');</script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
-        assert!(body_html(&doc).contains("<p id=\"o\">false|mine|object|25%|mine|1/1/1970|-1|undefined|undefined</p>"), "{}", body_html(&doc));
+        assert!(
+            body_html(&doc).contains("<p id=\"o\">false|mine|object|25%|mine|1/1/1970|-1|undefined|undefined</p>"),
+            "{}",
+            body_html(&doc)
+        );
     }
 
     #[test]
@@ -1669,7 +1684,11 @@ mod tests {
                     "/hex" => ("200 OK", "", format!("{}|{ctype}", body.iter().map(|b| format!("{b:02x}")).collect::<String>())),
                     "/bin" => {
                         let bytes = b"\xEF\xBB\xBF\x00\xFF\x80A";
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
                         let _ = stream.write_all(bytes);
                         continue;
                     }
@@ -1685,7 +1704,11 @@ mod tests {
                     }
                     _ => ("404 Not Found", "", "nope".to_owned()),
                 };
-                let _ = write!(stream, "HTTP/1.1 {status}\r\n{extra}X-Server: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n{extra}X-Server: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
             }
         });
         format!("http://{addr}/")
@@ -1726,7 +1749,13 @@ mod tests {
         );
         assert!(r.errors.is_empty(), "{:?} {:?}", r.errors, r.console);
         let t = output(&doc);
-        for part in ["sync POST|sync|body;", "200 true POST|yes|hi t;", "json 2 true /json;", "missing 404 false;", "xhr 200 2 1234 application/json;"] {
+        for part in [
+            "sync POST|sync|body;",
+            "200 true POST|yes|hi t;",
+            "json 2 true /json;",
+            "missing 404 false;",
+            "xhr 200 2 1234 application/json;",
+        ] {
             assert!(t.contains(part), "{part:?} missing from {t:?}");
         }
         assert!(t.starts_with("sync"), "synchronous XHR completes first: {t}");
@@ -1760,7 +1789,10 @@ mod tests {
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
                         return;
                     }
-                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n");
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n"
+                    );
                     let _ = stream.flush();
                     let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(4));
                     let _ = write!(stream, "5\r\n-rest\r\n0\r\n\r\n");
@@ -1817,7 +1849,10 @@ mod tests {
             let mut r = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             while r.read_line(&mut line).unwrap_or(0) > 0 && !line.ends_with("\r\n\r\n") {}
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n");
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n"
+            );
             let _ = stream.flush();
             // Within the 50 ms throttle of the first event; the end later.
             std::thread::sleep(Duration::from_millis(30));
@@ -1888,12 +1923,24 @@ mod tests {
                     }
                 }
                 let (cors, body) = match path.as_str() {
-                    "/set" => (format!("Set-Cookie: credtest=abc; Path=/\r\nAccess-Control-Allow-Origin: {page}\r\nAccess-Control-Allow-Credentials: true\r\n"), "set".to_owned()),
-                    "/who" => (format!("Access-Control-Allow-Origin: {page}\r\nAccess-Control-Allow-Credentials: true\r\n"), format!("[{cookie}]")),
+                    "/set" => (
+                        format!(
+                            "Set-Cookie: credtest=abc; Path=/\r\nAccess-Control-Allow-Origin: {page}\r\nAccess-Control-Allow-Credentials: true\r\n"
+                        ),
+                        "set".to_owned(),
+                    ),
+                    "/who" => (
+                        format!("Access-Control-Allow-Origin: {page}\r\nAccess-Control-Allow-Credentials: true\r\n"),
+                        format!("[{cookie}]"),
+                    ),
                     "/who-star" => ("Access-Control-Allow-Origin: *\r\n".to_owned(), format!("[{cookie}]")),
                     _ => (format!("Access-Control-Allow-Origin: {page}\r\n"), format!("[{cookie}]")),
                 };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{cors}Content-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{cors}Content-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
             }
         });
         format!("http://{addr}/")
@@ -1938,8 +1985,16 @@ mod tests {
             "set;default [];include [credtest=abc];omit [];star TypeError;nocred TypeError;xhr [credtest=abc];xhr-plain [];include omit;\
              TypeError: Failed to construct 'Request': Failed to read the 'credentials' property from 'RequestInit': The provided value 'bogus' is not a valid enum value of type RequestCredentials.;"
         );
-        assert!(r.console.iter().any(|l| l.contains("must not be the wildcard '*' when the request's credentials mode is 'include'")), "{:?}", r.console);
-        assert!(r.console.iter().any(|l| l.contains("is '' which must be 'true' when the request's credentials mode is 'include'")), "{:?}", r.console);
+        assert!(
+            r.console.iter().any(|l| l.contains("must not be the wildcard '*' when the request's credentials mode is 'include'")),
+            "{:?}",
+            r.console
+        );
+        assert!(
+            r.console.iter().any(|l| l.contains("is '' which must be 'true' when the request's credentials mode is 'include'")),
+            "{:?}",
+            r.console
+        );
     }
 
     /// A server answering `n` requests with the request metadata headers
@@ -1973,7 +2028,11 @@ mod tests {
                     .map(|k| format!("{k}={}", got.get(*k).map_or("None", String::as_str)))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                    out.len()
+                );
             }
         });
         format!("http://{addr}/")
@@ -2004,7 +2063,9 @@ mod tests {
             &page,
         );
         assert!(r.errors.is_empty(), "{:?}", r.errors);
-        let meta = |o: &str, referer: &str, site: &str| format!("origin={o} referer={referer} sec-fetch-site={site} sec-fetch-mode=cors sec-fetch-dest=empty");
+        let meta = |o: &str, referer: &str, site: &str| {
+            format!("origin={o} referer={referer} sec-fetch-site={site} sec-fetch-mode=cors sec-fetch-dest=empty")
+        };
         assert_eq!(
             output(&doc),
             format!(
@@ -2107,7 +2168,10 @@ mod tests {
             "http://127.0.0.1:1/t.html",
         );
         assert!(r.errors.is_empty(), "{:?}", r.errors);
-        assert_eq!(doc.text_content(by_id(&doc, "o")), "a:2:2:false:window b:3:var:true c:SCRIPT:6 defer:4+later end:SCRIPT,later,SCRIPT,added,o,SCRIPT");
+        assert_eq!(
+            doc.text_content(by_id(&doc, "o")),
+            "a:2:2:false:window b:3:var:true c:SCRIPT:6 defer:4+later end:SCRIPT,later,SCRIPT,added,o,SCRIPT"
+        );
     }
 
     /// `element.attributes` is a live `NamedNodeMap` read by index or by
@@ -2187,7 +2251,11 @@ document.getElementById('o').textContent = out.join(' | ');
                 }
                 std::thread::sleep(Duration::from_millis(800));
                 let body = "document.body.append(Object.assign(document.createElement('p'), { id: 'late' }));";
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
             }
         });
         let html = format!(
@@ -2197,7 +2265,8 @@ document.getElementById('o').textContent = out.join(' | ');
         let mut doc = chrominos_html::parse_with_scripting(&html, true);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = std::sync::Arc::clone(&seen);
-        let has = |d: &Document, id: &str| d.descendants(d.root()).any(|n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id)));
+        let has =
+            |d: &Document, id: &str| d.descendants(d.root()).any(|n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id)));
         let opts = ScriptOptions {
             progress: Some(Progress(std::sync::Arc::new(move |d: Document| log.lock().unwrap().push((has(&d, "early"), has(&d, "late")))))),
             ..ScriptOptions::default()
@@ -2205,13 +2274,16 @@ document.getElementById('o').textContent = out.join(' | ');
         let r = run_scripts(&mut doc, Some(&Url::parse(&format!("http://{addr}/")).unwrap()), &opts);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert!(has(&doc, "late"), "the slow script ran");
-        assert!(seen.lock().unwrap().contains(&(true, false)), "a snapshot with the first script's work, before the slow one: {:?}", seen.lock().unwrap());
+        assert!(
+            seen.lock().unwrap().contains(&(true, false)),
+            "a snapshot with the first script's work, before the slow one: {:?}",
+            seen.lock().unwrap()
+        );
     }
 
     #[test]
     fn abort_controller_cancels_fetch_and_xhr() {
-        let (doc, r) = run(
-            "<body><script>\
+        let (doc, r) = run("<body><script>\
             const say = (s) => document.body.append(s + ';');\
             const ac = new AbortController(); ac.signal.onabort = () => say('onabort');\
             fetch('data:text/plain,x', { signal: ac.signal }).then(() => say('resolved'), (e) => say(e.name + ' ' + e.code));\
@@ -2221,8 +2293,7 @@ document.getElementById('o').textContent = out.join(' | ');
             const t = AbortSignal.timeout(50); t.addEventListener('abort', () => say('timeout ' + t.reason.name));\
             const x = new XMLHttpRequest(); x.open('GET', 'data:,z'); x.onabort = () => say('xhr-abort ' + x.readyState);\
             x.onload = () => say('xhr-loaded'); x.send(); x.abort();\
-            </script>",
-        );
+            </script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(output(&doc), "onabort;true true;xhr-abort 4;AbortError 20;pre why;timeout TimeoutError;");
     }
@@ -2289,14 +2360,21 @@ document.getElementById('o').textContent = out.join(' | ');
 
     #[test]
     fn anchor_url_parts() {
-        let (doc, r) = run_at("<body><a id=l href='../x/y?q=1#h'>l</a><script>\
+        let (doc, r) = run_at(
+            "<body><a id=l href='../x/y?q=1#h'>l</a><script>\
             const a = document.getElementById('l'), b = document.createElement('a');\
             const parts = [a.protocol, a.host, a.pathname, a.search, a.hash, a.origin];\
             a.pathname = 'z'; a.hash = 'k'; b.href = 'https://other.org:81/p';\
             document.body.append(parts.concat([a.href, b.hostname, b.port, String(b), document.createElement('a').protocol]).join(' '));\
-            </script>", "https://site.com/a/b/c");
+            </script>",
+            "https://site.com/a/b/c",
+        );
         assert!(r.errors.is_empty(), "{:?}", r.errors);
-        assert_eq!(output(&doc), "l".to_owned() + "https: site.com /a/x/y ?q=1 #h https://site.com https://site.com/z?q=1#k other.org 81 https://other.org:81/p :");
+        assert_eq!(
+            output(&doc),
+            "l".to_owned()
+                + "https: site.com /a/x/y ?q=1 #h https://site.com https://site.com/z?q=1#k other.org 81 https://other.org:81/p :"
+        );
     }
 
     #[test]
@@ -2540,8 +2618,13 @@ document.getElementById('o').textContent = out.join(' | ');
     fn only_changes_to_the_document_make_its_layout_stale() {
         let layouts = |body: &str| {
             let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let opts = ScriptOptions { layout: Some(LayoutHandle(std::sync::Arc::new(CountingLayout(std::sync::Arc::clone(&count))))), ..ScriptOptions::default() };
-            let html = format!("<div id=a class=x style='left: 1px;'>t</div><script>const a = document.getElementById('a'); a.offsetWidth; {body}</script>");
+            let opts = ScriptOptions {
+                layout: Some(LayoutHandle(std::sync::Arc::new(CountingLayout(std::sync::Arc::clone(&count))))),
+                ..ScriptOptions::default()
+            };
+            let html = format!(
+                "<div id=a class=x style='left: 1px;'>t</div><script>const a = document.getElementById('a'); a.offsetWidth; {body}</script>"
+            );
             let mut doc = chrominos_html::parse_with_scripting(&html, true);
             let report = run_scripts(&mut doc, None, &opts);
             assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -2549,12 +2632,28 @@ document.getElementById('o').textContent = out.join(' | ');
         };
         let again = "document.body.offsetWidth;";
         assert_eq!(layouts(again), 1, "nothing changed");
-        assert_eq!(layouts(&format!("for (let i = 0; i < 5; i++) {{ a.style.left = '1px'; a.className = 'x'; a.setAttribute('id', 'a'); a.removeAttribute('hidden'); {again} }}")), 1, "same values");
-        assert_eq!(layouts(&format!("const d = document.createElement('div'); d.className = 'y'; d.innerHTML = '<b>x</b>'; d.append(document.createElement('i')); d.textContent = 'z'; d.firstChild.remove(); {again}")), 1, "detached nodes");
+        assert_eq!(
+            layouts(&format!(
+                "for (let i = 0; i < 5; i++) {{ a.style.left = '1px'; a.className = 'x'; a.setAttribute('id', 'a'); a.removeAttribute('hidden'); {again} }}"
+            )),
+            1,
+            "same values"
+        );
+        assert_eq!(
+            layouts(&format!(
+                "const d = document.createElement('div'); d.className = 'y'; d.innerHTML = '<b>x</b>'; d.append(document.createElement('i')); d.textContent = 'z'; d.firstChild.remove(); {again}"
+            )),
+            1,
+            "detached nodes"
+        );
         assert_eq!(layouts(&format!("a.style.left = '2px'; {again}")), 2, "a new value");
         assert_eq!(layouts(&format!("a.removeAttribute('class'); {again}")), 2, "an attribute removed");
         assert_eq!(layouts(&format!("a.textContent = 'u'; {again}")), 2, "text");
-        assert_eq!(layouts(&format!("const d = document.createElement('div'); document.body.append(d); {again} d.remove(); {again}")), 3, "inserted, then removed");
+        assert_eq!(
+            layouts(&format!("const d = document.createElement('div'); document.body.append(d); {again} d.remove(); {again}")),
+            3,
+            "inserted, then removed"
+        );
         assert_eq!(layouts(&format!("const d = document.createElement('div'); d.append(a); {again}")), 2, "moved out of the document");
     }
 
@@ -2634,7 +2733,8 @@ document.getElementById('o').textContent = out.join(' | ');
             }
             doc.text_content(by_id(&doc, "out"))
         };
-        let window = ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
+        let window =
+            ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
         assert_eq!(run(&window), "done");
         assert_eq!(run(&ScriptOptions::default()), "-", "headless limits still stop it");
     }
@@ -2652,7 +2752,8 @@ document.getElementById('o').textContent = out.join(' | ');
             document.getElementById('b').onclick = () => { w.postMessage(1); setTimeout(() => { out.textContent += 'tick,'; }, 100); };
           </script>";
         let mut doc = chrominos_html::parse_with_scripting(html, true);
-        let window = ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
+        let window =
+            ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
         let (_, s) = start_session(&mut doc, None, &window);
         let s = s.unwrap();
         let b = by_id(&doc, "b");
@@ -2864,8 +2965,7 @@ document.getElementById('o').textContent = out.join(' | ');
 
     #[test]
     fn mutation_observers_get_records_in_a_microtask() {
-        let (doc, r) = run(
-            "<body><div id=root><p id=p class=a>x</p></div><script>\
+        let (doc, r) = run("<body><div id=root><p id=p class=a>x</p></div><script>\
              const log = [];\
              const root = document.getElementById('root'), p = document.getElementById('p');\
              const mo = new MutationObserver((recs, obs) => {\
@@ -2891,8 +2991,7 @@ document.getElementById('o').textContent = out.join(' | ');
              let bad = 'no error'; try { mo.observe(root, {}); } catch (e) { bad = e.name; }\
              log.push(bad);\
              setTimeout(() => { const o = document.createElement('output'); o.textContent = log.join(' '); document.body.append(o); }, 0);\
-             </script>",
-        );
+             </script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(
             output(&doc),
@@ -2903,8 +3002,7 @@ document.getElementById('o').textContent = out.join(' | ');
 
     #[test]
     fn crypto_random_values_and_uuids() {
-        let (doc, r) = run(
-            "<body><script>\
+        let (doc, r) = run("<body><script>\
              const a = crypto.getRandomValues(new Uint8Array(32)), b = crypto.getRandomValues(new Uint32Array(8));\
              const u = crypto.randomUUID();\
              let e1 = '', e2 = '';\
@@ -2912,8 +3010,7 @@ document.getElementById('o').textContent = out.join(' | ');
              try { crypto.getRandomValues(new Uint8Array(65537)); } catch (e) { e2 = e.name; }\
              document.body.append([a.some(x => x) && b.some(x => x), a.join() !== crypto.getRandomValues(new Uint8Array(32)).join(),\
                /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u), e1, e2].join(' '));\
-             </script>",
-        );
+             </script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(output(&doc), "true true true TypeMismatchError QuotaExceededError");
     }
@@ -2950,7 +3047,10 @@ document.getElementById('o').textContent = out.join(' | ');
         let r = run_scripts(&mut doc, Some(&base), &ScriptOptions::default());
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         let pre = doc.first_child(doc.body().unwrap()).unwrap();
-        assert_eq!(doc.text_content(pre), "1 | 51 | 2 | SecurityError | undefined | function | false | 0 | true | true | SecurityError | SecurityError | set");
+        assert_eq!(
+            doc.text_content(pre),
+            "1 | 51 | 2 | SecurityError | undefined | function | false | 0 | true | true | SecurityError | SecurityError | set"
+        );
 
         // From inside a frame: `parent` by the embedding page's origin.
         for (parent, want) in [("https://example.test", "1"), ("https://other.test", "SecurityError")] {
@@ -3050,7 +3150,10 @@ out();
         let (report, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let session = session.expect("a live session");
-        assert_eq!(poll_output(&session, &mut doc), "undefined undefined matrix(2, 0, 0, 2, 3, 3) 16 function function undefined undefined undefined");
+        assert_eq!(
+            poll_output(&session, &mut doc),
+            "undefined undefined matrix(2, 0, 0, 2, 3, 3) 16 function function undefined undefined undefined"
+        );
     }
 
     #[test]
@@ -3140,8 +3243,7 @@ out();
 
     #[test]
     fn structured_clone_keeps_types_and_shared_references() {
-        let (doc, r) = run(
-            "<body><script>\
+        let (doc, r) = run("<body><script>\
              const shared = { n: 1 }; const buf = new Uint16Array([5, 6]);\
              const src = { a: [shared, shared], d: new Date(5), s: new Set([1]), u: undefined, nan: NaN, big: 10n, buf, re: /x/g };\
              src.self = src;\
@@ -3150,16 +3252,14 @@ out();
              document.body.append([c.a[0] === c.a[1], c.a[0] !== shared, c.d.getTime(), c.s.has(1), 'u' in c && c.u === undefined,\
                Number.isNaN(c.nan), typeof c.big, c.buf instanceof Uint16Array && c.buf.join(), c.re.flags, c.self === c, err,\
                btoa('hi\\xff'), atob('aGn/') === 'hi\\xff'].join(' '));\
-             </script>",
-        );
+             </script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(output(&doc), "true true 5 true true true bigint 5,6 g true DataCloneError aGn/ true");
     }
 
     #[test]
     fn message_channels_deliver_between_ports() {
-        let (doc, r) = run(
-            "<body><script>\
+        let (doc, r) = run("<body><script>\
              const log = [];\
              const ch = new MessageChannel();\
              ch.port2.addEventListener('message', (e) => log.push('listener:' + e.data.n));\
@@ -3172,8 +3272,7 @@ out();
              window.postMessage('hello', '*', [relay.port2]);\
              log.push('sync:' + log.length);\
              setTimeout(() => setTimeout(() => { const o = document.createElement('output'); o.textContent = log.join(' '); document.body.append(o); }, 10), 10);\
-             </script>",
-        );
+             </script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(output(&doc), "sync:0 listener:1 onmessage:1 window:hello:1 back:2 via port");
     }

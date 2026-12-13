@@ -33,14 +33,14 @@
 //! `vertical-align`, bidi, overflow/scroll containers.
 
 mod block;
+pub mod box_tree;
 mod collapse;
 mod columns;
-pub mod box_tree;
 mod control;
 mod flex;
 mod float;
-mod grid;
 pub mod fragment;
+mod grid;
 mod inline;
 mod positioned;
 mod replaced;
@@ -50,8 +50,8 @@ mod table;
 pub use block::MarginStrut;
 pub use box_tree::{ImageSizes, LayoutBox, LayoutBoxKind, Marker, MarkerShape, build_box_tree};
 pub use control::{ControlKind, FormControl};
-pub use reuse::LayoutCache;
 pub use fragment::{BoxFragment, BoxKind, Fragment, MarkerFragment, Rect, TextFragment};
+pub use reuse::LayoutCache;
 
 use chrominos_css::properties::{FontFamily, FontStyle};
 use chrominos_dom::Document;
@@ -90,7 +90,13 @@ impl LayoutContext<'_> {
         }
         let italic = style.font_style != FontStyle::Normal;
         let web = self.web_fonts.filter(|w| !w.is_empty()).map_or(0, WebFonts::id);
-        let key: Key = (std::ptr::from_ref(self.fonts) as usize, std::sync::Arc::as_ptr(&style.font_family).cast::<()>() as usize, style.font_weight, italic, web);
+        let key: Key = (
+            std::ptr::from_ref(self.fonts) as usize,
+            std::sync::Arc::as_ptr(&style.font_family).cast::<()>() as usize,
+            style.font_weight,
+            italic,
+            web,
+        );
         if let Some(face) = FACES.with_borrow(|m| m.get(&key).map(|e| e.1)) {
             return Font { face, size: style.font_size };
         }
@@ -153,12 +159,15 @@ fn order_positioned(f: &mut BoxFragment, order: &std::collections::HashMap<chrom
     /// Where a box is in tree order: its element's, or its first
     /// descendant element's for an anonymous box.
     fn rank(f: &BoxFragment, order: &std::collections::HashMap<chrominos_dom::NodeId, usize>) -> usize {
-        f.node.and_then(|n| order.get(&n).copied()).or_else(|| {
-            f.children.iter().find_map(|c| match c {
-                Fragment::Box(b) => Some(rank(b, order)),
-                _ => None,
+        f.node
+            .and_then(|n| order.get(&n).copied())
+            .or_else(|| {
+                f.children.iter().find_map(|c| match c {
+                    Fragment::Box(b) => Some(rank(b, order)),
+                    _ => None,
+                })
             })
-        }).unwrap_or(usize::MAX)
+            .unwrap_or(usize::MAX)
     }
     let positioned = |c: &Fragment| matches!(c, Fragment::Box(b) if b.style.is_positioned());
     if f.children.iter().filter(|c| positioned(c)).count() > 1 {
@@ -227,7 +236,8 @@ pub fn layout_document(doc: &Document, styles: &StyleMap, ctx: &LayoutContext<'_
     // Out-of-flow boxes were attached after their parents' in-flow
     // children; among positioned siblings (the ones that stack), restore
     // tree order, so a later box covers an earlier one at the same z-index.
-    let order: std::collections::HashMap<chrominos_dom::NodeId, usize> = doc.descendants(doc.root()).enumerate().map(|(i, n)| (n, i)).collect();
+    let order: std::collections::HashMap<chrominos_dom::NodeId, usize> =
+        doc.descendants(doc.root()).enumerate().map(|(i, n)| (n, i)).collect();
     order_positioned(&mut root, &order);
     let mb = root_box.style.margin[2].resolve(vw).unwrap_or(0.0);
     let (right, bottom) = scrollable_extent(&root);

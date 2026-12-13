@@ -72,7 +72,9 @@ impl Page {
                 trace(|| format!("iframe name={:?} has no src: not loaded", el.attr("name").unwrap_or("")));
                 continue;
             };
-            let Some(url) = resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), src).filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file")) else {
+            let Some(url) = resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), src)
+                .filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file"))
+            else {
                 trace(|| format!("iframe src {:?} not loadable", src.chars().take(120).collect::<String>()));
                 continue;
             };
@@ -83,7 +85,11 @@ impl Page {
             let size = match root.and_then(|r| find_fragment(r, n)).and_then(|f| f.replaced_content) {
                 Some(content) => Viewport::new(content.width.round().max(1.0) as u32, content.height.round().max(1.0) as u32),
                 None => {
-                    let dim = |a: &str, d: u32| el.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).map_or(d, |v| v.round().max(1.0) as u32);
+                    let dim = |a: &str, d: u32| {
+                        el.attr(a)
+                            .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                            .map_or(d, |v| v.round().max(1.0) as u32)
+                    };
                     Viewport::new(dim("width", 300), dim("height", 150))
                 }
             };
@@ -100,7 +106,8 @@ impl Page {
                     let nav = frame_nav(self.url.as_ref(), true);
                     let name = self.frame_name(n);
                     let parent = self.url.clone();
-                    self.frames.insert(n, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
+                    self.frames
+                        .insert(n, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
                 }
             }
         }
@@ -138,8 +145,10 @@ impl Page {
                     {
                         navigations.push((node, next));
                     }
-                    trace(|| format!("frame ready: {} (scripts live: {})", page.url().map_or("?", Url::as_str), page.script_wake().is_some()));
-                frame.state = FrameState::Ready(Box::new(page));
+                    trace(|| {
+                        format!("frame ready: {} (scripts live: {})", page.url().map_or("?", Url::as_str), page.script_wake().is_some())
+                    });
+                    frame.state = FrameState::Ready(Box::new(page));
                 }
                 loaded.push(node);
                 changed = true;
@@ -311,7 +320,12 @@ impl Page {
                 let id = el.and_then(|e| e.attr("id")).map(|i| format!("#{i}")).unwrap_or_default();
                 format!("<{tag}{id}> node {}", n.index())
             };
-            let hit = self.layout.root.as_ref().and_then(|r| super::hit_test(r, x, y, &self.scroll_offsets)).map_or_else(|| "nothing".to_owned(), describe);
+            let hit = self
+                .layout
+                .root
+                .as_ref()
+                .and_then(|r| super::hit_test(r, x, y, &self.scroll_offsets))
+                .map_or_else(|| "nothing".to_owned(), describe);
             let frames: Vec<String> = self
                 .frames_in_paint_order()
                 .into_iter()
@@ -322,7 +336,8 @@ impl Page {
                         FrameState::Ready(p) => p.url().map_or("?".to_owned(), |u| u.path().to_owned()),
                         _ => "(loading)".to_owned(),
                     };
-                    let r = self.frame_rect(n).map_or_else(|| "no box".to_owned(), |r| format!("{:.0},{:.0} {:.0}x{:.0}", r.x, r.y, r.w, r.h));
+                    let r =
+                        self.frame_rect(n).map_or_else(|| "no box".to_owned(), |r| format!("{:.0},{:.0} {:.0}x{:.0}", r.x, r.y, r.w, r.h));
                     format!("{} {url} at {r}{}", describe(n), if vis { "" } else { " hidden" })
                 })
                 .collect();
@@ -338,7 +353,8 @@ impl Page {
         let mut any = false;
         // Parent → frames. Messages to this page's own parent stay in the
         // outbox for the parent to collect.
-        let (to_frames, to_parent): (Vec<_>, Vec<_>) = std::mem::take(&mut self.outbox).into_iter().partition(|m| matches!(m, chrominos_js::OutMessage::ToFrame { .. }));
+        let (to_frames, to_parent): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.outbox).into_iter().partition(|m| matches!(m, chrominos_js::OutMessage::ToFrame { .. }));
         self.outbox = to_parent;
         for m in to_frames {
             let chrominos_js::OutMessage::ToFrame { frame, data, target_origin } = m else { continue };
@@ -348,7 +364,12 @@ impl Page {
                     page.receive_message(&data, &origin, chrominos_js::MessageSource::Parent);
                     any = true;
                 }
-                Some(page) => trace(|| format!("message to frame {} dropped: target origin {target_origin} does not match", page.url().map_or("?", Url::as_str))),
+                Some(page) => trace(|| {
+                    format!(
+                        "message to frame {} dropped: target origin {target_origin} does not match",
+                        page.url().map_or("?", Url::as_str)
+                    )
+                }),
                 None => trace(|| format!("message to frame node {} dropped: its document is not loaded: {}", frame.index(), short(&data))),
             }
         }
@@ -372,9 +393,20 @@ impl Page {
                                 page.receive_message(&data, &sender, chrominos_js::MessageSource::Sibling(from));
                                 any = true;
                             }
-                            Some(_) => trace(|| format!("message from frame {from:?} to frame {name:?} dropped: target origin {target_origin} does not match")),
-                            None if to.is_some() => trace(|| format!("message from frame {from:?} to frame {name:?} dropped: its document is not loaded: {}", short(&data))),
-                            None => trace(|| format!("message from frame {from:?} to frame {name:?} dropped: no such frame: {}", short(&data))),
+                            Some(_) => trace(|| {
+                                format!(
+                                    "message from frame {from:?} to frame {name:?} dropped: target origin {target_origin} does not match"
+                                )
+                            }),
+                            None if to.is_some() => trace(|| {
+                                format!(
+                                    "message from frame {from:?} to frame {name:?} dropped: its document is not loaded: {}",
+                                    short(&data)
+                                )
+                            }),
+                            None => {
+                                trace(|| format!("message from frame {from:?} to frame {name:?} dropped: no such frame: {}", short(&data)))
+                            }
                         }
                     }
                     chrominos_js::OutMessage::ToParent { target_origin, data } => {
@@ -457,7 +489,14 @@ fn frame_nav(initiator: Option<&Url>, scripted: bool) -> crate::NavigationContex
 
 /// `parent` is the embedding page's URL: its origin decides which of the
 /// parent's members the frame's scripts may reach.
-fn spawn_load(url: Url, size: Viewport, depth: usize, nav: crate::NavigationContext, name: String, parent: Option<Url>) -> JoinHandle<Option<Page>> {
+fn spawn_load(
+    url: Url,
+    size: Viewport,
+    depth: usize,
+    nav: crate::NavigationContext,
+    name: String,
+    parent: Option<Url>,
+) -> JoinHandle<Option<Page>> {
     std::thread::Builder::new()
         .name("frame-load".into())
         .spawn(move || {

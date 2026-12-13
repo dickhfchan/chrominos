@@ -174,7 +174,16 @@ pub(crate) fn ui_font(fonts: &FontContext, size: f32) -> Font {
 /// Shapes and appends single-line text vertically centred on `cy`, elided
 /// to `max_w` with an ellipsis. Returns the pen x after the text.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn push_text(dl: &mut DisplayList, fonts: &FontContext, font: Font, text: &str, x: f32, cy: f32, max_w: f32, color: Color) -> f32 {
+pub(crate) fn push_text(
+    dl: &mut DisplayList,
+    fonts: &FontContext,
+    font: Font,
+    text: &str,
+    x: f32,
+    cy: f32,
+    max_w: f32,
+    color: Color,
+) -> f32 {
     if text.is_empty() || max_w <= 0.0 {
         return x;
     }

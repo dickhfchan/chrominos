@@ -251,7 +251,10 @@ fn past_margins(frags: &[Fragment], y: f32) -> Option<f32> {
             // Only the spacing after a table's last row is left: it
             // needs no column. Other boxes end with their own padding
             // and border.
-            None if matches!(b.style.display, Display::Table | Display::InlineTable | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup) => {}
+            None if matches!(
+                b.style.display,
+                Display::Table | Display::InlineTable | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+            ) => {}
             None => return Some(y),
         }
     }
@@ -320,7 +323,11 @@ fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32, height
                     Fragment::Marker(m) => m.rect.y,
                     Fragment::Box(b) => b.border_box.y,
                 };
-                if top >= y - EPS { after.push(other) } else { before.push(other) }
+                if top >= y - EPS {
+                    after.push(other)
+                } else {
+                    before.push(other)
+                }
                 continue;
             }
         };
@@ -354,7 +361,8 @@ fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32, height
                 split(ctx, b.children, y, end, height)
             };
             let is_table = matches!(b.style.display, Display::Table | Display::InlineTable);
-            let rows_bottom = second.iter().filter_map(|f| if let Fragment::Box(k) = f { Some(k.border_box.bottom()) } else { None }).fold(y, f32::max);
+            let rows_bottom =
+                second.iter().filter_map(|f| if let Fragment::Box(k) = f { Some(k.border_box.bottom()) } else { None }).fold(y, f32::max);
             let head = BoxFragment {
                 node: b.node,
                 style: sliced(&b.style, 2),
@@ -370,7 +378,12 @@ fn split(ctx: &LayoutContext<'_>, frags: Vec<Fragment>, y: f32, end: f32, height
                 kind: b.kind,
                 // The spacing after a table's last row does not overflow
                 // the next column.
-                border_box: Rect::new(b.border_box.x, y, b.border_box.width, if is_table { (bottom - y).min(height.max(rows_bottom - y)) } else { bottom - y }),
+                border_box: Rect::new(
+                    b.border_box.x,
+                    y,
+                    b.border_box.width,
+                    if is_table { (bottom - y).min(height.max(rows_bottom - y)) } else { bottom - y },
+                ),
                 children: second,
                 replaced_content: None,
                 control: None,
@@ -605,7 +618,10 @@ mod tests {
         assert_eq!(Columns::of(&style(None, None), 600.0), None);
         assert_eq!(Columns::of(&style(Some(3), None), 600.0), Some(Columns { count: 3, width: (600.0 + 20.0) / 3.0 - 20.0, gap: 20.0 }));
         // As many 150px columns as fit, then stretched to fill.
-        assert_eq!(Columns::of(&style(None, Some(150.0)), 600.0), Some(Columns { count: 3, width: (600.0 + 20.0) / 3.0 - 20.0, gap: 20.0 }));
+        assert_eq!(
+            Columns::of(&style(None, Some(150.0)), 600.0),
+            Some(Columns { count: 3, width: (600.0 + 20.0) / 3.0 - 20.0, gap: 20.0 })
+        );
         // A count is a maximum when there is a width too.
         assert_eq!(Columns::of(&style(Some(2), Some(150.0)), 600.0).map(|c| c.count), Some(2));
         assert_eq!(Columns::of(&style(Some(8), Some(150.0)), 600.0).map(|c| c.count), Some(3));

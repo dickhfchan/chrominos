@@ -147,7 +147,14 @@ fn layout_item<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, cb: ContainingBloc
         let (nw, nh) = b.replaced?;
         (b.style.height.is_auto() && nw > 0.0).then(|| width * nh / nw)
     });
-    let key = (std::ptr::from_ref(b) as usize, cb.x.to_bits(), cb.width.to_bits(), cb.height.map(f32::to_bits), width.to_bits(), height.map(f32::to_bits));
+    let key = (
+        std::ptr::from_ref(b) as usize,
+        cb.x.to_bits(),
+        cb.width.to_bits(),
+        cb.height.map(f32::to_bits),
+        width.to_bits(),
+        height.map(f32::to_bits),
+    );
     if let Some(c) = ITEMS.with(|m| m.borrow().get(&key).cloned()) {
         return BlockOutput {
             fragment: c.fragment,

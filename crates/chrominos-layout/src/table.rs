@@ -27,8 +27,8 @@ use crate::box_tree::{LayoutBox, LayoutBoxKind};
 use crate::float::ExclusionSpace;
 use crate::fragment::{BoxFragment, BoxKind, Fragment, Rect};
 use crate::positioned::{self, OofCandidate};
-use chrominos_css::properties::Display;
 use chrominos_css::properties::BorderCollapse;
+use chrominos_css::properties::Display;
 use chrominos_style::{LengthPercentageAuto, VerticalAlign};
 use std::sync::Arc;
 
@@ -128,7 +128,8 @@ fn is_cell(c: &LayoutBox) -> bool {
 fn row<'b>(b: &'b LayoutBox, cols: &mut usize, carry: &mut Vec<usize>) -> Row<'b> {
     let boxes: Vec<&LayoutBox> = b.children.iter().filter(|c| is_cell(c)).collect();
     let spans: Vec<(u16, u16)> = boxes.iter().map(|c| (c.colspan, c.rowspan)).collect();
-    let cells: Vec<Cell<'b>> = boxes.iter().zip(place(&spans, carry)).map(|(c, (col, span, rows))| Cell { b: c, col, span, rows }).collect();
+    let cells: Vec<Cell<'b>> =
+        boxes.iter().zip(place(&spans, carry)).map(|(c, (col, span, rows))| Cell { b: c, col, span, rows }).collect();
     *cols = (*cols).max(cells.iter().map(|c| c.col + c.span).max().unwrap_or(0));
     Row { b, cells }
 }

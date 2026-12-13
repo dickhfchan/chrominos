@@ -339,11 +339,27 @@ fn retry_idempotent<T>(idempotent: bool, mut f: impl FnMut() -> Result<T, NetErr
 /// timeout.
 fn dropped_connection(e: &NetError) -> bool {
     let NetError::Http(msg) = e else { return false };
-    ["connection reset", "connection closed", "close_notify", "broken pipe", "http2 error", "handshake eof", "unexpected eof", "connection error"].iter().any(|m| msg.contains(m))
+    [
+        "connection reset",
+        "connection closed",
+        "close_notify",
+        "broken pipe",
+        "http2 error",
+        "handshake eof",
+        "unexpected eof",
+        "connection error",
+    ]
+    .iter()
+    .any(|m| msg.contains(m))
 }
 
 /// One network fetch: the resource and its HTTP freshness lifetime.
-fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Option<&NavigationContext>) -> Result<(Resource, Duration), NetError> {
+fn fetch_http_once(
+    url: &Url,
+    post: Option<&str>,
+    priority: Priority,
+    nav: Option<&NavigationContext>,
+) -> Result<(Resource, Duration), NetError> {
     let _permit = limiter::acquire(&host_key(url), priority);
     // The headers of each request in the redirect chain: `sec-fetch-site`
     // and `referer` depend on the URL being requested.
@@ -381,7 +397,8 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     let (final_url, resp) = send_following(method, url, body, &headers_for, true)?;
     let content_type = resp.header("content-type");
     let charset = content_type.and_then(encoding::charset_param);
-    let mime_type = content_type.map_or_else(|| mime_from_path(url.path()).to_owned(), |v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    let mime_type = content_type
+        .map_or_else(|| mime_from_path(url.path()).to_owned(), |v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
     let fresh = if post.is_some() { Duration::ZERO } else { cache::freshness(resp.status, &|name| resp.header(name).map(str::to_owned)) };
     let status = resp.status;
     let (all_headers, body) = (resp.headers, resp.body);
@@ -560,7 +577,10 @@ enum StreamBody {
     Whole(Option<Vec<u8>>),
     /// From the network; the permit holds the connection slot until the
     /// body ends or the response is dropped.
-    Live { open: transport::Open, _permit: limiter::Permit },
+    Live {
+        open: transport::Open,
+        _permit: limiter::Permit,
+    },
     Done,
 }
 
@@ -678,7 +698,9 @@ fn open_request(req: &Request) -> Result<(Url, transport::Open, limiter::Permit)
     let permit = limiter::acquire(&host_key(&req.url), Priority::High);
     let has = |name: &str| req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     // Author headers that describe the body go with it.
-    let body_header = |k: &str| k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-language") || k.eq_ignore_ascii_case("content-encoding");
+    let body_header = |k: &str| {
+        k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-language") || k.eq_ignore_ascii_case("content-encoding")
+    };
     let headers_for = |_: &Url| {
         let mut h: Vec<(String, String)> = Vec::new();
         if !has("accept") {
@@ -873,7 +895,11 @@ mod tests {
                     head.push_str(&line.to_ascii_lowercase());
                     line.clear();
                 }
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",
+                    head.len()
+                );
             }
         });
         url
@@ -886,7 +912,14 @@ mod tests {
         let nav = NavigationContext::from_page(Some(&page));
         let head = fetch_document(&url, None, &nav).unwrap().text();
         assert!(head.contains(&format!("referer: {}/home\r\n", url.origin().ascii_serialization())), "{head}");
-        for h in ["sec-fetch-site: same-origin", "sec-fetch-mode: navigate", "sec-fetch-user: ?1", "sec-fetch-dest: document", "upgrade-insecure-requests: 1", "sec-ch-ua-mobile: ?0"] {
+        for h in [
+            "sec-fetch-site: same-origin",
+            "sec-fetch-mode: navigate",
+            "sec-fetch-user: ?1",
+            "sec-fetch-dest: document",
+            "upgrade-insecure-requests: 1",
+            "sec-ch-ua-mobile: ?0",
+        ] {
             assert!(head.contains(h), "{h} missing in {head}");
         }
         // Typed into the address bar: no referrer, site `none`.
@@ -925,7 +958,10 @@ mod tests {
                     "HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
                 } else {
                     let text = format!("{head}\r\n{}", String::from_utf8_lossy(&body));
-                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
                 };
                 let _ = stream.write_all(answer.as_bytes());
             }
@@ -945,7 +981,13 @@ mod tests {
         assert!(text.contains("cookie: redirect_test=passed\r\n"), "{text}");
         assert!(!text.contains("content-type: application/x-www-form-urlencoded"), "{text}");
         // A 307 keeps the method and the body.
-        let req = Request { method: "POST".into(), url: base.join("keep").unwrap(), headers: vec![("content-type".into(), "text/plain".into())], body: Some(b"payload".to_vec()), credentials: true };
+        let req = Request {
+            method: "POST".into(),
+            url: base.join("keep").unwrap(),
+            headers: vec![("content-type".into(), "text/plain".into())],
+            body: Some(b"payload".to_vec()),
+            credentials: true,
+        };
         let r = request(&req).unwrap();
         let text = String::from_utf8_lossy(&r.body).into_owned();
         assert_eq!(r.url.path(), "/next");

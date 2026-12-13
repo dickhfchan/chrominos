@@ -431,7 +431,12 @@ fn fill_covered(out: &mut tiny_skia::Pixmap, r: RectF, color: Color, mask: Optio
     }
     let (w, h) = (out.width() as usize, out.height() as usize);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (x0, y0, x1, y1) = ((r.x.max(0.0) as usize).min(w), (r.y.max(0.0) as usize).min(h), ((r.x + r.w).max(0.0) as usize).min(w), ((r.y + r.h).max(0.0) as usize).min(h));
+    let (x0, y0, x1, y1) = (
+        (r.x.max(0.0) as usize).min(w),
+        (r.y.max(0.0) as usize).min(h),
+        ((r.x + r.w).max(0.0) as usize).min(w),
+        ((r.y + r.h).max(0.0) as usize).min(h),
+    );
     let a = u32::from(color.a);
     #[allow(clippy::cast_possible_truncation)]
     let src = [div255(u32::from(color.r) * a) as u8, div255(u32::from(color.g) * a) as u8, div255(u32::from(color.b) * a) as u8, color.a];
@@ -474,7 +479,8 @@ const FAST_SCALE_AREA: f32 = 400_000.0;
 fn blit_over(out: &mut tiny_skia::Pixmap, x: i32, y: i32, src: &tiny_skia::Pixmap, clip: RectF, mask: Option<&tiny_skia::Mask>) {
     let (ow, oh) = (i64::from(out.width()), i64::from(out.height()));
     #[allow(clippy::cast_possible_truncation)]
-    let (cx0, cy0, cx1, cy1) = (clip.x.round() as i64, clip.y.round() as i64, (clip.x + clip.w).round() as i64, (clip.y + clip.h).round() as i64);
+    let (cx0, cy0, cx1, cy1) =
+        (clip.x.round() as i64, clip.y.round() as i64, (clip.x + clip.w).round() as i64, (clip.y + clip.h).round() as i64);
     let (x, y) = (i64::from(x), i64::from(y));
     let (x0, y0) = (x.max(cx0).max(0), y.max(cy0).max(0));
     let (x1, y1) = ((x + i64::from(src.width())).min(cx1).min(ow), (y + i64::from(src.height())).min(cy1).min(oh));
@@ -516,7 +522,12 @@ fn scale_into(out: &mut tiny_skia::Pixmap, clip: RectF, dst: RectF, src: tiny_sk
     #[allow(clippy::cast_precision_loss)]
     let area = dst.intersect(&clip).intersect(&RectF::new(0.0, 0.0, ow as f32, oh as f32));
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (x0, y0, x1, y1) = (area.x.round() as usize, area.y.round() as usize, ((area.x + area.w).round() as usize).min(ow), ((area.y + area.h).round() as usize).min(oh));
+    let (x0, y0, x1, y1) = (
+        area.x.round() as usize,
+        area.y.round() as usize,
+        ((area.x + area.w).round() as usize).min(ow),
+        ((area.y + area.h).round() as usize).min(oh),
+    );
     let (sw, sh) = (src.width() as usize, src.height() as usize);
     if x1 <= x0 || y1 <= y0 || sw == 0 || sh == 0 {
         return;
@@ -622,7 +633,12 @@ fn composite_over(below: &mut tiny_skia::Pixmap, layer: &tiny_skia::Pixmap, r: R
         return;
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (x0, y0, x1, y1) = ((r.x.max(0.0) as usize).min(w), (r.y.max(0.0) as usize).min(h), ((r.x + r.w).max(0.0) as usize).min(w), ((r.y + r.h).max(0.0) as usize).min(h));
+    let (x0, y0, x1, y1) = (
+        (r.x.max(0.0) as usize).min(w),
+        (r.y.max(0.0) as usize).min(h),
+        ((r.x + r.w).max(0.0) as usize).min(w),
+        ((r.y + r.h).max(0.0) as usize).min(h),
+    );
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 {
         return;
@@ -689,7 +705,14 @@ pub enum MaskSource {
 
 /// Fills `area` of `target` (device px) with `bitmap` tiled from `tile`;
 /// a non-repeating axis covers only the tile's extent.
-fn fill_tiles(target: &mut tiny_skia::PixmapMut<'_>, area: RectF, tile: RectF, repeat: (bool, bool), bitmap: &Bitmap, mask: Option<&tiny_skia::Mask>) {
+fn fill_tiles(
+    target: &mut tiny_skia::PixmapMut<'_>,
+    area: RectF,
+    tile: RectF,
+    repeat: (bool, bool),
+    bitmap: &Bitmap,
+    mask: Option<&tiny_skia::Mask>,
+) {
     #[allow(clippy::cast_precision_loss)]
     let (bw, bh) = (bitmap.width() as f32, bitmap.height() as f32);
     if tile.w <= 0.0 || tile.h <= 0.0 || bw == 0.0 || bh == 0.0 {
@@ -707,7 +730,13 @@ fn fill_tiles(target: &mut tiny_skia::PixmapMut<'_>, area: RectF, tile: RectF, r
     let unscaled = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4;
     let quality = if unscaled { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
     let spread = if repeat.0 || repeat.1 { tiny_skia::SpreadMode::Repeat } else { tiny_skia::SpreadMode::Pad };
-    let pattern = tiny_skia::Pattern::new(bitmap.pixmap.as_ref(), spread, quality, 1.0, tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, tile.x, tile.y));
+    let pattern = tiny_skia::Pattern::new(
+        bitmap.pixmap.as_ref(),
+        spread,
+        quality,
+        1.0,
+        tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, tile.x, tile.y),
+    );
     let paint = tiny_skia::Paint { shader: pattern, anti_alias: false, ..tiny_skia::Paint::default() };
     target.fill_rect(r, &paint, tiny_skia::Transform::identity(), mask);
 }
@@ -859,7 +888,12 @@ impl Placement {
             | DisplayItem::PushOpacity(_)
             | DisplayItem::PushSticky(_)
             | DisplayItem::PushTransform(_) => self.open += 1,
-            DisplayItem::PopClip | DisplayItem::PopFixed | DisplayItem::PopMask | DisplayItem::PopOffset | DisplayItem::PopOpacity | DisplayItem::PopTransform => {
+            DisplayItem::PopClip
+            | DisplayItem::PopFixed
+            | DisplayItem::PopMask
+            | DisplayItem::PopOffset
+            | DisplayItem::PopOpacity
+            | DisplayItem::PopTransform => {
                 self.open = self.open.saturating_sub(1);
                 if self.changed == Some(self.open) {
                     self.changed = None;
@@ -908,7 +942,16 @@ impl Placement {
 /// is repainted only when it moves.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
-pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, old_scroll: f32, scroll_y: f32, view: (f32, f32), still: &[usize]) -> Option<Vec<RectF>> {
+pub fn damage_scrolled(
+    old: &DisplayList,
+    new: &DisplayList,
+    dx: f32,
+    dy: f32,
+    old_scroll: f32,
+    scroll_y: f32,
+    view: (f32, f32),
+    still: &[usize],
+) -> Option<Vec<RectF>> {
     let mut out: Vec<RectF> = Vec::new();
     let mut add = |r: RectF| {
         let r = r.intersect(&RectF::new(0.0, 0.0, view.0, view.1));
@@ -934,9 +977,18 @@ pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, o
     let (no, nn) = (old.items.len(), new.items.len());
     // Items correspond when they are equal, or are drawings of one kind
     // (what they draw is then compared as a change).
-    let alike = |a: &DisplayItem, b: &DisplayItem| a == b || (std::mem::discriminant(a) == std::mem::discriminant(b) && Canvas::item_bounds(a, 0.0, 0.0, 1.0).is_some() && Canvas::item_bounds(b, 0.0, 0.0, 1.0).is_some());
+    let alike = |a: &DisplayItem, b: &DisplayItem| {
+        a == b
+            || (std::mem::discriminant(a) == std::mem::discriminant(b)
+                && Canvas::item_bounds(a, 0.0, 0.0, 1.0).is_some()
+                && Canvas::item_bounds(b, 0.0, 0.0, 1.0).is_some())
+    };
     let prefix = old.items.iter().zip(&new.items).take_while(|(a, b)| alike(a, b)).count();
-    let suffix = if no == nn { 0 } else { old.items[prefix..].iter().rev().zip(new.items[prefix..].iter().rev()).take_while(|(a, b)| alike(a, b)).count() };
+    let suffix = if no == nn {
+        0
+    } else {
+        old.items[prefix..].iter().rev().zip(new.items[prefix..].iter().rev()).take_while(|(a, b)| alike(a, b)).count()
+    };
     let (old_mid, new_mid) = if no == nn { (no, nn) } else { (no - suffix, nn - suffix) };
     let (mut po, mut pn) = (Placement::default(), Placement::default());
     let pair = |a: &DisplayItem, b: &DisplayItem, po: &mut Placement, pn: &mut Placement, add: &mut dyn FnMut(RectF)| -> Option<()> {
@@ -959,7 +1011,9 @@ pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, o
             _ if a == b && !moved => {}
             // A filled rectangle that grew or shrank at one edge (a page's
             // background as its content loads): only the strip between.
-            DisplayItem::FillRect { rect: r1, color: c1 } if !moved && pn.matrices.is_empty() && matches!(a, DisplayItem::FillRect { color: c0, .. } if c0 == c1) => {
+            DisplayItem::FillRect { rect: r1, color: c1 }
+                if !moved && pn.matrices.is_empty() && matches!(a, DisplayItem::FillRect { color: c0, .. } if c0 == c1) =>
+            {
                 let DisplayItem::FillRect { rect: r0, .. } = a else { return None };
                 let (r0, r1) = (RectF::new(r0.x + ax, r0.y + ay, r0.w, r0.h), RectF::new(r1.x + bx, r1.y + by, r1.w, r1.h));
                 if let Some(strip) = edge_change(r0, r1) {
@@ -981,7 +1035,11 @@ pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, o
                     // A transform or opacity that changed (an animation):
                     // what the group draws is repainted, under the old and
                     // the new one.
-                    let animated = matches!((a, b), (DisplayItem::PushTransform(_), DisplayItem::PushTransform(_)) | (DisplayItem::PushOpacity(_), DisplayItem::PushOpacity(_)));
+                    let animated = matches!(
+                        (a, b),
+                        (DisplayItem::PushTransform(_), DisplayItem::PushTransform(_))
+                            | (DisplayItem::PushOpacity(_), DisplayItem::PushOpacity(_))
+                    );
                     if !animated {
                         return None;
                     }
@@ -1007,7 +1065,10 @@ pub fn damage_scrolled(old: &DisplayList, new: &DisplayList, dx: f32, dy: f32, o
     // What was removed and what was inserted, each where it draws. What
     // follows is compared as before, each list placed as its own items
     // say: what the change moved is repainted at both places.
-    for (items, p, at, scroll) in [(&old.items[start..old_mid], &mut po, &at_old as &dyn Fn(&Placement) -> (f32, f32), old_scroll), (&new.items[start..new_mid], &mut pn, &at_new, scroll_y)] {
+    for (items, p, at, scroll) in [
+        (&old.items[start..old_mid], &mut po, &at_old as &dyn Fn(&Placement) -> (f32, f32), old_scroll),
+        (&new.items[start..new_mid], &mut pn, &at_new, scroll_y),
+    ] {
         for item in items {
             let (x, y) = at(p);
             match item {
@@ -1145,7 +1206,19 @@ impl Canvas {
     /// Fails if either dimension is zero.
     pub fn new(width: u32, height: u32) -> Result<Self, GfxError> {
         let pixmap = tiny_skia::Pixmap::new(width, height).ok_or(GfxError::InvalidSize)?;
-        Ok(Self { pixmap, clip_stack: Vec::new(), layers: Vec::new(), dirty: None, pool: Vec::new(), mask_cache: None, mask_region: (0, 0, 0, 0), next_clip_id: 0, scale: 1.0, video_holes: false, holes: Vec::new() })
+        Ok(Self {
+            pixmap,
+            clip_stack: Vec::new(),
+            layers: Vec::new(),
+            dirty: None,
+            pool: Vec::new(),
+            mask_cache: None,
+            mask_region: (0, 0, 0, 0),
+            next_clip_id: 0,
+            scale: 1.0,
+            video_holes: false,
+            holes: Vec::new(),
+        })
     }
 
     /// Sets the device scale factor used by [`Canvas::draw_display_list`].
@@ -1227,7 +1300,8 @@ impl Canvas {
             paint.anti_alias = false;
             let path = tiny_skia::PathBuilder::from_rect(sk);
             let use_mask = self.has_shaped_clip() && self.prepare_mask(Some(r));
-            let mask = cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
+            let mask =
+                cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
             self.pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), mask);
         }
         // A partial redraw draws the video once per damaged rectangle, each
@@ -1278,7 +1352,8 @@ impl Canvas {
             if whole(r.x) && whole(r.y) && whole(r.w) && whole(r.h) && r.w * r.h >= 4096.0 {
                 if !r.is_empty() {
                     let use_mask = self.prepare_mask(Some(r));
-                    let mask = cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
+                    let mask = cached_mask(&self.mask_cache, use_mask)
+                        .filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
                     if mask.is_some() || !use_mask {
                         fill_covered(&mut self.pixmap, r, color, mask);
                         return;
@@ -1321,14 +1396,23 @@ impl Canvas {
                         RectF::new(r.x + r.w - br.0, r.y + r.h - br.1, br.0, br.1),
                         RectF::new(r.x, r.y + r.h - bl.1, bl.0, bl.1),
                     ];
-                    b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h && corners.iter().all(|k| k.intersect(&b).is_empty())
+                    b.x >= r.x
+                        && b.y >= r.y
+                        && b.x + b.w <= r.x + r.w
+                        && b.y + b.h <= r.y + r.h
+                        && corners.iter().all(|k| k.intersect(&b).is_empty())
                 })
             })
         };
         // The pixmap's edges clip anyway.
         #[allow(clippy::cast_precision_loss)]
         let bounds = bounds.map(|b| {
-            let b = RectF::new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0).intersect(&RectF::new(0.0, 0.0, self.width() as f32, self.height() as f32));
+            let b = RectF::new(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0).intersect(&RectF::new(
+                0.0,
+                0.0,
+                self.width() as f32,
+                self.height() as f32,
+            ));
             RectF::new(b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0)
         });
         if let Some(b) = bounds
@@ -1419,7 +1503,13 @@ impl Canvas {
         let bounds = path_bounds(path);
         let use_mask = self.prepare_mask(Some(bounds));
         let Some(w) = wedge else {
-            self.pixmap.fill_path(path, &Self::paint(color), rule, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
+            self.pixmap.fill_path(
+                path,
+                &Self::paint(color),
+                rule,
+                tiny_skia::Transform::identity(),
+                cached_mask(&self.mask_cache, use_mask),
+            );
             return;
         };
         // Within the path's pixels only: the wedge's coverage times the
@@ -1466,7 +1556,14 @@ impl Canvas {
         }
         tmp.fill_path(path, &Self::paint(color), rule, shift, Some(&sub));
         #[allow(clippy::cast_possible_wrap)]
-        self.pixmap.draw_pixmap(x0 as i32, y0 as i32, tmp.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        self.pixmap.draw_pixmap(
+            x0 as i32,
+            y0 as i32,
+            tmp.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
     }
 
     fn fill_gradient(&mut self, path: &tiny_skia::Path, g: &Gradient, dx: f32, dy: f32, k: f32) {
@@ -1479,7 +1576,13 @@ impl Canvas {
         };
         let use_mask = self.prepare_mask(Some(path_bounds(path)));
         let paint = tiny_skia::Paint { shader, anti_alias: true, ..Default::default() };
-        self.pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
+        self.pixmap.fill_path(
+            path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            cached_mask(&self.mask_cache, use_mask),
+        );
     }
 
     /// The path the CPU fills for `item` drawn at `(dx, dy)` and scale `k`,
@@ -1492,14 +1595,23 @@ impl Canvas {
         let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
         let pt = |x: f32, y: f32| ((x + dx) * k, (y + dy) * k);
         let stroke = |p: &tiny_skia::Path, width: f32| {
-            let s = tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+            let s = tiny_skia::Stroke {
+                width,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Default::default()
+            };
             p.stroke(&s, 1.0)
         };
         let fill = |path, color| Some(PathFill { path, even_odd: false, color, wedge: None });
         match item {
             DisplayItem::FillPolygon { points, color } => fill(polyline_path(points.iter().map(|&(x, y)| pt(x, y)), true)?, *color),
-            DisplayItem::StrokePolyline { points, width, color } if width * k > 1.0 => fill(stroke(&polyline_path(points.iter().map(|&(x, y)| pt(x, y)), false)?, width * k)?, *color),
-            DisplayItem::StrokeRoundedRect { rect, radius, width, color } if width * k > 1.0 => fill(stroke(&rounded_rect_path(off(rect), radius * k)?, width * k)?, *color),
+            DisplayItem::StrokePolyline { points, width, color } if width * k > 1.0 => {
+                fill(stroke(&polyline_path(points.iter().map(|&(x, y)| pt(x, y)), false)?, width * k)?, *color)
+            }
+            DisplayItem::StrokeRoundedRect { rect, radius, width, color } if width * k > 1.0 => {
+                fill(stroke(&rounded_rect_path(off(rect), radius * k)?, width * k)?, *color)
+            }
             DisplayItem::FillRing { outer, inner, color, wedge: Some(q) } => {
                 let (o, i) = (outer.to_device(dx, dy, k), inner.to_device(dx, dy, k));
                 let mut pb = tiny_skia::PathBuilder::new();
@@ -1510,7 +1622,12 @@ impl Canvas {
                 {
                     pb.push_path(&p);
                 }
-                Some(PathFill { path: pb.finish()?, even_odd: true, color: *color, wedge: Some(polyline_path(q.iter().map(|&(x, y)| pt(x, y)), true)?) })
+                Some(PathFill {
+                    path: pb.finish()?,
+                    even_odd: true,
+                    color: *color,
+                    wedge: Some(polyline_path(q.iter().map(|&(x, y)| pt(x, y)), true)?),
+                })
             }
             _ => None,
         }
@@ -1518,7 +1635,13 @@ impl Canvas {
 
     fn fill_path(&mut self, path: &tiny_skia::Path, color: Color) {
         let use_mask = self.prepare_mask(Some(path_bounds(path)));
-        self.pixmap.fill_path(path, &Self::paint(color), tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
+        self.pixmap.fill_path(
+            path,
+            &Self::paint(color),
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            cached_mask(&self.mask_cache, use_mask),
+        );
     }
 
     fn stroke_path(&mut self, path: &tiny_skia::Path, width: f32, color: Color) {
@@ -1526,7 +1649,13 @@ impl Canvas {
         let use_mask = self.prepare_mask(Some(RectF::new(b.x - width, b.y - width, b.w + 2.0 * width, b.h + 2.0 * width)));
         let stroke =
             tiny_skia::Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
-        self.pixmap.stroke_path(path, &Self::paint(color), &stroke, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
+        self.pixmap.stroke_path(
+            path,
+            &Self::paint(color),
+            &stroke,
+            tiny_skia::Transform::identity(),
+            cached_mask(&self.mask_cache, use_mask),
+        );
     }
 
     /// Executes a display list, translated by `(dx, dy)` (e.g. minus the
@@ -1637,7 +1766,14 @@ impl Canvas {
     /// `(dx, dy)` and scale `k`), within a `width`×`height` device canvas:
     /// a pixmap whose alpha is the mask, and where its top left lands.
     #[must_use]
-    pub fn mask_pixels(layers: &[MaskLayer], dx: f32, dy: f32, k: f32, width: u32, height: u32) -> Option<(tiny_skia::Pixmap, usize, usize)> {
+    pub fn mask_pixels(
+        layers: &[MaskLayer],
+        dx: f32,
+        dy: f32,
+        k: f32,
+        width: u32,
+        height: u32,
+    ) -> Option<(tiny_skia::Pixmap, usize, usize)> {
         let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
         let mut bounds: Option<RectF> = None;
         for l in layers {
@@ -1658,9 +1794,13 @@ impl Canvas {
         for l in layers {
             let area = shift(off(&l.area));
             match &l.source {
-                MaskSource::Image { tile, repeat, bitmap } => fill_tiles(&mut pixmap.as_mut(), area, shift(off(tile)), *repeat, bitmap, None),
+                MaskSource::Image { tile, repeat, bitmap } => {
+                    fill_tiles(&mut pixmap.as_mut(), area, shift(off(tile)), *repeat, bitmap, None)
+                }
                 MaskSource::Gradient(g) => {
-                    if let (Some(shader), Some(r)) = (gradient_shader(g, dx - b.x / k, dy - b.y / k, k), tiny_skia::Rect::from_xywh(area.x, area.y, area.w, area.h)) {
+                    if let (Some(shader), Some(r)) =
+                        (gradient_shader(g, dx - b.x / k, dy - b.y / k, k), tiny_skia::Rect::from_xywh(area.x, area.y, area.w, area.h))
+                    {
                         let paint = tiny_skia::Paint { shader, anti_alias: false, ..tiny_skia::Paint::default() };
                         pixmap.fill_rect(r, &paint, tiny_skia::Transform::identity(), None);
                     }
@@ -1821,7 +1961,9 @@ impl Canvas {
         let r = match item {
             DisplayItem::FillRect { rect, .. } | DisplayItem::FillRoundedRect { rect, .. } | DisplayItem::Image { rect, .. } => off(rect),
             DisplayItem::ImageTiles { area, .. } => off(area),
-            DisplayItem::StrokeRoundedRect { rect, width, .. } => off(&RectF::new(rect.x - width, rect.y - width, rect.w + 2.0 * width, rect.h + 2.0 * width)),
+            DisplayItem::StrokeRoundedRect { rect, width, .. } => {
+                off(&RectF::new(rect.x - width, rect.y - width, rect.w + 2.0 * width, rect.h + 2.0 * width))
+            }
             DisplayItem::FillCircle { cx, cy, r, .. } => off(&RectF::new(cx - r, cy - r, 2.0 * r, 2.0 * r)),
             DisplayItem::FillPolygon { points: p, .. } => points(p, 0.0)?,
             DisplayItem::StrokePolyline { points: p, width, .. } => points(p, *width)?,
@@ -2017,7 +2159,8 @@ impl Canvas {
             let (w, h) = (dst.w.round() as u32, dst.h.round() as u32);
             if let Some(src) = bitmap.scaled_to(w, h) {
                 let clip = self.clip();
-                let mask = cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
+                let mask = cached_mask(&self.mask_cache, use_mask)
+                    .filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
                 if mask.is_some() || !use_mask {
                     #[allow(clippy::cast_possible_truncation)]
                     blit_over(&mut self.pixmap, dst.x.round() as i32, dst.y.round() as i32, &src, clip, mask);
@@ -2026,7 +2169,8 @@ impl Canvas {
             }
         }
         if !unscaled && dst.intersect(&self.clip()).w * dst.intersect(&self.clip()).h >= FAST_SCALE_AREA {
-            let mask = cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
+            let mask =
+                cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
             if mask.is_some() || !use_mask {
                 let clip = self.clip();
                 scale_into(&mut self.pixmap, clip, dst, bitmap.pixmap.as_ref(), mask);
@@ -2170,7 +2314,8 @@ impl Bitmap {
     /// As [`Bitmap::decode`].
     pub fn decode_icon(bytes: &[u8], size: u32) -> Result<Self, GfxError> {
         let img = image::load_from_memory(bytes).map_err(|e| GfxError::Png(e.to_string()))?;
-        let img = if img.width() > size || img.height() > size { img.resize(size, size, image::imageops::FilterType::Triangle) } else { img };
+        let img =
+            if img.width() > size || img.height() > size { img.resize(size, size, image::imageops::FilterType::Triangle) } else { img };
         Self::from_rgba(img.width(), img.height(), img.into_rgba8().into_raw())
     }
 
@@ -2227,7 +2372,8 @@ impl Bitmap {
         let (w, h) = (size.width(), size.height());
         let k = oversample.min(1024.0 / w.max(h).max(1.0));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let mut pixmap = tiny_skia::Pixmap::new((w * k).ceil().max(1.0) as u32, (h * k).ceil().max(1.0) as u32).ok_or(GfxError::InvalidSize)?;
+        let mut pixmap =
+            tiny_skia::Pixmap::new((w * k).ceil().max(1.0) as u32, (h * k).ceil().max(1.0) as u32).ok_or(GfxError::InvalidSize)?;
         resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
         Ok((Self { pixmap, scaled: std::sync::Mutex::new(None) }, w, h))
     }
@@ -2437,7 +2583,6 @@ mod tests {
         assert!(Bitmap::decode(b"\0\0\0\x18ftypavif nothing here").is_err());
     }
 
-
     #[test]
     fn icons_decode_and_shrink() {
         // A 64×64 PNG becomes at most 32×32; a small one keeps its size.
@@ -2527,13 +2672,22 @@ mod tests {
         let d = damage(&list(30.0), &list(40.0), 0.0, 0.0, 50.0, (200.0, 200.0)).expect("same structure");
         // Where the bar grew (offset, scrolled, 2px of anti-aliasing) and
         // the embed (scrolled half out of view).
-        assert_eq!(d, [RectF::new(38.0, 68.0, 14.0, 8.0), RectF::new(100.0, 0.0, 50.0, 0.0).intersect(&RectF::new(0.0, 0.0, 200.0, 200.0))].into_iter().filter(|r| !r.is_empty()).collect::<Vec<_>>());
+        assert_eq!(
+            d,
+            [RectF::new(38.0, 68.0, 14.0, 8.0), RectF::new(100.0, 0.0, 50.0, 0.0).intersect(&RectF::new(0.0, 0.0, 200.0, 200.0))]
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .collect::<Vec<_>>()
+        );
         // An item inserted (content a page adds as it is scrolled) is
         // repainted where it draws, inside its offset; what follows it is
         // as before.
         let mut longer = list(30.0);
         longer.items.insert(3, DisplayItem::FillRect { rect: RectF::new(0.0, 10.0, 20.0, 5.0), color: Color::BLACK });
-        assert_eq!(damage(&list(30.0), &longer, 0.0, 0.0, 0.0, (200.0, 200.0)), Some(vec![RectF::new(8.0, 28.0, 24.0, 9.0), RectF::new(100.0, 0.0, 50.0, 50.0)]));
+        assert_eq!(
+            damage(&list(30.0), &longer, 0.0, 0.0, 0.0, (200.0, 200.0)),
+            Some(vec![RectF::new(8.0, 28.0, 24.0, 9.0), RectF::new(100.0, 0.0, 50.0, 50.0)])
+        );
         // The page's background grows as content is added below the view:
         // only the strip it gained, out of view.
         let grown = |h: f32, extra: bool| {

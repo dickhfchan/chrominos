@@ -124,7 +124,13 @@ fn stream(req: &chrominos_net::Request, flow: &Mutex<Flow>, cancel: &AtomicBool)
             return;
         }
     };
-    let head = chrominos_net::Response { url: resp.url.clone(), status: resp.status, status_text: resp.status_text.clone(), headers: resp.headers.clone(), body: Vec::new() };
+    let head = chrominos_net::Response {
+        url: resp.url.clone(),
+        status: resp.status,
+        status_text: resp.status_text.clone(),
+        headers: resp.headers.clone(),
+        body: Vec::new(),
+    };
     lock(flow).head = Some(Ok(head));
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -204,7 +210,17 @@ impl Requests {
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let (f, c) = (Arc::clone(&flow), Arc::clone(&cancel));
         let thread = std::thread::spawn(move || stream(&req, &f, &c));
-        HostValue::Number(f64::from(self.add(Entry { url, flow, cancel, thread, started: std::time::Instant::now(), no_cors: false, include, head_seen: false, read_any: false })))
+        HostValue::Number(f64::from(self.add(Entry {
+            url,
+            flow,
+            cancel,
+            thread,
+            started: std::time::Instant::now(),
+            no_cors: false,
+            include,
+            head_seen: false,
+            read_any: false,
+        })))
     }
 
     fn add(&mut self, entry: Entry) -> u32 {
@@ -226,7 +242,13 @@ impl Requests {
             let mut f = lock(&f);
             match r {
                 Ok(r) => {
-                    f.head = Some(Ok(chrominos_net::Response { url: r.url, status: r.status, status_text: String::new(), headers: vec![("content-type".into(), r.mime_type)], body: Vec::new() }));
+                    f.head = Some(Ok(chrominos_net::Response {
+                        url: r.url,
+                        status: r.status,
+                        status_text: String::new(),
+                        headers: vec![("content-type".into(), r.mime_type)],
+                        body: Vec::new(),
+                    }));
                     f.body = r.body;
                     f.end = Some(Ok(()));
                 }
@@ -236,7 +258,17 @@ impl Requests {
                 }
             }
         });
-        HostValue::Number(f64::from(self.add(Entry { url, flow, cancel, thread, started: std::time::Instant::now(), no_cors: true, include: false, head_seen: false, read_any: false })))
+        HostValue::Number(f64::from(self.add(Entry {
+            url,
+            flow,
+            cancel,
+            thread,
+            started: std::time::Instant::now(),
+            no_cors: true,
+            include: false,
+            head_seen: false,
+            read_any: false,
+        })))
     }
 
     fn id(args: &[HostValue]) -> Option<u32> {
@@ -293,7 +325,9 @@ impl Requests {
                 HostValue::Number(f64::from(h.status)),
                 HostValue::String(h.status_text),
                 HostValue::String(h.url.to_string()),
-                HostValue::Array(h.headers.into_iter().map(|(k, v)| HostValue::Array(vec![HostValue::String(k), HostValue::String(v)])).collect()),
+                HostValue::Array(
+                    h.headers.into_iter().map(|(k, v)| HostValue::Array(vec![HostValue::String(k), HostValue::String(v)])).collect(),
+                ),
             ]),
             Some(Err(msg)) => {
                 self.abort(&[HostValue::Number(f64::from(id))]);
@@ -309,13 +343,19 @@ impl Requests {
     /// it has ended.
     pub(crate) fn read(&mut self, args: &[HostValue]) -> HostValue {
         let Some(id) = Self::id(args) else { return HostValue::Null };
-        let Some(e) = self.running.get(&id) else { return HostValue::Array(vec![HostValue::String(String::new()), HostValue::Number(1.0), HostValue::Null]) };
+        let Some(e) = self.running.get(&id) else {
+            return HostValue::Array(vec![HostValue::String(String::new()), HostValue::Number(1.0), HostValue::Null]);
+        };
         let (bytes, end) = {
             let mut f = e.flow();
             (std::mem::take(&mut f.body), f.end.clone())
         };
         if !bytes.is_empty() && !e.read_any && net_log() {
-            eprintln!("[net] script reads the body of {} from {} ms", e.url.as_str().chars().take(90).collect::<String>(), e.started.elapsed().as_millis());
+            eprintln!(
+                "[net] script reads the body of {} from {} ms",
+                e.url.as_str().chars().take(90).collect::<String>(),
+                e.started.elapsed().as_millis()
+            );
         }
         if let Some(e) = self.running.get_mut(&id) {
             e.read_any |= !bytes.is_empty();
@@ -453,7 +493,9 @@ fn cors_check(base: Option<&Url>, requested: &Url, resp: &chrominos_net::Respons
                 Ok(())
             }
         }
-        Some(o) => Err(blocked(&format!("The 'Access-Control-Allow-Origin' header has a value '{o}' that is not equal to the supplied origin."))),
+        Some(o) => {
+            Err(blocked(&format!("The 'Access-Control-Allow-Origin' header has a value '{o}' that is not equal to the supplied origin.")))
+        }
         None => Err(blocked("No 'Access-Control-Allow-Origin' header is present on the requested resource.")),
     }
 }

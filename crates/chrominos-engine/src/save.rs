@@ -74,7 +74,9 @@ impl Saver {
                 for a in &e.attributes {
                     let value = match (name, a.name.as_str()) {
                         ("img" | "input", "src") => self.resource(None, &a.value).unwrap_or_default(),
-                        ("img", "srcset" | "sizes") | ("iframe" | "frame" | "embed", "src") | ("object", "data") | ("video", "poster") => continue,
+                        ("img", "srcset" | "sizes") | ("iframe" | "frame" | "embed", "src") | ("object", "data") | ("video", "poster") => {
+                            continue;
+                        }
                         (_, "style") => self.css_urls(None, &a.value),
                         _ => a.value.clone(),
                     };
@@ -97,7 +99,9 @@ impl Saver {
                 }
                 let _ = write!(out, "</{name}>");
             }
-            NodeData::Text(t) => out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', "&nbsp;")),
+            NodeData::Text(t) => {
+                out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', "&nbsp;"))
+            }
             NodeData::Comment(_) | NodeData::Doctype { .. } | NodeData::Document => {}
         }
     }
@@ -123,7 +127,10 @@ impl Saver {
             let tail = &rest[i..];
             let end = tail.find(';').map_or(tail.len(), |e| e + 1);
             let stmt = &tail[..end];
-            let target = stmt.split(['"', '\'']).nth(1).or_else(|| stmt.split_once("url(").map(|(_, r)| r.split(')').next().unwrap_or("").trim_matches(['"', '\'', ' '])));
+            let target = stmt
+                .split(['"', '\''])
+                .nth(1)
+                .or_else(|| stmt.split_once("url(").map(|(_, r)| r.split(')').next().unwrap_or("").trim_matches(['"', '\'', ' '])));
             if depth < 4
                 && let Some(t) = target.and_then(|t| self.resolve(Some(url), t))
             {

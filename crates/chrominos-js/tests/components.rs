@@ -10,5 +10,10 @@ mod common;
 
 #[test]
 fn components_match_chrome() {
-    common::check("components", include_str!("components/cases.js"), include_str!("components/expected.json"), chrominos_js::ScriptOptions::default());
+    common::check(
+        "components",
+        include_str!("components/cases.js"),
+        include_str!("components/expected.json"),
+        chrominos_js::ScriptOptions::default(),
+    );
 }

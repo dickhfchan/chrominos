@@ -52,7 +52,13 @@ pub(crate) fn load_any(url: &str) -> Option<Resource> {
         return None;
     }
     let (mime, charset) = split_mime(mime);
-    Some(Resource { url: Url::parse(final_url).ok()?, mime_type: mime, body: data[split + 2..].to_vec(), status: status.parse().ok()?, charset })
+    Some(Resource {
+        url: Url::parse(final_url).ok()?,
+        mime_type: mime,
+        body: data[split + 2..].to_vec(),
+        status: status.parse().ok()?,
+        charset,
+    })
 }
 
 /// The stored MIME line: the type, with `;charset=…` when there was one.
@@ -80,7 +86,8 @@ pub(crate) fn load(url: &str) -> Option<(Resource, Duration)> {
     let split = data.windows(2).position(|w| w == b"\n\n")?;
     let header = std::str::from_utf8(&data[..split]).ok()?;
     let mut lines = header.lines();
-    let (tag, key, final_url, mime, status, expires) = (lines.next()?, lines.next()?, lines.next()?, lines.next()?, lines.next()?, lines.next()?);
+    let (tag, key, final_url, mime, status, expires) =
+        (lines.next()?, lines.next()?, lines.next()?, lines.next()?, lines.next()?, lines.next()?);
     if tag != TAG || key != url {
         return None;
     }
@@ -90,7 +97,13 @@ pub(crate) fn load(url: &str) -> Option<(Resource, Duration)> {
         return None;
     };
     let (mime, charset) = split_mime(mime);
-    let res = Resource { url: Url::parse(final_url).ok()?, mime_type: mime, body: data[split + 2..].to_vec(), status: status.parse().ok()?, charset };
+    let res = Resource {
+        url: Url::parse(final_url).ok()?,
+        mime_type: mime,
+        body: data[split + 2..].to_vec(),
+        status: status.parse().ok()?,
+        charset,
+    };
     Some((res, Duration::from_secs(left)))
 }
 
@@ -145,7 +158,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chrominos-disk-cache-test-{}", std::process::id()));
         enable_disk_cache(&dir);
         let url = "https://cache.test/disk.js";
-        let res = Resource { url: Url::parse("https://cdn.test/disk.js").unwrap(), mime_type: "text/javascript".into(), body: b"a\n\nb".to_vec(), status: 200, charset: Some("gbk".into()) };
+        let res = Resource {
+            url: Url::parse("https://cdn.test/disk.js").unwrap(),
+            mime_type: "text/javascript".into(),
+            body: b"a\n\nb".to_vec(),
+            status: 200,
+            charset: Some("gbk".into()),
+        };
         store(url, &res, Duration::from_secs(600));
         let (back, left) = load(url).expect("stored");
         assert_eq!(back, res);

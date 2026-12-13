@@ -233,7 +233,8 @@ fn parse_cookie_date(s: &str) -> Option<SystemTime> {
         if time.is_none() {
             let mut f = token.splitn(3, ':');
             if let (Some(h), Some(m), Some(sec)) = (f.next(), f.next(), f.next())
-                && let (Some(h), Some(m), Some(sec)) = (digits(h, 1, 2).filter(|_| h.len() <= 2), digits(m, 1, 2).filter(|_| m.len() <= 2), digits(sec, 1, 2))
+                && let (Some(h), Some(m), Some(sec)) =
+                    (digits(h, 1, 2).filter(|_| h.len() <= 2), digits(m, 1, 2).filter(|_| m.len() <= 2), digits(sec, 1, 2))
             {
                 time = Some((h, m, sec));
                 continue;
@@ -283,13 +284,13 @@ fn parse_cookie_date(s: &str) -> Option<SystemTime> {
 
 /// RFC 6265 §5.1.3.
 fn domain_match(host: &str, domain: &str) -> bool {
-    host == domain || (host.ends_with(domain) && host[..host.len() - domain.len()].ends_with('.') && host.parse::<std::net::IpAddr>().is_err())
+    host == domain
+        || (host.ends_with(domain) && host[..host.len() - domain.len()].ends_with('.') && host.parse::<std::net::IpAddr>().is_err())
 }
 
 /// RFC 6265 §5.1.4.
 fn path_match(request: &str, cookie: &str) -> bool {
-    request == cookie
-        || (request.starts_with(cookie) && (cookie.ends_with('/') || request[cookie.len()..].starts_with('/')))
+    request == cookie || (request.starts_with(cookie) && (cookie.ends_with('/') || request[cookie.len()..].starts_with('/')))
 }
 
 /// RFC 6265 §5.1.4 default-path.

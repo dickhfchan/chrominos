@@ -405,7 +405,8 @@ impl Document {
         let host = self.node(node).parent?;
         let root = self.shadow_root(host)?;
         let want = self.slot_name_of(node)?;
-        self.descendants(root).find(|&n| self.node(n).as_element().is_some_and(|e| e.local_name == "slot" && e.attr("name").unwrap_or("") == want))
+        self.descendants(root)
+            .find(|&n| self.node(n).as_element().is_some_and(|e| e.local_name == "slot" && e.attr("name").unwrap_or("") == want))
     }
 
     /// A `<slot>`'s assigned nodes, in tree order (DOM §4.2.2.3 "find
@@ -416,7 +417,9 @@ impl Document {
         let Some(host) = self.shadow_host(root) else { return Vec::new() };
         let name = self.node(slot).as_element().and_then(|e| e.attr("name")).unwrap_or("");
         // Only the first slot with this name receives.
-        let first = self.descendants(root).find(|&n| self.node(n).as_element().is_some_and(|e| e.local_name == "slot" && e.attr("name").unwrap_or("") == name));
+        let first = self
+            .descendants(root)
+            .find(|&n| self.node(n).as_element().is_some_and(|e| e.local_name == "slot" && e.attr("name").unwrap_or("") == name));
         if first != Some(slot) {
             return Vec::new();
         }
@@ -721,7 +724,8 @@ impl Document {
     /// against, itself resolved against the document's URL.
     #[must_use]
     pub fn base_href(&self) -> Option<&str> {
-        self.descendants(self.root()).find_map(|n| self.node(n).as_element().filter(|e| e.local_name == "base").and_then(|e| e.attr("href")))
+        self.descendants(self.root())
+            .find_map(|n| self.node(n).as_element().filter(|e| e.local_name == "base").and_then(|e| e.attr("href")))
     }
 
     /// Concatenated text of all descendant text nodes (DOM `textContent`).

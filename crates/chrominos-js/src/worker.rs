@@ -55,7 +55,15 @@ impl WorkerHandle {
     /// Starts worker `ctx` running `url` (or `source`), owned by context
     /// `owner`. The script is fetched and run on a thread of its own; the
     /// owner carries on meanwhile.
-    pub(crate) fn spawn(owner: u64, ctx: u64, url: Url, source: Option<String>, name: String, echo_console: bool, limits: (Duration, Duration)) -> Self {
+    pub(crate) fn spawn(
+        owner: u64,
+        ctx: u64,
+        url: Url,
+        source: Option<String>,
+        name: String,
+        echo_console: bool,
+        limits: (Duration, Duration),
+    ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("chrominos-worker".into()).spawn(move || {
             let mut doc = chrominos_html::parse("");

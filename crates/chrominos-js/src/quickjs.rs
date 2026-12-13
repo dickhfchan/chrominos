@@ -178,7 +178,12 @@ impl ScriptEngine for QuickJs {
 /// interpreter steps, so a loop whose every step forces a layout (tens of
 /// milliseconds) would otherwise run for minutes past its budget, with the
 /// window waiting on it (Google's sign-in, after "Next").
-fn install<'js>(ctx: &Ctx<'js>, host: Rc<RefCell<HostFn>>, deadline: Rc<Cell<Instant>>, realms: std::rc::Weak<RefCell<Realms>>) -> rquickjs::Result<()> {
+fn install<'js>(
+    ctx: &Ctx<'js>,
+    host: Rc<RefCell<HostFn>>,
+    deadline: Rc<Cell<Instant>>,
+    realms: std::rc::Weak<RefCell<Realms>>,
+) -> rquickjs::Result<()> {
     // `__newRealm()`: the global object of a fresh realm, or undefined
     // when none is ready.
     let realm = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
@@ -292,7 +297,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chrominos-bytecode-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::enable_bytecode_cache(Some(&dir));
-        let files = || std::fs::read_dir(dir.join("bytecode")).map_or(0, |d| d.flatten().filter(|e| e.path().extension().is_none()).count());
+        let files =
+            || std::fs::read_dir(dir.join("bytecode")).map_or(0, |d| d.flatten().filter(|e| e.path().extension().is_none()).count());
         let wait_for = |n: usize| {
             for _ in 0..500 {
                 if files() == n {

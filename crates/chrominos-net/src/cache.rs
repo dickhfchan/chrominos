@@ -61,7 +61,11 @@ pub(crate) enum Source {
 /// fetch and returns the resource with its freshness lifetime.
 /// With `preload`, the result is kept for one later use even if it is
 /// not fresh.
-pub(crate) fn get(url: &str, preload: bool, load: impl FnOnce() -> Result<(Resource, Duration), NetError>) -> (Result<Resource, NetError>, Source) {
+pub(crate) fn get(
+    url: &str,
+    preload: bool,
+    load: impl FnOnce() -> Result<(Resource, Duration), NetError>,
+) -> (Result<Resource, NetError>, Source) {
     let slot = {
         let mut st = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(e) = st.entries.get(url) {
@@ -219,7 +223,13 @@ mod tests {
                     get(url, false, || {
                         loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(100));
-                        let res = Resource { url: url::Url::parse(url).unwrap(), mime_type: "text/plain".into(), body: b"x".to_vec(), status: 200, charset: None };
+                        let res = Resource {
+                            url: url::Url::parse(url).unwrap(),
+                            mime_type: "text/plain".into(),
+                            body: b"x".to_vec(),
+                            status: 200,
+                            charset: None,
+                        };
                         Ok((res, Duration::ZERO))
                     })
                     .0
@@ -240,7 +250,13 @@ mod tests {
     #[test]
     fn fresh_entries_are_reused() {
         let url = "https://cache.test/fresh";
-        let res = Resource { url: url::Url::parse(url).unwrap(), mime_type: "text/css".into(), body: b"a{}".to_vec(), status: 200, charset: None };
+        let res = Resource {
+            url: url::Url::parse(url).unwrap(),
+            mime_type: "text/css".into(),
+            body: b"a{}".to_vec(),
+            status: 200,
+            charset: None,
+        };
         let r2 = res.clone();
         assert!(matches!(get(url, false, move || Ok((r2, Duration::from_secs(60)))).1, Source::Network));
         let (r, src) = get(url, false, || panic!("must come from the cache"));
@@ -251,7 +267,13 @@ mod tests {
     #[test]
     fn preloads_are_kept_for_one_use() {
         let url = "https://cache.test/preload";
-        let res = Resource { url: url::Url::parse(url).unwrap(), mime_type: "image/png".into(), body: b"png".to_vec(), status: 200, charset: None };
+        let res = Resource {
+            url: url::Url::parse(url).unwrap(),
+            mime_type: "image/png".into(),
+            body: b"png".to_vec(),
+            status: 200,
+            charset: None,
+        };
         let r2 = res.clone();
         // Not cacheable by HTTP, but preloaded: the first real use gets it.
         get(url, true, move || Ok((r2, Duration::ZERO))).0.unwrap();

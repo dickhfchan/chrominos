@@ -135,7 +135,8 @@ pub(crate) fn open(method: &str, url: &Url, headers: &[(String, String)], body: 
         if net_log() {
             eprintln!("[net] {:?} {}", resp.version(), resp.url().host_str().unwrap_or(""));
         }
-        let headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+        let headers =
+            resp.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
         Ok(Open { status, headers, resp })
     })
 }

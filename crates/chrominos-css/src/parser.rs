@@ -237,13 +237,15 @@ impl<'a> RuleParser<'a> {
                     let body = self.block();
                     return match name {
                         "media" => {
-                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
+                            let mut inner =
+                                RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
                             Some(CssRule::Media { query: MediaQueryList::parse(prelude), rules: inner.rule_list(false) })
                         }
                         "supports" => {
                             // Optimistically assume support; we parse
                             // unsupported values out anyway.
-                            let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
+                            let mut inner =
+                                RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
                             Some(CssRule::Media { query: MediaQueryList::all(), rules: inner.rule_list(false) })
                         }
                         // `@layer name { … }` (CSS Cascade 5 §6.4.2): the
@@ -259,7 +261,8 @@ impl<'a> RuleParser<'a> {
                                 [one] => self.sublayer(one),
                                 _ => return None, // a block takes at most one name
                             };
-                            let mut inner = RuleParser { t: body, pos: 0, layer: Some(Arc::clone(&full)), containers: Arc::clone(&self.containers) };
+                            let mut inner =
+                                RuleParser { t: body, pos: 0, layer: Some(Arc::clone(&full)), containers: Arc::clone(&self.containers) };
                             let mut rules = vec![CssRule::LayerOrder(vec![full])];
                             rules.extend(inner.rule_list(false));
                             Some(CssRule::Media { query: MediaQueryList::all(), rules })
@@ -268,7 +271,8 @@ impl<'a> RuleParser<'a> {
                         // carry the condition; the cascade checks it.
                         "container" => {
                             let cond = Arc::new(ContainerCondition::parse(prelude)?);
-                            let containers: Arc<[Arc<ContainerCondition>]> = self.containers.iter().cloned().chain(std::iter::once(cond)).collect();
+                            let containers: Arc<[Arc<ContainerCondition>]> =
+                                self.containers.iter().cloned().chain(std::iter::once(cond)).collect();
                             let mut inner = RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers };
                             Some(CssRule::Media { query: MediaQueryList::all(), rules: inner.rule_list(false) })
                         }
@@ -291,7 +295,12 @@ impl<'a> RuleParser<'a> {
                 self.pos += 1;
                 let body = self.block();
                 let selectors = parse_selector_list(trim_ws(prelude))?;
-                return Some(CssRule::Style(StyleRule { selectors, declarations: declarations(body), layer: self.layer.clone(), containers: Arc::clone(&self.containers) }));
+                return Some(CssRule::Style(StyleRule {
+                    selectors,
+                    declarations: declarations(body),
+                    layer: self.layer.clone(),
+                    containers: Arc::clone(&self.containers),
+                }));
             }
             self.pos += 1;
         }
@@ -528,7 +537,9 @@ mod tests {
 
     #[test]
     fn layer_rules() {
-        let s = Stylesheet::parse("@layer a, b.c; @layer b { @layer c { p { color: red } } @media (min-width: 1px) { q { color: red } } } @layer { r { color: red } } @layer x y { s { color: red } } t { color: red }");
+        let s = Stylesheet::parse(
+            "@layer a, b.c; @layer b { @layer c { p { color: red } } @media (min-width: 1px) { q { color: red } } } @layer { r { color: red } } @layer x y { s { color: red } } t { color: red }",
+        );
         let all = |_: &MediaQueryList| true;
         let names: Vec<String> = s.layer_names(&all).iter().map(|n| n.to_string()).collect();
         assert_eq!(names[..4], ["a", "b.c", "b", "b.c"]);

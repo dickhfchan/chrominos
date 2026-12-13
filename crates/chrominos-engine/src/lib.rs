@@ -30,14 +30,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub use chrominos_net::{NavigationContext, fixup_url};
+/// Where a video was left transparent for a layer to show it (ADR-0034).
+pub use chrominos_gfx::VideoHole;
 /// Keeps compiled scripts on disk between runs (ADR-0029).
 pub use chrominos_js::enable_bytecode_cache;
 pub use chrominos_js::{enable_local_storage, save_local_storage};
 /// A decoded video frame (ADR-0034).
 pub use chrominos_media::Frame as VideoFrame;
-/// Where a video was left transparent for a layer to show it (ADR-0034).
-pub use chrominos_gfx::VideoHole;
+pub use chrominos_net::{NavigationContext, fixup_url};
 pub use forms::{EditKey, PageAction};
 pub use script::set_interactive_loads;
 
@@ -54,27 +54,27 @@ pub fn set_device_scale(scale: f32) {
     DEVICE_SCALE.store((scale.clamp(1.0, 4.0) * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     chrominos_js::set_device_scale(scale);
 }
+/// `ss.mmm` wall-clock time for trace lines (as `[msg]` lines show it).
+pub use chrominos_js::clock as log_clock;
 /// Registers the embedder's wake-up for script mail (a worker's or another
 /// frame's message for a page): [`Page::script_wake`] only sees mail that
 /// is already there, so an event loop sleeping until the next timer must
 /// wake when some arrives.
 pub use chrominos_js::set_mail_waker as set_script_waker;
-/// `ss.mmm` wall-clock time for trace lines (as `[msg]` lines show it).
-pub use chrominos_js::clock as log_clock;
 
 mod animations;
-mod preload;
-mod script;
+mod computed_style;
 mod fonts;
 mod forms;
 mod frames;
 mod media;
 mod pointer;
-mod script_layout;
-mod transitions;
-mod computed_style;
-mod svg;
+mod preload;
 pub mod save;
+mod script;
+mod script_layout;
+mod svg;
+mod transitions;
 
 /// Viewport size in CSS px (= device px; DSF 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,7 +244,12 @@ impl Page {
     ///
     /// # Errors
     /// As [`Page::load`].
-    pub fn load_progressive(url: &Url, body: Option<&str>, viewport: Viewport, first_paint: impl FnMut(Page) + Send) -> Result<Self, EngineError> {
+    pub fn load_progressive(
+        url: &Url,
+        body: Option<&str>,
+        viewport: Viewport,
+        first_paint: impl FnMut(Page) + Send,
+    ) -> Result<Self, EngineError> {
         Self::load_navigation(url, body, &NavigationContext::default(), viewport, first_paint)
     }
 
@@ -253,7 +258,13 @@ impl Page {
     ///
     /// # Errors
     /// As [`Page::load`].
-    pub fn load_navigation(url: &Url, body: Option<&str>, nav: &NavigationContext, viewport: Viewport, first_paint: impl FnMut(Page) + Send) -> Result<Self, EngineError> {
+    pub fn load_navigation(
+        url: &Url,
+        body: Option<&str>,
+        nav: &NavigationContext,
+        viewport: Viewport,
+        first_paint: impl FnMut(Page) + Send,
+    ) -> Result<Self, EngineError> {
         let res = chrominos_net::fetch_document(url, body, nav)?;
         let html = match res.mime_type.as_str() {
             "text/html" | "application/xhtml+xml" | "" => res.text(),
@@ -289,7 +300,8 @@ impl Page {
         // Linked stylesheets parsed once per load, shared by the preview
         // and the finished page.
         let memo = SheetMemo::default();
-        let has_scripts = scripting && document.descendants(document.root()).any(|n| document.node(n).as_element().is_some_and(|e| e.local_name == "script"));
+        let has_scripts = scripting
+            && document.descendants(document.root()).any(|n| document.node(n).as_element().is_some_and(|e| e.local_name == "script"));
         let shared = script_layout::Shared::new(base_url.clone(), viewport, linked_sheet_urls(&document, base_url.as_ref()));
         let media = chrominos_media::Media::new(!script::interactive_loads());
         // Previews while scripts run: the pre-script document first, then
@@ -339,7 +351,11 @@ impl Page {
                     }
                 });
             }
-            let ran = if scripting { script::run(&mut document, base_url.as_ref(), viewport, shared.handle(), media.clone(), progress) } else { script::Ran::default() };
+            let ran = if scripting {
+                script::run(&mut document, base_url.as_ref(), viewport, shared.handle(), media.clone(), progress)
+            } else {
+                script::Ran::default()
+            };
             scripts_done.store(true, std::sync::atomic::Ordering::Release);
             ran
         });
@@ -373,7 +389,12 @@ impl Page {
         };
         page.outbox = messages;
         page.script_layout = page.script.is_some().then_some(shared);
-        page.sheet_memo = memo.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).into_iter().map(|(u, s)| (SheetKey::Linked(u), s)).collect();
+        page.sheet_memo = memo
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_iter()
+            .map(|(u, s)| (SheetKey::Linked(u), s))
+            .collect();
         page.update_rendering();
         for (node, x, y) in scrolls {
             page.set_scroll_offset(node, x, y);
@@ -383,7 +404,14 @@ impl Page {
         page
     }
 
-    fn assemble(document: Document, url: Option<Url>, viewport: Viewport, res: Subresources, script: Option<chrominos_js::ScriptSession>, media: chrominos_media::Media) -> Self {
+    fn assemble(
+        document: Document,
+        url: Option<Url>,
+        viewport: Viewport,
+        res: Subresources,
+        script: Option<chrominos_js::ScriptSession>,
+        media: chrominos_media::Media,
+    ) -> Self {
         let Subresources { stylesheets, web_fonts, images, parse } = res;
         Self {
             url,
@@ -502,7 +530,14 @@ impl Page {
         self.scroll_offsets = offsets;
         // Animations follow the new styles, and draw where they are now.
         let now = Instant::now();
-        self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h }, now);
+        self.animations.sync(
+            &self.document,
+            &self.styles,
+            self.layout.root.as_ref(),
+            &self.stylesheets,
+            &MediaEnvironment { width: w, height: h },
+            now,
+        );
         self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
         self.repaint();
     }
@@ -530,11 +565,22 @@ impl Page {
     fn repaint(&mut self) {
         let t = Instant::now();
         self.images.sync_canvases(&self.document);
-        self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets));
+        self.display_list = Arc::new(chrominos_paint::paint_document(
+            &self.layout,
+            self.document.body(),
+            &self.images.bitmaps,
+            &self.images.css,
+            &self.scroll_offsets,
+        ));
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.
-            self.display_list =
-                Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets));
+            self.display_list = Arc::new(chrominos_paint::paint_document(
+                &self.layout,
+                self.document.body(),
+                &self.images.bitmaps,
+                &self.images.css,
+                &self.scroll_offsets,
+            ));
             self.paint_caret();
         }
         self.timings.paint = t.elapsed();
@@ -668,7 +714,10 @@ impl Page {
         let doc = &self.document;
         let find = |want: &str| {
             let els = || doc.descendants(doc.root()).filter_map(|n| doc.node(n).as_element().map(|e| (n, e)));
-            els().find(|(_, e)| e.attr("id") == Some(want)).or_else(|| els().find(|(_, e)| e.local_name == "a" && e.attr("name") == Some(want))).map(|(n, _)| n)
+            els()
+                .find(|(_, e)| e.attr("id") == Some(want))
+                .or_else(|| els().find(|(_, e)| e.local_name == "a" && e.attr("name") == Some(want)))
+                .map(|(n, _)| n)
         };
         let target = if fragment.is_empty() { None } else { find(&fragment).or_else(|| find(&decoded)) };
         let named = target;
@@ -1058,7 +1107,11 @@ pub(crate) fn style_and_layout(
         if style_check() {
             let full = chrominos_style::compute_styles(doc, &pass_ctx);
             match styles.first_difference(doc, &full) {
-                Some(n) => eprintln!("[style-check] MISMATCH at node {} <{}>", n.index(), doc.node(n).as_element().map_or("?", |e| e.local_name.as_str())),
+                Some(n) => eprintln!(
+                    "[style-check] MISMATCH at node {} <{}>",
+                    n.index(),
+                    doc.node(n).as_element().map_or("?", |e| e.local_name.as_str())
+                ),
                 None => eprintln!("[style-check] ok: {} reused, {} computed", cache.reused, cache.computed),
             }
         }
@@ -1066,7 +1119,18 @@ pub(crate) fn style_and_layout(
         let t = Instant::now();
         let layout = chrominos_layout::layout_document(doc, &styles, lctx);
         if layout_check() {
-            let full = chrominos_layout::layout_document(doc, &styles, &LayoutContext { fonts: lctx.fonts, web_fonts: lctx.web_fonts, viewport_width: lctx.viewport_width, viewport_height: lctx.viewport_height, images: lctx.images, cache: None });
+            let full = chrominos_layout::layout_document(
+                doc,
+                &styles,
+                &LayoutContext {
+                    fonts: lctx.fonts,
+                    web_fonts: lctx.web_fonts,
+                    viewport_width: lctx.viewport_width,
+                    viewport_height: lctx.viewport_height,
+                    images: lctx.images,
+                    cache: None,
+                },
+            );
             let counts = lctx.cache.map_or((0, 0), chrominos_layout::LayoutCache::counts);
             match (&layout.root, &full.root) {
                 (Some(a), Some(b)) => match fragment_difference(a, b) {
@@ -1105,9 +1169,16 @@ fn layout_check() -> bool {
 /// do.
 pub(crate) fn fragment_difference(a: &BoxFragment, b: &BoxFragment) -> Option<String> {
     let near = |x: f32, y: f32| (x - y).abs() <= 0.01;
-    let rect = |r: &chrominos_layout::Rect, q: &chrominos_layout::Rect| near(r.x, q.x) && near(r.y, q.y) && near(r.width, q.width) && near(r.height, q.height);
+    let rect = |r: &chrominos_layout::Rect, q: &chrominos_layout::Rect| {
+        near(r.x, q.x) && near(r.y, q.y) && near(r.width, q.width) && near(r.height, q.height)
+    };
     let here = || format!("box of node {:?} at {:?} / {:?}", a.node.map(NodeId::index), a.border_box, b.border_box);
-    if a.node != b.node || a.kind != b.kind || !rect(&a.border_box, &b.border_box) || a.children.len() != b.children.len() || *a.style != *b.style {
+    if a.node != b.node
+        || a.kind != b.kind
+        || !rect(&a.border_box, &b.border_box)
+        || a.children.len() != b.children.len()
+        || *a.style != *b.style
+    {
         return Some(format!("{} ({} / {} children)", here(), a.children.len(), b.children.len()));
     }
     for (x, y) in a.children.iter().zip(&b.children) {
@@ -1438,9 +1509,10 @@ fn collect_hit_layers<'f>(
                     // Through each clip that applies, in order; an absolute
                     // box escapes clips its containing block is outside of.
                     let abs = pos == Position::Absolute;
-                    chain.iter().filter(|e| !abs || e.1).try_fold(base, |p, e| {
-                        if inside_css_clip(e.0, p.0, p.1) { enter(e.0, p.0, p.1, offsets) } else { None }
-                    })
+                    chain
+                        .iter()
+                        .filter(|e| !abs || e.1)
+                        .try_fold(base, |p, e| if inside_css_clip(e.0, p.0, p.1) { enter(e.0, p.0, p.1, offsets) } else { None })
                 }
             };
             out.push(HitLayer { b, at });
@@ -1530,7 +1602,11 @@ impl Page {
 /// `<style>` text and linked sheet once (`memo`). A linked sheet not
 /// parsed before is taken from the HTTP cache, or skipped until it has
 /// arrived.
-pub(crate) fn gather_stylesheets(doc: &Document, base: Option<&Url>, memo: &mut HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>) -> Vec<std::sync::Arc<Stylesheet>> {
+pub(crate) fn gather_stylesheets(
+    doc: &Document,
+    base: Option<&Url>,
+    memo: &mut HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
+) -> Vec<std::sync::Arc<Stylesheet>> {
     let base = doc_base(doc, base);
     let base = base.as_ref();
     use std::hash::{Hash, Hasher};
@@ -1580,7 +1656,8 @@ pub(crate) fn linked_sheet_urls(doc: &Document, base: Option<&Url>) -> Vec<Url> 
     doc.descendants(doc.root())
         .filter_map(|n| {
             let el = doc.node(n).as_element()?;
-            let sheet = el.local_name == "link" && el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")));
+            let sheet = el.local_name == "link"
+                && el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")));
             sheet.then(|| el.attr("href").and_then(|h| resolve(base, h))).flatten()
         })
         .collect()
@@ -1660,7 +1737,9 @@ impl Painter<'_> {
     /// Draws the page at `(origin_x, origin_y)`, scrolled by `scroll_y`
     /// (CSS px): [`Page::paint_into`].
     pub fn paint_into(&self, canvas: &mut Canvas, origin_x: f32, origin_y: f32, scroll_y: f32) {
-        canvas.draw_scrolled_with(self.list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| self.paint_embed(c, id, area));
+        canvas.draw_scrolled_with(self.list, FontContext::global(), origin_x, origin_y, scroll_y, &mut |c, id, area| {
+            self.paint_embed(c, id, area)
+        });
     }
 
     /// The display list.
@@ -2020,12 +2099,7 @@ fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option
     unique.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     unique.dedup();
     let decoded: HashMap<&str, Decoded> = std::thread::scope(|scope| {
-        let handles: Vec<_> = unique
-            .iter()
-            .map(|u| {
-                scope.spawn(move || get(u).map(|b| (u.as_str(), b)))
-            })
-            .collect();
+        let handles: Vec<_> = unique.iter().map(|u| scope.spawn(move || get(u).map(|b| (u.as_str(), b)))).collect();
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     });
     let mut images = Images::default();
@@ -2089,7 +2163,10 @@ mod tests {
             ));
         }
         let mut page = page(&html);
-        let classes = ["w", "n", "pad", "m", "neg", "fl", "fr", "cl", "rel", "abs", "fix", "flex", "grow", "ib", "hid", "ov", "big", "cols", "tall", "grid", "ctr", "q"];
+        let classes = [
+            "w", "n", "pad", "m", "neg", "fl", "fr", "cl", "rel", "abs", "fix", "flex", "grow", "ib", "hid", "ov", "big", "cols", "tall",
+            "grid", "ctr", "q",
+        ];
         let mut state = 0x1234_5678_9abc_def1_u64;
         let mut rnd = |n: usize| {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -2106,7 +2183,11 @@ mod tests {
                 0..=4 => {
                     let class = classes[rnd(classes.len())];
                     let old = doc.node(n).as_element().and_then(|e| e.attr("class")).unwrap_or("").to_owned();
-                    let new = if old.split(' ').any(|c| c == class) { old.split(' ').filter(|c| *c != class).collect::<Vec<_>>().join(" ") } else { format!("{old} {class}") };
+                    let new = if old.split(' ').any(|c| c == class) {
+                        old.split(' ').filter(|c| *c != class).collect::<Vec<_>>().join(" ")
+                    } else {
+                        format!("{old} {class}")
+                    };
                     if let NodeData::Element(e) = doc.data_mut(n) {
                         e.set_attr("class", new.trim());
                     }
@@ -2121,7 +2202,9 @@ mod tests {
                 7 if elements.len() > 40 => doc.detach(n),
                 8 => {
                     let to = elements[rnd(elements.len())];
-                    let table_part = |x: NodeId| doc.node(x).as_element().is_some_and(|e| matches!(e.local_name.as_str(), "table" | "tbody" | "tr" | "td"));
+                    let table_part = |x: NodeId| {
+                        doc.node(x).as_element().is_some_and(|e| matches!(e.local_name.as_str(), "table" | "tbody" | "tr" | "td"))
+                    };
                     if !table_part(n) && !table_part(to) && !std::iter::successors(Some(to), |&p| doc.node(p).parent()).any(|p| p == n) {
                         doc.append_child(to, n);
                     }
@@ -2133,9 +2216,22 @@ mod tests {
                 }
             }
             page.update_rendering();
-            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: script::enabled(), undisplayed: false, container_sizes: None };
+            let ctx = StyleContext {
+                author_sheets: &page.stylesheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+                scripting: script::enabled(),
+                undisplayed: false,
+                container_sizes: None,
+            };
             let styles = chrominos_style::compute_styles(&page.document, &ctx);
-            let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(page.web_fonts.as_ref()), viewport_width: 800.0, viewport_height: 600.0, images: &page.images.sizes, cache: None };
+            let lctx = LayoutContext {
+                fonts: FontContext::global(),
+                web_fonts: Some(page.web_fonts.as_ref()),
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                images: &page.images.sizes,
+                cache: None,
+            };
             let fresh = chrominos_layout::layout_document(&page.document, &styles, &lctx);
             if let Some(d) = fragment_difference(page.layout.root.as_ref().unwrap(), fresh.root.as_ref().unwrap()) {
                 panic!("step {step} (change {what}): {d}");
@@ -2185,7 +2281,11 @@ mod tests {
             Viewport::new(800, 600),
         );
         fn width(p: &Page, id: &str) -> f32 {
-            let n = p.document.descendants(p.document.root()).find(|&n| p.document.node(n).as_element().and_then(|e| e.attr("id")) == Some(id)).unwrap();
+            let n = p
+                .document
+                .descendants(p.document.root())
+                .find(|&n| p.document.node(n).as_element().and_then(|e| e.attr("id")) == Some(id))
+                .unwrap();
             find_fragment(p.layout.root.as_ref().unwrap(), n).unwrap().border_box.width
         }
         let text = |p: &Page| p.layout.root.as_ref().unwrap().text_content();
@@ -2213,11 +2313,14 @@ mod tests {
     fn a_script_task_does_not_hold_the_page() {
         // NFR-PERF-12: the window starts a task and goes on with a copy of
         // the document; an input waits for the task, whose changes stay.
-        let mut p = page("<!doctype html><title>before</title><button id=b style='width:100px;height:40px'>x</button><script>\
+        let mut p = page(
+            "<!doctype html><title>before</title><button id=b style='width:100px;height:40px'>x</button><script>\
             let n = 0; setInterval(() => { const t = Date.now(); while (Date.now() - t < 30) {} document.body.setAttribute('data-n', ++n); }, 100);\
             document.getElementById('b').onclick = () => { document.title = 'clicked ' + document.body.hasAttribute('data-n'); };\
-            </script>");
-        let ticks = |p: &Page| p.document.find_element("body").and_then(|b| p.document.node(b).as_element()?.attr("data-n").map(str::to_owned));
+            </script>",
+        );
+        let ticks =
+            |p: &Page| p.document.find_element("body").and_then(|b| p.document.node(b).as_element()?.attr("data-n").map(str::to_owned));
         let before = ticks(&p);
         std::thread::sleep(Duration::from_millis(120));
         p.share_layout_inputs();
@@ -2431,7 +2534,11 @@ mod tests {
         let y = p.take_scroll_request().unwrap();
         assert!((p.document_height() - before - 300.0) > 0.0, "revealed: {} -> {}", before, p.document_height());
         assert!(y > 2300.0, "{y}");
-        let fold = p.document().descendants(p.document().root()).find(|&n| p.document().node(n).as_element().is_some_and(|e| e.attr("id") == Some("fold"))).unwrap();
+        let fold = p
+            .document()
+            .descendants(p.document().root())
+            .find(|&n| p.document().node(n).as_element().is_some_and(|e| e.attr("id") == Some("fold")))
+            .unwrap();
         assert_eq!(p.document().node(fold).as_element().unwrap().attr("hidden"), None);
     }
 
@@ -2495,7 +2602,9 @@ mod tests {
         assert_eq!(rect(&done, "a").3, 50.0);
         // No scripts, nothing to preview.
         let called = std::sync::atomic::AtomicBool::new(false);
-        let _ = Page::from_html_progressive("<p>hi", None, Viewport::new(800, 600), |_| called.store(true, std::sync::atomic::Ordering::SeqCst));
+        let _ = Page::from_html_progressive("<p>hi", None, Viewport::new(800, 600), |_| {
+            called.store(true, std::sync::atomic::Ordering::SeqCst)
+        });
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -2709,7 +2818,8 @@ mod tests {
         assert_eq!(at("<p>x", base).as_deref(), Some("https://example.test/favicon.ico"));
         assert_eq!(at("<p>x", "file:///tmp/x.html"), None);
         assert_eq!(at("<link rel='shortcut icon' href='i.png'>", base).as_deref(), Some("https://example.test/a/i.png"));
-        let several = "<link rel=icon href=/big.png sizes=192x192><link rel=icon href=/s.png sizes=32x32><link rel=apple-touch-icon href=/t.png>";
+        let several =
+            "<link rel=icon href=/big.png sizes=192x192><link rel=icon href=/s.png sizes=32x32><link rel=apple-touch-icon href=/t.png>";
         assert_eq!(at(several, base).as_deref(), Some("https://example.test/s.png"));
         let svg = "<link rel=icon href=/s.png sizes=32x32><link rel=icon href=/v.svg type=image/svg+xml>";
         assert_eq!(at(svg, base).as_deref(), Some("https://example.test/v.svg"));
@@ -2904,7 +3014,13 @@ mod tests {
         let form = "<form action='/s'><input name=q><input id=c type=checkbox name=c><input name=other></form>";
         let mut preview = Page::from_html(&format!("<!doctype html>{form}"), base.clone(), Viewport::new(800, 600));
         let mut page = Page::from_html(&format!("<!doctype html><input name=q value=injected>{form}"), base, Viewport::new(800, 600));
-        let q = |p: &Page| p.document().descendants(p.document().root()).filter(|&n| p.document().node(n).as_element().is_some_and(|e| e.attr("name") == Some("q"))).last().unwrap();
+        let q = |p: &Page| {
+            p.document()
+                .descendants(p.document().root())
+                .filter(|&n| p.document().node(n).as_element().is_some_and(|e| e.attr("name") == Some("q")))
+                .last()
+                .unwrap()
+        };
         let rect = |p: &Page, n| crate::find_fragment(p.layout().root.as_ref().unwrap(), n).map(|f| f.border_box).unwrap();
         let r = rect(&preview, q(&preview));
         preview.click(r.x + 5.0, r.y + r.height / 2.0);
@@ -2969,7 +3085,11 @@ mod tests {
             None,
             Viewport::new(800, 600),
         );
-        let still = Page::from_html("<!doctype html><style>#s { width: 50px; height: 20px; background: red }</style><div id=s></div>", None, Viewport::new(800, 600));
+        let still = Page::from_html(
+            "<!doctype html><style>#s { width: 50px; height: 20px; background: red }</style><div id=s></div>",
+            None,
+            Viewport::new(800, 600),
+        );
         let end = Instant::now() + Duration::from_secs(2);
         while p.script_wake().is_some() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
@@ -3022,13 +3142,18 @@ mod tests {
 
     #[test]
     fn sibling_frames_find_each_other_by_name() {
-        let enc = |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
-        let a = enc("<script>addEventListener('message', e => { if (e.source === parent.frames.b) parent.postMessage(name + ' got ' + e.data, '*'); });</script>");
+        let enc =
+            |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
+        let a = enc(
+            "<script>addEventListener('message', e => { if (e.source === parent.frames.b) parent.postMessage(name + ' got ' + e.data, '*'); });</script>",
+        );
         // A message to a frame whose document has not loaded is lost (as in
         // Chrome, where it reaches the initial about:blank document), and
         // the frames load in parallel: `b` sends until `a` has answered.
         let b = enc("<script>setInterval(() => parent.frames.a.postMessage('hi from ' + name, '*'), 200);</script>");
-        let html = format!("<!doctype html><iframe name=a src=\"{a}\"></iframe><iframe name=b src=\"{b}\"></iframe><script>addEventListener('message', e => {{ document.title = e.data; }});</script>");
+        let html = format!(
+            "<!doctype html><iframe name=a src=\"{a}\"></iframe><iframe name=b src=\"{b}\"></iframe><script>addEventListener('message', e => {{ document.title = e.data; }});</script>"
+        );
         let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
         poll_until(&mut p, |p| !p.title().is_empty());
         assert_eq!(p.title(), "a got hi from b");
@@ -3039,13 +3164,18 @@ mod tests {
         // reCAPTCHA's anchor: the worker starts during the frame's load,
         // with no timers pending, and posts a port to the frame at once.
         let enc = |h: &str| {
-            format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22"))
+            format!(
+                "data:text/html,{}",
+                h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22")
+            )
         };
         let worker = "data:text/javascript,const c=new MessageChannel();postMessage('setup',[c.port2]);c.port1.onmessage=e=>c.port1.postMessage(e.data+'!')";
         let frame = enc(&format!(
             "<script>const w = new Worker(\"{worker}\"); w.onmessage = e => {{ const p = e.ports[0]; p.onmessage = m => parent.postMessage(e.data + ' ' + m.data, '*'); p.postMessage('hi'); }};</script>"
         ));
-        let html = format!("<!doctype html><iframe src=\"{frame}\"></iframe><script>addEventListener('message', e => {{ document.title = e.data; }});</script>");
+        let html = format!(
+            "<!doctype html><iframe src=\"{frame}\"></iframe><script>addEventListener('message', e => {{ document.title = e.data; }});</script>"
+        );
         let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(800, 300));
         poll_until(&mut p, |p| !p.title().is_empty());
         assert_eq!(p.title(), "setup hi!");
@@ -3057,8 +3187,11 @@ mod tests {
         // an `Instant` it took first; pending mail (here a parent's reply on
         // a port a frame handed over) must count as due, or the frame never
         // hears it (Google's reCAPTCHA waited seconds for such replies).
-        let enc = |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
-        let frame = enc("<script>const c = new MessageChannel(); c.port1.onmessage = e => parent.postMessage('frame got ' + e.data, '*'); parent.postMessage('port', '*', [c.port2]);</script>");
+        let enc =
+            |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
+        let frame = enc(
+            "<script>const c = new MessageChannel(); c.port1.onmessage = e => parent.postMessage('frame got ' + e.data, '*'); parent.postMessage('port', '*', [c.port2]);</script>",
+        );
         let html = format!(
             "<!doctype html><iframe src=\"{frame}\"></iframe><script>addEventListener('message', e => {{\
                if (e.ports[0]) e.ports[0].postMessage('reply'); else document.title = e.data; }});</script>"
@@ -3101,7 +3234,12 @@ mod tests {
         // FR-INPUT-1: Taobao's "slide to verify" bar lives in a frame and
         // needs a press, moves with the button down (which may leave the
         // frame's box) and a release, as separate events.
-        let enc = |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22"));
+        let enc = |h: &str| {
+            format!(
+                "data:text/html,{}",
+                h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22")
+            )
+        };
         let frame = enc(concat!(
             "<body style='margin:0'><div id=h style='width:50px;height:50px'></div><script>",
             "const log = (s) => parent.postMessage(s, '*');",
@@ -3145,9 +3283,13 @@ mod tests {
         // red green blue / yellow cyan magenta / black grey orange.
         let rgb = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAAHElEQVR4nCWHQQ4AAAhAPN3PVeuAIeBp0+oONRmv9gv3yzFsagAAAABJRU5ErkJggg==";
         let tile = |pos: &str, shift: &str| {
-            format!("<div style='width:30px;height:30px;overflow:hidden;position:relative;float:left'><img src='{rgb}' style='position:{pos};width:300%;height:300%;{shift}'></div>")
+            format!(
+                "<div style='width:30px;height:30px;overflow:hidden;position:relative;float:left'><img src='{rgb}' style='position:{pos};width:300%;height:300%;{shift}'></div>"
+            )
         };
-        let tiles = [tile("relative", "top:-100%;left:-100%"), tile("absolute", "top:-100%;left:-200%"), tile("absolute", "top:-200%;left:0")].concat();
+        let tiles =
+            [tile("relative", "top:-100%;left:-100%"), tile("absolute", "top:-100%;left:-200%"), tile("absolute", "top:-200%;left:0")]
+                .concat();
         let html = format!(
             "<!doctype html><body style='margin:0'><div id=t></div><script>\
              setTimeout(() => {{ document.getElementById('t').innerHTML = \"{tiles}\"; }}, 0);\
@@ -3162,7 +3304,9 @@ mod tests {
         let near = |x: u32, want: [u8; 3]| {
             let [r, g, b, _] = pixel_at(&p, 0.0, x, 15);
             assert!(
-                (i16::from(r) - i16::from(want[0])).abs() < 20 && (i16::from(g) - i16::from(want[1])).abs() < 20 && (i16::from(b) - i16::from(want[2])).abs() < 20,
+                (i16::from(r) - i16::from(want[0])).abs() < 20
+                    && (i16::from(g) - i16::from(want[1])).abs() < 20
+                    && (i16::from(b) - i16::from(want[2])).abs() < 20,
                 "tile at x={x}: {r},{g},{b}, want {want:?} (smoothed when scaled)"
             );
         };
@@ -3216,7 +3360,10 @@ mod tests {
             assert_eq!(pixel_at(&p, 0.0, 50, 50), [0, 128, 0, 255], "the stacked frame is painted over the one in flow");
             p.poll_scripts();
         }
-        assert!(matches!(p.frame_at(50.0, 50.0), Some((n, _, _)) if p.document().node(n).as_element().and_then(|e| e.attr("id")) == Some("top")), "and takes the pointer");
+        assert!(
+            matches!(p.frame_at(50.0, 50.0), Some((n, _, _)) if p.document().node(n).as_element().and_then(|e| e.attr("id")) == Some("top")),
+            "and takes the pointer"
+        );
     }
 
     #[test]
@@ -3242,7 +3389,10 @@ mod tests {
     fn videos_play_their_frames_and_fire_media_events() {
         // FR-MEDIA-2: the test clip's frame n is drawn with red n·255/59 and
         // n in binary along the top band; 60 frames at 30 fps.
-        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4").canonicalize().unwrap();
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/pages/assets/frames-320x240-high.mp4")
+            .canonicalize()
+            .unwrap();
         let html = format!(
             "<!doctype html><body style='margin:0'><video id=v src='{}' muted autoplay></video><script>\
              const v = document.getElementById('v'); const log = [];\
@@ -3359,7 +3509,8 @@ mod tests {
                ms.endOfStream();\
              });\
              </script>";
-        let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4")).replace("AUDIO", &hex("frames-320x240-high.audio.frag.mp4"));
+        let html =
+            html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4")).replace("AUDIO", &hex("frames-320x240-high.audio.frag.mp4"));
         let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
         poll_until(&mut p, |p| p.title().ends_with(" ended") || p.title().contains("error"));
         // AV1 is supported where the hardware decodes it (ADR-0039); sizes
@@ -3367,7 +3518,9 @@ mod tests {
         let av1 = u8::from(chrominos_media::av1_supported());
         assert_eq!(
             p.title(),
-            format!("types:1101{av1} state:closed:NaN sourceopen:open:0 buffers:2:true:segments:false updating:true:InvalidStateError buffered:1:0.0-2.0:2.0 sourceended:2.1 loadedmetadata loadeddata canplay playing ended"),
+            format!(
+                "types:1101{av1} state:closed:NaN sourceopen:open:0 buffers:2:true:segments:false updating:true:InvalidStateError buffered:1:0.0-2.0:2.0 sourceended:2.1 loadedmetadata loadeddata canplay playing ended"
+            ),
             "MSE §2–3; H.264 and AAC-LC (and AV1 on capable hardware) are the supported types; the sound runs 0.05 s past the picture, and the end of stream makes that the duration"
         );
         assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size, from the initialization segment");
@@ -3476,7 +3629,9 @@ mod tests {
     #[test]
     fn deeply_nested_flex_boxes_lay_out_quickly() {
         let depth = 40;
-        let open: String = (0..depth).map(|i| format!("<div style='display:flex;flex-direction:{};padding:1px'>", if i % 2 == 0 { "column" } else { "row" })).collect();
+        let open: String = (0..depth)
+            .map(|i| format!("<div style='display:flex;flex-direction:{};padding:1px'>", if i % 2 == 0 { "column" } else { "row" }))
+            .collect();
         let html = format!("<!doctype html><body style='margin:0'>{open}<span id=t>deep</span>{}</body>", "</div>".repeat(depth));
         let t = std::time::Instant::now();
         let p = Page::from_html(&html, None, Viewport::new(800, 600));
@@ -3537,7 +3692,11 @@ mod tests {
     /// painted from itself, and keeps them after the page moves on.
     #[test]
     fn embeds_paint_the_same_from_a_snapshot() {
-        let frame = |color: &str| format!("data:text/html,<body style='margin:0;background:{color}'><div style='margin:10px;width:30px;height:30px;background:rgb(0,0,255)'></div>");
+        let frame = |color: &str| {
+            format!(
+                "data:text/html,<body style='margin:0;background:{color}'><div style='margin:10px;width:30px;height:30px;background:rgb(0,0,255)'></div>"
+            )
+        };
         let html = format!(
             "<!doctype html><body style='margin:0'><iframe frameborder=0 width=120 height=80 src=\"{}\"></iframe>\
              <div style='overflow:hidden;width:60px;height:60px'><iframe frameborder=0 width=200 height=100 src=\"{}\"></iframe></div>",
@@ -3588,8 +3747,17 @@ mod tests {
     fn hidden_or_covered_frames_do_not_take_clicks() {
         // reCAPTCHA's challenge frame sits hidden over the checkbox until
         // there is a challenge; clicks must reach what is visible.
-        let enc = |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22"));
-        let frame = |tag: &str| enc(&format!("<body style='margin:0'><div id=d style='height:100px'></div><script>document.getElementById('d').onclick = () => parent.postMessage('{tag}', '*'); parent.postMessage('ready', '*')</script>"));
+        let enc = |h: &str| {
+            format!(
+                "data:text/html,{}",
+                h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22")
+            )
+        };
+        let frame = |tag: &str| {
+            enc(&format!(
+                "<body style='margin:0'><div id=d style='height:100px'></div><script>document.getElementById('d').onclick = () => parent.postMessage('{tag}', '*'); parent.postMessage('ready', '*')</script>"
+            ))
+        };
         let (hidden, covered, shown) = (frame("hidden"), frame("covered"), frame("shown"));
         let html = format!(
             "<!doctype html><body style='margin:0'>\
@@ -3642,10 +3810,15 @@ mod tests {
         // The page sends a port into the frame (reCAPTCHA's anchor
         // handshake); the frame hands it on to a worker, which answers on it.
         let enc = |h: &str| {
-            format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22"))
+            format!(
+                "data:text/html,{}",
+                h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20").replace('"', "%22")
+            )
         };
         let worker = "data:text/javascript,onmessage=e=>e.ports[0].postMessage(e.data+'/worker')";
-        let frame = enc(&format!("<script>addEventListener('message', e => {{ const w = new Worker(\"{worker}\"); w.postMessage(e.data + ' ' + name, e.ports); }});</script>"));
+        let frame = enc(&format!(
+            "<script>addEventListener('message', e => {{ const w = new Worker(\"{worker}\"); w.postMessage(e.data + ' ' + name, e.ports); }});</script>"
+        ));
         let html = format!(
             "<!doctype html><iframe name=f src=\"{frame}\"></iframe><script>\
              const ch = new MessageChannel(); ch.port1.onmessage = e => {{ document.title = e.data; }};\

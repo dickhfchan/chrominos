@@ -320,7 +320,11 @@ struct CacheKey {
 
 impl CacheKey {
     fn same(&self, o: &Self) -> bool {
-        self.viewport == o.viewport && self.flags == o.flags && self.sets == o.sets && self.sheets.len() == o.sheets.len() && self.sheets.iter().zip(&o.sheets).all(|(a, b)| Arc::ptr_eq(a, b))
+        self.viewport == o.viewport
+            && self.flags == o.flags
+            && self.sets == o.sets
+            && self.sheets.len() == o.sheets.len()
+            && self.sheets.iter().zip(&o.sheets).all(|(a, b)| Arc::ptr_eq(a, b))
     }
 }
 
@@ -446,7 +450,10 @@ fn with_container(above: u64, node: NodeId, style: &ComputedStyle, ctx: &StyleCo
         return above;
     }
     let size = ctx.container_sizes.and_then(|s| s.get(&node)).map(|&(w, h)| (w.to_bits(), h.to_bits()));
-    fnv(above, format!("{} {:?} {:?} {} {size:?}", node.index(), style.container_type, style.container_name, style.font_size.to_bits()).as_bytes())
+    fnv(
+        above,
+        format!("{} {:?} {:?} {} {size:?}", node.index(), style.container_type, style.container_name, style.font_size.to_bits()).as_bytes(),
+    )
 }
 
 fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCache>) -> StyleMap {
@@ -476,7 +483,8 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     }
     let ua_rules = rules.len();
     // The document's author sheets, then sheets it adopted.
-    let adopted_doc: Vec<Arc<Stylesheet>> = doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
+    let adopted_doc: Vec<Arc<Stylesheet>> =
+        doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
     let doc_sheets: Vec<&Stylesheet> = ctx.author_sheets.iter().chain(adopted_doc.iter()).map(|s| &**s).collect();
     push_author_rules(&mut rules, &doc_sheets, &media);
     // What every style of the pass depends on: with the same key as the
@@ -525,14 +533,18 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
 
     let any_container_rule = scopes.iter().any(|s| s.rules.iter().any(|(_, r, _)| !r.containers.is_empty()));
     let mut candidates: Vec<u32> = Vec::new();
-    let mut map = StyleMap { styles: vec![None; doc.len()], placeholders: HashMap::new(), generated: HashMap::new(), undisplayed: HashMap::new(), container_queries: any_container_rule };
+    let mut map = StyleMap {
+        styles: vec![None; doc.len()],
+        placeholders: HashMap::new(),
+        generated: HashMap::new(),
+        undisplayed: HashMap::new(),
+        container_queries: any_container_rule,
+    };
     let Some(root) = doc.document_element() else { return map };
     let shadows = doc.has_shadow_trees();
     // Styles are reused only where every dependency is fingerprinted: not
     // across shadow trees.
-    if shadows
-        && let Some(c) = cache.take()
-    {
+    if shadows && let Some(c) = cache.take() {
         *c = StyleCache::default();
     }
     if let (Some(c), Some(key)) = (cache.as_deref_mut(), key.take()) {
@@ -581,14 +593,28 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     let mut filters: HashMap<NodeId, chrominos_css::AncestorFilter> = HashMap::new();
     let root_item = {
         let at = cache.as_deref().map(|c| places(doc, doc.root(), &[root], &c.features)[0]).unwrap_or_default();
-        Item { node: root, parent: None, undisplayed: false, tree: doc.root(), slot: None, shown_to_others: at.0, place: at.1, clean: true, containers: FNV_SEED }
+        Item {
+            node: root,
+            parent: None,
+            undisplayed: false,
+            tree: doc.root(),
+            slot: None,
+            shown_to_others: at.0,
+            place: at.1,
+            clean: true,
+            containers: FNV_SEED,
+        }
     };
     let mut stack: Vec<Item> = vec![root_item];
     while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, containers }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
         // What the last pass kept for this element, and whether it holds.
         let own = if cache.is_some() { own_print(doc, node, el) } else { 0 };
-        let own_size = if any_container_rule { ctx.container_sizes.and_then(|s| s.get(&node)).map(|&(w, h)| (w.to_bits(), h.to_bits())) } else { None };
+        let own_size = if any_container_rule {
+            ctx.container_sizes.and_then(|s| s.get(&node)).map(|&(w, h)| (w.to_bits(), h.to_bits()))
+        } else {
+            None
+        };
         let kept = cache.as_deref_mut().and_then(|c| c.entries[node.index()].take()).filter(|e| e.pass == last_pass && last_pass > 0);
         // A new place among the siblings is the element's own affair
         // unless some selector reads an ancestor's place.
@@ -604,7 +630,9 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                         || (!f.place_attrs.is_empty() && el.attributes.iter().any(|a| f.place_attrs.contains(a.name.as_str()))))
             })
         };
-        let same_context = !all_stale && kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.under == child_of) && (same_place || !place_read());
+        let same_context = !all_stale
+            && kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.under == child_of)
+            && (same_place || !place_read());
         let kids_clean = clean && same_context;
         let reusable = kids_clean
             && same_place
@@ -628,7 +656,17 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 let containers = if any_container_rule { with_container(containers, node, style, ctx) } else { containers };
                 for (i, child) in kids.into_iter().enumerate().rev() {
                     let (shown_to_others, place) = at.as_ref().map_or((0, 0), |v| v[i]);
-                    stack.push(Item { node: child, parent: Some(Arc::clone(style)), undisplayed, tree, slot, shown_to_others, place, clean: kids_clean, containers });
+                    stack.push(Item {
+                        node: child,
+                        parent: Some(Arc::clone(style)),
+                        undisplayed,
+                        tree,
+                        slot,
+                        shown_to_others,
+                        place,
+                        clean: kids_clean,
+                        containers,
+                    });
                 }
             };
             if let Some(r) = own_shadow {
@@ -693,7 +731,18 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 let inner = &scopes[scope_for(r)];
                 inner.index.candidates(el, candidates);
                 candidates.retain(|&i| inner.rules[i as usize].0 == Origin::Author);
-                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::featureless_host(doc, node), pseudo, false, None, None, matched_ref, holds);
+                collect_matches(
+                    &inner.rules,
+                    candidates,
+                    &inner.index.offsets,
+                    DomElement::featureless_host(doc, node),
+                    pseudo,
+                    false,
+                    None,
+                    None,
+                    matched_ref,
+                    holds,
+                );
             }
             if pseudo.is_none()
                 && let Some(s) = slot
@@ -703,7 +752,18 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 let inner = &scopes[scope_for(slot_tree)];
                 inner.index.candidates(slot_el, candidates);
                 candidates.retain(|&i| inner.rules[i as usize].0 == Origin::Author);
-                collect_matches(&inner.rules, candidates, &inner.index.offsets, DomElement::new(doc, s).indexed(&indices), Some(PseudoElement::Slotted), false, Some(dom_el), None, matched_ref, holds);
+                collect_matches(
+                    &inner.rules,
+                    candidates,
+                    &inner.index.offsets,
+                    DomElement::new(doc, s).indexed(&indices),
+                    Some(PseudoElement::Slotted),
+                    false,
+                    Some(dom_el),
+                    None,
+                    matched_ref,
+                    holds,
+                );
             }
             matched
         };
@@ -715,12 +775,28 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         // `CollectStyleForPresentationAttribute`).
         let hints = presentational_hints(doc, node, el);
         for decl in &hints {
-            matched.push(Matched { decl, origin: Origin::Author, inline: false, layer: HINTS_LAYER, specificity: Specificity(0, 0, 0), order: 0, outer: true });
+            matched.push(Matched {
+                decl,
+                origin: Origin::Author,
+                inline: false,
+                layer: HINTS_LAYER,
+                specificity: Specificity(0, 0, 0),
+                order: 0,
+                outer: true,
+            });
         }
         // The style attribute: author origin, beats any selector.
         let inline: Vec<Declaration> = el.attr("style").map(chrominos_css::parse_declaration_list).unwrap_or_default();
         for decl in &inline {
-            matched.push(Matched { decl, origin: Origin::Author, inline: true, layer: UNLAYERED, specificity: Specificity(0, 0, 0), order, outer: true });
+            matched.push(Matched {
+                decl,
+                origin: Origin::Author,
+                inline: true,
+                layer: UNLAYERED,
+                specificity: Specificity(0, 0, 0),
+                order,
+                outer: true,
+            });
             order += 1;
         }
         matched.sort_by_key(Matched::key);
@@ -763,17 +839,46 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 children(&mut stack, &mut host_tree, &style, true);
             }
             if let Some(c) = cache.as_deref_mut() {
-                c.entries[node.index()] =
-                    Some(CacheEntry { pass: last_pass + 1, own, shown_to_others, place, under: child_of, parent: parent_style, containers, own_size, undisplayed, style, rendered: false, placeholder: None, generated: [None, None] });
+                c.entries[node.index()] = Some(CacheEntry {
+                    pass: last_pass + 1,
+                    own,
+                    shown_to_others,
+                    place,
+                    under: child_of,
+                    parent: parent_style,
+                    containers,
+                    own_size,
+                    undisplayed,
+                    style,
+                    rendered: false,
+                    placeholder: None,
+                    generated: [None, None],
+                });
                 c.computed += 1;
             }
             continue;
         }
         let style = share(style);
-        let mut entry = CacheEntry { pass: last_pass + 1, own, shown_to_others, place, under: child_of, parent: parent_style.clone(), containers, own_size, undisplayed, style: Arc::clone(&style), rendered: true, placeholder: None, generated: [None, None] };
+        let mut entry = CacheEntry {
+            pass: last_pass + 1,
+            own,
+            shown_to_others,
+            place,
+            under: child_of,
+            parent: parent_style.clone(),
+            containers,
+            own_size,
+            undisplayed,
+            style: Arc::clone(&style),
+            rendered: true,
+            placeholder: None,
+            generated: [None, None],
+        };
         map.styles[node.index()] = Some(Arc::clone(&style));
         if matches!(el.local_name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some_and(|p| !p.is_empty()) {
-            let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
+            let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| {
+                containers_hold(r, doc, node, true, &map, ctx, root_font_size)
+            });
             matched.sort_by_key(Matched::key);
             let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
             let ph = compute(&winners, Some(&style), root_font_size, &env);
@@ -783,9 +888,13 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         }
         // CSS Pseudo 4 §2.1: `::before`/`::after` on elements that can have
         // children (replaced elements and void controls do not get them).
-        if !matches!(el.local_name.as_str(), "img" | "input" | "textarea" | "select" | "br" | "hr" | "video" | "audio" | "iframe" | "canvas" | "object" | "embed") {
+        if !matches!(
+            el.local_name.as_str(),
+            "img" | "input" | "textarea" | "select" | "br" | "hr" | "video" | "audio" | "iframe" | "canvas" | "object" | "embed"
+        ) {
             for (after, pseudo) in [(false, PseudoElement::Before), (true, PseudoElement::After)] {
-                let mut matched = collect(Some(pseudo), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
+                let mut matched =
+                    collect(Some(pseudo), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
                 if matched.is_empty() {
                     continue;
                 }
@@ -815,7 +924,11 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
 }
 
 /// Appends the author rules of `sheets` (in order) with their layer ranks.
-fn push_author_rules<'a>(rules: &mut Vec<(Origin, &'a chrominos_css::StyleRule, u32)>, sheets: &[&'a Stylesheet], media: &'a dyn Fn(&MediaQueryList) -> bool) {
+fn push_author_rules<'a>(
+    rules: &mut Vec<(Origin, &'a chrominos_css::StyleRule, u32)>,
+    sheets: &[&'a Stylesheet],
+    media: &'a dyn Fn(&MediaQueryList) -> bool,
+) {
     let ranks = layer_ranks(sheets.iter().flat_map(|s| s.layer_names(media)));
     for sheet in sheets {
         for r in sheet.style_rules(media) {
@@ -889,7 +1002,11 @@ fn shadow_tree_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
 /// §1.1), or `None` when it generates no box (`normal`, `none`). Quotes
 /// use the outermost level of Chrome's English `quotes: auto` (“ ”);
 /// counters read `counters`, when given (see [`resolve_counters`]).
-fn generated_text(content: &chrominos_css::properties::Content, el: &chrominos_dom::ElementData, mut counters: Option<&mut Counters>) -> Option<String> {
+fn generated_text(
+    content: &chrominos_css::properties::Content,
+    el: &chrominos_dom::ElementData,
+    mut counters: Option<&mut Counters>,
+) -> Option<String> {
     use chrominos_css::properties::{Content, ContentItem};
     let Content::Items(items) = content else { return None };
     let mut text = String::new();
@@ -1011,8 +1128,21 @@ fn counter_text(value: i32, style: &str) -> String {
         if !(1..4000).contains(&value) {
             return value.to_string();
         }
-        const TABLE: [(i32, &str); 13] =
-            [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")];
+        const TABLE: [(i32, &str); 13] = [
+            (1000, "M"),
+            (900, "CM"),
+            (500, "D"),
+            (400, "CD"),
+            (100, "C"),
+            (90, "XC"),
+            (50, "L"),
+            (40, "XL"),
+            (10, "X"),
+            (9, "IX"),
+            (5, "V"),
+            (4, "IV"),
+            (1, "I"),
+        ];
         let mut n = value;
         let mut out = String::new();
         for (v, s) in TABLE {
@@ -1073,7 +1203,9 @@ fn resolve_counters(doc: &Document, map: &mut StyleMap) {
             continue;
         };
         // An element without a box and its subtree do not touch counters.
-        let Some(style) = map.styles.get(node.index()).and_then(Option::as_ref).filter(|s| s.display != Display::None).cloned() else { continue };
+        let Some(style) = map.styles.get(node.index()).and_then(Option::as_ref).filter(|s| s.display != Display::None).cloned() else {
+            continue;
+        };
         counters.apply(&style, doc.parent_element(node));
         if let Some(g) = map.generated.get(&(node, false)) {
             let style = Arc::clone(&g.style);
@@ -1108,7 +1240,14 @@ struct RuleIndex {
 impl RuleIndex {
     fn new(rules: &[(Origin, &chrominos_css::StyleRule, u32)]) -> Self {
         use chrominos_css::BucketKey;
-        let mut ix = Self { ids: HashMap::new(), classes: HashMap::new(), types: HashMap::new(), universal: Vec::new(), offsets: Vec::with_capacity(rules.len()), total: 0 };
+        let mut ix = Self {
+            ids: HashMap::new(),
+            classes: HashMap::new(),
+            types: HashMap::new(),
+            universal: Vec::new(),
+            offsets: Vec::with_capacity(rules.len()),
+            total: 0,
+        };
         for (i, (_, rule, _)) in rules.iter().enumerate() {
             ix.offsets.push(ix.total);
             ix.total += rule.declarations.len();
@@ -1135,7 +1274,11 @@ impl RuleIndex {
         out.extend_from_slice(&self.universal);
         // Lower-cased only when needed: no allocation for the usual name.
         fn lower(s: &str) -> std::borrow::Cow<'_, str> {
-            if s.bytes().any(|b| b.is_ascii_uppercase()) { std::borrow::Cow::Owned(s.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(s) }
+            if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(s.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(s)
+            }
         }
         if let Some(v) = self.types.get(lower(&el.local_name).as_ref()) {
             out.extend_from_slice(v);
@@ -1157,7 +1300,11 @@ impl RuleIndex {
 
 /// The filter of `node`'s ancestors, through shadow hosts: every element
 /// a combinator can reach from it going up.
-fn ancestor_filter(doc: &Document, node: NodeId, memo: &mut HashMap<NodeId, chrominos_css::AncestorFilter>) -> chrominos_css::AncestorFilter {
+fn ancestor_filter(
+    doc: &Document,
+    node: NodeId,
+    memo: &mut HashMap<NodeId, chrominos_css::AncestorFilter>,
+) -> chrominos_css::AncestorFilter {
     // The chain of ancestors that are not counted yet, then down again:
     // each element's filter is its parent's with the parent added, kept
     // for its siblings and descendants.
@@ -1207,7 +1354,12 @@ fn collect_matches<'a>(
         let best = rule
             .selectors
             .iter()
-            .filter(|s| s.pseudo_element == pseudo && under.is_none_or(|f| s.may_match_under(f)) && slotted.is_none_or(|e| s.slotted_matches(e)) && s.matches(el))
+            .filter(|s| {
+                s.pseudo_element == pseudo
+                    && under.is_none_or(|f| s.may_match_under(f))
+                    && slotted.is_none_or(|e| s.slotted_matches(e))
+                    && s.matches(el)
+            })
             .map(chrominos_css::Selector::specificity)
             .max()
             .filter(|_| rule.containers.is_empty() || containers_hold(rule));
@@ -1225,7 +1377,15 @@ fn collect_matches<'a>(
 /// the element itself, for its pseudo-elements) that is a query container
 /// able to answer it, with that name if the query names one, sized by the
 /// last layout.
-fn containers_hold(rule: &chrominos_css::StyleRule, doc: &Document, node: NodeId, include_self: bool, map: &StyleMap, ctx: &StyleContext<'_>, root_font_size: f32) -> bool {
+fn containers_hold(
+    rule: &chrominos_css::StyleRule,
+    doc: &Document,
+    node: NodeId,
+    include_self: bool,
+    map: &StyleMap,
+    ctx: &StyleContext<'_>,
+    root_font_size: f32,
+) -> bool {
     use chrominos_css::properties::ContainerType;
     let Some(sizes) = ctx.container_sizes else { return false };
     rule.containers.iter().all(|cond| {
@@ -1488,8 +1648,11 @@ fn compute(
         style.float = chrominos_css::properties::Float::None;
     }
     if style.is_out_of_flow() && style.display != Display::Contents {
-        style.positioned_from_inline =
-            style.is_absolutely_positioned() && matches!(style.display, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable);
+        style.positioned_from_inline = style.is_absolutely_positioned()
+            && matches!(
+                style.display,
+                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+            );
         style.display = blockify(style.display);
     }
     // CSS Overflow 3 §3.1: if one axis is scrollable, `visible` on the other
@@ -1511,7 +1674,9 @@ fn compute(
     }
     // Text decorations propagate to descendants, but not into floats,
     // absolutely positioned boxes or atomic inlines (CSS 2 §16.3.1).
-    if style.is_out_of_flow() || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable) {
+    if style.is_out_of_flow()
+        || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
+    {
         style.applied_text_decorations = chrominos_css::properties::TextDecorationLine::NONE;
     }
     if style.text_decoration_line.any() {
@@ -1610,8 +1775,31 @@ impl CustomResolver<'_> {
 /// SVG elements that take presentation attributes (the DOM has no
 /// namespaces; the parser keeps SVG names' case, SVG 2 §6.6).
 const SVG_ELEMENTS: &[&str] = &[
-    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "use", "symbol", "defs", "text", "tspan", "textPath",
-    "clipPath", "mask", "marker", "pattern", "linearGradient", "radialGradient", "stop", "image", "switch", "a",
+    "svg",
+    "g",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "use",
+    "symbol",
+    "defs",
+    "text",
+    "tspan",
+    "textPath",
+    "clipPath",
+    "mask",
+    "marker",
+    "pattern",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "image",
+    "switch",
+    "a",
 ];
 
 /// Declarations implied by presentational attributes.
@@ -1628,7 +1816,8 @@ fn presentational_hints(doc: &Document, node: NodeId, el: &chrominos_dom::Elemen
     // Both dimension attributes give the ratio a box keeps until its
     // image arrives (HTML §15.4.3: `aspect-ratio: auto w / h`).
     if matches!(el.local_name.as_str(), "img" | "canvas" | "video")
-        && let (Some(w), Some(h)) = (el.attr("width").and_then(|v| v.trim().parse::<f32>().ok()), el.attr("height").and_then(|v| v.trim().parse::<f32>().ok()))
+        && let (Some(w), Some(h)) =
+            (el.attr("width").and_then(|v| v.trim().parse::<f32>().ok()), el.attr("height").and_then(|v| v.trim().parse::<f32>().ok()))
         && w > 0.0
         && h > 0.0
     {
@@ -1645,7 +1834,8 @@ fn presentational_hints(doc: &Document, node: NodeId, el: &chrominos_dom::Elemen
         if el.local_name == "svg" {
             for prop in ["width", "height"] {
                 if let Some(v) = el.attr(prop).map(str::trim).filter(|v| !v.is_empty()) {
-                    let v = if v.bytes().all(|b| b.is_ascii_digit() || b == b'.') { format!("{v}px") } else { v.replace([';', '{', '}'], "") };
+                    let v =
+                        if v.bytes().all(|b| b.is_ascii_digit() || b == b'.') { format!("{v}px") } else { v.replace([';', '{', '}'], "") };
                     css.push_str(&format!("{prop}:{v};"));
                 }
             }
@@ -1958,7 +2148,9 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::MaskImage, V::BackgroundImages(imgs)) => style.mask.image = imgs.iter().map(|i| ctx.image(i, fs, style.color)).collect(),
         (P::BackgroundSize, V::BackgroundSizes(v)) => style.background_layers.size = v.iter().map(|s| ctx.bg_size(s, fs)).collect(),
         (P::MaskSize, V::BackgroundSizes(v)) => style.mask.size = v.iter().map(|s| ctx.bg_size(s, fs)).collect(),
-        (P::BackgroundPosition, V::BackgroundPositions(v)) => style.background_layers.position = v.iter().map(|s| ctx.bg_position(s, fs)).collect(),
+        (P::BackgroundPosition, V::BackgroundPositions(v)) => {
+            style.background_layers.position = v.iter().map(|s| ctx.bg_position(s, fs)).collect()
+        }
         (P::MaskPosition, V::BackgroundPositions(v)) => style.mask.position = v.iter().map(|s| ctx.bg_position(s, fs)).collect(),
         (P::BackgroundRepeat, V::BackgroundRepeats(v)) => style.background_layers.repeat = Arc::from(v.as_slice()),
         (P::MaskRepeat, V::BackgroundRepeats(v)) => style.mask.repeat = Arc::from(v.as_slice()),
@@ -2166,7 +2358,13 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
 /// against the element's custom properties; animation properties in a
 /// keyframe are ignored.
 #[must_use]
-pub fn keyframe_style(base: &ComputedStyle, parent: &ComputedStyle, declarations: &[chrominos_css::properties::Declaration], root_font_size: f32, env: &MediaEnvironment) -> ComputedStyle {
+pub fn keyframe_style(
+    base: &ComputedStyle,
+    parent: &ComputedStyle,
+    declarations: &[chrominos_css::properties::Declaration],
+    root_font_size: f32,
+    env: &MediaEnvironment,
+) -> ComputedStyle {
     let mut style = base.clone();
     let ctx = Ctx { parent, root_font_size, env };
     let customs = base.custom_properties.clone();
@@ -2365,7 +2563,13 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+        };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -2657,7 +2861,13 @@ mod tests {
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
         let sheets = [Arc::new(Stylesheet::parse("noscript { display: block !important }"))];
         for (scripting, shown) in [(false, true), (true, false)] {
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting, undisplayed: false, container_sizes: None };
+            let ctx = StyleContext {
+                author_sheets: &sheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+                scripting,
+                undisplayed: false,
+                container_sizes: None,
+            };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
         }
     }
@@ -2672,7 +2882,13 @@ mod tests {
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
         ))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+        };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");
@@ -2688,7 +2904,13 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse(&format!("<html><body>{html}</body></html>"));
         doc.quirks_mode = quirks;
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+        };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -2721,7 +2943,10 @@ mod tests {
     fn quotes_nest() {
         let (doc, map) = styled("<q id=\"a\"><q id=\"b\"></q></q><q id=\"c\"></q>", "", false);
         let text = |name: &str, after: bool| map.generated(node(&doc, name), after).unwrap().text.clone();
-        assert_eq!([text("a", false), text("b", false), text("b", true), text("a", true)], ["\u{201C}", "\u{2018}", "\u{2019}", "\u{201D}"]);
+        assert_eq!(
+            [text("a", false), text("b", false), text("b", true), text("a", true)],
+            ["\u{201C}", "\u{2018}", "\u{2019}", "\u{201D}"]
+        );
         assert_eq!(text("c", false), "\u{201C}", "back at the outer level");
     }
 
@@ -2767,7 +2992,10 @@ mod tests {
         assert!(!n.small_caps);
         assert!(style("h").content_hidden, "hidden=until-found keeps the box and skips its contents");
         assert_ne!(style("h").display, chrominos_css::properties::Display::None);
-        assert!(map.get(node(&doc, "g")).is_none_or(|s| s.display == chrominos_css::properties::Display::None), "plain hidden is display: none");
+        assert!(
+            map.get(node(&doc, "g")).is_none_or(|s| s.display == chrominos_css::properties::Display::None),
+            "plain hidden is display: none"
+        );
     }
 
     #[test]
@@ -2806,7 +3034,10 @@ mod tests {
         if let Some(n) = a.first_difference(doc, b) {
             return Some(format!("styles of {:?}", doc.node(n).as_element().map(|e| format!("{} {:?}", e.local_name, e.attributes))));
         }
-        (a.undisplayed.len() != b.undisplayed.len() || a.generated.len() != b.generated.len() || a.placeholders.len() != b.placeholders.len()).then(|| "entries for nodes outside the tree".to_owned())
+        (a.undisplayed.len() != b.undisplayed.len()
+            || a.generated.len() != b.generated.len()
+            || a.placeholders.len() != b.placeholders.len())
+        .then(|| "entries for nodes outside the tree".to_owned())
     }
 
     /// A pass with the cache gives exactly the styles of a pass without,
@@ -2843,9 +3074,14 @@ mod tests {
             @container side (min-height: 100px) { span { margin-left: 21px } .hide { display: block } }";
         let with_containers = format!("{WITH_SIBLINGS}{CONTAINERS}");
         let plain_with_containers = format!("{PLAIN}{CONTAINERS}");
-        for (seed, css, undisplayed) in
-            [(1u64, WITH_SIBLINGS, true), (2, WITH_SIBLINGS, false), (3, PLAIN, true), (4, PLAIN, false), (5, with_containers.as_str(), true), (6, plain_with_containers.as_str(), false)]
-        {
+        for (seed, css, undisplayed) in [
+            (1u64, WITH_SIBLINGS, true),
+            (2, WITH_SIBLINGS, false),
+            (3, PLAIN, true),
+            (4, PLAIN, false),
+            (5, with_containers.as_str(), true),
+            (6, plain_with_containers.as_str(), false),
+        ] {
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut rnd = |n: usize| {
                 state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -2859,7 +3095,11 @@ mod tests {
             let mut nodes = vec![body];
             for i in 0..70 {
                 // With container rules: containers with content that asks.
-                let class = if !css.contains("@container") { Vec::new() } else { vec![chrominos_dom::Attribute::new("class", ["c", "d q", "e", "big hide"][i % 4])] };
+                let class = if !css.contains("@container") {
+                    Vec::new()
+                } else {
+                    vec![chrominos_dom::Attribute::new("class", ["c", "d q", "e", "big hide"][i % 4])]
+                };
                 let el = doc.create_element(tags[rnd(tags.len())], class);
                 let parent = nodes[rnd(nodes.len())];
                 doc.append_child(parent, el);
@@ -2882,7 +3122,11 @@ mod tests {
                 match what {
                     0..=2 => {
                         let old = doc.node(n).as_element().and_then(|e| e.attr("class")).unwrap_or("").to_owned();
-                        let new = if old.split(' ').any(|c| c == class) { old.split(' ').filter(|c| *c != class).collect::<Vec<_>>().join(" ") } else { format!("{old} {class}") };
+                        let new = if old.split(' ').any(|c| c == class) {
+                            old.split(' ').filter(|c| *c != class).collect::<Vec<_>>().join(" ")
+                        } else {
+                            format!("{old} {class}")
+                        };
                         if let NodeData::Element(e) = doc.data_mut(n) {
                             e.set_attr("class", new.trim());
                         }
@@ -2893,7 +3137,11 @@ mod tests {
                     6 => attr(&mut doc, "placeholder", rnd(2) == 0),
                     7 => {
                         if let NodeData::Element(e) = doc.data_mut(n) {
-                            if rnd(2) == 0 { e.set_attr("id", "one") } else { e.set_attr("style", ["color: lime", "font-size: 3em", "display: none", ""][step % 4]) }
+                            if rnd(2) == 0 {
+                                e.set_attr("id", "one")
+                            } else {
+                                e.set_attr("style", ["color: lime", "font-size: 3em", "display: none", ""][step % 4])
+                            }
                         }
                     }
                     8 => {
@@ -2913,8 +3161,16 @@ mod tests {
                     }
                     14 => {
                         // A query container changes size (or one that will be).
-                        let containers: Vec<NodeId> =
-                            nodes.iter().copied().filter(|&c| doc.node(c).as_element().and_then(|e| e.attr("class")).is_some_and(|v| v.split(' ').any(|c| c == "c" || c == "e"))).collect();
+                        let containers: Vec<NodeId> = nodes
+                            .iter()
+                            .copied()
+                            .filter(|&c| {
+                                doc.node(c)
+                                    .as_element()
+                                    .and_then(|e| e.attr("class"))
+                                    .is_some_and(|v| v.split(' ').any(|c| c == "c" || c == "e"))
+                            })
+                            .collect();
                         let n = if containers.is_empty() { n } else { containers[rnd(containers.len())] };
                         if rnd(4) == 0 {
                             sizes.remove(&n);
@@ -2937,7 +3193,13 @@ mod tests {
                         None => doc.append_text(n, "t"),
                     },
                 }
-                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+                let ctx = StyleContext {
+                    author_sheets: &sheets,
+                    viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+                    scripting: false,
+                    undisplayed,
+                    container_sizes: Some(&sizes),
+                };
                 let full = compute_styles(&doc, &ctx);
                 let cached = compute_styles_cached(&doc, &ctx, &mut cache);
                 if let Some(d) = difference(&doc, &full, &cached) {
@@ -2947,7 +3209,13 @@ mod tests {
                 computed += cache.computed;
             }
             // Nothing changed: nothing is computed.
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+            let ctx = StyleContext {
+                author_sheets: &sheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+                scripting: false,
+                undisplayed,
+                container_sizes: Some(&sizes),
+            };
             let again = compute_styles_cached(&doc, &ctx, &mut cache);
             assert!(difference(&doc, &compute_styles(&doc, &ctx), &again).is_none());
             assert_eq!(cache.computed, 0, "seed {seed}");

@@ -248,7 +248,8 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
             let mut shift = 0.0;
             for g in &mut spaced.glyphs {
                 g.x += shift;
-                let space = matches!(text.as_bytes().get(g.cluster as usize), Some(b' ')) || text[(g.cluster as usize).min(text.len())..].starts_with('\u{a0}');
+                let space = matches!(text.as_bytes().get(g.cluster as usize), Some(b' '))
+                    || text[(g.cluster as usize).min(text.len())..].starts_with('\u{a0}');
                 let add = ls + if space { ws } else { 0.0 };
                 g.advance += add;
                 shift += add;
@@ -276,7 +277,11 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         // The space is shaped with the text around it in a browser: the
         // kerning between the word's last character and the space counts
         // (and the space's with the next word, see `push_word`).
-        let trailing = if trailing_space { self.ctx.fonts.shape(" ", font).width + text.chars().next_back().map_or(0.0, |c| self.pair_kerning(c, ' ', font)) } else { 0.0 };
+        let trailing = if trailing_space {
+            self.ctx.fonts.shape(" ", font).width + text.chars().next_back().map_or(0.0, |c| self.pair_kerning(c, ' ', font))
+        } else {
+            0.0
+        };
         let trailing = if trailing_space { (trailing + ws + ls).max(0.0) } else { trailing };
         Piece { width: run.width, kind: PieceKind::Text { text, run, font, metrics }, style: Arc::clone(style), trailing, break_after }
     }
@@ -291,7 +296,9 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         let fonts = &self.ctx.fonts;
         let (mut one, mut two) = ([0u8; 4], [0u8; 4]);
         let pair: String = [a, b].iter().collect();
-        let k = fonts.shape(&pair, font).width - fonts.shape(a.encode_utf8(&mut one), font).width - fonts.shape(b.encode_utf8(&mut two), font).width;
+        let k = fonts.shape(&pair, font).width
+            - fonts.shape(a.encode_utf8(&mut one), font).width
+            - fonts.shape(b.encode_utf8(&mut two), font).width;
         if k.abs() < 0.001 { 0.0 } else { k }
     }
 
@@ -344,7 +351,12 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         if let Some(first) = word.chars().next() {
             let before = self.pieces.iter().rev().find(|p| !matches!(p.kind, PieceKind::Open(_) | PieceKind::Close(_)));
             let joined = before.is_some_and(|p| match &p.kind {
-                PieceKind::Text { text, .. } => (gap_wraps || p.style.white_space.wraps()) && p.trailing == 0.0 && !p.break_after && text.chars().next_back().is_some_and(|last| last.is_ascii() && first.is_ascii() && ascii_break(last, first)),
+                PieceKind::Text { text, .. } => {
+                    (gap_wraps || p.style.white_space.wraps())
+                        && p.trailing == 0.0
+                        && !p.break_after
+                        && text.chars().next_back().is_some_and(|last| last.is_ascii() && first.is_ascii() && ascii_break(last, first))
+                }
                 _ => false,
             });
             if joined {
@@ -506,7 +518,9 @@ fn ascii_break(p: char, n: char) -> bool {
     match p {
         '-' => n.is_ascii_alphanumeric() || "\"#%&'(*+<=>@[\\^_`{|~".contains(n),
         '?' => n.is_ascii_alphanumeric() || "#$%&(*+<=>@[\\^_`{|~".contains(n),
-        '!' | '"' | '#' | '%' | '&' | ')' | '*' | '+' | ',' | '.' | ':' | ';' | '=' | '>' | '\\' | ']' | '|' | '}' | '~' => matches!(n, '(' | '<' | '[' | '{'),
+        '!' | '"' | '#' | '%' | '&' | ')' | '*' | '+' | ',' | '.' | ':' | ';' | '=' | '>' | '\\' | ']' | '|' | '}' | '~' => {
+            matches!(n, '(' | '<' | '[' | '{')
+        }
         _ => false,
     }
 }
@@ -676,8 +690,17 @@ pub(crate) fn layout<'b>(
     space: &mut ExclusionSpace,
 ) -> InlineLayout<'b> {
     const EPSILON: f32 = 0.01;
-    let mut builder =
-        PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: Some(avail), cb_height, enclosing: vec![container.white_space.wraps()], gap_wraps: false };
+    let mut builder = PieceBuilder {
+        ctx,
+        pieces: Vec::new(),
+        atomics: Vec::new(),
+        floats: Vec::new(),
+        prev_space: true,
+        avail: Some(avail),
+        cb_height,
+        enclosing: vec![container.white_space.wraps()],
+        gap_wraps: false,
+    };
     builder.walk(children);
     let PieceBuilder { pieces, mut atomics, floats, .. } = builder;
     let placed = vec![false; floats.len()];
@@ -864,7 +887,8 @@ pub(crate) fn layout<'b>(
         let mut box_frags: Vec<(usize, BoxFragment)> = Vec::new();
         let mut text_frags: Vec<Fragment> = Vec::new();
         // (box, start x of border box, has inline-start edge, baseline shift)
-        let mut open: Vec<(&LayoutBox, f32, bool, f32)> = carried.iter().zip(&carried_shifts).map(|(b, &shift)| (*b, x, false, shift)).collect();
+        let mut open: Vec<(&LayoutBox, f32, bool, f32)> =
+            carried.iter().zip(&carried_shifts).map(|(b, &shift)| (*b, x, false, shift)).collect();
         let inline_box_rect = |b: &LayoutBox, x0: f32, x1: f32, first: bool, last: bool, shift: f32| {
             let m = ctx.fonts.metrics(ctx.font_for(&b.style));
             let s = &b.style;
@@ -945,10 +969,18 @@ pub(crate) fn layout<'b>(
                 // A box that was inline continues the line; one that was
                 // block-level starts at the content box's left, on a line of
                 // its own after any content already on this one (Chrome).
-                PieceKind::OutOfFlow(b) if b.style.positioned_from_inline => oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None, align: None, area: None }),
+                PieceKind::OutOfFlow(b) if b.style.positioned_from_inline => {
+                    oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None, align: None, area: None })
+                }
                 PieceKind::OutOfFlow(b) => {
                     let after_content = seen_content[i];
-                    oof.push(OofCandidate { b, static_pos: (0.0, if after_content { line_bottom } else { line_top }), parent: None, align: None, area: None });
+                    oof.push(OofCandidate {
+                        b,
+                        static_pos: (0.0, if after_content { line_bottom } else { line_top }),
+                        parent: None,
+                        align: None,
+                        area: None,
+                    });
                 }
                 PieceKind::ForcedBreak | PieceKind::Float(_) => {}
             }
@@ -993,7 +1025,17 @@ fn line_has_content(line: &[Piece<'_>]) -> bool {
 
 /// Min-content and max-content widths of inline content.
 pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox], container: &ComputedStyle) -> (f32, f32) {
-    let mut b = PieceBuilder { ctx, pieces: Vec::new(), atomics: Vec::new(), floats: Vec::new(), prev_space: true, avail: None, cb_height: None, enclosing: vec![container.white_space.wraps()], gap_wraps: false };
+    let mut b = PieceBuilder {
+        ctx,
+        pieces: Vec::new(),
+        atomics: Vec::new(),
+        floats: Vec::new(),
+        prev_space: true,
+        avail: None,
+        cb_height: None,
+        enclosing: vec![container.white_space.wraps()],
+        gap_wraps: false,
+    };
     b.walk(children);
     let width_of = |p: &Piece<'_>, min: bool| -> f32 {
         match (&p.kind, min) {

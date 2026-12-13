@@ -421,8 +421,16 @@ impl ContextFeatures {
     /// with its `:not()`, `:is()` and `:where()` lists.
     fn reads_place(simple: &[SimpleSelector]) -> bool {
         simple.iter().any(|s| match s {
-            SimpleSelector::PseudoClass(PseudoClass::NthChild(..) | PseudoClass::NthLastChild(..) | PseudoClass::OnlyChild | PseudoClass::FirstOfType | PseudoClass::LastOfType) => true,
-            SimpleSelector::PseudoClass(PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list)) => list.iter().filter_map(|s| s.parts.first()).any(|(_, inner)| Self::reads_place(inner)),
+            SimpleSelector::PseudoClass(
+                PseudoClass::NthChild(..)
+                | PseudoClass::NthLastChild(..)
+                | PseudoClass::OnlyChild
+                | PseudoClass::FirstOfType
+                | PseudoClass::LastOfType,
+            ) => true,
+            SimpleSelector::PseudoClass(PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list)) => {
+                list.iter().filter_map(|s| s.parts.first()).any(|(_, inner)| Self::reads_place(inner))
+            }
             _ => false,
         })
     }
@@ -1045,9 +1053,8 @@ impl<'a> SelParser<'a> {
                     "focus-visible" => PseudoClass::State(state::FOCUS_VISIBLE),
                     "focus-within" => PseudoClass::State(state::FOCUS_WITHIN),
                     "target" => PseudoClass::State(state::TARGET),
-                    "visited" | "indeterminate"
-                    | "invalid" | "autofill" | "-webkit-autofill" | "default" | "required" | "read-only" | "fullscreen" | "modal"
-                    | "open" => PseudoClass::Never,
+                    "visited" | "indeterminate" | "invalid" | "autofill" | "-webkit-autofill" | "default" | "required" | "read-only"
+                    | "fullscreen" | "modal" | "open" => PseudoClass::Never,
                     // `:host` matches only a shadow host, from inside its
                     // shadow tree: never in a document stylesheet (so
                     // `:root, :host { … }`, Tailwind 4's theme, still
@@ -1055,8 +1062,13 @@ impl<'a> SelParser<'a> {
                     "host" => PseudoClass::Host(None),
                     "defined" => PseudoClass::Defined,
                     "popover-open" => PseudoClass::PopoverOpen,
-                    "user-invalid" | "user-valid" | "out-of-range" | "playing" | "paused"
-                    | "picture-in-picture" | "-webkit-full-screen" => PseudoClass::Never,
+                    "user-invalid"
+                    | "user-valid"
+                    | "out-of-range"
+                    | "playing"
+                    | "paused"
+                    | "picture-in-picture"
+                    | "-webkit-full-screen" => PseudoClass::Never,
                     "in-range" => PseudoClass::Is(Vec::new()).negate(),
                     "scope" => PseudoClass::Scope,
                     "read-write" | "optional" | "valid" => {
@@ -1259,7 +1271,18 @@ mod tests {
         let mut under = AncestorFilter::default();
         under.add("div", Some("main"), Some("card  wide"));
         under.add("body", None, None);
-        for ok in ["div a", ".card > a", "#main .card a", "body div.wide a", "a", ".x + a", ".zzz ~ a", "div .q + a", ":not(.zzz) a", "[data-x] a"] {
+        for ok in [
+            "div a",
+            ".card > a",
+            "#main .card a",
+            "body div.wide a",
+            "a",
+            ".x + a",
+            ".zzz ~ a",
+            "div .q + a",
+            ":not(.zzz) a",
+            "[data-x] a",
+        ] {
             assert!(sel(ok).may_match_under(&under), "{ok}");
         }
         for no in ["#main .x a", "span a", ".zzz a", "#other > a", "div .zzz a", ".zzz .q + a", "body.zzz a"] {

@@ -12,10 +12,10 @@
 //! that node (each element's style, by allocation, which the style cache
 //! keeps stable; attributes; text; image sizes; generated content).
 
+use crate::LayoutContext;
 use crate::block::{BlockInput, BlockOutput, MarginStrut};
 use crate::box_tree::{LayoutBox, LayoutBoxKind, Marker};
 use crate::fragment::BoxFragment;
-use crate::LayoutContext;
 use chrominos_dom::{Document, NodeData, NodeId};
 use chrominos_style::{ComputedStyle, StyleMap};
 use std::cell::RefCell;
@@ -74,12 +74,22 @@ struct Shape {
 
 impl Shape {
     fn of(b: &LayoutBox) -> Self {
-        Self { style: Arc::clone(&b.style), kind: std::mem::discriminant(&b.kind), children: b.children.len(), marker: b.marker.clone(), replaced: b.replaced.map(|(w, h)| (w.to_bits(), h.to_bits())) }
+        Self {
+            style: Arc::clone(&b.style),
+            kind: std::mem::discriminant(&b.kind),
+            children: b.children.len(),
+            marker: b.marker.clone(),
+            replaced: b.replaced.map(|(w, h)| (w.to_bits(), h.to_bits())),
+        }
     }
 
     fn is(&self, b: &LayoutBox) -> bool {
         let o = Self::of(b);
-        Arc::ptr_eq(&self.style, &o.style) && self.kind == o.kind && self.children == o.children && self.marker == o.marker && self.replaced == o.replaced
+        Arc::ptr_eq(&self.style, &o.style)
+            && self.kind == o.kind
+            && self.children == o.children
+            && self.marker == o.marker
+            && self.replaced == o.replaced
     }
 }
 
@@ -257,7 +267,12 @@ impl LayoutCache {
 
 /// [`crate::block::layout_block_fresh`], or its kept result moved to
 /// where `input` puts the box.
-pub(crate) fn layout_block<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: BlockInput, space: &mut crate::float::ExclusionSpace) -> BlockOutput<'b> {
+pub(crate) fn layout_block<'b>(
+    ctx: &LayoutContext<'_>,
+    b: &'b LayoutBox,
+    input: BlockInput,
+    space: &mut crate::float::ExclusionSpace,
+) -> BlockOutput<'b> {
     // Floats reach into a box that is not a formatting context of its
     // own, and it may add to them: it is self-contained only if it starts
     // below every float and adds none.

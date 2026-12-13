@@ -40,13 +40,15 @@ fn computed_style_matches_chrome() {
 }
 
 fn check(suite: &str, cases: &str, expected: &str) {
-    let html = format!("<!doctype html><pre id=out></pre><script>{}</script><script>{RUNNER}</script>", cases.replace("</script", "<\\/script"));
+    let html =
+        format!("<!doctype html><pre id=out></pre><script>{}</script><script>{RUNNER}</script>", cases.replace("</script", "<\\/script"));
     let page = Page::from_html(&html, None, Viewport::new(800, 600));
     let doc = page.document();
     let pre = doc.first_child(doc.body().unwrap()).unwrap();
     let out: serde_json::Value = serde_json::from_str(doc.text_content(pre).trim()).expect("runner output");
     let expected: serde_json::Value = serde_json::from_str(expected).unwrap();
-    let (ours, want, sources) = (out["results"].as_array().unwrap(), expected["results"].as_array().unwrap(), out["sources"].as_array().unwrap());
+    let (ours, want, sources) =
+        (out["results"].as_array().unwrap(), expected["results"].as_array().unwrap(), out["sources"].as_array().unwrap());
     assert_eq!(ours.len(), want.len(), "case count: re-record with scripts/js-oracle.py {suite}");
     let mut bad = Vec::new();
     for (i, (got, want)) in ours.iter().zip(want).enumerate() {

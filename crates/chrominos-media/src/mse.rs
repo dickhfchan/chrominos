@@ -225,9 +225,17 @@ fn parse_init(moov: &[u8]) -> Result<Init, String> {
         }
         other => return Err(format!("unsupported sample entry {}", String::from_utf8_lossy(other))),
     };
-    let trex = child(moov, b"mvex").and_then(|m| children(m).into_iter().find(|(k, b)| k == b"trex" && be32(b, 4) == Some(track_id)).map(|(_, b)| b));
+    let trex = child(moov, b"mvex")
+        .and_then(|m| children(m).into_iter().find(|(k, b)| k == b"trex" && be32(b, 4) == Some(track_id)).map(|(_, b)| b));
     let default = |at: usize| trex.and_then(|t| be32(t, at)).unwrap_or(0);
-    Ok(Init { config: Arc::new(config), track_id, timescale, default_duration: default(12), default_size: default(16), default_flags: default(20) })
+    Ok(Init {
+        config: Arc::new(config),
+        track_id,
+        timescale,
+        default_duration: default(12),
+        default_size: default(16),
+        default_flags: default(20),
+    })
 }
 
 /// The frames of one media segment: `segment` is a `moof` box followed by
@@ -261,7 +269,10 @@ fn parse_fragment(init: &Init, segment: &[u8], moof: &[u8], offset: i64) -> Vec<
         let default_size = field(0x10, 4).map_or(init.default_size, |v| v as u32);
         #[allow(clippy::cast_possible_truncation)]
         let default_flags = field(0x20, 4).map_or(init.default_flags, |v| v as u32);
-        let mut dts = child(traf, b"tfdt").and_then(|t| if t.first() == Some(&1) { be64(t, 4) } else { be32(t, 4).map(u64::from) }).and_then(|v| i64::try_from(v).ok()).unwrap_or(0);
+        let mut dts = child(traf, b"tfdt")
+            .and_then(|t| if t.first() == Some(&1) { be64(t, 4) } else { be32(t, 4).map(u64::from) })
+            .and_then(|v| i64::try_from(v).ok())
+            .unwrap_or(0);
         // Data offsets count from the `moof` box (`default-base-is-moof`,
         // and what a stream without file offsets can mean by any other).
         let _ = base;
@@ -431,7 +442,9 @@ impl Store {
         let Some(mut acc) = all.next() else { return Vec::new() };
         let highest = self.buffers.iter().filter_map(|b| b.ranges().last().map(|r| r.1)).fold(0.0, f64::max);
         let stretch = |mut r: Vec<(f64, f64)>| {
-            if self.ended && let Some(last) = r.last_mut() {
+            if self.ended
+                && let Some(last) = r.last_mut()
+            {
                 last.1 = highest;
             }
             r
@@ -570,7 +583,9 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
                 }
             }
         }
-        let picture = decoder.as_mut().and_then(|(_, d)| d.decode(&sample.data, sample.dts, sample.pts, sample.dur, sample.pts + sample.dur > now).ok().flatten());
+        let picture = decoder
+            .as_mut()
+            .and_then(|(_, d)| d.decode(&sample.data, sample.dts, sample.pts, sample.dur, sample.pts + sample.dur > now).ok().flatten());
         let mut s = lock(state);
         if s.seek_gen != generation {
             continue;
@@ -706,7 +721,12 @@ pub(crate) fn sound_loop(shared: &Shared, store: &Arc<Mutex<Store>>, open: impl 
                         }
                     }
                     let Some((_, d)) = &mut decoder else { break };
-                    let packet = Packet::new_from_slice(0, u64::try_from(sample.dts).unwrap_or(0), u64::try_from(sample.dur).unwrap_or(0), &sample.data);
+                    let packet = Packet::new_from_slice(
+                        0,
+                        u64::try_from(sample.dts).unwrap_or(0),
+                        u64::try_from(sample.dur).unwrap_or(0),
+                        &sample.data,
+                    );
                     let Ok(decoded) = d.decode(&packet) else { continue };
                     let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
                     buf.copy_interleaved_ref(decoded);
@@ -752,8 +772,14 @@ pub(crate) mod tests {
         let mp4a = boxed(b"mp4a", &[&[0u8; 28][..], &esds].concat());
         let stsd = full(b"stsd", 0, 0, &[&1u32.to_be_bytes()[..], &mp4a].concat());
         let mdia = boxed(b"mdia", &[mdhd, boxed(b"minf", &boxed(b"stbl", &stsd))].concat());
-        let trex = full(b"trex", 0, 0, &[1u32.to_be_bytes(), 1u32.to_be_bytes(), 1024u32.to_be_bytes(), 0u32.to_be_bytes(), 0u32.to_be_bytes()].concat());
-        [boxed(b"ftyp", b"iso5\0\0\0\0"), boxed(b"moov", &[boxed(b"trak", &[tkhd, mdia].concat()), boxed(b"mvex", &trex)].concat())].concat()
+        let trex = full(
+            b"trex",
+            0,
+            0,
+            &[1u32.to_be_bytes(), 1u32.to_be_bytes(), 1024u32.to_be_bytes(), 0u32.to_be_bytes(), 0u32.to_be_bytes()].concat(),
+        );
+        [boxed(b"ftyp", b"iso5\0\0\0\0"), boxed(b"moov", &[boxed(b"trak", &[tkhd, mdia].concat()), boxed(b"mvex", &trex)].concat())]
+            .concat()
     }
 
     /// A media segment of `sizes.len()` frames starting at `time` (track
@@ -784,7 +810,13 @@ pub(crate) mod tests {
         let timescale = track.timescale();
         // Presentation starts at the edit list's media time: a stream has
         // no edit list, so composition offsets take it (as packagers do).
-        let edit = track.trak.edts.as_ref().and_then(|e| e.elst.as_ref()).and_then(|l| l.entries.first()).map_or(0, |e| i32::try_from(e.media_time).unwrap_or(0));
+        let edit = track
+            .trak
+            .edts
+            .as_ref()
+            .and_then(|e| e.elst.as_ref())
+            .and_then(|l| l.entries.first())
+            .map_or(0, |e| i32::try_from(e.media_time).unwrap_or(0));
         let edit = if kind == mp4::MediaType::H264 { edit } else { 0 };
         let entry = if kind == mp4::MediaType::H264 {
             let (sps, pps) = (track.sequence_parameter_set().unwrap().to_vec(), track.picture_parameter_set().unwrap().to_vec());
@@ -802,7 +834,8 @@ pub(crate) mod tests {
             e[76..78].copy_from_slice(&0xffffu16.to_be_bytes());
             boxed(b"avc1", &[e, boxed(b"avcC", &avcc)].concat())
         } else {
-            let esds = full(b"esds", 0, 0, &[0x03, 22, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, 0x12, 0x10]);
+            let esds =
+                full(b"esds", 0, 0, &[0x03, 22, 0, 1, 0, 0x04, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 2, 0x12, 0x10]);
             let mut e = vec![0u8; 28];
             e[7] = 1;
             e[17] = 2;
@@ -825,7 +858,17 @@ pub(crate) mod tests {
         let media_header = if kind == mp4::MediaType::H264 { full(b"vmhd", 0, 1, &[0u8; 8]) } else { full(b"smhd", 0, 0, &[0u8; 4]) };
         let dinf = boxed(b"dinf", &full(b"dref", 0, 0, &[&1u32.to_be_bytes()[..], &full(b"url ", 0, 1, &[])].concat()));
         let empty = |k: &[u8; 4], n: usize| full(k, 0, 0, &vec![0u8; n]);
-        let stbl = boxed(b"stbl", &[full(b"stsd", 0, 0, &[&1u32.to_be_bytes()[..], &entry].concat()), empty(b"stts", 4), empty(b"stsc", 4), empty(b"stsz", 8), empty(b"stco", 4)].concat());
+        let stbl = boxed(
+            b"stbl",
+            &[
+                full(b"stsd", 0, 0, &[&1u32.to_be_bytes()[..], &entry].concat()),
+                empty(b"stts", 4),
+                empty(b"stsc", 4),
+                empty(b"stsz", 8),
+                empty(b"stco", 4),
+            ]
+            .concat(),
+        );
         let mdia = boxed(b"mdia", &[mdhd, hdlr, boxed(b"minf", &[media_header, dinf, stbl].concat())].concat());
         let mut mv = vec![0u8; 96];
         mv[8..12].copy_from_slice(&1000u32.to_be_bytes());
@@ -835,7 +878,12 @@ pub(crate) mod tests {
         mv[48] = 1;
         mv[64] = 0x40;
         mv[92..96].copy_from_slice(&2u32.to_be_bytes());
-        let trex = full(b"trex", 0, 0, &[1u32.to_be_bytes(), 1u32.to_be_bytes(), 0u32.to_be_bytes(), 0u32.to_be_bytes(), 0u32.to_be_bytes()].concat());
+        let trex = full(
+            b"trex",
+            0,
+            0,
+            &[1u32.to_be_bytes(), 1u32.to_be_bytes(), 0u32.to_be_bytes(), 0u32.to_be_bytes(), 0u32.to_be_bytes()].concat(),
+        );
         let moov = boxed(b"moov", &[full(b"mvhd", 0, 0, &mv), boxed(b"trak", &[tkhd, mdia].concat()), boxed(b"mvex", &trex)].concat());
         let mut out = vec![[boxed(b"ftyp", b"iso5\0\0\0\x01iso5dash"), moov].concat()];
         let count = track.sample_count();
@@ -868,8 +916,16 @@ pub(crate) mod tests {
     #[ignore = "regenerates test assets"]
     fn write_fragmented_assets() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets");
-        std::fs::write(dir.join("frames-320x240-high.video.frag.mp4"), fragmented("frames-320x240-high-aac.mp4", mp4::MediaType::H264, 15).concat()).unwrap();
-        std::fs::write(dir.join("frames-320x240-high.audio.frag.mp4"), fragmented("frames-320x240-high-aac.mp4", mp4::MediaType::AAC, 20).concat()).unwrap();
+        std::fs::write(
+            dir.join("frames-320x240-high.video.frag.mp4"),
+            fragmented("frames-320x240-high-aac.mp4", mp4::MediaType::H264, 15).concat(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("frames-320x240-high.audio.frag.mp4"),
+            fragmented("frames-320x240-high-aac.mp4", mp4::MediaType::AAC, 20).concat(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -885,7 +941,10 @@ pub(crate) mod tests {
         b.append(&seg[..seg.len() - 2], 0, 0).unwrap();
         assert!(b.samples.is_empty(), "the mdat is not all here");
         b.append(&seg[seg.len() - 2..], 0, 0).unwrap();
-        assert_eq!(b.samples.iter().map(|s| (s.dts, s.data.to_vec())).collect::<Vec<_>>(), [(0, vec![0; 3]), (23220, vec![1; 5]), (46440, vec![2; 4])]);
+        assert_eq!(
+            b.samples.iter().map(|s| (s.dts, s.data.to_vec())).collect::<Vec<_>>(),
+            [(0, vec![0; 3]), (23220, vec![1; 5]), (46440, vec![2; 4])]
+        );
         assert!(b.samples.iter().all(|s| s.sync && s.dur == 23220));
         // A later segment leaves a gap; `timestampOffset` shifts times.
         b.append(&segment(44100 * 2, &[1, 1]), 500_000, 0).unwrap();

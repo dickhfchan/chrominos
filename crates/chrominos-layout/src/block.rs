@@ -19,9 +19,9 @@ use crate::LayoutContext;
 use crate::box_tree::{LayoutBox, LayoutBoxKind, Marker};
 use crate::control;
 use crate::flex;
-use crate::grid;
 use crate::float::{ExclusionSpace, FloatSide};
 use crate::fragment::{BoxFragment, BoxKind, Fragment, MarkerFragment, Rect, TextFragment};
+use crate::grid;
 use crate::inline;
 use crate::positioned::{self, OofCandidate};
 use crate::replaced;
@@ -292,7 +292,12 @@ fn place_floats<'b>(
 /// Lays out a block-level box (CSS 2 §10.3.3, §10.6.3) in the block
 /// formatting context whose floats are `space` (ignored when the box is a
 /// BFC root, which gets its own).
-pub(crate) fn layout_block<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: BlockInput, space: &mut ExclusionSpace) -> BlockOutput<'b> {
+pub(crate) fn layout_block<'b>(
+    ctx: &LayoutContext<'_>,
+    b: &'b LayoutBox,
+    input: BlockInput,
+    space: &mut ExclusionSpace,
+) -> BlockOutput<'b> {
     crate::reuse::layout_block(ctx, b, input, space)
 }
 
@@ -358,10 +363,12 @@ pub(crate) fn layout_block_fresh<'b>(
     // the box taller unless it is a scroll container (§5.3, the
     // automatic minimum size).
     let ratio_h = match s.aspect_ratio {
-        Some((_, r)) if specified_h.is_none() && b.replaced.is_none() && !is_table && b.control.is_none() && !input.natural_height => Some(match s.box_sizing {
-            BoxSizing::ContentBox => h.content_width / r,
-            BoxSizing::BorderBox => (h.border_box_width() / r - bp_v).max(0.0),
-        }),
+        Some((_, r)) if specified_h.is_none() && b.replaced.is_none() && !is_table && b.control.is_none() && !input.natural_height => {
+            Some(match s.box_sizing {
+                BoxSizing::ContentBox => h.content_width / r,
+                BoxSizing::BorderBox => (h.border_box_width() / r - bp_v).max(0.0),
+            })
+        }
         _ => None,
     };
     let ratio_grows = ratio_h.is_some() && !s.is_scroll_container() && s.min_height.is_auto();
@@ -464,7 +471,13 @@ pub(crate) fn layout_block_fresh<'b>(
         let block_align = matches!(s.text_align, TextAlign::WebkitCenter | TextAlign::WebkitRight).then_some(s.text_align);
         for child in &b.children {
             if child.style.is_absolutely_positioned() {
-                oof.push(OofCandidate { b: child, static_pos: (child_cb.x, cursor + child_strut.resolve()), parent: None, align: None, area: None });
+                oof.push(OofCandidate {
+                    b: child,
+                    static_pos: (child_cb.x, cursor + child_strut.resolve()),
+                    parent: None,
+                    align: None,
+                    area: None,
+                });
                 continue;
             }
             if child.style.is_floating() {
@@ -497,8 +510,15 @@ pub(crate) fn layout_block_fresh<'b>(
                 ccb.x = left;
                 ccb.width = width;
             }
-            let child_input =
-                BlockInput { cb: ccb, cursor_y: cursor, incoming: child_strut, bfc_root: child_bfc, clearance_y, align: block_align, ..BlockInput::default() };
+            let child_input = BlockInput {
+                cb: ccb,
+                cursor_y: cursor,
+                incoming: child_strut,
+                bfc_root: child_bfc,
+                clearance_y,
+                align: block_align,
+                ..BlockInput::default()
+            };
             let mut out = layout_block(ctx, child, child_input, space);
             child_strut = out.end_strut;
             let (dx, dy) = positioned::relative_offset(&child.style, child_cb.width, child_cb.height);
@@ -606,7 +626,12 @@ pub(crate) fn layout_block_fresh<'b>(
                     continue;
                 };
                 let cb = ContainingBlock { x: content_x, width: h.content_width, height: None };
-                let mut out = layout_block(ctx, child, BlockInput { cb, cursor_y: y, bfc_root: true, ..BlockInput::default() }, &mut ExclusionSpace::default());
+                let mut out = layout_block(
+                    ctx,
+                    child,
+                    BlockInput { cb, cursor_y: y, bfc_root: true, ..BlockInput::default() },
+                    &mut ExclusionSpace::default(),
+                );
                 let mb = child.style.margin[2].resolve(h.content_width).unwrap_or(0.0);
                 y = out.fragment.border_box.bottom() + mb;
                 after_spanner = Some(mb);
@@ -922,7 +947,12 @@ pub(crate) fn contribution(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32)
     let percent = |l: LengthPercentageAuto| matches!(l, LengthPercentageAuto::Percent(_) | LengthPercentageAuto::Calc { .. });
     if b.replaced.is_some() && (percent(s.width) || percent(s.max_width)) {
         let fixed = |l: LengthPercentageAuto| if let LengthPercentageAuto::Px(v) = l { v } else { 0.0 };
-        let edges = fixed(s.margin[1]) + fixed(s.margin[3]) + s.border_width[1] + s.border_width[3] + s.padding[1].resolve(0.0) + s.padding[3].resolve(0.0);
+        let edges = fixed(s.margin[1])
+            + fixed(s.margin[3])
+            + s.border_width[1]
+            + s.border_width[3]
+            + s.padding[1].resolve(0.0)
+            + s.padding[3].resolve(0.0);
         return (edges.min(min), max);
     }
     (min, max)

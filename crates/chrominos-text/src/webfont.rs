@@ -36,7 +36,10 @@ pub fn sniff_format(data: &[u8]) -> Option<FontFormat> {
 /// §4.3: sources with unsupported formats are skipped without download).
 #[must_use]
 pub fn supports_format_hint(hint: &str) -> bool {
-    matches!(hint, "truetype" | "opentype" | "woff" | "woff2" | "truetype-variations" | "opentype-variations" | "woff-variations" | "woff2-variations")
+    matches!(
+        hint,
+        "truetype" | "opentype" | "woff" | "woff2" | "truetype-variations" | "opentype-variations" | "woff-variations" | "woff2-variations"
+    )
 }
 
 /// Turns a downloaded font file into `sfnt` bytes, or `None` if the format

@@ -77,7 +77,8 @@ pub enum FontFaceSource {
 /// `src` is missing or invalid (the rule is then ignored, §4.1).
 #[must_use]
 pub fn parse_font_face(block: &[Token]) -> Option<FontFaceRule> {
-    let mut rule = FontFaceRule { family: String::new(), sources: Vec::new(), weight: (400, 400), italic: false, unicode_range: Vec::new() };
+    let mut rule =
+        FontFaceRule { family: String::new(), sources: Vec::new(), weight: (400, 400), italic: false, unicode_range: Vec::new() };
     for decl in split_top_level(block, &Token::Semicolon) {
         let mut p = Parser::new(decl);
         let Some(name) = p.ident() else { continue };

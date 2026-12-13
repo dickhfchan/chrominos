@@ -173,8 +173,12 @@ mod tests {
 
     #[test]
     fn meta_declarations_are_found() {
-        let (gbk, _, _) = encoding_rs::GBK.encode("<!-- <meta charset=big5> --><head><meta http-equiv='Content-Type' content='text/html; charset=gb2312'><p>淘宝");
-        assert_eq!(decode(&gbk, "text/html", None), "<!-- <meta charset=big5> --><head><meta http-equiv='Content-Type' content='text/html; charset=gb2312'><p>淘宝");
+        let (gbk, _, _) = encoding_rs::GBK
+            .encode("<!-- <meta charset=big5> --><head><meta http-equiv='Content-Type' content='text/html; charset=gb2312'><p>淘宝");
+        assert_eq!(
+            decode(&gbk, "text/html", None),
+            "<!-- <meta charset=big5> --><head><meta http-equiv='Content-Type' content='text/html; charset=gb2312'><p>淘宝"
+        );
         assert_eq!(sniff(b"<meta charset=\"shift_jis\">", "text/html", None), encoding_rs::SHIFT_JIS);
         assert_eq!(sniff(b"<meta charset=utf-16>", "text/html", None), UTF_8);
         assert_eq!(sniff(b"<metacharset=gbk>", "text/html", None), UTF_8);

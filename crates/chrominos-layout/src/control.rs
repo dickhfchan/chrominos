@@ -102,7 +102,8 @@ pub(crate) fn build(doc: &Document, styles: &StyleMap, node: NodeId, el: &Elemen
         marker: None,
         replaced,
         control: Some(Arc::new(control)),
-        colspan: 1, rowspan: 1,
+        colspan: 1,
+        rowspan: 1,
     };
     match el.local_name.as_str() {
         "input" => {
@@ -236,7 +237,8 @@ fn inner_editor(style: &Arc<ComputedStyle>, text: String, text_style: Option<&Ar
             marker: None,
             replaced: None,
             control: None,
-            colspan: 1, rowspan: 1,
+            colspan: 1,
+            rowspan: 1,
         }
     } else {
         LayoutBox {
@@ -247,7 +249,8 @@ fn inner_editor(style: &Arc<ComputedStyle>, text: String, text_style: Option<&Ar
             marker: None,
             replaced: None,
             control: None,
-            colspan: 1, rowspan: 1,
+            colspan: 1,
+            rowspan: 1,
         }
     };
     LayoutBox {
@@ -258,7 +261,8 @@ fn inner_editor(style: &Arc<ComputedStyle>, text: String, text_style: Option<&Ar
         marker: None,
         replaced: None,
         control: None,
-        colspan: 1, rowspan: 1,
+        colspan: 1,
+        rowspan: 1,
     }
 }
 

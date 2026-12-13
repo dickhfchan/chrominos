@@ -22,9 +22,9 @@
 
 pub mod background;
 pub mod calc;
+mod color_names;
 pub mod container;
 pub mod grid;
-mod color_names;
 pub use color_names::lookup as named_color;
 pub mod custom;
 pub mod font_face;
@@ -35,9 +35,9 @@ pub mod selectors;
 pub mod tokenizer;
 pub mod values;
 
+pub use container::{ContainerCondition, ContainerSize};
 pub use font_face::{FontFaceRule, FontFaceSource};
 pub use media::{MediaEnvironment, MediaQueryList};
-pub use container::{ContainerCondition, ContainerSize};
 pub use parser::{CssRule, Keyframe, Keyframes, StyleRule, Stylesheet, parse_declaration_list};
 pub use properties::{Declaration, DeclaredValue, PropertyId, PropertyValue, Side};
 pub use selectors::{AncestorFilter, BucketKey, ContextFeatures, Element, Selector, Specificity};

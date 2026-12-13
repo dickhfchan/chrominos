@@ -230,13 +230,20 @@ fn line_names(p: &mut Parser<'_>) -> Option<Vec<String>> {
 /// Parses the tracks and names of a list (or of a `repeat()` body) into
 /// `tracks`/`names`, where `names` already holds the names of the line
 /// before the first track.
-fn track_run(p: &mut Parser<'_>, tracks: &mut Vec<TrackSize<LengthPercentage>>, names: &mut Vec<Vec<String>>, allow_repeat: bool, auto: &mut Option<AutoRepeat<LengthPercentage>>) -> Option<()> {
+fn track_run(
+    p: &mut Parser<'_>,
+    tracks: &mut Vec<TrackSize<LengthPercentage>>,
+    names: &mut Vec<Vec<String>>,
+    allow_repeat: bool,
+    auto: &mut Option<AutoRepeat<LengthPercentage>>,
+) -> Option<()> {
     loop {
         if let Some(n) = line_names(p) {
             names.last_mut()?.extend(n);
             continue;
         }
-        if allow_repeat && let Some(Token::Function(f)) = p.peek()
+        if allow_repeat
+            && let Some(Token::Function(f)) = p.peek()
             && f.eq_ignore_ascii_case("repeat")
         {
             p.next();
@@ -273,7 +280,8 @@ fn track_run(p: &mut Parser<'_>, tracks: &mut Vec<TrackSize<LengthPercentage>>, 
                 None => {
                     // One auto repetition per list, of fixed sizes
                     // (§7.2.3.2): a fixed min or a fixed max.
-                    let fixed = |t: &TrackSize<LengthPercentage>| matches!(t.min, Breadth::Length(_)) || matches!(t.max, Breadth::Length(_));
+                    let fixed =
+                        |t: &TrackSize<LengthPercentage>| matches!(t.min, Breadth::Length(_)) || matches!(t.max, Breadth::Length(_));
                     if auto.is_some() || !body.iter().all(fixed) {
                         return None;
                     }

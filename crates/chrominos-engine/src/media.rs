@@ -48,7 +48,10 @@ fn videos(doc: &Document) -> Vec<NodeId> {
 
 /// Every element with one of these names, shadow trees included.
 fn elements(doc: &Document, names: &[&str]) -> Vec<NodeId> {
-    doc.shadow_including_descendants(doc.root()).into_iter().filter(|&n| doc.node(n).as_element().is_some_and(|e| names.contains(&e.local_name.as_ref()))).collect()
+    doc.shadow_including_descendants(doc.root())
+        .into_iter()
+        .filter(|&n| doc.node(n).as_element().is_some_and(|e| names.contains(&e.local_name.as_ref())))
+        .collect()
 }
 
 impl Page {
@@ -165,7 +168,13 @@ pub(crate) struct VideoSnapshot {
 /// content box on the canvas): the current frame, else the poster,
 /// scaled to fit and centred (`object-fit: contain`, the video
 /// default). Returns false when `id` is not a video with either.
-pub(crate) fn paint_video(media: &chrominos_media::Media, posters: &std::collections::HashMap<NodeId, Arc<Bitmap>>, canvas: &mut Canvas, id: usize, area: RectF) -> bool {
+pub(crate) fn paint_video(
+    media: &chrominos_media::Media,
+    posters: &std::collections::HashMap<NodeId, Arc<Bitmap>>,
+    canvas: &mut Canvas,
+    id: usize,
+    area: RectF,
+) -> bool {
     let poster = posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
     paint_video_snapshot(&VideoSnapshot { playing: media.video_frame(id).map(|(_, f)| f), poster, known: media.has(id) }, canvas, id, area)
 }

@@ -90,7 +90,12 @@ fn covers(name: &str, property: &str) -> bool {
         "border-radius" => sided("border-", "-radius"),
         "background" => property.starts_with("background-"),
         "flex" => matches!(property, "flex-grow" | "flex-shrink" | "flex-basis"),
-        _ => name == property || (matches!(name, "margin" | "padding" | "border" | "border-top" | "border-right" | "border-bottom" | "border-left") && property.starts_with(name) && property[name.len()..].starts_with('-')),
+        _ => {
+            name == property
+                || (matches!(name, "margin" | "padding" | "border" | "border-top" | "border-right" | "border-bottom" | "border-left")
+                    && property.starts_with(name)
+                    && property[name.len()..].starts_with('-'))
+        }
     }
 }
 
@@ -139,7 +144,8 @@ fn values(s: &ComputedStyle) -> Vec<(&'static str, Option<String>)> {
         ["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
         ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
     ];
-    const CORNERS: [&str; 4] = ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
+    const CORNERS: [&str; 4] =
+        ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"];
     for i in 0..4 {
         out.push((SIDES[0][i], auto(&s.inset[i])));
         out.push((SIDES[1][i], auto(&s.margin[i])));

@@ -31,10 +31,10 @@ pub(crate) struct Recorded {
 impl Recorded {
     /// The response's MIME type, from `Content-Type`, else the URL.
     pub fn mime_type(&self, url: &Url) -> String {
-        self.headers
-            .iter()
-            .find(|(k, _)| k == "content-type")
-            .map_or_else(|| crate::mime_from_path(url.path()).to_owned(), |(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        self.headers.iter().find(|(k, _)| k == "content-type").map_or_else(
+            || crate::mime_from_path(url.path()).to_owned(),
+            |(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase(),
+        )
     }
 
     pub fn into_resource(self, url: &Url) -> Resource {
@@ -122,7 +122,8 @@ fn load(method: &str, url: &Url, body: Option<&[u8]>) -> Option<Recorded> {
     std::fs::read(file_for(&k)?).ok().and_then(|d| parse(&d, |rk| rk == k)).or_else(|| {
         // Same method and URL, any body: the most recent recording.
         let prefix = format!("{} #", key(method, url, None));
-        let mut files: Vec<_> = std::fs::read_dir(dir()?).ok()?.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+        let mut files: Vec<_> =
+            std::fs::read_dir(dir()?).ok()?.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let data: Vec<Vec<u8>> = files.into_iter().filter_map(|(_, p)| std::fs::read(p).ok()).collect();
         data.iter().find_map(|d| parse(d, |rk| rk.starts_with(&prefix))).or_else(|| {
@@ -131,7 +132,8 @@ fn load(method: &str, url: &Url, body: Option<&[u8]>) -> Option<Recorded> {
             let mut path = url.clone();
             path.set_query(None);
             let stem = key(method, &path, None);
-            (method != "GET").then(|| data.iter().find_map(|d| parse(d, |rk| rk.strip_prefix(&stem).is_some_and(|rest| rest.starts_with(['?', ' '])))))?
+            (method != "GET")
+                .then(|| data.iter().find_map(|d| parse(d, |rk| rk.strip_prefix(&stem).is_some_and(|rest| rest.starts_with(['?', ' '])))))?
         })
     })
 }

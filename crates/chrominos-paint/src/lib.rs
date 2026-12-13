@@ -46,10 +46,10 @@ pub use broken_icon::broken_image_icon;
 
 use chrominos_css::Rgba;
 use chrominos_css::properties::{BorderStyle, Display, Visibility};
-use chrominos_style::BgBox;
 use chrominos_dom::NodeId;
 use chrominos_gfx::{Bitmap, Color, DisplayItem, DisplayList, PositionedGlyph, RRect, RectF, StickyConstraint};
 use chrominos_layout::{BoxFragment, BoxKind, Fragment, LayoutResult, MarkerFragment, MarkerShape, TextFragment};
+use chrominos_style::BgBox;
 use chrominos_style::{Position, TransformOp};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -522,7 +522,12 @@ impl Painter<'_> {
             return;
         }
         let silver = Color::rgba(192, 192, 192, 255);
-        for rect in [RectF::new(x, y, w, 1.0), RectF::new(x, y + h - 1.0, w, 1.0), RectF::new(x, y + 1.0, 1.0, h - 2.0), RectF::new(x + w - 1.0, y + 1.0, 1.0, h - 2.0)] {
+        for rect in [
+            RectF::new(x, y, w, 1.0),
+            RectF::new(x, y + h - 1.0, w, 1.0),
+            RectF::new(x, y + 1.0, 1.0, h - 2.0),
+            RectF::new(x + w - 1.0, y + 1.0, 1.0, h - 2.0),
+        ] {
             self.dl.push(DisplayItem::FillRect { rect, color: silver });
         }
         self.dl.push(DisplayItem::PushClip(RectF::new(x + 1.0, y + 1.0, w - 2.0, h - 2.0)));
@@ -537,7 +542,10 @@ impl Painter<'_> {
         let Some(node) = f.node else {
             // The icon before a broken image's alt text.
             if self.broken_images {
-                self.dl.push(DisplayItem::Image { rect: RectF::new(r.x.round(), r.y.round(), broken_icon::SIZE, broken_icon::SIZE), bitmap: broken_image_icon() });
+                self.dl.push(DisplayItem::Image {
+                    rect: RectF::new(r.x.round(), r.y.round(), broken_icon::SIZE, broken_icon::SIZE),
+                    bitmap: broken_image_icon(),
+                });
             }
             return;
         };
@@ -622,7 +630,15 @@ impl Painter<'_> {
         // A table's captions are in its box but outside its border and
         // background, which are the grid's (CSS 2 §17.4).
         if let Some(grid) = table_grid_box(f) {
-            let grid = BoxFragment { node: f.node, style: Arc::clone(&f.style), kind: f.kind, border_box: grid, children: Vec::new(), replaced_content: None, control: None };
+            let grid = BoxFragment {
+                node: f.node,
+                style: Arc::clone(&f.style),
+                kind: f.kind,
+                border_box: grid,
+                children: Vec::new(),
+                replaced_content: None,
+                control: None,
+            };
             self.paint_css_background_and_borders(&grid);
             return;
         }
@@ -663,7 +679,10 @@ impl Painter<'_> {
                     }
                 }
                 for c in cells {
-                    self.dl.push(DisplayItem::FillRect { rect: RectF::new(c.x, c.y, c.width, c.height).snapped(), color: color(s.background_color) });
+                    self.dl.push(DisplayItem::FillRect {
+                        rect: RectF::new(c.x, c.y, c.width, c.height).snapped(),
+                        color: color(s.background_color),
+                    });
                 }
             }
             return;
@@ -671,7 +690,12 @@ impl Painter<'_> {
         let rounded = border_rrect(f);
         if !skip_bg && !s.background_color.is_transparent() {
             // The colour is clipped like the bottom layer (§3.7).
-            let clip = s.background_clip.get(s.background_image.len().max(1) - 1).or(s.background_clip.last()).copied().unwrap_or(BgBox::BorderBox);
+            let clip = s
+                .background_clip
+                .get(s.background_image.len().max(1) - 1)
+                .or(s.background_clip.last())
+                .copied()
+                .unwrap_or(BgBox::BorderBox);
             match (rounded, clip) {
                 (None, BgBox::BorderBox) => self.dl.push(DisplayItem::FillRect { rect, color: color(s.background_color) }),
                 (rounded, clip) => {
@@ -748,7 +772,9 @@ impl Painter<'_> {
                         // coincide: the horizontal side draws the corner
                         // whole and the vertical one stops short of it,
                         // which leaves no seam on the mitre.
-                        let like = |j: usize| visible(j, widths[j]) && s.border_style[j] == s.border_style[i] && colors[j] == colors[i] && widths[j] == width;
+                        let like = |j: usize| {
+                            visible(j, widths[j]) && s.border_style[j] == s.border_style[i] && colors[j] == colors[i] && widths[j] == width
+                        };
                         let mut quad = quad;
                         let shared = if i == 0 || i == 2 { [like(3), like(1)] } else { [false; 2] };
                         let (top, bottom) = (y + bt, y + h - bbm);
@@ -929,7 +955,8 @@ impl Painter<'_> {
             BorderStyle::Double => widths[i] >= 3.0,
             _ => false,
         };
-        let same = (0..4).all(|i| visible[i] && colors[i] == colors[first] && s.border_style[i] == s.border_style[first] && widths[i] == widths[first]);
+        let same = (0..4)
+            .all(|i| visible[i] && colors[i] == colors[first] && s.border_style[i] == s.border_style[first] && widths[i] == widths[first]);
         if (0..4).any(|i| visible[i] && patterned(i)) {
             let wedges = Self::wedges(&outer, widths);
             let stripes = widths.map(border::double_stripes);
@@ -942,7 +969,14 @@ impl Painter<'_> {
                 let c = color(colors[i]);
                 match s.border_style[i] {
                     BorderStyle::Dashed | BorderStyle::Dotted => {
-                        border::dashed_ring(&mut self.dl.items, s.border_style[i] == BorderStyle::Dotted, &mid, widths[i], wedge.as_ref(), c);
+                        border::dashed_ring(
+                            &mut self.dl.items,
+                            s.border_style[i] == BorderStyle::Dotted,
+                            &mid,
+                            widths[i],
+                            wedge.as_ref(),
+                            c,
+                        );
                     }
                     BorderStyle::Double if widths[i] >= 3.0 => {
                         self.dl.push(DisplayItem::FillRing { outer, inner: outer.inset(stripes.map(|s| s.0)), color: c, wedge });

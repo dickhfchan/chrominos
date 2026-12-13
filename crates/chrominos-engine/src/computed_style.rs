@@ -10,7 +10,8 @@ use chrominos_css::values::Rgba;
 use chrominos_dom::{Document, NodeId};
 use chrominos_layout::{BoxFragment, Rect};
 use chrominos_style::{
-    ComputedStyle, ContentAlignment, FlexWrap, ItemAlignment, LengthPercentage, LengthPercentageAuto, LineHeight, Position, StyleMap, TransformOp, VerticalAlign,
+    ComputedStyle, ContentAlignment, FlexWrap, ItemAlignment, LengthPercentage, LengthPercentageAuto, LineHeight, Position, StyleMap,
+    TransformOp, VerticalAlign,
 };
 
 /// What resolving needs: the document, its styles and its layout.
@@ -118,7 +119,12 @@ impl Resolver<'_> {
         let cbw = self.containing_block(node).width;
         let p = s.padding.map(|p| p.resolve(cbw));
         let w = s.border_width;
-        Rect::new(b.x + w[3] + p[3], b.y + w[0] + p[0], (b.width - w[1] - w[3] - p[1] - p[3]).max(0.0), (b.height - w[0] - w[2] - p[0] - p[2]).max(0.0))
+        Rect::new(
+            b.x + w[3] + p[3],
+            b.y + w[0] + p[0],
+            (b.width - w[1] - w[3] - p[1] - p[3]).max(0.0),
+            (b.height - w[0] - w[2] - p[0] - p[2]).max(0.0),
+        )
     }
 
     /// The containing block of `node`'s box (CSS 2 §10.1): the content box
@@ -155,7 +161,12 @@ impl Resolver<'_> {
     pub(crate) fn resolve(&self, node: NodeId) -> Option<Vec<(&'static str, String)>> {
         let s: &ComputedStyle = self.styles.computed(node)?;
         // A box of its own (not an inline box split over lines).
-        let frag = self.fragment(node).filter(|f| !matches!(f.style.display, Display::Inline) || self.doc.node(node).as_element().is_some_and(|e| matches!(e.local_name.as_str(), "img" | "input" | "iframe" | "canvas" | "video" | "select" | "textarea" | "button")));
+        let frag = self.fragment(node).filter(|f| {
+            !matches!(f.style.display, Display::Inline)
+                || self.doc.node(node).as_element().is_some_and(|e| {
+                    matches!(e.local_name.as_str(), "img" | "input" | "iframe" | "canvas" | "video" | "select" | "textarea" | "button")
+                })
+        });
         let cb = self.containing_block(node);
         let mut out: Vec<(&'static str, String)> = Vec::with_capacity(96);
         let mut put = |k: &'static str, v: String| out.push((k, v));
@@ -240,24 +251,37 @@ impl Resolver<'_> {
             put(n, px(s.border_width[idx(n)]));
         }
         put("border-collapse", kebab(s.border_collapse));
-        put("border-spacing", if s.border_spacing.0 == s.border_spacing.1 { px(s.border_spacing.0) } else { format!("{} {}", px(s.border_spacing.0), px(s.border_spacing.1)) });
+        put(
+            "border-spacing",
+            if s.border_spacing.0 == s.border_spacing.1 {
+                px(s.border_spacing.0)
+            } else {
+                format!("{} {}", px(s.border_spacing.0), px(s.border_spacing.1))
+            },
+        );
         put("bottom", inset(2));
         put("box-sizing", kebab(s.box_sizing));
         put("clear", kebab(s.clear));
-        put("clip", match s.clip {
-            None => "auto".to_owned(),
-            Some(c) => format!("rect({})", c.iter().map(|v| v.map_or_else(|| "auto".to_owned(), px)).collect::<Vec<_>>().join(", ")),
-        });
+        put(
+            "clip",
+            match s.clip {
+                None => "auto".to_owned(),
+                Some(c) => format!("rect({})", c.iter().map(|v| v.map_or_else(|| "auto".to_owned(), px)).collect::<Vec<_>>().join(", ")),
+            },
+        );
         put("color", color(s.color));
         put("display", kebab(s.display));
         put("flex-basis", lpa(&s.flex_basis));
         put("flex-direction", kebab(s.flex_direction));
         put("flex-grow", num(s.flex_grow));
         put("flex-shrink", num(s.flex_shrink));
-        put("flex-wrap", match s.flex_wrap {
-            FlexWrap::NoWrap => "nowrap".to_owned(),
-            other => kebab(other),
-        });
+        put(
+            "flex-wrap",
+            match s.flex_wrap {
+                FlexWrap::NoWrap => "nowrap".to_owned(),
+                other => kebab(other),
+            },
+        );
         put("float", kebab(s.float));
         put("font-family", s.font_family.iter().map(family).collect::<Vec<_>>().join(", "));
         put("font-size", px(s.font_size));
@@ -266,30 +290,47 @@ impl Resolver<'_> {
         put("height", height);
         put("justify-content", content(s.justify_content));
         put("left", inset(3));
-        put("line-height", match &s.line_height {
-            LineHeight::Normal => "normal".to_owned(),
-            LineHeight::Number(n) => px(n * s.font_size),
-            LineHeight::Px(v) => px(*v),
-        });
-        put("list-style-type", match s.list_style_type {
-            ListStyleType::None => "none".to_owned(),
-            other => kebab(other),
-        });
+        put(
+            "line-height",
+            match &s.line_height {
+                LineHeight::Normal => "normal".to_owned(),
+                LineHeight::Number(n) => px(n * s.font_size),
+                LineHeight::Px(v) => px(*v),
+            },
+        );
+        put(
+            "list-style-type",
+            match s.list_style_type {
+                ListStyleType::None => "none".to_owned(),
+                other => kebab(other),
+            },
+        );
         put("margin-bottom", margins[2].clone());
         put("margin-left", margins[3].clone());
         put("margin-right", margins[1].clone());
         put("margin-top", margins[0].clone());
-        put("max-height", match s.max_height {
-            LengthPercentageAuto::Auto => "none".to_owned(),
-            ref v => lpa(v),
-        });
-        put("max-width", match s.max_width {
-            LengthPercentageAuto::Auto => "none".to_owned(),
-            ref v => lpa(v),
-        });
+        put(
+            "max-height",
+            match s.max_height {
+                LengthPercentageAuto::Auto => "none".to_owned(),
+                ref v => lpa(v),
+            },
+        );
+        put(
+            "max-width",
+            match s.max_width {
+                LengthPercentageAuto::Auto => "none".to_owned(),
+                ref v => lpa(v),
+            },
+        );
         // `auto` resolves to 0 except on flex (and grid) items (CSS Sizing 3
         // §5.2, Blink's ComputedStyleUtils::MinWidthOrMinHeightAuto).
-        let in_flex = self.doc.node(node).parent().and_then(|p| self.styles.computed(p)).is_some_and(|p| matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
+        let in_flex = self
+            .doc
+            .node(node)
+            .parent()
+            .and_then(|p| self.styles.computed(p))
+            .is_some_and(|p| matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
         let min = |v: &LengthPercentageAuto| if v.is_auto() && !in_flex { "0px".to_owned() } else { lpa(v) };
         put("min-height", min(&s.min_height));
         put("min-width", min(&s.min_width));
@@ -298,7 +339,10 @@ impl Resolver<'_> {
         put("transition-delay", secs(&s.transition_delay));
         put("transition-duration", secs(&s.transition_duration));
         put("transition-property", s.transition_property.join(", "));
-        put("transition-timing-function", s.transition_timing_function.iter().map(|e| crate::transitions::easing_text(*e)).collect::<Vec<_>>().join(", "));
+        put(
+            "transition-timing-function",
+            s.transition_timing_function.iter().map(|e| crate::transitions::easing_text(*e)).collect::<Vec<_>>().join(", "),
+        );
         put("order", s.order.to_string());
         put("overflow-x", kebab(s.overflow_x));
         put("overflow-y", kebab(s.overflow_y));
@@ -309,32 +353,46 @@ impl Resolver<'_> {
         put("pointer-events", kebab(s.pointer_events));
         put("position", kebab(s.position));
         put("right", inset(1));
-        put("text-align", match s.text_align {
-            TextAlign::Start => "start".to_owned(),
-            TextAlign::WebkitLeft => "-webkit-left".to_owned(),
-            TextAlign::WebkitRight => "-webkit-right".to_owned(),
-            TextAlign::WebkitCenter => "-webkit-center".to_owned(),
-            other => kebab(other),
-        });
+        put(
+            "text-align",
+            match s.text_align {
+                TextAlign::Start => "start".to_owned(),
+                TextAlign::WebkitLeft => "-webkit-left".to_owned(),
+                TextAlign::WebkitRight => "-webkit-right".to_owned(),
+                TextAlign::WebkitCenter => "-webkit-center".to_owned(),
+                other => kebab(other),
+            },
+        );
         let d = s.text_decoration_line;
-        let lines: Vec<&str> = [(d.underline, "underline"), (d.overline, "overline"), (d.line_through, "line-through")].iter().filter(|x| x.0).map(|x| x.1).collect();
+        let lines: Vec<&str> = [(d.underline, "underline"), (d.overline, "overline"), (d.line_through, "line-through")]
+            .iter()
+            .filter(|x| x.0)
+            .map(|x| x.1)
+            .collect();
         put("text-decoration-line", if lines.is_empty() { "none".to_owned() } else { lines.join(" ") });
         put("text-transform", kebab(s.text_transform));
         put("top", inset(0));
         put("transform", transform(s, frag));
-        put("vertical-align", match &s.vertical_align {
-            VerticalAlign::Shift(l) => lp(l),
-            other => kebab(other),
-        });
+        put(
+            "vertical-align",
+            match &s.vertical_align {
+                VerticalAlign::Shift(l) => lp(l),
+                other => kebab(other),
+            },
+        );
         put("visibility", kebab(s.visibility));
-        put("white-space", match s.white_space {
-            WhiteSpace::Nowrap => "nowrap".to_owned(),
-            other => kebab(other),
-        });
+        put(
+            "white-space",
+            match s.white_space {
+                WhiteSpace::Nowrap => "nowrap".to_owned(),
+                other => kebab(other),
+            },
+        );
         put("width", width);
         put("z-index", s.z_index.map_or_else(|| "auto".to_owned(), |z| z.to_string()));
         // Shorthands scripts commonly read.
-        let ov = if s.overflow_x == s.overflow_y { kebab(s.overflow_x) } else { format!("{} {}", kebab(s.overflow_x), kebab(s.overflow_y)) };
+        let ov =
+            if s.overflow_x == s.overflow_y { kebab(s.overflow_x) } else { format!("{} {}", kebab(s.overflow_x), kebab(s.overflow_y)) };
         out.push(("overflow", ov));
         out.push(("float", kebab(s.float)));
         out.sort_by_key(|(k, _)| *k);
@@ -350,7 +408,16 @@ fn transform(s: &ComputedStyle, frag: Option<&BoxFragment>) -> String {
         return "none".to_owned();
     }
     let (w, h) = frag.map_or((0.0, 0.0), |f| (f.border_box.width, f.border_box.height));
-    let mul = |a: [f32; 6], b: [f32; 6]| [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]];
+    let mul = |a: [f32; 6], b: [f32; 6]| {
+        [
+            a[0] * b[0] + a[2] * b[1],
+            a[1] * b[0] + a[3] * b[1],
+            a[0] * b[2] + a[2] * b[3],
+            a[1] * b[2] + a[3] * b[3],
+            a[0] * b[4] + a[2] * b[5] + a[4],
+            a[1] * b[4] + a[3] * b[5] + a[5],
+        ]
+    };
     let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     for op in s.transform.iter() {
         let t = match op {

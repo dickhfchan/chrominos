@@ -8,14 +8,16 @@
 //! from what that surface last held.
 #![allow(unsafe_code)]
 
+use chrominos_engine::VideoFrame;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject};
-use chrominos_engine::VideoFrame;
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize};
-use std::sync::Arc;
-use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth};
+use objc2_io_surface::{
+    IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+};
 use objc2_quartz_core::{CALayer, CATransaction, kCAFilterTrilinear, kCAGravityResize, kCAGravityTopLeft};
+use std::sync::Arc;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// A rectangle of device pixels: `[x0, y0, x1, y1)`.
@@ -133,7 +135,14 @@ impl Presenter {
     /// surface it is given lacks (`None`: all of it) into its target and
     /// returns the videos to show through it, whose layers are set before
     /// the frame is shown. Returns whether it was shown.
-    pub fn present_gpu(&mut self, gpu: &mut chrominos_gpu::GpuRaster, width: u32, height: u32, damage: Option<&[Rect]>, draw: impl FnOnce(&mut chrominos_gpu::GpuRaster, &chrominos_gpu::SurfaceTarget, Option<&[Rect]>) -> Vec<Video>) -> bool {
+    pub fn present_gpu(
+        &mut self,
+        gpu: &mut chrominos_gpu::GpuRaster,
+        width: u32,
+        height: u32,
+        damage: Option<&[Rect]>,
+        draw: impl FnOnce(&mut chrominos_gpu::GpuRaster, &chrominos_gpu::SurfaceTarget, Option<&[Rect]>) -> Vec<Video>,
+    ) -> bool {
         let Some(at) = self.slot(width, height, damage) else { return false };
         let surface = &mut self.surfaces[at];
         if surface.gpu.is_none() {
@@ -206,7 +215,10 @@ impl Presenter {
     pub fn set_videos(&mut self, videos: &[Video]) {
         let k = self.root.contentsScale().max(1.0);
         let rect = |r: [f32; 4], ox: f32, oy: f32| {
-            CGRect::new(CGPoint::new(f64::from(r[0] - ox) / k, f64::from(r[1] - oy) / k), CGSize::new(f64::from(r[2]) / k, f64::from(r[3]) / k))
+            CGRect::new(
+                CGPoint::new(f64::from(r[0] - ox) / k, f64::from(r[1] - oy) / k),
+                CGSize::new(f64::from(r[2]) / k, f64::from(r[3]) / k),
+            )
         };
         CATransaction::begin();
         CATransaction::setDisableActions(true);

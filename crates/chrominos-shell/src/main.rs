@@ -119,7 +119,9 @@ fn main() -> ExitCode {
             chrominos_engine::save_local_storage();
             r
         }
-        Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
+        Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => {
+            render(&url, &output, width, height, full_page, timings, save.as_deref())
+        }
         Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu }) => screenshot_ui(&url, &output, width, height, scale, menu),
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
@@ -132,7 +134,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_page: bool, timings: bool, save: Option<&std::path::Path>) -> Result<(), String> {
+fn render(
+    url: &str,
+    output: &std::path::Path,
+    width: u32,
+    height: u32,
+    full_page: bool,
+    timings: bool,
+    save: Option<&std::path::Path>,
+) -> Result<(), String> {
     let url = parse_url(url)?;
     let start = std::time::Instant::now();
     let first_paint = std::sync::Mutex::new(None);
@@ -155,7 +165,10 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     }
     if timings {
         let t = page.timings();
-        let first = first_paint.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map_or_else(|| "none (no scripts)".to_owned(), |d| format!("{:.2}s", d.as_secs_f32()));
+        let first = first_paint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_or_else(|| "none (no scripts)".to_owned(), |d| format!("{:.2}s", d.as_secs_f32()));
         eprintln!("first paint {first}  loaded {:.2}s", loaded.as_secs_f32());
         eprintln!("parse {:?}  style {:?}  layout {:?}  paint {:?}", t.parse, t.style, t.layout, t.paint);
     }

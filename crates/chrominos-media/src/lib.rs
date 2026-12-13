@@ -306,7 +306,9 @@ impl Player {
         }
         if audible {
             let (worker, source) = (Arc::clone(&shared), Arc::clone(&store));
-            let _ = std::thread::Builder::new().name("media-sound".into()).spawn(move || mse::sound_loop(&worker, &source, output::Output::open));
+            let _ = std::thread::Builder::new()
+                .name("media-sound".into())
+                .spawn(move || mse::sound_loop(&worker, &source, output::Output::open));
         }
         Self { url: Url::parse("about:mediasource").expect("a valid URL"), shared, shown: None, sized: None, source: Some(store) }
     }
@@ -378,7 +380,8 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
             let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             s.has_video = true;
             // The longer track sets the duration, as in Chrome.
-            (s.width, s.height, s.duration) = (track.width, track.height, Some(sound_duration.map_or(track.duration, |d| d.max(track.duration))));
+            (s.width, s.height, s.duration) =
+                (track.width, track.height, Some(sound_duration.map_or(track.duration, |d| d.max(track.duration))));
             cvar.notify_all();
         }
         if audible && let Some(sound) = sound {
@@ -450,7 +453,12 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
             // B-frames reorder within a few pictures: the earliest of the
             // next samples bounds what is still to come, and of the
             // pictures the decoder still holds.
-            s.complete_until = track.samples[next.min(track.samples.len())..].iter().take(32).map(|x| micros(track.seconds(x.pts))).min().unwrap_or(i64::MAX);
+            s.complete_until = track.samples[next.min(track.samples.len())..]
+                .iter()
+                .take(32)
+                .map(|x| micros(track.seconds(x.pts)))
+                .min()
+                .unwrap_or(i64::MAX);
             #[cfg(not(target_os = "macos"))]
             if let Some(held) = decoder.earliest_held() {
                 s.complete_until = s.complete_until.min(micros(track.seconds(held)));
@@ -563,7 +571,15 @@ impl Media {
     /// page should show it.
     #[must_use]
     pub fn new(blocking: bool) -> Self {
-        Self { inner: Arc::new(Mutex::new(Registry { players: HashMap::new(), pinned: std::collections::HashSet::new(), blocking, inert: false, layered: std::collections::HashSet::new() })) }
+        Self {
+            inner: Arc::new(Mutex::new(Registry {
+                players: HashMap::new(),
+                pinned: std::collections::HashSet::new(),
+                blocking,
+                inert: false,
+                layered: std::collections::HashSet::new(),
+            })),
+        }
     }
 
     /// A set that opens no players: videos stay empty boxes. For the paint
@@ -880,7 +896,11 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn av1_decodes_on_apple_m3_and_later() {
-        let chip = std::process::Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let chip = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
         let generation: u32 = chip.trim().strip_prefix("Apple M").and_then(|r| r.chars().next()).and_then(|c| c.to_digit(10)).unwrap_or(0);
         if generation >= 3 {
             assert!(av1_supported(), "{chip}");

@@ -674,22 +674,105 @@ fn breaks_out_of_svg(name: &str, attrs: &[Attribute]) -> bool {
 
 /// HTML §13.2.6.5: SVG element names with capitals.
 const SVG_TAGS: &[&str] = &[
-    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform", "clipPath", "feBlend", "feColorMatrix",
-    "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow",
-    "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset",
-    "fePointLight", "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence", "foreignObject", "glyphRef", "linearGradient",
-    "radialGradient", "textPath",
+    "altGlyph",
+    "altGlyphDef",
+    "altGlyphItem",
+    "animateColor",
+    "animateMotion",
+    "animateTransform",
+    "clipPath",
+    "feBlend",
+    "feColorMatrix",
+    "feComponentTransfer",
+    "feComposite",
+    "feConvolveMatrix",
+    "feDiffuseLighting",
+    "feDisplacementMap",
+    "feDistantLight",
+    "feDropShadow",
+    "feFlood",
+    "feFuncA",
+    "feFuncB",
+    "feFuncG",
+    "feFuncR",
+    "feGaussianBlur",
+    "feImage",
+    "feMerge",
+    "feMergeNode",
+    "feMorphology",
+    "feOffset",
+    "fePointLight",
+    "feSpecularLighting",
+    "feSpotLight",
+    "feTile",
+    "feTurbulence",
+    "foreignObject",
+    "glyphRef",
+    "linearGradient",
+    "radialGradient",
+    "textPath",
 ];
 
 /// HTML §13.2.6.1 "adjust SVG attributes".
 const SVG_ATTRIBUTES: &[&str] = &[
-    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits", "diffuseConstant", "edgeMode", "filterUnits",
-    "glyphRef", "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength", "keyPoints", "keySplines", "keyTimes", "lengthAdjust",
-    "limitingConeAngle", "markerHeight", "markerUnits", "markerWidth", "maskContentUnits", "maskUnits", "numOctaves", "pathLength",
-    "patternContentUnits", "patternTransform", "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio",
-    "primitiveUnits", "refX", "refY", "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant",
-    "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles", "surfaceScale", "systemLanguage", "tableValues",
-    "targetX", "targetY", "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector", "zoomAndPan",
+    "attributeName",
+    "attributeType",
+    "baseFrequency",
+    "baseProfile",
+    "calcMode",
+    "clipPathUnits",
+    "diffuseConstant",
+    "edgeMode",
+    "filterUnits",
+    "glyphRef",
+    "gradientTransform",
+    "gradientUnits",
+    "kernelMatrix",
+    "kernelUnitLength",
+    "keyPoints",
+    "keySplines",
+    "keyTimes",
+    "lengthAdjust",
+    "limitingConeAngle",
+    "markerHeight",
+    "markerUnits",
+    "markerWidth",
+    "maskContentUnits",
+    "maskUnits",
+    "numOctaves",
+    "pathLength",
+    "patternContentUnits",
+    "patternTransform",
+    "patternUnits",
+    "pointsAtX",
+    "pointsAtY",
+    "pointsAtZ",
+    "preserveAlpha",
+    "preserveAspectRatio",
+    "primitiveUnits",
+    "refX",
+    "refY",
+    "repeatCount",
+    "repeatDur",
+    "requiredExtensions",
+    "requiredFeatures",
+    "specularConstant",
+    "specularExponent",
+    "spreadMethod",
+    "startOffset",
+    "stdDeviation",
+    "stitchTiles",
+    "surfaceScale",
+    "systemLanguage",
+    "tableValues",
+    "targetX",
+    "targetY",
+    "textLength",
+    "viewBox",
+    "viewTarget",
+    "xChannelSelector",
+    "yChannelSelector",
+    "zoomAndPan",
 ];
 
 fn svg_tag_name(name: &str) -> &str {
@@ -768,7 +851,8 @@ mod tests {
     #[test]
     fn tables_get_implied_row_groups_and_rows() {
         let doc = crate::parse("<table><tr><td>a<td>b</table><table><thead><tr><th>h<tbody><td>c</table>");
-        let tables: Vec<_> = doc.descendants(doc.root()).filter(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "table")).collect();
+        let tables: Vec<_> =
+            doc.descendants(doc.root()).filter(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "table")).collect();
         let shape = |t| {
             let mut out = String::new();
             for n in doc.descendants(t) {
@@ -859,7 +943,9 @@ mod tests {
 
     #[test]
     fn declarative_shadow_roots_attach_to_the_parent() {
-        let doc = crate::parse("<div id=h><template shadowrootmode=open><p>in</p><slot></slot></template><b>light</b></div><div id=k><template shadowrootmode=bogus><i>t</i></template></div>");
+        let doc = crate::parse(
+            "<div id=h><template shadowrootmode=open><p>in</p><slot></slot></template><b>light</b></div><div id=k><template shadowrootmode=bogus><i>t</i></template></div>",
+        );
         let find = |id: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.id() == Some(id))).unwrap();
         let h = find("h");
         let r = doc.shadow_root(h).expect("shadow root");
@@ -872,7 +958,9 @@ mod tests {
 
     #[test]
     fn template_children_go_into_its_content() {
-        let doc = crate::parse("<head><template id=h><style>p{}</style><b>x</b></template></head><body><template id=t><tr><td>c</td></tr><p>y</p></template><i>z</i>");
+        let doc = crate::parse(
+            "<head><template id=h><style>p{}</style><b>x</b></template></head><body><template id=t><tr><td>c</td></tr><p>y</p></template><i>z</i>",
+        );
         let find = |id: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.id() == Some(id))).unwrap();
         for id in ["h", "t"] {
             let t = find(id);

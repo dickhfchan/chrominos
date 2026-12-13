@@ -26,9 +26,8 @@ use chrominos_text::{FamilyName, Font, FontContext, OutlineBuilder};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
-    PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, SweepGradient,
-    Transform,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder,
+    Pixmap, PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, SweepGradient, Transform,
 };
 
 /// Largest bitmap area allowed (Chrome allows 2^28; a quarter of that keeps
@@ -78,7 +77,11 @@ impl State {
         Self {
             alpha: f(a.first()).clamp(0.0, 1.0),
             op: blend_mode(&text(a.get(1))),
-            quality: if a.get(2).is_some_and(|v| matches!(v, HostValue::Bool(false))) { FilterQuality::Nearest } else { FilterQuality::Bilinear },
+            quality: if a.get(2).is_some_and(|v| matches!(v, HostValue::Bool(false))) {
+                FilterQuality::Nearest
+            } else {
+                FilterQuality::Bilinear
+            },
             shadow: [f(shadow.first()), f(shadow.get(1)), f(shadow.get(2)), f(shadow.get(3))],
             shadow_blur: f(a.get(4)).max(0.0),
             shadow_offset: (f(a.get(5)), f(a.get(6))),
@@ -196,8 +199,12 @@ fn fill_rule(v: Option<&HostValue>) -> FillRule {
 
 fn stops(v: Option<&HostValue>, alpha: f32) -> Vec<GradientStop> {
     numbers(v)
-        .as_chunks::<5>().0.iter()
-        .filter_map(|s| Color::from_rgba(s[1] / 255.0, s[2] / 255.0, s[3] / 255.0, (s[4] * alpha).clamp(0.0, 1.0)).map(|c| GradientStop::new(s[0], c)))
+        .as_chunks::<5>()
+        .0
+        .iter()
+        .filter_map(|s| {
+            Color::from_rgba(s[1] / 255.0, s[2] / 255.0, s[3] / 255.0, (s[4] * alpha).clamp(0.0, 1.0)).map(|c| GradientStop::new(s[0], c))
+        })
         .collect()
 }
 
@@ -529,7 +536,8 @@ fn contains(path: &Path, x: f32, y: f32, rule: FillRule) -> bool {
                     #[allow(clippy::cast_precision_loss)]
                     let t = i as f32 / 16.0;
                     let u = 1.0 - t;
-                    let q = Point::from_xy(u * u * last.x + 2.0 * u * t * c.x + t * t * p.x, u * u * last.y + 2.0 * u * t * c.y + t * t * p.y);
+                    let q =
+                        Point::from_xy(u * u * last.x + 2.0 * u * t * c.x + t * t * p.x, u * u * last.y + 2.0 * u * t * c.y + t * t * p.y);
                     edge(prev, q);
                     prev = q;
                 }
@@ -650,11 +658,23 @@ impl Canvases {
     /// Builds the paint for a fill or stroke style. `space` maps the
     /// style's coordinates through the draw's own transform; patterns keep
     /// their source alive in `keep`.
-    fn paint<'a>(&self, spec: Option<&HostValue>, alpha: f32, quality: FilterQuality, keep: &'a mut Option<Arc<Pixmap>>, tainted: &mut bool) -> Option<Paint<'a>> {
+    fn paint<'a>(
+        &self,
+        spec: Option<&HostValue>,
+        alpha: f32,
+        quality: FilterQuality,
+        keep: &'a mut Option<Arc<Pixmap>>,
+        tainted: &mut bool,
+    ) -> Option<Paint<'a>> {
         let a = items(spec);
         let kind = text(a.first());
         let shader = match kind.as_str() {
-            "c" => Shader::SolidColor(Color::from_rgba(f(a.get(1)) / 255.0, f(a.get(2)) / 255.0, f(a.get(3)) / 255.0, (f(a.get(4)) * alpha).clamp(0.0, 1.0))?),
+            "c" => Shader::SolidColor(Color::from_rgba(
+                f(a.get(1)) / 255.0,
+                f(a.get(2)) / 255.0,
+                f(a.get(3)) / 255.0,
+                (f(a.get(4)) * alpha).clamp(0.0, 1.0),
+            )?),
             "l" => LinearGradient::new(
                 Point::from_xy(f(a.get(1)), f(a.get(2))),
                 Point::from_xy(f(a.get(3)), f(a.get(4))),
@@ -715,7 +735,14 @@ impl Canvases {
             } else {
                 let Some(mut layer) = Pixmap::new(pm.width(), pm.height()) else { return };
                 draw(&mut layer, BlendMode::SourceOver);
-                pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint { blend_mode: st.op, ..PixmapPaint::default() }, Transform::identity(), clip.as_deref());
+                pm.draw_pixmap(
+                    0,
+                    0,
+                    layer.as_ref(),
+                    &PixmapPaint { blend_mode: st.op, ..PixmapPaint::default() },
+                    Transform::identity(),
+                    clip.as_deref(),
+                );
             }
         } else {
             let Some(mut layer) = Pixmap::new(pm.width(), pm.height()) else { return };
@@ -726,7 +753,14 @@ impl Canvases {
                 let t = Transform::from_translate(st.shadow_offset.0, st.shadow_offset.1);
                 pm.draw_pixmap(0, 0, sh.as_ref(), &PixmapPaint { blend_mode: st.op, ..PixmapPaint::default() }, t, clip.as_deref());
             }
-            pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint { blend_mode: st.op, ..PixmapPaint::default() }, Transform::identity(), clip.as_deref());
+            pm.draw_pixmap(
+                0,
+                0,
+                layer.as_ref(),
+                &PixmapPaint { blend_mode: st.op, ..PixmapPaint::default() },
+                Transform::identity(),
+                clip.as_deref(),
+            );
         }
         self.dirty.insert(node);
     }
@@ -747,7 +781,15 @@ impl Canvases {
         }
     }
 
-    fn stroke_path(&mut self, node: usize, device_path: &Path, paint_spec: Option<&HostValue>, st: &State, ctm: Transform, stroke: &Stroke) {
+    fn stroke_path(
+        &mut self,
+        node: usize,
+        device_path: &Path,
+        paint_spec: Option<&HostValue>,
+        st: &State,
+        ctm: Transform,
+        stroke: &Stroke,
+    ) {
         // The pen is in user space: stroke the path mapped back through the
         // transform, then draw it with the transform.
         let Some(inv) = ctm.invert() else { return };
@@ -778,7 +820,8 @@ impl Canvases {
             a(i).and_then(HostValue::as_number).filter(|n| *n >= 0.0).map(|n| n as usize)
         };
         match op {
-            "cvColor" => parse_color(&text(a(0))).map_or(HostValue::Null, |c| HostValue::Array(c.iter().map(|v| HostValue::Number(f64::from(*v))).collect())),
+            "cvColor" => parse_color(&text(a(0)))
+                .map_or(HostValue::Null, |c| HostValue::Array(c.iter().map(|v| HostValue::Number(f64::from(*v))).collect())),
             "cvFont" => parse_font(&text(a(0))).map_or(HostValue::Null, |f| HostValue::String(f.serialized)),
             // The `font` shorthand as the CSS Font Loading API matches it:
             // `[italic, weight, [[family, generic]…]]`, or null if invalid.
@@ -931,7 +974,9 @@ impl Canvases {
                 let st = State::parse(a(5));
                 // Source rectangle → destination rectangle, then the CTM.
                 let t = matrix(a(4)).pre_translate(d[0], d[1]).pre_scale(d[2] / s[2], d[3] / s[3]).pre_translate(-s[0], -s[1]);
-                let Some(rect) = Rect::from_xywh(s[0].min(s[0] + s[2]), s[1].min(s[1] + s[3]), s[2].abs(), s[3].abs()) else { return HostValue::Bool(true) };
+                let Some(rect) = Rect::from_xywh(s[0].min(s[0] + s[2]), s[1].min(s[1] + s[3]), s[2].abs(), s[3].abs()) else {
+                    return HostValue::Bool(true);
+                };
                 let path = PathBuilder::from_rect(rect);
                 let quality = st.quality;
                 let alpha = st.alpha;
@@ -988,7 +1033,13 @@ impl Canvases {
                             let (si, di) = (((sy * pw + sx) * 4) as usize, ((row * w + col) * 4) as usize);
                             let px = &data[si..si + 4];
                             let al = px[3];
-                            let un = |c: u8| if al == 0 { 0 } else { u8::try_from((u16::from(c) * 255 + u16::from(al) / 2) / u16::from(al)).unwrap_or(255) };
+                            let un = |c: u8| {
+                                if al == 0 {
+                                    0
+                                } else {
+                                    u8::try_from((u16::from(c) * 255 + u16::from(al) / 2) / u16::from(al)).unwrap_or(255)
+                                }
+                            };
                             out[di..di + 4].copy_from_slice(&[un(px[0]), un(px[1]), un(px[2]), al]);
                         }
                     }
@@ -999,8 +1050,16 @@ impl Canvases {
                 // cvPut(canvas, bytes, w, h, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH)
                 let bytes = from_latin1(&text(a(0)));
                 #[allow(clippy::cast_possible_truncation)]
-                let (w, h, dx, dy, rx, ry, rw, rh) =
-                    (f(a(1)) as i64, f(a(2)) as i64, f(a(3)) as i64, f(a(4)) as i64, f(a(5)) as i64, f(a(6)) as i64, f(a(7)) as i64, f(a(8)) as i64);
+                let (w, h, dx, dy, rx, ry, rw, rh) = (
+                    f(a(1)) as i64,
+                    f(a(2)) as i64,
+                    f(a(3)) as i64,
+                    f(a(4)) as i64,
+                    f(a(5)) as i64,
+                    f(a(6)) as i64,
+                    f(a(7)) as i64,
+                    f(a(8)) as i64,
+                );
                 let Some(pm) = self.surfaces.get_mut(&node).and_then(|s| s.pixmap.as_mut()) else { return HostValue::Undefined };
                 let (pw, ph) = (i64::from(pm.width()), i64::from(pm.height()));
                 let data = pm.data_mut();
@@ -1033,7 +1092,9 @@ impl Canvases {
                 HostValue::Array(vec![HostValue::String(mime.into()), HostValue::String(latin1(&bytes))])
             }
             "imgSize" => match self.images.get(&node) {
-                Some(d) => HostValue::Array(vec![HostValue::Number(f64::from(d.pixmap.width())), HostValue::Number(f64::from(d.pixmap.height()))]),
+                Some(d) => {
+                    HostValue::Array(vec![HostValue::Number(f64::from(d.pixmap.width())), HostValue::Number(f64::from(d.pixmap.height()))])
+                }
                 None => HostValue::Null,
             },
             "imgDrop" => {
@@ -1098,7 +1159,10 @@ mod tests {
     fn fonts_parse_and_serialize_like_chrome() {
         assert_eq!(parse_font("10px sans-serif").unwrap().serialized, "10px sans-serif");
         assert_eq!(parse_font("bold 12px Arial").unwrap().serialized, "bold 12px Arial");
-        assert_eq!(parse_font("italic 600 2em/3 \"Times New Roman\", serif").unwrap().serialized, "italic 600 20px \"Times New Roman\", serif");
+        assert_eq!(
+            parse_font("italic 600 2em/3 \"Times New Roman\", serif").unwrap().serialized,
+            "italic 600 20px \"Times New Roman\", serif"
+        );
         assert!(parse_font("12px").is_none());
         assert!(parse_font("inherit").is_none());
     }

@@ -235,7 +235,13 @@ enum Cmd {
     /// A path, its edges in the frame's edge buffer.
     Path(PathInstance, Px),
     /// A textured quad.
-    Quad { tex: Tex, linear: bool, quad: QuadInstance, scissor: Px, blend: Blend },
+    Quad {
+        tex: Tex,
+        linear: bool,
+        quad: QuadInstance,
+        scissor: Px,
+        blend: Blend,
+    },
 }
 
 impl PartialEq for ShapeInstance {
@@ -400,7 +406,14 @@ impl GpuRaster {
         let raw = unsafe { metal::Texture::from_ptr(raw.cast()) };
         // SAFETY: a 2D, single-level BGRA texture of this size, as described.
         let texture = unsafe {
-            let hal_texture = wgpu::hal::metal::Device::texture_from_raw(raw, wgpu::TextureFormat::Bgra8Unorm, metal::MTLTextureType::D2, 1, 1, wgpu::hal::CopyExtent { width, height, depth: 1 });
+            let hal_texture = wgpu::hal::metal::Device::texture_from_raw(
+                raw,
+                wgpu::TextureFormat::Bgra8Unorm,
+                metal::MTLTextureType::D2,
+                1,
+                1,
+                wgpu::hal::CopyExtent { width, height, depth: 1 },
+            );
             self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
                 hal_texture,
                 &wgpu::TextureDescriptor {
@@ -429,7 +442,6 @@ struct Pipelines {
     copy: wgpu::RenderPipeline,
 }
 
-
 /// What an image texture was made from, kept alive while it is cached.
 #[allow(dead_code)]
 enum ImageSource {
@@ -447,8 +459,13 @@ impl GpuRaster {
             ..Default::default()
         }))
         .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("chrominos-gpu"), ..Default::default() })).ok()?;
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("raster"), source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()) });
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("chrominos-gpu"), ..Default::default() }))
+                .ok()?;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("raster"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
         let target_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("target"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -464,24 +481,49 @@ impl GpuRaster {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let shape_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shape"), bind_group_layouts: &[&target_layout], immediate_size: 0 });
+        let shape_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shape"),
+            bind_group_layouts: &[&target_layout],
+            immediate_size: 0,
+        });
         let edges_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("edges"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
                 count: None,
             }],
         });
-        let path_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("path"), bind_group_layouts: &[&target_layout, &edges_layout], immediate_size: 0 });
-        let tex_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tex"), bind_group_layouts: &[&target_layout, &tex_layout], immediate_size: 0 });
+        let path_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("path"),
+            bind_group_layouts: &[&target_layout, &edges_layout],
+            immediate_size: 0,
+        });
+        let tex_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tex"),
+            bind_group_layouts: &[&target_layout, &tex_layout],
+            immediate_size: 0,
+        });
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: None,
@@ -571,7 +613,13 @@ impl GpuRaster {
         // Destination-in, d·αs; destination-out, d·(1 − αs).
         let (keep, erase) = (Some(blend(wgpu::BlendFactor::SrcAlpha)), Some(blend(wgpu::BlendFactor::OneMinusSrcAlpha)));
         let over = Some(over);
-        let pipeline = |label: &str, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, attrs: &[wgpu::VertexAttribute], stride: usize, blend: Option<wgpu::BlendState>| {
+        let pipeline = |label: &str,
+                        layout: &wgpu::PipelineLayout,
+                        vs: &str,
+                        fs: &str,
+                        attrs: &[wgpu::VertexAttribute],
+                        stride: usize,
+                        blend: Option<wgpu::BlendState>| {
             let target = [Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })];
             self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -580,12 +628,21 @@ impl GpuRaster {
                     module: &self.module,
                     entry_point: Some(vs),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: attrs }],
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: stride as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: attrs,
+                    }],
                 },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some(fs), compilation_options: wgpu::PipelineCompilationOptions::default(), targets: &target }),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.module,
+                    entry_point: Some(fs),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &target,
+                }),
                 multiview_mask: None,
                 cache: None,
             })
@@ -595,7 +652,15 @@ impl GpuRaster {
         let quad = std::mem::size_of::<QuadInstance>();
         let path_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
         let p = Pipelines {
-            path: pipeline("path", &self.path_pipeline_layout, "path_vs", "path_fs", &path_attrs, std::mem::size_of::<PathInstance>(), over),
+            path: pipeline(
+                "path",
+                &self.path_pipeline_layout,
+                "path_vs",
+                "path_fs",
+                &path_attrs,
+                std::mem::size_of::<PathInstance>(),
+                over,
+            ),
             shape: pipeline("shape", &self.shape_layout, "shape_vs", "shape_fs", &shape_attrs, std::mem::size_of::<ShapeInstance>(), over),
             over: pipeline("over", &self.tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, quad, over),
             keep: pipeline("keep", &self.tex_pipeline_layout, "tex_vs", "tex_fs", &quad_attrs, quad, keep),
@@ -630,7 +695,15 @@ impl GpuRaster {
     /// all of it (`None`, or a frame of another size). A damaged rectangle
     /// is drawn whole, everything in it scissored to it, so its pixels are
     /// those of a frame drawn whole.
-    pub fn draw(&mut self, passes: &[Pass<'_>], fonts: &FontContext, width: u32, height: u32, background: Color, damage: Option<&[[u32; 4]]>) {
+    pub fn draw(
+        &mut self,
+        passes: &[Pass<'_>],
+        fonts: &FontContext,
+        width: u32,
+        height: u32,
+        background: Color,
+        damage: Option<&[[u32; 4]]>,
+    ) {
         self.frame_no += 1;
         self.stats = Stats::default();
         self.holes.clear();
@@ -640,8 +713,25 @@ impl GpuRaster {
 
     /// Records `passes` into a `width`×`height` target, after `root`
     /// (commands on its textures `textures`).
-    fn record(&mut self, fonts: &FontContext, width: u32, height: u32, root: Vec<Cmd>, textures: Vec<wgpu::TextureView>, passes: &[Pass<'_>]) -> Recorded {
-        let mut rec = Recorder { raster: self, fonts, width, height, targets: vec![Target { cmds: root, drawn: None, limit: canvas(width, height) }], layers: Vec::new(), textures, edges: Vec::new() };
+    fn record(
+        &mut self,
+        fonts: &FontContext,
+        width: u32,
+        height: u32,
+        root: Vec<Cmd>,
+        textures: Vec<wgpu::TextureView>,
+        passes: &[Pass<'_>],
+    ) -> Recorded {
+        let mut rec = Recorder {
+            raster: self,
+            fonts,
+            width,
+            height,
+            targets: vec![Target { cmds: root, drawn: None, limit: canvas(width, height) }],
+            layers: Vec::new(),
+            textures,
+            edges: Vec::new(),
+        };
         for pass in passes {
             rec.pass(pass);
         }
@@ -655,7 +745,15 @@ impl GpuRaster {
     /// (the page's fixed and sticky content, [`Layering::Overlay`], and
     /// whatever else goes over it). A scroll draws only the tiles it
     /// brings into view. Into the kept frame, whole.
-    pub fn draw_tiled(&mut self, page: &TiledPage<'_>, overlays: &[Pass<'_>], fonts: &FontContext, width: u32, height: u32, background: Color) {
+    pub fn draw_tiled(
+        &mut self,
+        page: &TiledPage<'_>,
+        overlays: &[Pass<'_>],
+        fonts: &FontContext,
+        width: u32,
+        height: u32,
+        background: Color,
+    ) {
         self.frame_no += 1;
         self.stats = Stats::default();
         let k = page.scale;
@@ -696,7 +794,17 @@ impl GpuRaster {
                 }
                 #[allow(clippy::cast_precision_loss)]
                 let (tx, ty) = (col as f32 * t, row as f32 * t);
-                let pass = Pass { list: page.list, scale: k, dx: -tx / k, dy: -ty / k, scroll_y: 0.0, clip: None, embed: page.embed, video_holes: page.video_holes, layer: Layering::Scrolled };
+                let pass = Pass {
+                    list: page.list,
+                    scale: k,
+                    dx: -tx / k,
+                    dy: -ty / k,
+                    scroll_y: 0.0,
+                    clip: None,
+                    embed: page.embed,
+                    video_holes: page.video_holes,
+                    layer: Layering::Scrolled,
+                };
                 self.holes.clear();
                 let rec = self.record(fonts, TILE, TILE, Vec::new(), Vec::new(), &[pass]);
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -731,7 +839,13 @@ impl GpuRaster {
                 #[allow(clippy::cast_precision_loss)]
                 let (x, y) = (page.origin.0 + col as f32 * t, page.origin.1 + row as f32 * t - scroll);
                 textures.push(tile.view.clone());
-                root.push(Cmd::Quad { tex: Tex::Image(textures.len() - 1), linear: false, quad: quad_instance([x, y, x + t, y + t], IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, None), scissor, blend: Blend::Copy });
+                root.push(Cmd::Quad {
+                    tex: Tex::Image(textures.len() - 1),
+                    linear: false,
+                    quad: quad_instance([x, y, x + t, y + t], IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, None),
+                    scissor,
+                    blend: Blend::Copy,
+                });
                 for h in &tile.holes {
                     let mut h = *h;
                     h.frame.x += x;
@@ -762,12 +876,20 @@ impl GpuRaster {
         let size = u64::from(padded) * u64::from(height);
         let buffer = match self.readback.take() {
             Some((s, b)) if s == size => b,
-            _ => self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }),
+            _ => self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
         };
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read back") });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: frame, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) } },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) },
+            },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         self.queue.submit([encoder.finish()]);
@@ -803,12 +925,27 @@ impl GpuRaster {
             .map(|r| {
                 let rect = [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32];
                 let uv = [rect[0] / w as f32, rect[1] / h as f32, rect[2] / w as f32, rect[3] / h as f32];
-                Cmd::Quad { tex: Tex::Frame, linear: false, quad: quad_instance(rect, IDENTITY, uv, [1.0; 4], false, None), scissor: px(r), blend: Blend::Copy }
+                Cmd::Quad {
+                    tex: Tex::Frame,
+                    linear: false,
+                    quad: quad_instance(rect, IDENTITY, uv, [1.0; 4], false, None),
+                    scissor: px(r),
+                    blend: Blend::Copy,
+                }
             })
             .collect();
         let view = target.0.create_view(&wgpu::TextureViewDescriptor::default());
-        let edges = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
-        let edges = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.edges_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: edges.as_entire_binding() }] });
+        let edges = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let edges = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.edges_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: edges.as_entire_binding() }],
+        });
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("present") });
         self.encode(&mut encoder, &view, target.0.format(), [0, 0], [target.0.width(), target.0.height()], &cmds, &[], &[], &edges, None);
         self.queue.submit([encoder.finish()]);
@@ -852,8 +989,19 @@ impl GpuRaster {
         // The frame's path edges, one buffer for all its targets (never
         // empty: a binding needs a size).
         let edge_data: &[[f32; 4]] = if edges.is_empty() { &[[0.0; 4]] } else { edges };
-        let edge_buf = wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("edges"), contents: bytemuck::cast_slice(edge_data), usage: wgpu::BufferUsages::STORAGE });
-        let edge_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("edges"), layout: &self.edges_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: edge_buf.as_entire_binding() }] });
+        let edge_buf = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("edges"),
+                contents: bytemuck::cast_slice(edge_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let edge_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("edges"),
+            layout: &self.edges_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: edge_buf.as_entire_binding() }],
+        });
         let mut pool = std::mem::take(&mut self.targets);
         let layer_textures: Vec<wgpu::Texture> = layers
             .iter()
@@ -874,12 +1022,24 @@ impl GpuRaster {
             })
             .collect();
         self.targets = pool;
-        let layer_views: Vec<wgpu::TextureView> = layer_textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect();
+        let layer_views: Vec<wgpu::TextureView> =
+            layer_textures.iter().map(|t| t.create_view(&wgpu::TextureViewDescriptor::default())).collect();
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let transparent = Some(wgpu::Color::TRANSPARENT);
         for (i, layer) in layers.iter().enumerate() {
             let size = [(layer.area[2] - layer.area[0]).unsigned_abs(), (layer.area[3] - layer.area[1]).unsigned_abs()];
-            self.encode(&mut encoder, &layer_views[i], FORMAT, [layer.area[0], layer.area[1]], size, &layer.cmds, &layer_views, textures, &edge_group, transparent);
+            self.encode(
+                &mut encoder,
+                &layer_views[i],
+                FORMAT,
+                [layer.area[0], layer.area[1]],
+                size,
+                &layer.cmds,
+                &layer_views,
+                textures,
+                &edge_group,
+                transparent,
+            );
         }
         match damage {
             Some(regions) => {
@@ -903,7 +1063,12 @@ impl GpuRaster {
                 self.encode(&mut encoder, dest, FORMAT, [0, 0], [width, height], &cmds, &layer_views, textures, &edge_group, None);
             }
             None => {
-                let bg = wgpu::Color { r: f64::from(background.r) / 255.0, g: f64::from(background.g) / 255.0, b: f64::from(background.b) / 255.0, a: f64::from(background.a) / 255.0 };
+                let bg = wgpu::Color {
+                    r: f64::from(background.r) / 255.0,
+                    g: f64::from(background.g) / 255.0,
+                    b: f64::from(background.b) / 255.0,
+                    a: f64::from(background.a) / 255.0,
+                };
                 let bg = wgpu::Color { r: bg.r * bg.a, g: bg.g * bg.a, b: bg.b * bg.a, a: bg.a };
                 self.encode(&mut encoder, dest, FORMAT, [0, 0], [width, height], root, &layer_views, textures, &edge_group, Some(bg));
             }
@@ -930,11 +1095,34 @@ impl GpuRaster {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, format: wgpu::TextureFormat, origin: [i32; 2], size: [u32; 2], cmds: &[Cmd], layers: &[wgpu::TextureView], textures: &[wgpu::TextureView], edges: &wgpu::BindGroup, clear: Option<wgpu::Color>) {
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        origin: [i32; 2],
+        size: [u32; 2],
+        cmds: &[Cmd],
+        layers: &[wgpu::TextureView],
+        textures: &[wgpu::TextureView],
+        edges: &wgpu::BindGroup,
+        clear: Option<wgpu::Color>,
+    ) {
         #[allow(clippy::cast_precision_loss)]
         let uniform = [size[0] as f32, size[1] as f32, origin[0] as f32, origin[1] as f32];
-        let ubuf = wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("target"), contents: bytemuck::cast_slice(&uniform), usage: wgpu::BufferUsages::UNIFORM });
-        let target_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.target_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }] });
+        let ubuf = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("target"),
+                contents: bytemuck::cast_slice(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        let target_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.target_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }],
+        });
         // Consecutive commands of one kind, texture and scissor are one draw.
         let mut shapes: Vec<ShapeInstance> = Vec::new();
         let mut paths: Vec<PathInstance> = Vec::new();
@@ -967,13 +1155,22 @@ impl GpuRaster {
                     let i = u32::try_from(quads.len()).unwrap_or(u32::MAX);
                     quads.push(quad);
                     match batches.last_mut() {
-                        Some(Batch::Quads(r, t, l, b, k)) if *t == tex && *l == linear && *b == scissor && *k == blend && r.end == i => r.end += 1,
+                        Some(Batch::Quads(r, t, l, b, k)) if *t == tex && *l == linear && *b == scissor && *k == blend && r.end == i => {
+                            r.end += 1
+                        }
                         _ => batches.push(Batch::Quads(i..i + 1, tex, linear, scissor, blend)),
                     }
                 }
             }
         }
-        let buffer = |data: &[u8]| (!data.is_empty()).then(|| wgpu::util::DeviceExt::create_buffer_init(&self.device, &wgpu::util::BufferInitDescriptor { label: None, contents: data, usage: wgpu::BufferUsages::VERTEX }));
+        let buffer = |data: &[u8]| {
+            (!data.is_empty()).then(|| {
+                wgpu::util::DeviceExt::create_buffer_init(
+                    &self.device,
+                    &wgpu::util::BufferInitDescriptor { label: None, contents: data, usage: wgpu::BufferUsages::VERTEX },
+                )
+            })
+        };
         let shape_buf = buffer(bytemuck::cast_slice(&shapes));
         let quad_buf = buffer(bytemuck::cast_slice(&quads));
         let path_buf = buffer(bytemuck::cast_slice(&paths));
@@ -996,7 +1193,10 @@ impl GpuRaster {
                         layout: &self.tex_layout,
                         entries: &[
                             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(if *linear { &self.linear } else { &self.nearest }) },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(if *linear { &self.linear } else { &self.nearest }),
+                            },
                         ],
                     })
                 });
@@ -1005,7 +1205,12 @@ impl GpuRaster {
         let Some(pipelines) = self.pipelines.get(&format) else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("raster"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear), store: wgpu::StoreOp::Store },
+            })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -1085,7 +1290,12 @@ impl GpuRaster {
             (x, y, shelf_h) = (0, 0, 0);
         }
         self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &self.atlas, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
             &mask.coverage,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1279,7 +1489,13 @@ impl Recorder<'_> {
             #[allow(clippy::cast_precision_loss)]
             let (ox, oy, fw, fh) = (*mx as f32 - 1.0, *my as f32 - 1.0, w as f32, h as f32);
             let uv = [(rect[0] - ox) / fw, (rect[1] - oy) / fh, (rect[2] - ox) / fw, (rect[3] - oy) / fh];
-            t.cmds.push(Cmd::Quad { tex: Tex::Image(self.textures.len() - 1), linear: false, quad: quad_instance(rect, IDENTITY, uv, [1.0; 4], false, None), scissor: area, blend: Blend::Keep });
+            t.cmds.push(Cmd::Quad {
+                tex: Tex::Image(self.textures.len() - 1),
+                linear: false,
+                quad: quad_instance(rect, IDENTITY, uv, [1.0; 4], false, None),
+                scissor: area,
+                blend: Blend::Keep,
+            });
         }
         let index = self.layers.len();
         self.layers.push(Layer { cmds: t.cmds, area });
@@ -1297,7 +1513,10 @@ impl Recorder<'_> {
         // Where the composited layer lands: its corners mapped.
         let mapped = map_bounds(m, RectF::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]));
         let quad = quad_instance(rect, m, [0.0, 0.0, 1.0, 1.0], [alpha, alpha, alpha, alpha], false, round);
-        self.push(Cmd::Quad { tex: Tex::Layer(index), linear, quad, scissor: pixel_area(scissor), blend: Blend::Over }, mapped.intersect(&scissor));
+        self.push(
+            Cmd::Quad { tex: Tex::Layer(index), linear, quad, scissor: pixel_area(scissor), blend: Blend::Over },
+            mapped.intersect(&scissor),
+        );
     }
 
     fn push(&mut self, cmd: Cmd, bounds: RectF) {
@@ -1340,9 +1559,13 @@ impl Recorder<'_> {
         let dev = |r: &RectF| RectF::new((r.x + ex) * k, (r.y + ey) * k, r.w * k, r.h * k);
         let native = match item {
             DisplayItem::FillRect { rect, color } => Some(shape(RRect::new(dev(rect), [(0.0, 0.0); 4]), None, *color)),
-            DisplayItem::FillRoundedRect { rect, radius, color } => Some(shape(RRect::new(*rect, [(*radius, *radius); 4]).to_device(ex, ey, k), None, *color)),
+            DisplayItem::FillRoundedRect { rect, radius, color } => {
+                Some(shape(RRect::new(*rect, [(*radius, *radius); 4]).to_device(ex, ey, k), None, *color))
+            }
             DisplayItem::FillRRect { rrect, color } => Some(shape(rrect.to_device(ex, ey, k), None, *color)),
-            DisplayItem::FillCircle { cx, cy, r, color } => Some(shape(RRect::new(RectF::new(cx - r, cy - r, 2.0 * r, 2.0 * r), [(*r, *r); 4]).to_device(ex, ey, k), None, *color)),
+            DisplayItem::FillCircle { cx, cy, r, color } => {
+                Some(shape(RRect::new(RectF::new(cx - r, cy - r, 2.0 * r, 2.0 * r), [(*r, *r); 4]).to_device(ex, ey, k), None, *color))
+            }
             DisplayItem::FillRing { outer, inner, color, wedge: None } => {
                 let i = inner.to_device(ex, ey, k);
                 Some(shape(outer.to_device(ex, ey, k), (i.rect.w > 0.0 && i.rect.h > 0.0).then_some(i), *color))
@@ -1366,7 +1589,18 @@ impl Recorder<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn glyphs(&mut self, glyphs: &[PositionedGlyph], size: f32, color: Color, ex: f32, ey: f32, k: f32, scissor: Px, round: Option<RRect>, clip: RectF) {
+    fn glyphs(
+        &mut self,
+        glyphs: &[PositionedGlyph],
+        size: f32,
+        color: Color,
+        ex: f32,
+        ey: f32,
+        k: f32,
+        scissor: Px,
+        round: Option<RRect>,
+        clip: RectF,
+    ) {
         if color.a == 0 {
             return;
         }
@@ -1383,7 +1617,16 @@ impl Recorder<'_> {
             #[allow(clippy::cast_precision_loss)]
             let uv = [ax as f32 / a, ay as f32 / a, (ax + w) as f32 / a, (ay + h) as f32 / a];
             let bounds = RectF::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]).intersect(&clip);
-            self.push(Cmd::Quad { tex: Tex::Atlas, linear: false, quad: quad_instance(rect, IDENTITY, uv, tint, true, round), scissor, blend: Blend::Over }, bounds);
+            self.push(
+                Cmd::Quad {
+                    tex: Tex::Atlas,
+                    linear: false,
+                    quad: quad_instance(rect, IDENTITY, uv, tint, true, round),
+                    scissor,
+                    blend: Blend::Over,
+                },
+                bounds,
+            );
         }
     }
 
@@ -1409,7 +1652,16 @@ impl Recorder<'_> {
             (dst, index, !unscaled)
         };
         let r = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
-        self.push(Cmd::Quad { tex: Tex::Image(index), linear, quad: quad_instance(r, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Over }, rect.intersect(&clip));
+        self.push(
+            Cmd::Quad {
+                tex: Tex::Image(index),
+                linear,
+                quad: quad_instance(r, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round),
+                scissor,
+                blend: Blend::Over,
+            },
+            rect.intersect(&clip),
+        );
     }
 
     /// Fills a path over `visible` (device px).
@@ -1443,7 +1695,12 @@ impl Recorder<'_> {
             clip_rx: crx,
             clip_ry: cry,
             range: [first as f32, n as f32, wfirst as f32, wn as f32],
-            flags: [f32::from(u8::from(fill.even_odd)), f32::from(u8::from(round.is_some())), f32::from(u8::from(fill.wedge.is_some())), 0.0],
+            flags: [
+                f32::from(u8::from(fill.even_odd)),
+                f32::from(u8::from(round.is_some())),
+                f32::from(u8::from(fill.wedge.is_some())),
+                0.0,
+            ],
         };
         self.push(Cmd::Path(instance, scissor), visible);
     }
@@ -1479,7 +1736,16 @@ impl Recorder<'_> {
             self.textures.push(view);
             #[allow(clippy::cast_precision_loss)]
             let rect = [area[0] as f32, area[1] as f32, area[2] as f32, area[3] as f32];
-            self.push(Cmd::Quad { tex: Tex::Image(self.textures.len() - 1), linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Over }, visible);
+            self.push(
+                Cmd::Quad {
+                    tex: Tex::Image(self.textures.len() - 1),
+                    linear: false,
+                    quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round),
+                    scissor,
+                    blend: Blend::Over,
+                },
+                visible,
+            );
             return;
         }
         let fonts = self.fonts;
@@ -1503,7 +1769,16 @@ impl Recorder<'_> {
     /// scale `k`, and the CSS position of its top left. With `holes`, the
     /// video holes it leaves are erased from the frame under it.
     #[allow(clippy::too_many_arguments)]
-    fn patch_with(&mut self, visible: RectF, k: f32, scissor: Px, round: Option<RRect>, what: &'static str, holes: bool, paint: impl FnOnce(&mut Canvas, f32, f32)) {
+    fn patch_with(
+        &mut self,
+        visible: RectF,
+        k: f32,
+        scissor: Px,
+        round: Option<RRect>,
+        what: &'static str,
+        holes: bool,
+        paint: impl FnOnce(&mut Canvas, f32, f32),
+    ) {
         let area = pixel_area(visible);
         let (w, h) = ((area[2] - area[0]).max(0).unsigned_abs(), (area[3] - area[1]).max(0).unsigned_abs());
         if w == 0 || h == 0 {
@@ -1525,7 +1800,16 @@ impl Recorder<'_> {
             let r = hole.frame.intersect(&hole.clip);
             let rect = [r.x, r.y, r.x + r.w, r.y + r.h];
             // Erased through a rounded clip's shape, as the CPU path does.
-            self.push(Cmd::Quad { tex: Tex::White, linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Erase }, r);
+            self.push(
+                Cmd::Quad {
+                    tex: Tex::White,
+                    linear: false,
+                    quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round),
+                    scissor,
+                    blend: Blend::Erase,
+                },
+                r,
+            );
             self.raster.holes.retain(|h| h.id != hole.id);
             self.raster.holes.push(hole);
         }
@@ -1534,7 +1818,16 @@ impl Recorder<'_> {
         let index = self.textures.len() - 1;
         #[allow(clippy::cast_precision_loss)]
         let rect = [area[0] as f32, area[1] as f32, area[2] as f32, area[3] as f32];
-        self.push(Cmd::Quad { tex: Tex::Image(index), linear: false, quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round), scissor, blend: Blend::Over }, visible);
+        self.push(
+            Cmd::Quad {
+                tex: Tex::Image(index),
+                linear: false,
+                quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [1.0; 4], false, round),
+                scissor,
+                blend: Blend::Over,
+            },
+            visible,
+        );
     }
 }
 
@@ -1744,7 +2037,13 @@ mod tests {
 
     /// Pixels differing by more than `tolerance` in any channel.
     fn where_differ(a: &[u8], b: &[u8], w: usize) -> Vec<(usize, usize, [u8; 4], [u8; 4])> {
-        a.chunks(4).zip(b.chunks(4)).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i % w, i / w, x.try_into().unwrap(), y.try_into().unwrap())).take(8).collect()
+        a.chunks(4)
+            .zip(b.chunks(4))
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .map(|(i, (x, y))| (i % w, i / w, x.try_into().unwrap(), y.try_into().unwrap()))
+            .take(8)
+            .collect()
     }
 
     fn differing(a: &[u8], b: &[u8], tolerance: u8) -> usize {
@@ -1761,17 +2060,28 @@ mod tests {
         let face = Some(fonts.select(&[chrominos_text::FamilyName::SansSerif], 400, false));
         let mut l = DisplayList::default();
         l.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 1200.0, 860.0), color: Color::WHITE });
-        let thumb = Arc::new(chrominos_gfx::Bitmap::from_rgba(320, 180, (0..320 * 180 * 4).map(|i| (i % 251) as u8 | 0x80).collect()).unwrap());
+        let thumb =
+            Arc::new(chrominos_gfx::Bitmap::from_rgba(320, 180, (0..320 * 180 * 4).map(|i| (i % 251) as u8 | 0x80).collect()).unwrap());
         for row in 0..12 {
             for col in 0..4 {
                 let (x, y) = (20.0 + col as f32 * 290.0, 10.0 + row as f32 * 72.0);
-                l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(x, y, 280.0, 66.0), [(8.0, 8.0); 4]), color: Color::rgb(242, 242, 242) });
+                l.push(DisplayItem::FillRRect {
+                    rrect: RRect::new(RectF::new(x, y, 280.0, 66.0), [(8.0, 8.0); 4]),
+                    color: Color::rgb(242, 242, 242),
+                });
                 l.push(DisplayItem::PushClipRRect(RRect::new(RectF::new(x + 4.0, y + 4.0, 100.0, 56.0), [(6.0, 6.0); 4])));
                 l.push(DisplayItem::Image { rect: RectF::new(x + 4.0, y + 4.0, 100.0, 56.25), bitmap: Arc::clone(&thumb) });
                 l.push(DisplayItem::PopClip);
                 if let Some(face) = face {
                     for line in 0..3 {
-                        let glyphs = (0..24).map(|i| PositionedGlyph { face, glyph_id: 36 + ((i * 7 + line * 3 + row) % 40) as u16, x: x + 110.0 + i as f32 * 6.6, y: y + 16.0 + line as f32 * 16.0 }).collect();
+                        let glyphs = (0..24)
+                            .map(|i| PositionedGlyph {
+                                face,
+                                glyph_id: 36 + ((i * 7 + line * 3 + row) % 40) as u16,
+                                x: x + 110.0 + i as f32 * 6.6,
+                                y: y + 16.0 + line as f32 * 16.0,
+                            })
+                            .collect();
                         l.push(DisplayItem::Glyphs { glyphs, size: 12.0, color: Color::rgb(15, 15, 15) });
                     }
                 }
@@ -1781,16 +2091,66 @@ mod tests {
         let (w, h, k) = (2400, 1720, 2.0);
         let time = |f: &mut dyn FnMut()| {
             f();
-            let mut t: Vec<u128> = (0..15).map(|_| { let s = std::time::Instant::now(); f(); s.elapsed().as_micros() }).collect();
+            let mut t: Vec<u128> = (0..15)
+                .map(|_| {
+                    let s = std::time::Instant::now();
+                    f();
+                    s.elapsed().as_micros()
+                })
+                .collect();
             t.sort_unstable();
             t[t.len() / 2]
         };
         let mut c = Canvas::new(w, h).unwrap();
         c.set_scale(k);
-        let cpu_us = time(&mut || { c.clear(Color::WHITE); c.draw_display_list(&l, fonts, 0.0, 0.0); });
-        let gpu_us = time(&mut || { let _ = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All }], fonts, w, h, Color::WHITE); });
-        let g = gpu.render(&[Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All }], fonts, w, h, Color::WHITE);
-        eprintln!("{} items: CPU {} us, GPU {} us (with read-back); {} px differ; {:?}", l.items.len(), cpu_us, gpu_us, differing(&g, c.data(), 24), gpu.stats());
+        let cpu_us = time(&mut || {
+            c.clear(Color::WHITE);
+            c.draw_display_list(&l, fonts, 0.0, 0.0);
+        });
+        let gpu_us = time(&mut || {
+            let _ = gpu.render(
+                &[Pass {
+                    list: &l,
+                    scale: k,
+                    dx: 0.0,
+                    dy: 0.0,
+                    scroll_y: 0.0,
+                    clip: None,
+                    embed: None,
+                    video_holes: false,
+                    layer: Layering::All,
+                }],
+                fonts,
+                w,
+                h,
+                Color::WHITE,
+            );
+        });
+        let g = gpu.render(
+            &[Pass {
+                list: &l,
+                scale: k,
+                dx: 0.0,
+                dy: 0.0,
+                scroll_y: 0.0,
+                clip: None,
+                embed: None,
+                video_holes: false,
+                layer: Layering::All,
+            }],
+            fonts,
+            w,
+            h,
+            Color::WHITE,
+        );
+        eprintln!(
+            "{} items: CPU {} us, GPU {} us (with read-back); {} px differ; {:?}",
+            l.items.len(),
+            cpu_us,
+            gpu_us,
+            differing(&g, c.data(), 24),
+            gpu.stats()
+        );
     }
 
     /// Drawn into a window's IOSurface, a frame has the pixels it has read
@@ -1800,7 +2160,9 @@ mod tests {
     #[allow(unsafe_code)]
     fn frames_drawn_into_an_iosurface_match_those_read_back() {
         use objc2_core_foundation::{CFDictionary, CFNumber, CFString};
-        use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth};
+        use objc2_io_surface::{
+            IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+        };
         let Some(mut gpu) = GpuRaster::new() else { return };
         let (w, h) = (300u32, 200u32);
         let n = |v: u32| CFNumber::new_i32(i32::try_from(v).unwrap());
@@ -1814,7 +2176,10 @@ mod tests {
 
         let mut l = DisplayList::default();
         l.push(DisplayItem::FillRect { rect: RectF::new(10.0, 10.0, 200.0, 120.0), color: Color::rgb(30, 120, 220) });
-        l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(60.0, 40.0, 180.0, 140.0), [(20.0, 20.0); 4]), color: Color::rgba(250, 80, 20, 180) });
+        l.push(DisplayItem::FillRRect {
+            rrect: RRect::new(RectF::new(60.0, 40.0, 180.0, 140.0), [(20.0, 20.0); 4]),
+            color: Color::rgba(250, 80, 20, 180),
+        });
         l.push(DisplayItem::PushOpacity(0.5));
         l.push(DisplayItem::FillCircle { cx: 240.0, cy: 60.0, r: 40.0, color: Color::rgb(20, 160, 60) });
         l.push(DisplayItem::PopOpacity);
@@ -1824,7 +2189,17 @@ mod tests {
                 c.fill_rect(area, Color::BLACK);
             }
         };
-        let pass = |holes| Pass { list: &l, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: holes, layer: Layering::All };
+        let pass = |holes| Pass {
+            list: &l,
+            scale: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+            scroll_y: 0.0,
+            clip: None,
+            embed: Some(&embed),
+            video_holes: holes,
+            layer: Layering::All,
+        };
         let read = gpu.render(&[pass(false)], FontContext::global(), w, h, Color::WHITE);
         gpu.draw(&[pass(true)], FontContext::global(), w, h, Color::WHITE, None);
         gpu.copy_into(&target, None);
@@ -1867,11 +2242,24 @@ mod tests {
             l.push(DisplayItem::PushOpacity(0.6));
             l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(x, 30.0, 80.0, 60.0), [(14.0, 14.0); 4]), color });
             l.push(DisplayItem::PopOpacity);
-            l.push(DisplayItem::FillPolygon { points: vec![(20.0, 150.0), (280.0, 120.0), (150.0, 190.0)], color: Color::rgb(20, 20, 120) });
+            l.push(DisplayItem::FillPolygon {
+                points: vec![(20.0, 150.0), (280.0, 120.0), (150.0, 190.0)],
+                color: Color::rgb(20, 20, 120),
+            });
             l
         };
         let (w, h, k) = (600, 400, 2.0);
-        let pass = |l| Pass { list: l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All };
+        let pass = |l| Pass {
+            list: l,
+            scale: k,
+            dx: 0.0,
+            dy: 0.0,
+            scroll_y: 0.0,
+            clip: None,
+            embed: None,
+            video_holes: false,
+            layer: Layering::All,
+        };
         let (a, b) = (frame(20.0, Color::rgb(200, 40, 40)), frame(60.0, Color::rgb(40, 160, 40)));
         let whole = gpu.render(&[pass(&b)], FontContext::global(), w, h, Color::WHITE);
         gpu.draw(&[pass(&a)], FontContext::global(), w, h, Color::WHITE, None);
@@ -1893,8 +2281,14 @@ mod tests {
             l.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 300.0, 1200.0), color: Color::rgb(250, 250, 245) });
             for i in 0..12 {
                 let y = 20.0 + i as f32 * 95.0;
-                l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(15.3, y, 260.0, 80.0), [(12.0, 12.0); 4]), color: if i == 5 { accent } else { Color::rgb(60, 110, 200) } });
-                l.push(DisplayItem::FillPolygon { points: vec![(30.0, y + 10.0), (120.0, y + 70.0), (200.0, y + 15.0)], color: Color::rgba(0, 0, 0, 120) });
+                l.push(DisplayItem::FillRRect {
+                    rrect: RRect::new(RectF::new(15.3, y, 260.0, 80.0), [(12.0, 12.0); 4]),
+                    color: if i == 5 { accent } else { Color::rgb(60, 110, 200) },
+                });
+                l.push(DisplayItem::FillPolygon {
+                    points: vec![(30.0, y + 10.0), (120.0, y + 70.0), (200.0, y + 15.0)],
+                    color: Color::rgba(0, 0, 0, 120),
+                });
             }
             l.push(DisplayItem::PushFixed);
             l.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 300.0, 30.0), color: Color::rgba(20, 20, 20, 220) });
@@ -1904,11 +2298,38 @@ mod tests {
         let (w, h, k) = (600u32, 500u32, 2.0f32);
         let clip = RectF::new(0.0, 0.0, w as f32, h as f32);
         let whole = |gpu: &mut GpuRaster, l: &DisplayList, scroll: f32| {
-            gpu.render(&[Pass { list: l, scale: k, dx: 0.0, dy: 0.0, scroll_y: scroll, clip: Some(clip), embed: None, video_holes: false, layer: Layering::All }], FontContext::global(), w, h, Color::WHITE)
+            gpu.render(
+                &[Pass {
+                    list: l,
+                    scale: k,
+                    dx: 0.0,
+                    dy: 0.0,
+                    scroll_y: scroll,
+                    clip: Some(clip),
+                    embed: None,
+                    video_holes: false,
+                    layer: Layering::All,
+                }],
+                FontContext::global(),
+                w,
+                h,
+                Color::WHITE,
+            )
         };
         let tiled = |gpu: &mut GpuRaster, l: &DisplayList, scroll: f32, invalid: Option<&[RectF]>| {
-            let page = TiledPage { list: l, scale: k, origin: (0.0, 0.0), scroll_y: scroll, clip, embed: None, video_holes: false, invalid };
-            let overlay = Pass { list: l, scale: k, dx: 0.0, dy: 0.0, scroll_y: scroll, clip: Some(clip), embed: None, video_holes: false, layer: Layering::Overlay };
+            let page =
+                TiledPage { list: l, scale: k, origin: (0.0, 0.0), scroll_y: scroll, clip, embed: None, video_holes: false, invalid };
+            let overlay = Pass {
+                list: l,
+                scale: k,
+                dx: 0.0,
+                dy: 0.0,
+                scroll_y: scroll,
+                clip: Some(clip),
+                embed: None,
+                video_holes: false,
+                layer: Layering::Overlay,
+            };
             gpu.draw_tiled(&page, &[overlay], FontContext::global(), w, h, Color::WHITE);
             (gpu.read_frame(), gpu.stats().tiles)
         };
@@ -1934,7 +2355,10 @@ mod tests {
         let (cos, sin) = (0.8f32, 0.6f32);
         let (cx, cy) = (256.0f32, 256.0f32);
         r.push(DisplayItem::PushTransform([cos, sin, -sin, cos, cx - cos * cx + sin * cy, cy - sin * cx - cos * cy]));
-        r.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(196.0, 180.0, 120.0, 150.0), [(10.0, 10.0); 4]), color: Color::rgb(200, 60, 90) });
+        r.push(DisplayItem::FillRRect {
+            rrect: RRect::new(RectF::new(196.0, 180.0, 120.0, 150.0), [(10.0, 10.0); 4]),
+            color: Color::rgb(200, 60, 90),
+        });
         r.push(DisplayItem::PopTransform);
         assert!(can_tile(&r));
         let (t3, _) = tiled(&mut gpu, &r, 0.0, None);
@@ -1953,7 +2377,10 @@ mod tests {
         };
         let mut l = DisplayList::default();
         l.push(DisplayItem::FillRect { rect: RectF::new(10.0, 10.0, 80.5, 40.25), color: Color::rgb(200, 30, 30) });
-        l.push(DisplayItem::FillRRect { rrect: RRect::new(RectF::new(100.0, 10.0, 80.0, 50.0), [(12.0, 12.0), (4.0, 8.0), (20.0, 20.0), (0.0, 0.0)]), color: Color::rgb(30, 120, 200) });
+        l.push(DisplayItem::FillRRect {
+            rrect: RRect::new(RectF::new(100.0, 10.0, 80.0, 50.0), [(12.0, 12.0), (4.0, 8.0), (20.0, 20.0), (0.0, 0.0)]),
+            color: Color::rgb(30, 120, 200),
+        });
         l.push(DisplayItem::PushOpacity(0.5));
         l.push(DisplayItem::FillRect { rect: RectF::new(40.0, 30.0, 100.0, 60.0), color: Color::rgb(0, 160, 0) });
         l.push(DisplayItem::PopOpacity);
@@ -1968,9 +2395,18 @@ mod tests {
         });
         // Strokes (as outlines), a hairline (a patch) and a ring side cut
         // by a wedge, as a border of two colours is drawn.
-        l.push(DisplayItem::StrokePolyline { points: vec![(10.0, 20.0), (60.0, 70.0), (90.0, 30.0)], width: 3.0, color: Color::rgb(220, 120, 0) });
+        l.push(DisplayItem::StrokePolyline {
+            points: vec![(10.0, 20.0), (60.0, 70.0), (90.0, 30.0)],
+            width: 3.0,
+            color: Color::rgb(220, 120, 0),
+        });
         l.push(DisplayItem::StrokePolyline { points: vec![(10.0, 140.0), (190.0, 145.0)], width: 0.5, color: Color::BLACK });
-        l.push(DisplayItem::StrokeRoundedRect { rect: RectF::new(20.0, 60.0, 60.0, 30.0), radius: 8.0, width: 2.0, color: Color::rgb(0, 90, 160) });
+        l.push(DisplayItem::StrokeRoundedRect {
+            rect: RectF::new(20.0, 60.0, 60.0, 30.0),
+            radius: 8.0,
+            width: 2.0,
+            color: Color::rgb(0, 90, 160),
+        });
         l.push(DisplayItem::FillRing {
             outer: RRect::new(RectF::new(110.0, 60.0, 70.0, 26.0), [(6.0, 6.0); 4]),
             inner: RRect::new(RectF::new(116.0, 64.0, 58.0, 18.0), [(2.0, 2.0); 4]),
@@ -1978,7 +2414,8 @@ mod tests {
             wedge: Some([(110.0, 60.0), (180.0, 60.0), (174.0, 64.0), (116.0, 64.0)]),
         });
         let (w, h, k) = (400, 300, 2.0);
-        let pass = Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All };
+        let pass =
+            Pass { list: &l, scale: k, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: Layering::All };
         let g = gpu.render(&[pass], FontContext::global(), w, h, Color::WHITE);
         let c = cpu(&l, w, h, k);
         let bad = differing(&g, &c, 24);

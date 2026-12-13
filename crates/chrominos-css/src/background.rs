@@ -267,7 +267,13 @@ fn bg_position(p: &mut Parser<'_>) -> Option<BgPosition> {
                     ("right" | "bottom", Some(o)) => BgEdge { from_end: true, offset: o },
                     (_, Some(o)) => BgEdge { from_end: false, offset: o },
                 };
-                let slot = if matches!(k, "top" | "bottom") || (k == "center" && x.is_none() && i > 0) { &mut y } else if x.is_none() { &mut x } else { &mut y };
+                let slot = if matches!(k, "top" | "bottom") || (k == "center" && x.is_none() && i > 0) {
+                    &mut y
+                } else if x.is_none() {
+                    &mut x
+                } else {
+                    &mut y
+                };
                 if slot.is_some() {
                     return None;
                 }
@@ -574,7 +580,11 @@ mod tests {
         assert!(matches!(g.kind, GradientKind::Linear(LinearDirection::Angle(a)) if (a - 136f32.to_radians()).abs() < 1e-5));
         assert_eq!(g.stops.len(), 3);
         assert_eq!(g.stops[1].position, Some(LengthPercentage::Percent(40.0)));
-        let imgs = parse("linear-gradient(to bottom right, red, blue), radial-gradient(circle at top, white, transparent 70%), url(a.png)", images).unwrap();
+        let imgs = parse(
+            "linear-gradient(to bottom right, red, blue), radial-gradient(circle at top, white, transparent 70%), url(a.png)",
+            images,
+        )
+        .unwrap();
         assert!(matches!(&imgs[0], BgImage::Gradient(g) if g.kind == GradientKind::Linear(LinearDirection::To(1, 1))));
         assert!(matches!(&imgs[1], BgImage::Gradient(Gradient { kind: GradientKind::Radial { circle: true, .. }, .. })));
         assert_eq!(imgs[2], BgImage::Url("a.png".into()));
@@ -585,7 +595,8 @@ mod tests {
     #[test]
     fn shorthand_layers_and_boxes() {
         // Baidu's gradient border: two layers clipped to different boxes.
-        let (layers, color) = parse("linear-gradient(white, white) padding-box, linear-gradient(160deg, #3377fe, #ba59ff) border-box", shorthand).unwrap();
+        let (layers, color) =
+            parse("linear-gradient(white, white) padding-box, linear-gradient(160deg, #3377fe, #ba59ff) border-box", shorthand).unwrap();
         assert_eq!(layers.len(), 2);
         assert_eq!((layers[0].origin, layers[0].clip), (BgBox::PaddingBox, BgBox::PaddingBox));
         assert_eq!(layers[1].clip, BgBox::BorderBox);
@@ -615,11 +626,17 @@ mod tests {
         let p = |s| parse(s, positions).unwrap()[0].clone();
         assert_eq!(p("top"), (BgEdge::percent(50.0), BgEdge::percent(0.0)));
         assert_eq!(p("bottom left"), (BgEdge::percent(0.0), BgEdge::percent(100.0)));
-        assert_eq!(p("10px 25%"), (BgEdge { from_end: false, offset: LengthPercentage::Length(crate::values::Length::Px(10.0)) }, BgEdge::percent(25.0)));
+        assert_eq!(
+            p("10px 25%"),
+            (BgEdge { from_end: false, offset: LengthPercentage::Length(crate::values::Length::Px(10.0)) }, BgEdge::percent(25.0))
+        );
         let (x, y) = p("right 10px top 5px");
         assert!(x.from_end && !y.from_end);
         assert!(parse("top 10px", positions).is_none());
-        assert_eq!(parse("auto 50%, contain", sizes).unwrap(), vec![BgSize::Explicit(None, Some(LengthPercentage::Percent(50.0))), BgSize::Contain]);
+        assert_eq!(
+            parse("auto 50%, contain", sizes).unwrap(),
+            vec![BgSize::Explicit(None, Some(LengthPercentage::Percent(50.0))), BgSize::Contain]
+        );
         assert_eq!(parse("repeat-x, no-repeat repeat, space", repeats).unwrap(), vec![(true, false), (false, true), (true, true)]);
     }
 }

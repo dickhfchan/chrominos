@@ -170,7 +170,51 @@ impl Host {
     }
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None }
+        Self {
+            doc,
+            base,
+            viewport,
+            started: HashSet::new(),
+            pending: Vec::new(),
+            current_script: None,
+            console: Vec::new(),
+            echo,
+            limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget),
+            net: crate::net::Requests::default(),
+            navigation: None,
+            focus_request: None,
+            dirty: false,
+            url_change: None,
+            fragment_scroll: false,
+            live: false,
+            framed: false,
+            parent_origin: None,
+            window_name: String::new(),
+            outbox: Vec::new(),
+            ctx: 0,
+            worker: None,
+            workers: Vec::new(),
+            time_zone: None,
+            canvas: crate::canvas::Canvases::default(),
+            layout: None,
+            media: None,
+            laid_out: None,
+            computed: HashMap::new(),
+            svg_made: HashSet::new(),
+            seen: None,
+            scrolls: std::collections::HashMap::new(),
+            invalidated_by: None,
+            inline_ready: Vec::new(),
+            inline_run: 0,
+            transition_starts: Vec::new(),
+            wants_transitions: true,
+            style_stale: false,
+            next_style_check: std::time::Instant::now(),
+            style_checked_at: f64::NEG_INFINITY,
+            free_style_checks: 64,
+            base_cache: None,
+            seen_view: None,
+        }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -198,7 +242,8 @@ impl Host {
         }
         let before = self.seen_view.replace(now);
         let (before, now) = (before?, self.seen_view.as_ref()?);
-        let mut elements: Vec<NodeId> = now.elements.iter().filter(|(n, o)| before.elements.get(n).map_or(**o != (0.0, 0.0), |b| b != *o)).map(|(n, _)| *n).collect();
+        let mut elements: Vec<NodeId> =
+            now.elements.iter().filter(|(n, o)| before.elements.get(n).map_or(**o != (0.0, 0.0), |b| b != *o)).map(|(n, _)| *n).collect();
         // Scrolled back to the start: the offset is dropped.
         elements.extend(before.elements.iter().filter(|(n, o)| !now.elements.contains_key(n) && **o != (0.0, 0.0)).map(|(n, _)| *n));
         elements.sort_unstable_by_key(|n| n.index());
@@ -409,7 +454,23 @@ impl Host {
         let id = |n: NodeId| HostValue::Number(n.index() as f64);
         let opt = |n: Option<NodeId>| n.map_or(HostValue::Null, id);
         let ids = |v: Vec<NodeId>| HostValue::Array(v.into_iter().map(id).collect());
-        if matches!(op, "insert" | "remove" | "setAttr" | "removeAttr" | "setTextContent" | "setInnerHTML" | "touch" | "imgTake" | "imgBytes" | "imgDrop" | "attachShadow" | "ceDefined" | "adoptSheets" | "popover") {
+        if matches!(
+            op,
+            "insert"
+                | "remove"
+                | "setAttr"
+                | "removeAttr"
+                | "setTextContent"
+                | "setInnerHTML"
+                | "touch"
+                | "imgTake"
+                | "imgBytes"
+                | "imgDrop"
+                | "attachShadow"
+                | "ceDefined"
+                | "adoptSheets"
+                | "popover"
+        ) {
             // A change that changes nothing (an attribute set to the value
             // it has: animation and polling code does it every tick) costs
             // no layout, and one outside the document leaves the layout
@@ -444,7 +505,11 @@ impl Host {
                 ids(self
                     .doc
                     .descendants(scope)
-                    .filter(|&n| n != scope && self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n).scoped(Some(scope)).indexed(&indices))))
+                    .filter(|&n| {
+                        n != scope
+                            && self.is_element(n)
+                            && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n).scoped(Some(scope)).indexed(&indices)))
+                    })
                     .collect())
             }
             "matches" => {
@@ -452,7 +517,9 @@ impl Host {
                 HostValue::Bool(self.is_element(n) && sels.iter().any(|sel| sel.matches(DomElement::new(&self.doc, n).scoped(Some(n)))))
             }
             "type" => match self.node(arg(0)).map(|n| &self.doc.node(n).data) {
-                Some(NodeData::Element(e)) if e.local_name == FRAGMENT || e.local_name == chrominos_dom::SHADOW_ROOT => HostValue::Number(11.0),
+                Some(NodeData::Element(e)) if e.local_name == FRAGMENT || e.local_name == chrominos_dom::SHADOW_ROOT => {
+                    HostValue::Number(11.0)
+                }
                 Some(NodeData::Element(e)) if e.local_name == chrominos_dom::INERT_DOCUMENT => HostValue::Number(9.0),
                 Some(NodeData::Element(_)) => HostValue::Number(1.0),
                 Some(NodeData::Text(_)) => HostValue::Number(3.0),
@@ -498,7 +565,8 @@ impl Host {
                 if name.is_empty() || name.contains(|c: char| c.is_ascii_whitespace() || c == '<' || c == '>') {
                     return HostValue::Null;
                 }
-                let made = if svg { self.doc.create_foreign_element(&name, Vec::new()) } else { self.doc.create_element(&name, Vec::new()) };
+                let made =
+                    if svg { self.doc.create_foreign_element(&name, Vec::new()) } else { self.doc.create_element(&name, Vec::new()) };
                 if svg {
                     self.svg_made.insert(made);
                 }
@@ -523,23 +591,34 @@ impl Host {
                     .doc
                     .shadow_including_descendants(n)
                     .into_iter()
-                    .filter(|&d| self.doc.node(d).as_element().is_some_and(|e| (e.local_name.contains('-') && !e.local_name.starts_with('#')) || e.attr("is").is_some()))
+                    .filter(|&d| {
+                        self.doc
+                            .node(d)
+                            .as_element()
+                            .is_some_and(|e| (e.local_name.contains('-') && !e.local_name.starts_with('#')) || e.attr("is").is_some())
+                    })
                     .collect())
             }),
             // ceCandidates(localName, is|null): the document's elements a new
             // definition upgrades, in shadow-including tree order.
             "ceCandidates" => {
-                let (ln, is) = (s(0), match arg(1) {
-                    Some(HostValue::String(v)) => Some(v.clone()),
-                    _ => None,
-                });
+                let (ln, is) = (
+                    s(0),
+                    match arg(1) {
+                        Some(HostValue::String(v)) => Some(v.clone()),
+                        _ => None,
+                    },
+                );
                 let root = self.doc.root();
                 ids(self
                     .doc
                     .shadow_including_descendants(root)
                     .into_iter()
                     .filter(|&d| {
-                        self.doc.node(d).as_element().is_some_and(|e| e.local_name == ln && is.as_deref().is_none_or(|i| e.attr("is") == Some(i)))
+                        self.doc
+                            .node(d)
+                            .as_element()
+                            .is_some_and(|e| e.local_name == ln && is.as_deref().is_none_or(|i| e.attr("is") == Some(i)))
                     })
                     .collect())
             }
@@ -742,7 +821,17 @@ impl Host {
             "takeTransitions" => HostValue::Array(
                 std::mem::take(&mut self.transition_starts)
                     .into_iter()
-                    .map(|t| HostValue::Array(vec![id(t.node), HostValue::String(t.property.to_owned()), HostValue::Number(f64::from(t.duration)), HostValue::Number(f64::from(t.delay)), HostValue::String(t.easing), HostValue::String(t.from), HostValue::String(t.to)]))
+                    .map(|t| {
+                        HostValue::Array(vec![
+                            id(t.node),
+                            HostValue::String(t.property.to_owned()),
+                            HostValue::Number(f64::from(t.duration)),
+                            HostValue::Number(f64::from(t.delay)),
+                            HostValue::String(t.easing),
+                            HostValue::String(t.from),
+                            HostValue::String(t.to),
+                        ])
+                    })
                     .collect(),
             ),
             "setCurrentScript" => {
@@ -867,7 +956,8 @@ impl Host {
             "mseAddBuffer" => {
                 let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Null };
                 #[allow(clippy::cast_precision_loss)]
-                m.source_add_buffer(n.index(), matches!(arg(1), Some(HostValue::Bool(true)))).map_or(HostValue::Null, |i| HostValue::Number(i as f64))
+                m.source_add_buffer(n.index(), matches!(arg(1), Some(HostValue::Bool(true))))
+                    .map_or(HostValue::Null, |i| HostValue::Number(i as f64))
             }
             // mseAppend(el, buffer, bytes, timestampOffset) → null, or why
             // the bytes could not be taken.
@@ -895,7 +985,12 @@ impl Host {
                 let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Array(Vec::new()) };
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let buffer = arg(1).and_then(HostValue::as_number).map(|b| b as usize);
-                HostValue::Array(m.source_ranges(n.index(), buffer).into_iter().flat_map(|(a, b)| [HostValue::Number(a), HostValue::Number(b)]).collect())
+                HostValue::Array(
+                    m.source_ranges(n.index(), buffer)
+                        .into_iter()
+                        .flat_map(|(a, b)| [HostValue::Number(a), HostValue::Number(b)])
+                        .collect(),
+                )
             }
             // mseState(el, duration|null, ended).
             "mseState" => {
@@ -907,7 +1002,11 @@ impl Host {
             }
             "mediaVolume" => {
                 if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
-                    m.set_volume(n.index(), arg(1).and_then(HostValue::as_number).unwrap_or(1.0), matches!(arg(2), Some(HostValue::Bool(true))));
+                    m.set_volume(
+                        n.index(),
+                        arg(1).and_then(HostValue::as_number).unwrap_or(1.0),
+                        matches!(arg(2), Some(HostValue::Bool(true))),
+                    );
                 }
                 HostValue::Undefined
             }
@@ -924,7 +1023,9 @@ impl Host {
                 HostValue::Undefined
             }
             "mediaStatus" => {
-                let Some(st) = self.media.as_ref().zip(self.node(arg(0))).and_then(|(m, n)| m.status(n.index())) else { return HostValue::Null };
+                let Some(st) = self.media.as_ref().zip(self.node(arg(0))).and_then(|(m, n)| m.status(n.index())) else {
+                    return HostValue::Null;
+                };
                 HostValue::Array(vec![
                     HostValue::Number(f64::from(st.ready_state)),
                     HostValue::Number(st.time),
@@ -960,7 +1061,13 @@ impl Host {
             "workerName" => HostValue::String(self.worker.as_ref().map(|w| w.name.clone()).unwrap_or_default()),
             // workerStart(url, source|null, name): the new worker's id.
             "workerStart" => {
-                crate::mail::trace(|| format!("ctx {} {op} {:?}", self.ctx, args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                crate::mail::trace(|| {
+                    format!(
+                        "ctx {} {op} {:?}",
+                        self.ctx,
+                        args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()
+                    )
+                });
                 let Ok(url) = Url::parse(&s(0)) else { return HostValue::Null };
                 let source = arg(1).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
                 let ctx = crate::mail::new_context();
@@ -968,7 +1075,13 @@ impl Host {
                 HostValue::Number(ctx as f64)
             }
             "workerPost" => {
-                crate::mail::trace(|| format!("ctx {} {op} {:?}", self.ctx, args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                crate::mail::trace(|| {
+                    format!(
+                        "ctx {} {op} {:?}",
+                        self.ctx,
+                        args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()
+                    )
+                });
                 if let Some(ctx) = self.owned_worker(arg(0)) {
                     crate::mail::send(ctx, crate::mail::Mail::FromOwner(s(1)));
                 }
@@ -983,7 +1096,13 @@ impl Host {
             }
             // In a worker: `postMessage()` to the owner, `close()`.
             "ownerPost" => {
-                crate::mail::trace(|| format!("ctx {} {op} {:?}", self.ctx, args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                crate::mail::trace(|| {
+                    format!(
+                        "ctx {} {op} {:?}",
+                        self.ctx,
+                        args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()
+                    )
+                });
                 if let Some(w) = &self.worker {
                     crate::mail::send(w.owner, crate::mail::Mail::FromWorker(self.ctx, s(0)));
                 }
@@ -1007,7 +1126,13 @@ impl Host {
             }
             "portChannel" => HostValue::Number(crate::mail::new_channel(self.ctx) as f64),
             "portRelease" | "portAdopt" | "portPost" | "portClose" => {
-                crate::mail::trace(|| format!("ctx {} {op} {:?}", self.ctx, args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()));
+                crate::mail::trace(|| {
+                    format!(
+                        "ctx {} {op} {:?}",
+                        self.ctx,
+                        args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()
+                    )
+                });
                 let (Some(channel), Some(end)) = (num_id(arg(0)), num_id(arg(1)).or(Some(0))) else { return HostValue::Undefined };
                 let end = u8::from(end == 1);
                 match op {
@@ -1103,7 +1228,9 @@ impl Host {
                 self.lay_out();
                 let Some(layout) = self.laid_out.as_deref() else { return HostValue::Undefined };
                 match layout.computed_style(&self.doc, n) {
-                    Some(props) => HostValue::Array(props.into_iter().flat_map(|(k, v)| [HostValue::String(k.to_owned()), HostValue::String(v)]).collect()),
+                    Some(props) => HostValue::Array(
+                        props.into_iter().flat_map(|(k, v)| [HostValue::String(k.to_owned()), HostValue::String(v)]).collect(),
+                    ),
                     None => HostValue::Null,
                 }
             }
@@ -1124,14 +1251,19 @@ impl Host {
             "geomAt" => {
                 let (sx, sy) = self.viewport_scroll();
                 #[allow(clippy::cast_possible_truncation)]
-                let (x, y) = (arg(0).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32, arg(1).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32);
+                let (x, y) = (
+                    arg(0).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32,
+                    arg(1).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32,
+                );
                 let Some(layout) = self.laid_out() else { return HostValue::Null };
                 opt(layout.element_at(x + sx, y + sy))
             }
             // `scrollTop`/`scrollLeft` set, or `scrollTo()` on an element:
             // either axis may be left as it is (null).
             "scrollSet" => {
-                let Some(n) = self.node(arg(0)).filter(|&n| self.is_element(n) && self.is_connected(n)) else { return HostValue::Undefined };
+                let Some(n) = self.node(arg(0)).filter(|&n| self.is_element(n) && self.is_connected(n)) else {
+                    return HostValue::Undefined;
+                };
                 if self.doc.document_element() == Some(n) || self.doc.body() == Some(n) {
                     return HostValue::Undefined; // the viewport's: not supported yet
                 }
@@ -1181,9 +1313,10 @@ impl Host {
                     None => Url::parse(&href).ok(),
                 };
                 match url {
-                    Some(u) if matches!(arg(1), Some(HostValue::Bool(true))) => {
-                        self.net.start(self.base.as_ref(), &[HostValue::String("GET".into()), HostValue::String(u.to_string()), HostValue::Array(Vec::new()), HostValue::Null])
-                    }
+                    Some(u) if matches!(arg(1), Some(HostValue::Bool(true))) => self.net.start(
+                        self.base.as_ref(),
+                        &[HostValue::String("GET".into()), HostValue::String(u.to_string()), HostValue::Array(Vec::new()), HostValue::Null],
+                    ),
                     Some(u) => self.net.start_subresource(&[HostValue::String(u.to_string())]),
                     None => HostValue::Null,
                 }

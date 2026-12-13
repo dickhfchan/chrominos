@@ -82,7 +82,12 @@ impl V8 {
         // microtask checkpoints (HTML §8.1.7.3).
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_promise_reject_callback(on_rejection);
-        let watch = Arc::new(Watch { base: Instant::now(), deadline: AtomicU64::new(u64::MAX), running: Mutex::new(false), stop: AtomicBool::new(false) });
+        let watch = Arc::new(Watch {
+            base: Instant::now(),
+            deadline: AtomicU64::new(u64::MAX),
+            running: Mutex::new(false),
+            stop: AtomicBool::new(false),
+        });
         let shared = Rc::new(Shared {
             host: RefCell::new(None),
             deadline: Rc::new(Cell::new(Instant::now())),
@@ -164,8 +169,14 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda))] {
-                let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
+            for (name, function) in [
+                ("__host", v8::Function::new(scope, host_call)),
+                ("__newRealm", v8::Function::new(scope, new_realm)),
+                ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)),
+            ] {
+                let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else {
+                    return Err(ScriptError("out of memory".into()));
+                };
                 global.set(scope, key.into(), function.into());
             }
             Ok(())

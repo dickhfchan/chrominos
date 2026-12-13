@@ -137,7 +137,13 @@ fn run(rx: &mpsc::Receiver<Msg>, owned: Owned, proxy: &EventLoopProxy<UserEvent>
             }
             if log && started.elapsed().as_millis() >= 12 {
                 let rects = f.damage.as_ref().map_or_else(|| "whole".to_owned(), |d| format!("{} rects", d.len()));
-                eprintln!("[paint] {} ms on the compositor thread; {}x{} px; {rects}; {:?}", started.elapsed().as_millis(), f.width, f.height, gpu.stats());
+                eprintln!(
+                    "[paint] {} ms on the compositor thread; {}x{} px; {rects}; {:?}",
+                    started.elapsed().as_millis(),
+                    f.width,
+                    f.height,
+                    gpu.stats()
+                );
             }
         } else {
             presenter.set_videos(&videos(&holes, &frames));
@@ -159,7 +165,13 @@ fn videos(holes: &[VideoHole], frames: &Frames) -> Vec<Video> {
         .iter()
         .filter_map(|h| {
             let (_, time, picture) = frames.iter().find(|f| f.0 == h.id)?;
-            Some(Video { id: h.id, frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h], clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h], time: *time, picture: Arc::clone(picture) })
+            Some(Video {
+                id: h.id,
+                frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h],
+                clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h],
+                time: *time,
+                picture: Arc::clone(picture),
+            })
         })
         .collect()
 }

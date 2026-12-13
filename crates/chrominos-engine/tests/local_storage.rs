@@ -18,7 +18,10 @@ fn an_origins_local_storage_is_shared_and_written_to_the_profile() {
     std::fs::write(&file, r#"{"https://a.test":[["kept","from before"]]}"#).unwrap();
     chrominos_engine::enable_local_storage(&file);
 
-    let first = page("https://a.test/one", "localStorage.setItem('n', '1'); localStorage.x = 'y'; delete localStorage.x; document.title = localStorage.getItem('kept');");
+    let first = page(
+        "https://a.test/one",
+        "localStorage.setItem('n', '1'); localStorage.x = 'y'; delete localStorage.x; document.title = localStorage.getItem('kept');",
+    );
     assert_eq!(first.title(), "from before", "what the profile held");
     let second = page("https://a.test/two", "document.title = [localStorage.n, localStorage.x, localStorage.length].join(',');");
     assert_eq!(second.title(), "1,,2", "another page of the origin sees it");

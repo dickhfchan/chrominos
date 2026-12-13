@@ -13,16 +13,19 @@
 use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoFormatDescriptionCreate,
-    CMVideoFormatDescriptionCreateFromH264ParameterSets, kCMBlockBufferAssureMemoryNowFlag, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
-    kCMVideoCodecType_AV1,
+    CMVideoFormatDescriptionCreateFromH264ParameterSets, kCMBlockBufferAssureMemoryNowFlag,
+    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMVideoCodecType_AV1,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelFormatType_32BGRA,
+    CVImageBuffer, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
+    CVPixelBufferGetIOSurface, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
 };
 use objc2_io_surface::IOSurfaceRef;
-use objc2_video_toolbox::{VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession, VTIsHardwareDecodeSupported, VTRegisterSupplementalVideoDecoderIfAvailable};
+use objc2_video_toolbox::{
+    VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession, VTIsHardwareDecodeSupported,
+    VTRegisterSupplementalVideoDecoderIfAvailable,
+};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::{Arc, Mutex};
 
@@ -115,7 +118,8 @@ impl Decoder {
                 NonNull::from(&mut format),
             )
         };
-        let format = NonNull::new(format.cast_mut()).filter(|_| status == 0).ok_or_else(|| format!("unsupported H.264 parameters ({status})"))?;
+        let format =
+            NonNull::new(format.cast_mut()).filter(|_| status == 0).ok_or_else(|| format!("unsupported H.264 parameters ({status})"))?;
         // SAFETY: the call succeeded, so `format` is a +1 reference we own.
         let format: CFRetained<CMFormatDescription> = unsafe { CFRetained::from_raw(format) };
         Self::session(format, timescale)
@@ -141,8 +145,11 @@ impl Decoder {
         // SAFETY: `extensions` is a live dictionary of CF strings to CF
         // objects (CoreMedia deep-copies it); `format` is a valid
         // out-pointer.
-        let status = unsafe { CMVideoFormatDescriptionCreate(None, kCMVideoCodecType_AV1, w, h, Some(extensions.as_opaque()), NonNull::from(&mut format)) };
-        let format = NonNull::new(format.cast_mut()).filter(|_| status == 0).ok_or_else(|| format!("unsupported AV1 parameters ({status})"))?;
+        let status = unsafe {
+            CMVideoFormatDescriptionCreate(None, kCMVideoCodecType_AV1, w, h, Some(extensions.as_opaque()), NonNull::from(&mut format))
+        };
+        let format =
+            NonNull::new(format.cast_mut()).filter(|_| status == 0).ok_or_else(|| format!("unsupported AV1 parameters ({status})"))?;
         // SAFETY: the call succeeded, so `format` is a +1 reference we own.
         let format: CFRetained<CMFormatDescription> = unsafe { CFRetained::from_raw(format.cast()) };
         Self::session(format, timescale)
@@ -150,21 +157,26 @@ impl Decoder {
 
     /// A decompression session for streams of `format`.
     fn session(format: CFRetained<CMFormatDescription>, timescale: i32) -> Result<Self, String> {
-
         // Ask for 32-bit BGRA pictures (converted from the decoder's YUV
         // by VideoToolbox) in IOSurface memory, which a layer shows as it
         // is.
         let pixel_format = CFNumber::new_i32(i32::from_ne_bytes(kCVPixelFormatType_32BGRA.to_ne_bytes()));
         // SAFETY: immutable `CFString` constants exported by CoreVideo.
-        let (format_key, surface_key): (&CFString, &CFString) = unsafe { (kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey) };
+        let (format_key, surface_key): (&CFString, &CFString) =
+            unsafe { (kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey) };
         let surface_properties = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-        let attributes = CFDictionary::<CFString, CFType>::from_slices(&[format_key, surface_key], &[pixel_format.as_ref(), surface_properties.as_ref()]);
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[format_key, surface_key],
+            &[pixel_format.as_ref(), surface_properties.as_ref()],
+        );
         let mut session: *mut VTDecompressionSession = null_mut();
         // SAFETY: `format` and `attributes` are live CF objects; a null
         // output callback is allowed when frames are decoded with an
         // output handler (as `decode` does); `session` is a valid
         // out-pointer.
-        let status = unsafe { VTDecompressionSession::create(None, &format, None, Some(attributes.as_opaque()), null(), NonNull::from(&mut session)) };
+        let status = unsafe {
+            VTDecompressionSession::create(None, &format, None, Some(attributes.as_opaque()), null(), NonNull::from(&mut session))
+        };
         let session = NonNull::new(session).filter(|_| status == 0).ok_or_else(|| format!("no video decoder ({status})"))?;
         // SAFETY: the call succeeded, so `session` is a +1 reference we own.
         let session: CFRetained<VTDecompressionSession> = unsafe { CFRetained::from_raw(session) };
@@ -183,7 +195,19 @@ impl Decoder {
         // SAFETY: no memory block is passed, so CoreMedia allocates `len`
         // bytes itself (assured now by the flag); `block` is a valid
         // out-pointer.
-        let status = unsafe { CMBlockBuffer::create_with_memory_block(None, null_mut(), len, None, null(), 0, len, kCMBlockBufferAssureMemoryNowFlag, NonNull::from(&mut block)) };
+        let status = unsafe {
+            CMBlockBuffer::create_with_memory_block(
+                None,
+                null_mut(),
+                len,
+                None,
+                null(),
+                0,
+                len,
+                kCMBlockBufferAssureMemoryNowFlag,
+                NonNull::from(&mut block),
+            )
+        };
         let block = NonNull::new(block).filter(|_| status == 0).ok_or_else(|| format!("no sample buffer ({status})"))?;
         // SAFETY: the call succeeded: a +1 reference we own.
         let block: CFRetained<CMBlockBuffer> = unsafe { CFRetained::from_raw(block) };
@@ -199,27 +223,52 @@ impl Decoder {
         // SAFETY: one sample with one timing entry and one size entry, each
         // pointer addressing a single live value; `block` and `format` are
         // live; `sample` is a valid out-pointer.
-        let status = unsafe { CMSampleBuffer::create_ready(None, Some(&block), Some(&self.format), 1, 1, &raw const timing, 1, &raw const len, NonNull::from(&mut sample)) };
+        let status = unsafe {
+            CMSampleBuffer::create_ready(
+                None,
+                Some(&block),
+                Some(&self.format),
+                1,
+                1,
+                &raw const timing,
+                1,
+                &raw const len,
+                NonNull::from(&mut sample),
+            )
+        };
         let sample = NonNull::new(sample).filter(|_| status == 0).ok_or_else(|| format!("no sample ({status})"))?;
         // SAFETY: the call succeeded: a +1 reference we own.
         let sample: CFRetained<CMSampleBuffer> = unsafe { CFRetained::from_raw(sample) };
 
         let out = Arc::clone(&self.out);
-        let handler = block2::RcBlock::new(move |status: i32, _info: VTDecodeInfoFlags, image: *mut CVImageBuffer, pts: CMTime, _duration: CMTime| {
-            // SAFETY: VideoToolbox passes a pixel buffer that is valid for
-            // the duration of the handler, or null on failure.
-            // SAFETY: a non-null image is a live pixel buffer for the
-            // duration of the handler; retaining it keeps it past that.
-            let picture = if status == 0 && show { NonNull::new(image).map(|img| Picture { pts: pts.value, buffer: PixelBuffer(unsafe { CFRetained::retain(img) }) }) } else { None };
-            if let Ok(mut o) = out.lock() {
-                o.push(picture.ok_or(status));
-            }
-        });
+        let handler = block2::RcBlock::new(
+            move |status: i32, _info: VTDecodeInfoFlags, image: *mut CVImageBuffer, pts: CMTime, _duration: CMTime| {
+                // SAFETY: VideoToolbox passes a pixel buffer that is valid for
+                // the duration of the handler, or null on failure.
+                // SAFETY: a non-null image is a live pixel buffer for the
+                // duration of the handler; retaining it keeps it past that.
+                let picture = if status == 0 && show {
+                    NonNull::new(image).map(|img| Picture { pts: pts.value, buffer: PixelBuffer(unsafe { CFRetained::retain(img) }) })
+                } else {
+                    None
+                };
+                if let Ok(mut o) = out.lock() {
+                    o.push(picture.ok_or(status));
+                }
+            },
+        );
         // SAFETY: `sample` is live; without the asynchronous flag the
         // handler runs before the call returns; `handler` is a live block
         // whose signature matches `VTDecompressionOutputHandler`, and
         // VideoToolbox copies (retains) it.
-        let status = unsafe { self.session.decode_frame_with_output_handler(&sample, if show { VTDecodeFrameFlags::empty() } else { VTDecodeFrameFlags::Frame_DoNotOutputFrame }, null_mut(), (&raw const *handler).cast_mut()) };
+        let status = unsafe {
+            self.session.decode_frame_with_output_handler(
+                &sample,
+                if show { VTDecodeFrameFlags::empty() } else { VTDecodeFrameFlags::Frame_DoNotOutputFrame },
+                null_mut(),
+                (&raw const *handler).cast_mut(),
+            )
+        };
         if status != 0 {
             return Err(format!("decode failed ({status})"));
         }

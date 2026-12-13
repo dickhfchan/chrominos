@@ -236,7 +236,10 @@ mod tests {
     #[test]
     fn digests_hmac_and_aes_gcm_round_trip() {
         let s = |t: &str| HostValue::String(t.into());
-        assert_eq!(hex(&call("cryptoDigest", &[s("SHA-256"), s("abc")])), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(&call("cryptoDigest", &[s("SHA-256"), s("abc")])),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         assert_eq!(call("cryptoDigest", &[s("MD5"), s("abc")]), HostValue::Null);
         assert_eq!(
             hex(&call("cryptoHmac", &[s("SHA-256"), s("key"), s("The quick brown fox jumps over the lazy dog")])),

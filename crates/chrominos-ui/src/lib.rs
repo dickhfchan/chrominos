@@ -276,7 +276,14 @@ mod tests {
         assert_eq!(ui.hit_test(1000.0, 10.0, 400.0), Some(UiAction::Menu), "a click outside closes it");
         assert_eq!(ui.hit_test(1000.0, m.panel.x + 2.0, m.panel.y + 2.0), None, "the panel's padding does nothing");
         let commands: Vec<_> = m.targets.iter().map(|(_, c)| *c).collect();
-        for c in [MenuCommand::NewTab, MenuCommand::NewWindow, MenuCommand::ZoomIn, MenuCommand::ZoomOut, MenuCommand::FullScreen, MenuCommand::Exit] {
+        for c in [
+            MenuCommand::NewTab,
+            MenuCommand::NewWindow,
+            MenuCommand::ZoomIn,
+            MenuCommand::ZoomOut,
+            MenuCommand::FullScreen,
+            MenuCommand::Exit,
+        ] {
             assert!(commands.contains(&c), "{c:?}");
         }
     }

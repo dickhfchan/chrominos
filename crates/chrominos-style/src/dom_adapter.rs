@@ -92,7 +92,13 @@ impl<'a> DomElement<'a> {
             return Some(Self { doc: self.doc, id: p, featureless: false, scope: self.scope, indices: self.indices });
         }
         if e.local_name == chrominos_dom::SHADOW_ROOT {
-            return self.doc.shadow_host(p).map(|h| Self { doc: self.doc, id: h, featureless: featureless_host, scope: self.scope, indices: self.indices });
+            return self.doc.shadow_host(p).map(|h| Self {
+                doc: self.doc,
+                id: h,
+                featureless: featureless_host,
+                scope: self.scope,
+                indices: self.indices,
+            });
         }
         None
     }
@@ -117,7 +123,13 @@ impl Element for DomElement<'_> {
         if self.featureless {
             return None;
         }
-        self.doc.prev_element_sibling(self.id).map(|id| Self { doc: self.doc, id, featureless: false, scope: self.scope, indices: self.indices })
+        self.doc.prev_element_sibling(self.id).map(|id| Self {
+            doc: self.doc,
+            id,
+            featureless: false,
+            scope: self.scope,
+            indices: self.indices,
+        })
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
@@ -226,7 +238,11 @@ pub(crate) fn interaction_state(doc: &Document, node: NodeId) -> u8 {
         let typing = doc.node(node).as_element().is_some_and(|e| {
             matches!(e.local_name.as_str(), "textarea" | "select")
                 || e.attr("contenteditable").is_some()
-                || (e.local_name == "input" && !matches!(e.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "button" | "submit" | "reset" | "checkbox" | "radio" | "image" | "file" | "range" | "color"))
+                || (e.local_name == "input"
+                    && !matches!(
+                        e.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(),
+                        "button" | "submit" | "reset" | "checkbox" | "radio" | "image" | "file" | "range" | "color"
+                    ))
         });
         if typing {
             bits |= state::FOCUS_VISIBLE;

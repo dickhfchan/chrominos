@@ -332,7 +332,10 @@ mod tests {
     /// the page thread polls when the wake it slept until has come.
     #[test]
     fn a_video_plays_on_a_page_without_scripts() {
-        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4").canonicalize().unwrap();
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/pages/assets/frames-320x240-high.mp4")
+            .canonicalize()
+            .unwrap();
         let url = Url::from_file_path(&clip).unwrap();
         let html = format!("<!doctype html><body style='margin:0'><video src='{url}' muted autoplay></video>");
         let page = Page::from_html(&html, Some(url), Viewport::new(400, 300));
@@ -356,7 +359,13 @@ mod tests {
         host.send(|p, _| p.pointer_down(10.0, 10.0));
         host.send(|p, _| p.pointer_up(10.0, 10.0));
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let navigated = || events.lock().unwrap().iter().any(|(_, e)| matches!(e, PageEvent::Action(PageAction::Navigate(u)) if u.as_str() == "https://example.test/next"));
+        let navigated = || {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, e)| matches!(e, PageEvent::Action(PageAction::Navigate(u)) if u.as_str() == "https://example.test/next"))
+        };
         while !navigated() && Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

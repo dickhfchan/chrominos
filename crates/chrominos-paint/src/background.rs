@@ -11,7 +11,9 @@
 use crate::CssImages;
 use chrominos_gfx::{Color, DisplayItem, DisplayList, Gradient, GradientShape as GfxShape, MaskLayer, MaskSource, RRect, RectF};
 use chrominos_layout::BoxFragment;
-use chrominos_style::{BgBox, BgSize, ComputedGradient, ComputedImage, GradientShape, ImageLayers, LengthPercentage, LinearDirection, RadialExtent};
+use chrominos_style::{
+    BgBox, BgSize, ComputedGradient, ComputedImage, GradientShape, ImageLayers, LengthPercentage, LinearDirection, RadialExtent,
+};
 
 /// The rectangle of `which` box of `f`, and its rounded shape when `outer`
 /// (the border box's rounded rectangle) is given.
@@ -188,10 +190,8 @@ pub(crate) fn layout_gradient(g: &ComputedGradient, r: RectF) -> Option<Gradient
 /// and runs without positions are spread evenly between their neighbours.
 fn resolve_stops(stops: &[(chrominos_css::Rgba, Option<chrominos_style::LengthPercentage>)], length: f32) -> Vec<(f32, Color)> {
     let n = stops.len();
-    let mut pos: Vec<Option<f32>> = stops
-        .iter()
-        .map(|(_, p)| p.as_ref().map(|p| if length > 0.0 { p.resolve(length) / length } else { 0.0 }))
-        .collect();
+    let mut pos: Vec<Option<f32>> =
+        stops.iter().map(|(_, p)| p.as_ref().map(|p| if length > 0.0 { p.resolve(length) / length } else { 0.0 })).collect();
     if let Some(first) = pos.first_mut() {
         first.get_or_insert(0.0);
     }
@@ -236,7 +236,10 @@ mod tests {
         assert_eq!(offsets(vec![None, None, None]), [0.0, 0.5, 1.0]);
         assert_eq!(offsets(vec![None, Some(LengthPercentage::Px(50.0)), None, None]), [0.0, 0.25, 0.625, 1.0]);
         // Out-of-order positions are raised to the largest before them.
-        assert_eq!(offsets(vec![None, Some(LengthPercentage::Percent(60.0)), Some(LengthPercentage::Percent(20.0)), None]), [0.0, 0.6, 0.6, 1.0]);
+        assert_eq!(
+            offsets(vec![None, Some(LengthPercentage::Percent(60.0)), Some(LengthPercentage::Percent(20.0)), None]),
+            [0.0, 0.6, 0.6, 1.0]
+        );
     }
 
     #[test]

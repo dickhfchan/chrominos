@@ -78,7 +78,15 @@ pub(crate) struct Animations {
 impl Animations {
     /// Brings the running animations in line with the rendered elements'
     /// styles after a style pass.
-    pub(crate) fn sync(&mut self, doc: &Document, styles: &StyleMap, root: Option<&BoxFragment>, sheets: &[Arc<Stylesheet>], env: &MediaEnvironment, now: Instant) {
+    pub(crate) fn sync(
+        &mut self,
+        doc: &Document,
+        styles: &StyleMap,
+        root: Option<&BoxFragment>,
+        sheets: &[Arc<Stylesheet>],
+        env: &MediaEnvironment,
+        now: Instant,
+    ) {
         let mut animated = Vec::new();
         if let Some(root) = root {
             collect_animated(root, &mut animated);
@@ -106,7 +114,8 @@ impl Animations {
                 let Some(rule) = frames.get(name.as_str()).filter(|_| name != "none") else { continue };
                 let at = |v: &[String], d: &str| v.get(i % v.len().max(1)).cloned().unwrap_or_else(|| d.to_owned());
                 let num = |v: &[f32], d: f32| v.get(i % v.len().max(1)).copied().unwrap_or(d);
-                let easing = style.animation_timing_function.get(i % style.animation_timing_function.len().max(1)).copied().unwrap_or(Easing::EASE);
+                let easing =
+                    style.animation_timing_function.get(i % style.animation_timing_function.len().max(1)).copied().unwrap_or(Easing::EASE);
                 let fill = at(&style.animation_fill_mode, "none");
                 let paused = at(&style.animation_play_state, "running") == "paused";
                 // A name kept keeps its start (§3.1); a new one starts now.
@@ -234,7 +243,14 @@ fn collect_animated(f: &BoxFragment, out: &mut Vec<NodeId>) {
 
 /// The keyframes of `rule` for the animated properties, on the element's
 /// style; a missing 0% or 100% keyframe is the element's own value (§4).
-fn tracks(rule: &Keyframes, style: &ComputedStyle, parent: &ComputedStyle, easing: Easing, root_font_size: f32, env: &MediaEnvironment) -> (Option<Track<Transform>>, Option<Track<f32>>) {
+fn tracks(
+    rule: &Keyframes,
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+    easing: Easing,
+    root_font_size: f32,
+    env: &MediaEnvironment,
+) -> (Option<Track<Transform>>, Option<Track<f32>>) {
     let mut transform: Track<Arc<[TransformOp]>> = Vec::new();
     let mut opacity: Track<f32> = Vec::new();
     for frame in &rule.frames {
@@ -396,8 +412,12 @@ fn interpolate_transform(a: Arc<[TransformOp]>, b: Arc<[TransformOp]>, k: f32) -
                     (TransformOp::Rotate(x), TransformOp::Rotate(y)) => Some(TransformOp::Rotate(l(*x, *y))),
                     (TransformOp::Scale(x1, y1), TransformOp::Scale(x2, y2)) => Some(TransformOp::Scale(l(*x1, *x2), l(*y1, *y2))),
                     (TransformOp::Skew(x1, y1), TransformOp::Skew(x2, y2)) => Some(TransformOp::Skew(l(*x1, *x2), l(*y1, *y2))),
-                    (TransformOp::Translate(x1, y1), TransformOp::Translate(x2, y2)) => Some(TransformOp::Translate(lerp_lp(x1, x2, k)?, lerp_lp(y1, y2, k)?)),
-                    (TransformOp::Matrix(m1), TransformOp::Matrix(m2)) => Some(TransformOp::Matrix(std::array::from_fn(|i| l(m1[i], m2[i])))),
+                    (TransformOp::Translate(x1, y1), TransformOp::Translate(x2, y2)) => {
+                        Some(TransformOp::Translate(lerp_lp(x1, x2, k)?, lerp_lp(y1, y2, k)?))
+                    }
+                    (TransformOp::Matrix(m1), TransformOp::Matrix(m2)) => {
+                        Some(TransformOp::Matrix(std::array::from_fn(|i| l(m1[i], m2[i]))))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -472,7 +492,11 @@ mod tests {
         assert_eq!(&*interpolate_transform(Arc::from([]), r(2.0), 0.5), &[TransformOp::Rotate(1.0)], "none is the identity");
         let padded = interpolate_transform(r(0.0), Arc::from([TransformOp::Rotate(2.0), TransformOp::Scale(3.0, 3.0)]), 0.5);
         assert_eq!(&*padded, &[TransformOp::Rotate(1.0), TransformOp::Scale(2.0, 2.0)], "the shorter list is padded");
-        let t = interpolate_transform(Arc::from([TransformOp::Translate(LengthPercentage::Px(10.0), LengthPercentage::Px(0.0))]), Arc::from([TransformOp::Translate(LengthPercentage::Percent(50.0), LengthPercentage::Px(0.0))]), 0.5);
+        let t = interpolate_transform(
+            Arc::from([TransformOp::Translate(LengthPercentage::Px(10.0), LengthPercentage::Px(0.0))]),
+            Arc::from([TransformOp::Translate(LengthPercentage::Percent(50.0), LengthPercentage::Px(0.0))]),
+            0.5,
+        );
         assert_eq!(&*t, &[TransformOp::Translate(LengthPercentage::Calc { px: 5.0, percent: 25.0 }, LengthPercentage::Px(0.0))]);
     }
 }

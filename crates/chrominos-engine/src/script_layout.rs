@@ -96,7 +96,14 @@ impl Shared {
 
 impl Inputs {
     /// Takes the page's current state.
-    pub(crate) fn set(&mut self, viewport: Viewport, viewport_scroll: (f32, f32), scroll_offsets: &HashMap<NodeId, (f32, f32)>, images: &ImageSizes, web_fonts: &Arc<WebFonts>) {
+    pub(crate) fn set(
+        &mut self,
+        viewport: Viewport,
+        viewport_scroll: (f32, f32),
+        scroll_offsets: &HashMap<NodeId, (f32, f32)>,
+        images: &ImageSizes,
+        web_fonts: &Arc<WebFonts>,
+    ) {
         let same = self.live
             && self.viewport == viewport
             && self.viewport_scroll == viewport_scroll
@@ -150,12 +157,25 @@ impl chrominos_js::LayoutProvider for Shared {
         let sheets = gather_stylesheets(doc, i.base.as_ref(), &mut i.sheets);
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (i.viewport.width as f32, i.viewport.height as f32);
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h }, scripting: true, undisplayed: true, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: w, height: h },
+            scripting: true,
+            undisplayed: true,
+            container_sizes: None,
+        };
         // Images scripts decoded size their boxes too.
         let mut images = i.images.clone();
         #[allow(clippy::cast_precision_loss)]
         images.extend(doc.images.iter().map(|(&n, px)| (n, (px.width as f32, px.height as f32))));
-        let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(&i.web_fonts), viewport_width: w, viewport_height: h, images: &images, cache: Some(&i.layout_cache) };
+        let lctx = LayoutContext {
+            fonts: FontContext::global(),
+            web_fonts: Some(&i.web_fonts),
+            viewport_width: w,
+            viewport_height: h,
+            images: &images,
+            cache: Some(&i.layout_cache),
+        };
         let mut sizes = std::mem::take(&mut i.container_sizes);
         let before = started.elapsed();
         let (styles, result, (style_time, layout_time)) = crate::style_and_layout(doc, &ctx, &lctx, &mut sizes, &mut i.style_cache);
@@ -178,7 +198,8 @@ impl chrominos_js::LayoutProvider for Shared {
         let mut rendered: Vec<NodeId> = boxes.keys().copied().collect();
         rendered.sort_unstable_by_key(|n| n.index());
         let transition_starts = i.styles.as_ref().map_or_else(Vec::new, |old| crate::transitions::starts(old, &styles, &rendered));
-        let wants_transitions = crate::transitions::declared(&sheets) || rendered.iter().any(|&n| styles.get(n).is_some_and(|s| crate::transitions::wanted(s)));
+        let wants_transitions =
+            crate::transitions::declared(&sheets) || rendered.iter().any(|&n| styles.get(n).is_some_and(|s| crate::transitions::wanted(s)));
         i.styles = Some(Arc::clone(&styles));
         // `CHROMINOS_LAYOUT_LOG=1`: where a slow layout's time went (the
         // script host logs the total and what caused it).
@@ -195,7 +216,17 @@ impl chrominos_js::LayoutProvider for Shared {
                 doc.len(),
             );
         }
-        Box::new(Laid { result, styles, boxes, fragments: std::sync::OnceLock::new(), scroll_offsets: offsets, viewport: (w, h), viewport_scroll: i.viewport_scroll, transition_starts, wants_transitions })
+        Box::new(Laid {
+            result,
+            styles,
+            boxes,
+            fragments: std::sync::OnceLock::new(),
+            scroll_offsets: offsets,
+            viewport: (w, h),
+            viewport_scroll: i.viewport_scroll,
+            transition_starts,
+            wants_transitions,
+        })
     }
 
     fn viewport_scroll(&self) -> (f32, f32) {
@@ -254,7 +285,14 @@ const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// Records every element's boxes, in tree order. `matrix` is the product
 /// of the transforms of the boxes around `f`: client rectangles are of
 /// the transformed boxes (CSSOM View §6.1).
-fn index(f: &BoxFragment, shift: (f32, f32), fixed: bool, matrix: [f32; 6], offsets: &HashMap<NodeId, (f32, f32)>, out: &mut HashMap<NodeId, Vec<Placed>>) {
+fn index(
+    f: &BoxFragment,
+    shift: (f32, f32),
+    fixed: bool,
+    matrix: [f32; 6],
+    offsets: &HashMap<NodeId, (f32, f32)>,
+    out: &mut HashMap<NodeId, Vec<Placed>>,
+) {
     // A fixed box escapes the scrolling of the containers around it.
     let (shift, fixed) = if f.style.position == Position::Fixed { ((0.0, 0.0), true) } else { (shift, fixed) };
     let matrix = if f.style.has_transform() { mul(matrix, chrominos_paint::transform_matrix(f)) } else { matrix };
@@ -338,8 +376,16 @@ impl PageLayout for Laid {
     fn element(&self, doc: &Document, node: NodeId) -> Option<ElementBoxes> {
         let placed = self.boxes.get(&node)?;
         let (vx, vy) = self.viewport_scroll;
-        let client_rects =
-            placed.iter().map(|p| if p.fixed { [p.rect.x, p.rect.y, p.rect.width, p.rect.height] } else { [p.rect.x - vx, p.rect.y - vy, p.rect.width, p.rect.height] }).collect();
+        let client_rects = placed
+            .iter()
+            .map(|p| {
+                if p.fixed {
+                    [p.rect.x, p.rect.y, p.rect.width, p.rect.height]
+                } else {
+                    [p.rect.x - vx, p.rect.y - vy, p.rect.width, p.rect.height]
+                }
+            })
+            .collect();
         let bounds = self.bounds(node)?;
         let is_root = doc.document_element() == Some(node);
 
@@ -369,7 +415,8 @@ impl PageLayout for Laid {
         } else if let Some(f) = frag {
             // A table's box is its wrapper, which has no border: Chrome
             // gives its border box as the client area.
-            let table = matches!(f.style.display, chrominos_css::properties::Display::Table | chrominos_css::properties::Display::InlineTable);
+            let table =
+                matches!(f.style.display, chrominos_css::properties::Display::Table | chrominos_css::properties::Display::InlineTable);
             let pb = if table { f.border_box } else { padding_box(f) };
             let bw = f.style.border_width;
             let (sx, sy) = self.scroll_offsets.get(&node).copied().unwrap_or_default();
@@ -398,7 +445,14 @@ impl PageLayout for Laid {
     }
 
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>> {
-        crate::computed_style::Resolver { doc, styles: &self.styles, root: self.result.root.as_ref(), index: self.index(), viewport: self.viewport }.resolve(node)
+        crate::computed_style::Resolver {
+            doc,
+            styles: &self.styles,
+            root: self.result.root.as_ref(),
+            index: self.index(),
+            viewport: self.viewport,
+        }
+        .resolve(node)
     }
 }
 

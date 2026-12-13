@@ -96,7 +96,12 @@ fn kept(origin: &str) -> bool {
 /// `origin`'s items as JSON pairs, or `None` when its area is the page's
 /// own.
 pub(crate) fn load(origin: &str) -> Option<String> {
-    kept(origin).then(|| serde_json::Value::Array(lock().get(origin).map_or_else(Vec::new, |items| items.iter().map(|(k, v)| serde_json::json!([k, v])).collect())).to_string())
+    kept(origin).then(|| {
+        serde_json::Value::Array(
+            lock().get(origin).map_or_else(Vec::new, |items| items.iter().map(|(k, v)| serde_json::json!([k, v])).collect()),
+        )
+        .to_string()
+    })
 }
 
 /// Sets an item.
@@ -138,7 +143,10 @@ mod tests {
     #[test]
     fn areas_survive_a_round_trip_through_the_file_format() {
         let mut a = Areas::new();
-        a.insert("https://www.youtube.com".into(), vec![("yt-player-bandwidth".into(), "{\"data\":\"x\"}".into()), ("b".into(), "é\n".into())]);
+        a.insert(
+            "https://www.youtube.com".into(),
+            vec![("yt-player-bandwidth".into(), "{\"data\":\"x\"}".into()), ("b".into(), "é\n".into())],
+        );
         a.insert("https://empty.test".into(), Vec::new());
         let back = parse(&serialise(&a));
         assert_eq!(back.get("https://www.youtube.com"), a.get("https://www.youtube.com"));

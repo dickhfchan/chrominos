@@ -38,7 +38,10 @@ Promise.all(CASES.map((src) => {
 /// Crypto): runs a live session, at `base`, until every case has settled.
 #[allow(dead_code)] // each test binary uses one of the two
 pub fn check_async(suite: &str, cases: &str, expected: &str, base: &str) {
-    let page = format!("<!doctype html><pre id=out></pre><script>{}</script><script>{ASYNC_RUNNER}</script>", cases.replace("</script", "<\\/script"));
+    let page = format!(
+        "<!doctype html><pre id=out></pre><script>{}</script><script>{ASYNC_RUNNER}</script>",
+        cases.replace("</script", "<\\/script")
+    );
     let mut doc = chrominos_html::parse_with_scripting(&page, true);
     let base = url::Url::parse(base).unwrap();
     let (report, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
@@ -59,7 +62,9 @@ pub fn check_async(suite: &str, cases: &str, expected: &str, base: &str) {
 /// `INTL_REPORT`/`JS_ORACLE_REPORT=<file>` also writes them to a file.
 #[allow(dead_code)] // each test binary uses one of the two
 pub fn check(suite: &str, cases: &str, expected: &str, opts: ScriptOptions) {
-    let page = |tail: &str| format!("<!doctype html><pre id=out></pre><script>{}</script><script>{tail}</script>", cases.replace("</script", "<\\/script"));
+    let page = |tail: &str| {
+        format!("<!doctype html><pre id=out></pre><script>{}</script><script>{tail}</script>", cases.replace("</script", "<\\/script"))
+    };
     let mut doc = chrominos_html::parse_with_scripting(&page(RUNNER), true);
     let report = run_scripts(&mut doc, None, &opts);
     assert!(report.errors.is_empty(), "script errors: {:?}", report.errors);
@@ -69,7 +74,9 @@ pub fn check(suite: &str, cases: &str, expected: &str, opts: ScriptOptions) {
 
 /// Compares results `ours` with the oracle's, listing every difference.
 fn compare(suite: &str, cases: &str, ours: &[String], expected: &str) {
-    let page = |tail: &str| format!("<!doctype html><pre id=out></pre><script>{}</script><script>{tail}</script>", cases.replace("</script", "<\\/script"));
+    let page = |tail: &str| {
+        format!("<!doctype html><pre id=out></pre><script>{}</script><script>{tail}</script>", cases.replace("</script", "<\\/script"))
+    };
     let mut doc2 = chrominos_html::parse_with_scripting(&page("document.getElementById('out').textContent = JSON.stringify(CASES)"), true);
     run_scripts(&mut doc2, None, &ScriptOptions::default());
     let sources: Vec<String> = serde_json::from_str(pre_text(&doc2).trim()).unwrap();

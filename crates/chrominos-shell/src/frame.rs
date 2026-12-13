@@ -83,7 +83,14 @@ impl Scene<'_> {
             // `zoom` times larger.
             canvas.push_clip(RectF::new(-ox, self.top - oy, self.width, self.height - self.top));
             canvas.set_scale(self.scale * self.zoom);
-            canvas.draw_scrolled_with(list, FontContext::global(), -ox / self.zoom, (self.top - oy) / self.zoom, self.scroll_y, &mut |c, id, area| embeds.paint_embed(c, id, area));
+            canvas.draw_scrolled_with(
+                list,
+                FontContext::global(),
+                -ox / self.zoom,
+                (self.top - oy) / self.zoom,
+                self.scroll_y,
+                &mut |c, id, area| embeds.paint_embed(c, id, area),
+            );
             canvas.set_scale(self.scale);
             canvas.pop_clip();
         }
@@ -192,7 +199,17 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
     let playing = |id: &usize| c.videos.iter().any(|v| v.0 == *id);
     let embed = |canvas: &mut Canvas, id: usize, area: RectF| c.embeds.paint_embed(canvas, id, area);
     let page_clip = RectF::new(0.0, top * scale, width * scale, (height - top) * scale);
-    let ui_pass = chrominos_gpu::Pass { list: ui_list, scale, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: None, video_holes: false, layer: chrominos_gpu::Layering::All };
+    let ui_pass = chrominos_gpu::Pass {
+        list: ui_list,
+        scale,
+        dx: 0.0,
+        dy: 0.0,
+        scroll_y: 0.0,
+        clip: None,
+        embed: None,
+        video_holes: false,
+        layer: chrominos_gpu::Layering::All,
+    };
 
     // The page's scrolling content in tiles, its fixed and sticky content
     // and the chrome over them (stage 2): a scroll draws only the tiles it
@@ -206,13 +223,34 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
             Some(k) if video_holes => k.videos.iter().copied().filter(playing).collect(),
             _ => Vec::new(),
         };
-        let invalid = same.and_then(|k| chrominos_gfx::damage_scrolled(&k.page, &page_list, 0.0, 0.0, 0.0, 0.0, (width / zoom, 1.0e7), &still));
-        let ui_same = same.and_then(|k| chrominos_gfx::damage(&k.ui, ui_list, 0.0, 0.0, 0.0, (width, height))).is_some_and(|d| d.is_empty());
+        let invalid =
+            same.and_then(|k| chrominos_gfx::damage_scrolled(&k.page, &page_list, 0.0, 0.0, 0.0, 0.0, (width / zoom, 1.0e7), &still));
+        let ui_same =
+            same.and_then(|k| chrominos_gfx::damage(&k.ui, ui_list, 0.0, 0.0, 0.0, (width, height))).is_some_and(|d| d.is_empty());
         // Nothing changed or moved: nothing to draw.
         let idle = ui_same && invalid.as_ref().is_some_and(Vec::is_empty) && same.is_some_and(|k| k.key[4] == scroll_y);
         if !idle {
-            let tiled = chrominos_gpu::TiledPage { list: &page_list, scale: px_per_css, origin: (0.0, top * scale), scroll_y, clip: page_clip, embed: Some(&embed), video_holes, invalid: invalid.as_deref() };
-            let overlay = chrominos_gpu::Pass { list: &page_list, scale: px_per_css, dx: 0.0, dy: top / zoom, scroll_y, clip: Some(page_clip), embed: Some(&embed), video_holes, layer: chrominos_gpu::Layering::Overlay };
+            let tiled = chrominos_gpu::TiledPage {
+                list: &page_list,
+                scale: px_per_css,
+                origin: (0.0, top * scale),
+                scroll_y,
+                clip: page_clip,
+                embed: Some(&embed),
+                video_holes,
+                invalid: invalid.as_deref(),
+            };
+            let overlay = chrominos_gpu::Pass {
+                list: &page_list,
+                scale: px_per_css,
+                dx: 0.0,
+                dy: top / zoom,
+                scroll_y,
+                clip: Some(page_clip),
+                embed: Some(&embed),
+                video_holes,
+                layer: chrominos_gpu::Layering::Overlay,
+            };
             gpu.draw_tiled(&tiled, &[overlay, ui_pass], fonts, pw, ph, Color::WHITE);
         }
         let holes = gpu.video_holes().to_vec();
@@ -241,7 +279,12 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
                     // Whole device pixels, a pixel beyond what changed.
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let px = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
-                    [px((r.x * scale).floor() - 1.0, pw), px((r.y * scale).floor() - 1.0, ph), px(((r.x + r.w) * scale).ceil() + 1.0, pw), px(((r.y + r.h) * scale).ceil() + 1.0, ph)]
+                    [
+                        px((r.x * scale).floor() - 1.0, pw),
+                        px((r.y * scale).floor() - 1.0, ph),
+                        px(((r.x + r.w) * scale).ceil() + 1.0, pw),
+                        px(((r.y + r.h) * scale).ceil() + 1.0, ph),
+                    ]
                 })
                 .collect::<Vec<_>>()
         })
@@ -249,7 +292,17 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
 
     let mut passes = Vec::with_capacity(2);
     if c.page.is_some() {
-        passes.push(chrominos_gpu::Pass { list: &page_list, scale: px_per_css, dx: 0.0, dy: top / zoom, scroll_y, clip: Some(page_clip), embed: Some(&embed), video_holes, layer: chrominos_gpu::Layering::All });
+        passes.push(chrominos_gpu::Pass {
+            list: &page_list,
+            scale: px_per_css,
+            dx: 0.0,
+            dy: top / zoom,
+            scroll_y,
+            clip: Some(page_clip),
+            embed: Some(&embed),
+            video_holes,
+            layer: chrominos_gpu::Layering::All,
+        });
     }
     passes.push(ui_pass);
     // Nothing changed: nothing to draw.
@@ -278,7 +331,9 @@ fn performance_cores() -> Option<usize> {
     let mut len = std::mem::size_of::<libc::c_int>();
     // SAFETY: a NUL-terminated name, and an int-sized out buffer whose
     // size is passed.
-    let ok = unsafe { libc::sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &raw mut len, std::ptr::null_mut(), 0) } == 0;
+    let ok =
+        unsafe { libc::sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &raw mut len, std::ptr::null_mut(), 0) }
+            == 0;
     usize::try_from(n).ok().filter(|n| ok && *n > 0)
 }
 
@@ -414,7 +469,15 @@ impl Retained {
     ///
     /// # Errors
     /// Fails for a zero-sized window.
-    pub fn compose(kept: &mut Option<Retained>, browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32, video_holes: bool) -> Result<(), GfxError> {
+    pub fn compose(
+        kept: &mut Option<Retained>,
+        browser: &Browser,
+        ui: &BrowserUi,
+        width: f32,
+        height: f32,
+        scale: f32,
+        video_holes: bool,
+    ) -> Result<(), GfxError> {
         let top = BrowserUi::top_height();
         let fonts = FontContext::global();
         let tab = browser.tabs.get(browser.active);
@@ -447,10 +510,11 @@ impl Retained {
         };
         let damage = kept.as_ref().filter(|k| k.key[..4] == key[..4]).and_then(|k| {
             let view = (width / zoom, height / zoom);
-            let mut rects: Vec<RectF> = chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, top / zoom, k.key[4], scroll_y, view, &still)?
-                .into_iter()
-                .map(|r| RectF::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom).intersect(&page_area))
-                .collect();
+            let mut rects: Vec<RectF> =
+                chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, top / zoom, k.key[4], scroll_y, view, &still)?
+                    .into_iter()
+                    .map(|r| RectF::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom).intersect(&page_area))
+                    .collect();
             // The band the scroll uncovered, and a few rows more: what was
             // drawn against the old view's edge is anti-aliased against
             // that clip, and is drawn again.
@@ -476,7 +540,8 @@ impl Retained {
         // Only when the rest is repainted from the moved pixels.
         let shift = if damage.is_some() { shift } else { 0 };
 
-        let scene = Scene { page: page.map(|v| (&*v.list, &*v.embeds)), ui: &ui_list, width, height, top, zoom, scale, scroll_y, video_holes };
+        let scene =
+            Scene { page: page.map(|v| (&*v.list, &*v.embeds)), ui: &ui_list, width, height, top, zoom, scale, scroll_y, video_holes };
         if let (Some(k), Some(rects)) = (kept.as_mut(), damage) {
             k.canvas.set_scale(scale);
             k.canvas.set_video_holes(video_holes);
@@ -497,7 +562,12 @@ impl Retained {
                     // Whole device pixels, a pixel beyond what changed.
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let px = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
-                    [px((r.x * scale).floor() - 1.0, cw), px((r.y * scale).floor() - 1.0, ch), px(((r.x + r.w) * scale).ceil() + 1.0, cw), px(((r.y + r.h) * scale).ceil() + 1.0, ch)]
+                    [
+                        px((r.x * scale).floor() - 1.0, cw),
+                        px((r.y * scale).floor() - 1.0, ch),
+                        px(((r.x + r.w) * scale).ceil() + 1.0, cw),
+                        px(((r.y + r.h) * scale).ceil() + 1.0, ch),
+                    ]
                 })
                 .collect();
             raster(&mut k.canvas, &scene, &regions);
@@ -535,10 +605,22 @@ impl Retained {
                     && let Some(f) = fresh
                 {
                     let w = k.canvas.width() as usize;
-                    let bad: Vec<usize> = k.canvas.data().chunks(4).zip(f.canvas.data().chunks(4)).enumerate().filter(|(_, (x, y))| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 8)).map(|(i, _)| i).collect();
+                    let bad: Vec<usize> = k
+                        .canvas
+                        .data()
+                        .chunks(4)
+                        .zip(f.canvas.data().chunks(4))
+                        .enumerate()
+                        .filter(|(_, (x, y))| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 8))
+                        .map(|(i, _)| i)
+                        .collect();
                     if !bad.is_empty() {
                         let (y0, y1) = (bad.iter().map(|i| i / w).min().unwrap_or(0), bad.iter().map(|i| i / w).max().unwrap_or(0));
-                        eprintln!("[damage-check] {} px differ, rows {y0}..{y1}; scroll {scroll_y}, shift {shift}, rects {:?}", bad.len(), k.damage);
+                        eprintln!(
+                            "[damage-check] {} px differ, rows {y0}..{y1}; scroll {scroll_y}, shift {shift}, rects {:?}",
+                            bad.len(),
+                            k.damage
+                        );
                     }
                 }
             }
@@ -608,7 +690,8 @@ mod tests {
             let mut fresh_gpu = chrominos_gpu::GpuRaster::new().unwrap();
             draw_gpu(&mut fresh_gpu, &mut None, &commit, false);
             let fresh = fresh_gpu.read_frame();
-            let bad = scrolled.chunks(4).zip(fresh.chunks(4)).filter(|(a, f)| a.iter().zip(f.iter()).any(|(p, q)| p.abs_diff(*q) > 1)).count();
+            let bad =
+                scrolled.chunks(4).zip(fresh.chunks(4)).filter(|(a, f)| a.iter().zip(f.iter()).any(|(p, q)| p.abs_diff(*q) > 1)).count();
             assert_eq!(bad, 0, "scrolled to {y}");
         }
     }
@@ -622,7 +705,11 @@ mod tests {
         assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
         assert_eq!(b.wheel(300.0, 50.0, 0.0, -40.0), crate::browser::Scrolled::Nothing, "at the top already");
         let before = b.active_page().unwrap().view().list.clone();
-        assert_eq!(b.wheel(50.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Page, "the scrollable box under the pointer: the page decides");
+        assert_eq!(
+            b.wheel(50.0, 50.0, 0.0, 40.0),
+            crate::browser::Scrolled::Page,
+            "the scrollable box under the pointer: the page decides"
+        );
         assert_eq!(b.wheel(300.0, 50.0, 0.0, 40.0), crate::browser::Scrolled::Viewport, "elsewhere the viewport scrolls at once");
         assert!((b.active_tab().scroll_y - 40.0).abs() < 0.01);
         // The box scrolled on the page's thread: the view shows it.
@@ -650,10 +737,23 @@ mod tests {
             partial += usize::from(k.damage().is_some());
             let fresh = compose(&b, &ui, w, h, scale).unwrap();
             let (a, f) = (k.canvas().data(), fresh.data());
-            let bad: Vec<usize> = a.chunks(4).zip(f.chunks(4)).enumerate().filter(|(_, (x, y))| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 2)).map(|(i, _)| i).collect();
+            let bad: Vec<usize> = a
+                .chunks(4)
+                .zip(f.chunks(4))
+                .enumerate()
+                .filter(|(_, (x, y))| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 2))
+                .map(|(i, _)| i)
+                .collect();
             if !bad.is_empty() {
                 let rows: std::collections::BTreeSet<usize> = bad.iter().map(|i| i / 800).collect();
-                eprintln!("dy {dy}: {} px differ, rows {:?}, x {}..{}, damage {:?}", bad.len(), rows, bad.iter().map(|i| i % 800).min().unwrap(), bad.iter().map(|i| i % 800).max().unwrap(), k.damage());
+                eprintln!(
+                    "dy {dy}: {} px differ, rows {:?}, x {}..{}, damage {:?}",
+                    bad.len(),
+                    rows,
+                    bad.iter().map(|i| i % 800).min().unwrap(),
+                    bad.iter().map(|i| i % 800).max().unwrap(),
+                    k.damage()
+                );
             }
             // A few edge pixels may round differently: bands are drawn at
             // their own offsets. A missed repaint is thousands.

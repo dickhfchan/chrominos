@@ -448,14 +448,7 @@ fn d50_to_d65(c: [f64; 3]) -> [f64; 3] {
     )
 }
 fn d65_to_d50(c: [f64; 3]) -> [f64; 3] {
-    mat(
-        [
-            [1.047_929_8, 0.022_946_8, -0.050_192_2],
-            [0.029_627_8, 0.990_434_4, -0.017_073_8],
-            [-0.009_243_0, 0.015_055_2, 0.751_874_3],
-        ],
-        c,
-    )
+    mat([[1.047_929_8, 0.022_946_8, -0.050_192_2], [0.029_627_8, 0.990_434_4, -0.017_073_8], [-0.009_243_0, 0.015_055_2, 0.751_874_3]], c)
 }
 const D50: [f64; 3] = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585];
 const LAB_E: f64 = 216.0 / 24_389.0;
@@ -475,11 +468,7 @@ fn xyz_d50_to_lab(c: [f64; 3]) -> [f64; 3] {
 }
 fn oklab_to_lin(c: [f64; 3]) -> [f64; 3] {
     let lms = mat(
-        [
-            [1.0, 0.396_337_777_4, 0.215_803_757_3],
-            [1.0, -0.105_561_345_8, -0.063_854_172_8],
-            [1.0, -0.089_484_177_5, -1.291_485_548],
-        ],
+        [[1.0, 0.396_337_777_4, 0.215_803_757_3], [1.0, -0.105_561_345_8, -0.063_854_172_8], [1.0, -0.089_484_177_5, -1.291_485_548]],
         c,
     )
     .map(|v| v * v * v);
@@ -660,7 +649,13 @@ fn color_mix(args: &[Token]) -> Option<Rgba> {
             x2[h] = x1[h];
         }
         let d = x2[h] - x1[h];
-        let shorter = if d > 180.0 { -360.0 } else if d < -180.0 { 360.0 } else { 0.0 };
+        let shorter = if d > 180.0 {
+            -360.0
+        } else if d < -180.0 {
+            360.0
+        } else {
+            0.0
+        };
         let adjust = if longer { if d.abs() < 180.0 && d != 0.0 { -d.signum() * 360.0 } else { 0.0 } } else { shorter };
         x2[h] += adjust;
     }
@@ -802,7 +797,10 @@ mod tests {
     #[test]
     fn color_mix() {
         assert_eq!(rgba("color-mix(in oklab, black 40%, transparent)"), Rgba { r: 0, g: 0, b: 0, a: 102 });
-        assert!(close(rgba("color-mix(in oklab,#155dfc 50%,transparent)"), Rgba { r: 0x15, g: 0x5d, b: 0xfc, a: 128 }), "premultiplied: the colour keeps its hue");
+        assert!(
+            close(rgba("color-mix(in oklab,#155dfc 50%,transparent)"), Rgba { r: 0x15, g: 0x5d, b: 0xfc, a: 128 }),
+            "premultiplied: the colour keeps its hue"
+        );
         assert_eq!(rgba("color-mix(in srgb, red, blue)"), Rgba::rgb(128, 0, 128));
         assert_eq!(rgba("color-mix(in srgb, red 25%, blue)"), Rgba::rgb(64, 0, 191));
         assert_eq!(rgba("color-mix(in srgb, red 20%, blue 20%)").a, 102, "percentages under 100% scale alpha");

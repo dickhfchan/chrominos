@@ -11,5 +11,10 @@ mod common;
 
 #[test]
 fn traversal_matches_chrome() {
-    common::check("traversal", include_str!("traversal/cases.js"), include_str!("traversal/expected.json"), chrominos_js::ScriptOptions::default());
+    common::check(
+        "traversal",
+        include_str!("traversal/cases.js"),
+        include_str!("traversal/expected.json"),
+        chrominos_js::ScriptOptions::default(),
+    );
 }

@@ -22,8 +22,8 @@
 use crate::{Page, find_fragment, hit_test, resolve};
 use chrominos_dom::{NodeData, NodeId};
 use chrominos_gfx::{Color, DisplayItem, RectF};
-use chrominos_layout::{BoxFragment, Fragment, TextFragment};
 use chrominos_js::{Key, Navigation, UserInput};
+use chrominos_layout::{BoxFragment, Fragment, TextFragment};
 use chrominos_net::Url;
 
 /// A key that edits the focused text control.
@@ -422,7 +422,11 @@ impl Page {
     }
 
     fn finish_task(&mut self, outcome: chrominos_js::InputOutcome, frames_changed: bool) -> PageAction {
-        let changed = outcome.dom_changed || outcome.focus.is_some() || !outcome.scrolls.is_empty() || frames_changed || self.document.interaction.focus != self.styled_focus;
+        let changed = outcome.dom_changed
+            || outcome.focus.is_some()
+            || !outcome.scrolls.is_empty()
+            || frames_changed
+            || self.document.interaction.focus != self.styled_focus;
         match self.apply_script_outcome(outcome).action {
             Some(action) => action,
             None if changed => PageAction::Repaint,
@@ -503,7 +507,9 @@ impl Page {
             self.set_scroll_offset(node, x, y);
         }
         match outcome.focus {
-            Some(Some(n)) if self.control_ancestor(n).is_some_and(|(c, ty)| c == n && matches!(ty, ControlType::Text | ControlType::TextArea)) => {
+            Some(Some(n))
+                if self.control_ancestor(n).is_some_and(|(c, ty)| c == n && matches!(ty, ControlType::Text | ControlType::TextArea)) =>
+            {
                 let caret = self.control_value(n).chars().count();
                 self.focus = Some(Focus { node: n, caret });
                 self.repaint();
@@ -519,7 +525,11 @@ impl Page {
             Some(Navigation::SubmitForm(form, submitter)) => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
             None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
         };
-        ScriptResult { allowed: outcome.default_allowed, changed: outcome.dom_changed || scrolled, action: action.filter(|a| !matches!(a, PageAction::Repaint)) }
+        ScriptResult {
+            allowed: outcome.default_allowed,
+            changed: outcome.dom_changed || scrolled,
+            action: action.filter(|a| !matches!(a, PageAction::Repaint)),
+        }
     }
 
     fn is_connected(&self, node: NodeId) -> bool {
@@ -573,7 +583,8 @@ impl Page {
             return false;
         }
         let (top, bottom) = (top.max(clip.y), bottom.min(clip.bottom()));
-        std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
+        std::sync::Arc::make_mut(&mut self.display_list)
+            .push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
         false
     }
 
@@ -756,7 +767,11 @@ impl Page {
             return None;
         }
         let action = submitter.and_then(|s| self.element(s).attr("formaction")).or_else(|| fel.attr("action")).unwrap_or_default();
-        let mut url = if action.trim().is_empty() { self.url.clone()? } else { resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), action.trim())? };
+        let mut url = if action.trim().is_empty() {
+            self.url.clone()?
+        } else {
+            resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), action.trim())?
+        };
         if !matches!(url.scheme(), "http" | "https" | "file") {
             return None;
         }
@@ -990,12 +1005,8 @@ fn locate(src: &chrominos_dom::Document, node: NodeId, dst: &chrominos_dom::Docu
     };
     let key = ancestry(src, node);
     let similar = |d: &chrominos_dom::Document| -> Vec<NodeId> {
-        elements(d)
-            .into_iter()
-            .filter(|&n| d.node(n).as_element().and_then(|e| e.attr("name")) == name && ancestry(d, n) == key)
-            .collect()
+        elements(d).into_iter().filter(|&n| d.node(n).as_element().and_then(|e| e.attr("name")) == name && ancestry(d, n) == key).collect()
     };
     let k = similar(src).iter().position(|&n| n == node)?;
     similar(dst).get(k).copied()
 }
-

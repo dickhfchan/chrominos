@@ -207,7 +207,19 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, pending_url: None, previewing: false, favicon: None, favicon_nav: 0 });
+        self.tabs.push(Tab {
+            id,
+            page: None,
+            history: Vec::new(),
+            index: 0,
+            scroll_y: 0.0,
+            loading: false,
+            pending_nav: 0,
+            pending_url: None,
+            previewing: false,
+            favicon: None,
+            favicon_nav: 0,
+        });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
     }
@@ -275,7 +287,8 @@ impl Browser {
         // Rare, and the answer decides what loads: the browser waits for
         // the page here.
         let u = url.clone();
-        let Some((true, scroll)) = tab.page.as_ref().and_then(|h| h.call(move |p| (p.navigate_fragment(&u), p.take_scroll_request()))) else {
+        let Some((true, scroll)) = tab.page.as_ref().and_then(|h| h.call(move |p| (p.navigate_fragment(&u), p.take_scroll_request())))
+        else {
             return false;
         };
         if tab.history.get(tab.index) != Some(url) {
@@ -533,7 +546,12 @@ impl Browser {
         ui.tabs = self
             .tabs
             .iter()
-            .map(|t| TabModel { title: t.title(), url: t.url().map(Url::to_string).unwrap_or_default(), loading: t.loading, favicon: t.favicon.clone() })
+            .map(|t| TabModel {
+                title: t.title(),
+                url: t.url().map(Url::to_string).unwrap_or_default(),
+                loading: t.loading,
+                favicon: t.favicon.clone(),
+            })
             .collect();
         ui.active = self.active;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -672,7 +690,14 @@ mod tests {
 
     #[test]
     fn new_tab_page_renders() {
-        let req = LoadRequest { tab_id: 1, nav_id: 1, url: url(NEW_TAB_URL), viewport: Viewport::new(800, 600), post: None, context: chrominos_engine::NavigationContext::default() };
+        let req = LoadRequest {
+            tab_id: 1,
+            nav_id: 1,
+            url: url(NEW_TAB_URL),
+            viewport: Viewport::new(800, 600),
+            post: None,
+            context: chrominos_engine::NavigationContext::default(),
+        };
         assert_eq!(execute(&req).unwrap().title(), "New Tab");
     }
 }

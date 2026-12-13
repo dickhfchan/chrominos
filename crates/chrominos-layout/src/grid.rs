@@ -153,7 +153,15 @@ fn repeat_size(t: &GridTrackSize, basis: Option<f32>) -> f32 {
 /// Builds one axis of the explicit grid. `avail`/`max_avail` size
 /// `auto-fill` repetitions; `area_tracks` is how many tracks the template
 /// areas need on this axis and `area_lines` the names they add.
-fn explicit(list: &GridTrackList, avail: Option<f32>, max_avail: Option<f32>, min_avail: f32, gap: f32, area_tracks: usize, area_lines: &[(String, i32, i32)]) -> Explicit {
+fn explicit(
+    list: &GridTrackList,
+    avail: Option<f32>,
+    max_avail: Option<f32>,
+    min_avail: f32,
+    gap: f32,
+    area_tracks: usize,
+    area_lines: &[(String, i32, i32)],
+) -> Explicit {
     let mut tracks = list.tracks.clone();
     let mut names: Vec<Vec<String>> = if list.line_names.is_empty() { vec![Vec::new(); tracks.len() + 1] } else { list.line_names.clone() };
     let mut auto_fit = None;
@@ -474,7 +482,8 @@ fn spread(tracks: &[Track], which: &[usize], mut extra: f32, of_limit: bool, bey
     if which.is_empty() || extra <= 0.0 {
         return;
     }
-    let current = |i: usize| if of_limit { if tracks[i].limit.is_finite() { tracks[i].limit } else { tracks[i].base } } else { tracks[i].base };
+    let current =
+        |i: usize| if of_limit { if tracks[i].limit.is_finite() { tracks[i].limit } else { tracks[i].base } } else { tracks[i].base };
     let mut add = vec![0.0f32; which.len()];
     if !of_limit {
         // Up to the growth limits.
@@ -581,7 +590,8 @@ fn size_tracks(tracks: &mut [Track], items: &[((usize, usize), Contribution)], g
                     spread(tracks, &beyond, want - after, true, true, &mut planned_base);
                 }
                 let intrinsic_max: Vec<usize> = range.iter().copied().filter(|&i| tracks[i].max.is_intrinsic()).collect();
-                let have_l: f32 = range.iter().map(|&i| if tracks[i].limit.is_finite() { tracks[i].limit } else { tracks[i].base }).sum::<f32>() + g;
+                let have_l: f32 =
+                    range.iter().map(|&i| if tracks[i].limit.is_finite() { tracks[i].limit } else { tracks[i].base }).sum::<f32>() + g;
                 spread(tracks, &intrinsic_max, c.max_content - have_l, true, true, &mut planned_limit);
             }
             for (i, t) in tracks.iter_mut().enumerate() {
@@ -751,7 +761,10 @@ fn align_of(item: &ComputedStyle, cs: &ComputedStyle) -> ItemAlignment {
 /// no `auto` margins.
 fn stretches(a: ItemAlignment, b: &LayoutBox, size_auto: bool, margins: [Option<f32>; 2]) -> bool {
     let normal_stretches = b.replaced.is_none();
-    (a == ItemAlignment::Stretch || (a == ItemAlignment::Normal && normal_stretches)) && size_auto && margins[0].is_some() && margins[1].is_some()
+    (a == ItemAlignment::Stretch || (a == ItemAlignment::Normal && normal_stretches))
+        && size_auto
+        && margins[0].is_some()
+        && margins[1].is_some()
 }
 
 /// The item's content-box width in an area `area_w` wide.
@@ -781,7 +794,14 @@ fn item_width(ctx: &LayoutContext<'_>, b: &LayoutBox, cs: &ComputedStyle, area_w
 
 /// Lays an item out as an independent formatting context at the given
 /// content width (and height), with its margin box at (0, 0).
-fn layout_item<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, area_w: f32, area_h: Option<f32>, width: f32, height: Option<f32>) -> BlockOutput<'b> {
+fn layout_item<'b>(
+    ctx: &LayoutContext<'_>,
+    b: &'b LayoutBox,
+    area_w: f32,
+    area_h: Option<f32>,
+    width: f32,
+    height: Option<f32>,
+) -> BlockOutput<'b> {
     let height = height.or_else(|| {
         let (nw, nh) = b.replaced?;
         (b.style.height.is_auto() && nw > 0.0).then(|| width * nh / nw)
@@ -841,7 +861,14 @@ struct Prepared<'b> {
 }
 
 /// Steps 1–2 and the column-axis track sizing, against `avail_w`.
-fn prepare<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, width: Avail, height: Option<f32>, max_height: Option<f32>, min_height: f32) -> Prepared<'b> {
+fn prepare<'b>(
+    ctx: &LayoutContext<'_>,
+    b: &'b LayoutBox,
+    width: Avail,
+    height: Option<f32>,
+    max_height: Option<f32>,
+    min_height: f32,
+) -> Prepared<'b> {
     let cs = &b.style;
     let w = match width {
         Avail::Definite(w) => Some(w),
@@ -1057,7 +1084,14 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Grid
 /// Where the lines of an absolutely positioned child's grid position lie
 /// on one axis, from the content box's start; `None` for `auto` and for a
 /// line that does not exist (§9.2).
-fn abs_lines(start: &GridLine, end: &GridLine, ex: &Explicit, before: usize, offsets: &[f32], tracks: &[Track]) -> (Option<f32>, Option<f32>) {
+fn abs_lines(
+    start: &GridLine,
+    end: &GridLine,
+    ex: &Explicit,
+    before: usize,
+    offsets: &[f32],
+    tracks: &[Track],
+) -> (Option<f32>, Option<f32>) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let span = |l: &GridLine| if let GridLine::Span(n, _) = l { Some((*n).min(1000) as i32) } else { None };
     let (mut s, mut e) = (resolve_line(start, true, ex), resolve_line(end, false, ex));

@@ -44,7 +44,9 @@ impl AudioTrack {
         let size = bytes.len() as u64;
         let mut reader = mp4::Mp4Reader::read_header(Cursor::new(bytes), size).map_err(|e| format!("not an MP4 file: {e}"))?;
         let movie_timescale = reader.timescale().max(1);
-        let Some((id, track)) = reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::AAC)).map(|(id, t)| (*id, t)) else {
+        let Some((id, track)) =
+            reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::AAC)).map(|(id, t)| (*id, t))
+        else {
             return Ok(None);
         };
         let esds = track.trak.mdia.minf.stbl.stsd.mp4a.as_ref().and_then(|a| a.esds.as_ref()).ok_or("no AAC configuration")?;
@@ -64,7 +66,8 @@ impl AudioTrack {
             .with_sample_rate(rate)
             .with_channels(if channels == 1 { Channels::FRONT_LEFT } else { Channels::FRONT_LEFT | Channels::FRONT_RIGHT })
             .with_extra_data(Box::new(asc));
-        let decoder = symphonia_codec_aac::AacDecoder::try_new(&params, &DecoderOptions::default()).map_err(|e| format!("AAC decoder: {e}"))?;
+        let decoder =
+            symphonia_codec_aac::AacDecoder::try_new(&params, &DecoderOptions::default()).map_err(|e| format!("AAC decoder: {e}"))?;
         let timescale = track.timescale().max(1);
         let edit = track
             .trak
@@ -156,7 +159,17 @@ impl Resampler {
     /// One input frame mapped to the output's channels: mono to every
     /// channel, stereo to the first two, more channels' first two kept.
     fn map(&self, frame: &[f32]) -> Vec<f32> {
-        (0..self.to_channels).map(|c| if c >= 2 { 0.0 } else if self.from_channels == 1 { frame[0] } else { frame[c] }).collect()
+        (0..self.to_channels)
+            .map(|c| {
+                if c >= 2 {
+                    0.0
+                } else if self.from_channels == 1 {
+                    frame[0]
+                } else {
+                    frame[c]
+                }
+            })
+            .collect()
     }
 
     /// Converts one packet, appending to `out`.
@@ -300,7 +313,12 @@ mod tests {
         let (a, b) = (&left[4410..39690], &left[48510..83790]);
         assert!((frequency(a, 44100) - 440.0).abs() < 3.0, "{}", frequency(a, 44100));
         assert!((frequency(b, 44100) - 880.0).abs() < 3.0, "{}", frequency(b, 44100));
-        assert!((peak(a) - 0.5).abs() < 0.02 && (peak(&right[4410..39690]) - 0.25).abs() < 0.02, "{} {}", peak(a), peak(&right[4410..39690]));
+        assert!(
+            (peak(a) - 0.5).abs() < 0.02 && (peak(&right[4410..39690]) - 0.25).abs() < 0.02,
+            "{} {}",
+            peak(a),
+            peak(&right[4410..39690])
+        );
         // The tone starts at time zero: silence would mean the priming
         // was not trimmed.
         assert!(peak(&left[..441]) > 0.1, "sound in the first 10 ms");
@@ -381,7 +399,12 @@ mod tests {
     fn matches_the_platform_decoder() {
         let wav = std::env::temp_dir().join(format!("chrominos-tone-{}.wav", std::process::id()));
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/tone-aac.m4a");
-        let ok = std::process::Command::new("afconvert").args(["-f", "WAVE", "-d", "LEF32"]).arg(&src).arg(&wav).status().is_ok_and(|s| s.success());
+        let ok = std::process::Command::new("afconvert")
+            .args(["-f", "WAVE", "-d", "LEF32"])
+            .arg(&src)
+            .arg(&wav)
+            .status()
+            .is_ok_and(|s| s.success());
         assert!(ok, "afconvert failed");
         let bytes = std::fs::read(&wav).unwrap();
         let _ = std::fs::remove_file(&wav);
@@ -411,7 +434,8 @@ mod tests {
         let frames = (t.duration * 44100.0).round() as usize;
         assert_eq!(theirs.len(), frames * 2, "the same length");
         let ours = &ours[skip..skip + theirs.len()];
-        let (signal, noise) = theirs.iter().zip(ours).fold((0.0f64, 0.0f64), |(s, n), (a, b)| (s + f64::from(*a).powi(2), n + f64::from(a - b).powi(2)));
+        let (signal, noise) =
+            theirs.iter().zip(ours).fold((0.0f64, 0.0f64), |(s, n), (a, b)| (s + f64::from(*a).powi(2), n + f64::from(a - b).powi(2)));
         let snr = 10.0 * (signal / noise.max(1e-30)).log10();
         assert!(snr > 90.0, "signal to noise {snr:.1} dB");
     }

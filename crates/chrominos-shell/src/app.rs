@@ -191,7 +191,8 @@ impl App {
                 return;
             }
             let svg = res.mime_type == "image/svg+xml" || res.body.trim_ascii_start().starts_with(b"<");
-            let icon = if svg { chrominos_gfx::Bitmap::from_svg(&res.text(), 32, 32) } else { chrominos_gfx::Bitmap::decode_icon(&res.body, 32) };
+            let icon =
+                if svg { chrominos_gfx::Bitmap::from_svg(&res.text(), 32, 32) } else { chrominos_gfx::Bitmap::decode_icon(&res.body, 32) };
             if let Ok(icon) = icon {
                 let _ = proxy.send_event(UserEvent::Favicon { tab_id, nav_id, icon: std::sync::Arc::new(icon) });
             }
@@ -290,8 +291,17 @@ impl App {
         // Slow frames, with the layout log (TESTING.md).
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if started.elapsed().as_millis() >= 12 && *LOG.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some()) {
-            let rects = state.frame.as_ref().and_then(frame::Retained::damage).map_or_else(|| "whole".to_owned(), |d| format!("{} rects {:?}", d.len(), d));
-            eprintln!("[paint] {} ms, of which {} ms to draw and {} ms to copy; {pw}x{ph} px; {rects}", started.elapsed().as_millis(), drawn.as_millis(), (composed - drawn).as_millis());
+            let rects = state
+                .frame
+                .as_ref()
+                .and_then(frame::Retained::damage)
+                .map_or_else(|| "whole".to_owned(), |d| format!("{} rects {:?}", d.len(), d));
+            eprintln!(
+                "[paint] {} ms, of which {} ms to draw and {} ms to copy; {pw}x{ph} px; {rects}",
+                started.elapsed().as_millis(),
+                drawn.as_millis(),
+                (composed - drawn).as_millis()
+            );
         }
     }
 
@@ -686,7 +696,9 @@ impl App {
                             self.ui.omnibox.insert(line.trim());
                         } else {
                             // Into the page's focused field, if it has one.
-                            self.to_active_page(move |p, _| if p.focused_control().is_some() { p.edit(EditKey::Text(line)) } else { PageAction::Ignored });
+                            self.to_active_page(move |p, _| {
+                                if p.focused_control().is_some() { p.edit(EditKey::Text(line)) } else { PageAction::Ignored }
+                            });
                         }
                         None
                     }
@@ -871,7 +883,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Loaded { req, result } => {
                 if std::env::var_os("CHROMINOS_MSG_LOG").is_some_and(|v| v != "0") {
-                    eprintln!("[msg {}] tab {} finished loading {}", chrominos_engine::log_clock(), req.tab_id, req.url.as_str().chars().take(90).collect::<String>());
+                    eprintln!(
+                        "[msg {}] tab {} finished loading {}",
+                        chrominos_engine::log_clock(),
+                        req.tab_id,
+                        req.url.as_str().chars().take(90).collect::<String>()
+                    );
                 }
                 if self.browser.complete(req.tab_id, req.nav_id, *result, &req.url) {
                     self.update_viewport();
@@ -965,7 +982,13 @@ fn videos(browser: &Browser, holes: &[chrominos_engine::VideoHole]) -> Vec<crate
         .iter()
         .filter_map(|h| {
             let (_, time, picture) = view.videos.iter().find(|f| f.0 == h.id)?;
-            Some(crate::present::Video { id: h.id, frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h], clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h], time: *time, picture: std::sync::Arc::clone(picture) })
+            Some(crate::present::Video {
+                id: h.id,
+                frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h],
+                clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h],
+                time: *time,
+                picture: std::sync::Arc::clone(picture),
+            })
         })
         .collect();
     let ids: Vec<usize> = out.iter().map(|v| v.id).collect();

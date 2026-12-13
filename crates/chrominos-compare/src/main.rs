@@ -222,7 +222,9 @@ fn run_case(opts: &Opts, chrome: &Path, name: &str, url: &str, budget: f64) -> C
         return result;
     }
     let t = Instant::now();
-    let page = chrominos_engine::fixup_url(url).map_err(|e| e.to_string()).and_then(|u| Page::load(&u, Viewport::new(opts.width, opts.height)).map_err(|e| e.to_string()));
+    let page = chrominos_engine::fixup_url(url)
+        .map_err(|e| e.to_string())
+        .and_then(|u| Page::load(&u, Viewport::new(opts.width, opts.height)).map_err(|e| e.to_string()));
     // `CHROMINOS_GPU=1`: rasterised on the GPU (ADR-0036).
     let rendered = page.and_then(|p| match gpu() {
         Some(g) => Ok(gpu_render(g, &p, name, opts.width, opts.height)),
@@ -273,17 +275,52 @@ fn gpu_render(gpu: &std::sync::Mutex<chrominos_gpu::GpuRaster>, page: &Page, nam
     #[allow(clippy::cast_precision_loss)]
     let clip = chrominos_gfx::RectF::new(0.0, 0.0, width as f32, height as f32);
     let mut rgba = if tiled {
-        let page = chrominos_gpu::TiledPage { list, scale: 1.0, origin: (0.0, 0.0), scroll_y: 0.0, clip, embed: Some(&embed), video_holes: false, invalid: None };
-        let overlay = chrominos_gpu::Pass { list, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: Some(clip), embed: Some(&embed), video_holes: false, layer: chrominos_gpu::Layering::Overlay };
+        let page = chrominos_gpu::TiledPage {
+            list,
+            scale: 1.0,
+            origin: (0.0, 0.0),
+            scroll_y: 0.0,
+            clip,
+            embed: Some(&embed),
+            video_holes: false,
+            invalid: None,
+        };
+        let overlay = chrominos_gpu::Pass {
+            list,
+            scale: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+            scroll_y: 0.0,
+            clip: Some(clip),
+            embed: Some(&embed),
+            video_holes: false,
+            layer: chrominos_gpu::Layering::Overlay,
+        };
         g.draw_tiled(&page, &[overlay], fonts, width, height, white);
         g.read_frame()
     } else {
-        let pass = chrominos_gpu::Pass { list, scale: 1.0, dx: 0.0, dy: 0.0, scroll_y: 0.0, clip: None, embed: Some(&embed), video_holes: false, layer: chrominos_gpu::Layering::All };
+        let pass = chrominos_gpu::Pass {
+            list,
+            scale: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+            scroll_y: 0.0,
+            clip: None,
+            embed: Some(&embed),
+            video_holes: false,
+            layer: chrominos_gpu::Layering::All,
+        };
         g.render(&[pass], fonts, width, height, white)
     };
     let s = g.stats();
     if !s.fallback.is_empty() || s.embeds > 0 || !tiled {
-        eprintln!("[gpu] {name}: {}; {} native, fallback {:?}, {} embeds left out", if tiled { "tiled" } else { "not tileable" }, s.native, s.fallback, s.embeds);
+        eprintln!(
+            "[gpu] {name}: {}; {} native, fallback {:?}, {} embeds left out",
+            if tiled { "tiled" } else { "not tileable" },
+            s.native,
+            s.fallback,
+            s.embeds
+        );
     }
     // Straight alpha, as `Image` holds it.
     for px in rgba.chunks_mut(4) {

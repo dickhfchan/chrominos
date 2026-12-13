@@ -132,7 +132,11 @@ pub(crate) fn load_web_fonts(sheets: &[std::sync::Arc<Stylesheet>], env: &MediaE
             used.extend(t.chars());
         }
     }
-    let rules: Vec<_> = sheets.iter().flat_map(|s| s.font_faces(&media)).filter(|r| r.unicode_range.is_empty() || used.iter().any(|&c| r.covers(c))).collect();
+    let rules: Vec<_> = sheets
+        .iter()
+        .flat_map(|s| s.font_faces(&media))
+        .filter(|r| r.unicode_range.is_empty() || used.iter().any(|&c| r.covers(c)))
+        .collect();
     let faces: Vec<Option<FaceId>> = std::thread::scope(|scope| {
         let handles: Vec<_> = rules
             .iter()

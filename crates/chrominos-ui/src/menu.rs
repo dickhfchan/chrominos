@@ -165,7 +165,11 @@ impl BrowserUi {
                     dl.push(DisplayItem::FillCircle { cx, cy, r: r.w / 2.0, color: if hovered(*cmd) { hover } else { Color::WHITE } });
                     for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                         let (x0, y0) = (cx + sx * 6.0, cy + sy * 6.0);
-                        dl.push(DisplayItem::StrokePolyline { points: vec![(x0, y0 - sy * 3.5), (x0, y0), (x0 - sx * 3.5, y0)], width: 1.6, color: t.icon });
+                        dl.push(DisplayItem::StrokePolyline {
+                            points: vec![(x0, y0 - sy * 3.5), (x0, y0), (x0 - sx * 3.5, y0)],
+                            width: 1.6,
+                            color: t.icon,
+                        });
                     }
                 }
                 _ => {}
@@ -174,7 +178,10 @@ impl BrowserUi {
         let label = format!("{}%", self.zoom_percent);
         let w = fonts.shape(&label, font).width;
         push_text(dl, fonts, font, &label, m.zoom_label.0 - w / 2.0, m.zoom_label.1, 80.0, t.text);
-        dl.push(DisplayItem::FillRect { rect: RectF::new(zr.x + zr.w - 52.0, zr.y + 12.0, 1.0, zr.h - 24.0), color: Color::rgb(0xC4, 0xC7, 0xC5) });
+        dl.push(DisplayItem::FillRect {
+            rect: RectF::new(zr.x + zr.w - 52.0, zr.y + 12.0, 1.0, zr.h - 24.0),
+            color: Color::rgb(0xC4, 0xC7, 0xC5),
+        });
         // Command list.
         dl.push(DisplayItem::FillRoundedRect { rect: m.list, radius: 12.0, color: group });
         let rows = m.targets.iter().filter(|(_, c)| ROWS.iter().any(|(rc, _, _)| rc == c));

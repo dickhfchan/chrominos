@@ -5,10 +5,10 @@
 //! during layout — exactly the computed/used value split of CSS 2 §6.1.
 
 use chrominos_css::Rgba;
-use chrominos_css::calc::CalcNode;
 pub use chrominos_css::background::{BgBox, LinearDirection};
-pub use chrominos_css::properties::{BorderCollapse, PointerEvents, Position};
+use chrominos_css::calc::CalcNode;
 pub use chrominos_css::properties::{Appearance, ContentAlignment, FlexDirection, FlexWrap, ItemAlignment, Overflow, OverflowWrap};
+pub use chrominos_css::properties::{BorderCollapse, PointerEvents, Position};
 use chrominos_css::properties::{
     BorderStyle, BoxSizing, Clear, Display, Float, FontFamily, FontStyle, ListStyleType, TextAlign, TextDecorationLine, TextTransform,
     Visibility, WhiteSpace,
@@ -262,7 +262,10 @@ impl ImageLayers {
         let pick = |n: usize| if n == 0 { 0 } else { i % n };
         (
             self.size.get(pick(self.size.len())).copied().unwrap_or(BgSize::Explicit(None, None)),
-            self.position.get(pick(self.position.len())).copied().unwrap_or((LengthPercentage::Percent(0.0), LengthPercentage::Percent(0.0))),
+            self.position
+                .get(pick(self.position.len()))
+                .copied()
+                .unwrap_or((LengthPercentage::Percent(0.0), LengthPercentage::Percent(0.0))),
             self.repeat.get(pick(self.repeat.len())).copied().unwrap_or((true, true)),
         )
     }

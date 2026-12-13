@@ -713,10 +713,16 @@ fn slash(p: &mut Parser<'_>) -> bool {
 /// rows of area strings with optional sizes and line names, then
 /// `/ <columns>`.
 fn grid_template(p: &mut Parser<'_>) -> Parsed {
+    use crate::grid::{TrackList, TrackSize, parse_track_list};
     use PropertyId as P;
     use PropertyValue as V;
-    use crate::grid::{TrackList, TrackSize, parse_track_list};
-    let out = |rows, cols, areas| Some(vec![(P::GridTemplateRows, V::TrackList(rows)), (P::GridTemplateColumns, V::TrackList(cols)), (P::GridTemplateAreas, V::GridAreas(areas))]);
+    let out = |rows, cols, areas| {
+        Some(vec![
+            (P::GridTemplateRows, V::TrackList(rows)),
+            (P::GridTemplateColumns, V::TrackList(cols)),
+            (P::GridTemplateAreas, V::GridAreas(areas)),
+        ])
+    };
     if p.keyword("none") {
         return out(TrackList::default(), TrackList::default(), None);
     }
@@ -770,9 +776,9 @@ fn grid_template(p: &mut Parser<'_>) -> Parsed {
 /// `grid` (CSS Grid 1 §7.8): a `grid-template`, or the auto-flow forms;
 /// it resets the implicit grid properties.
 fn grid_shorthand(p: &mut Parser<'_>) -> Parsed {
+    use crate::grid::{AutoFlow, TrackList, TrackSize, parse_track_list, parse_track_sizes};
     use PropertyId as P;
     use PropertyValue as V;
-    use crate::grid::{AutoFlow, TrackList, TrackSize, parse_track_list, parse_track_sizes};
     let auto_flow = |p: &mut Parser<'_>, column: bool| -> Option<AutoFlow> {
         let (mut seen, mut dense) = (false, false);
         while let Some(k) = p.try_parse(|p| p.ident().filter(|k| k == "auto-flow" || k == "dense")) {
@@ -1298,7 +1304,12 @@ fn longhands_of(name: &str) -> Vec<PropertyId> {
         "columns" | "-webkit-columns" => vec![PropertyId::ColumnWidth, PropertyId::ColumnCount],
         "border-spacing" => vec![PropertyId::BorderSpacingX, PropertyId::BorderSpacingY],
         "overflow" => vec![PropertyId::OverflowX, PropertyId::OverflowY],
-        "transition" | "-webkit-transition" => vec![PropertyId::TransitionProperty, PropertyId::TransitionDuration, PropertyId::TransitionDelay, PropertyId::TransitionTimingFunction],
+        "transition" | "-webkit-transition" => vec![
+            PropertyId::TransitionProperty,
+            PropertyId::TransitionDuration,
+            PropertyId::TransitionDelay,
+            PropertyId::TransitionTimingFunction,
+        ],
         "animation" | "-webkit-animation" => ANIMATION_LONGHANDS.to_vec(),
         "container" => vec![PropertyId::ContainerName, PropertyId::ContainerType],
         "grid-row" => vec![PropertyId::GridRowStart, PropertyId::GridRowEnd],
@@ -1789,7 +1800,8 @@ fn keyword_of(p: &mut Parser<'_>, words: &[&str]) -> Option<String> {
 fn animation_shorthand(p: &mut Parser<'_>) -> Parsed {
     let mut lists: [Vec<PropertyValue>; 8] = Default::default();
     loop {
-        let (mut times, mut eased, mut count, mut direction, mut fill, mut play, mut name) = (Vec::new(), None, None, None, None, None, None);
+        let (mut times, mut eased, mut count, mut direction, mut fill, mut play, mut name) =
+            (Vec::new(), None, None, None, None, None, None);
         let mut any = false;
         while !p.is_exhausted() && !matches!(p.peek(), Some(Token::Comma)) {
             if times.len() < 2
@@ -1843,10 +1855,18 @@ fn animation_shorthand(p: &mut Parser<'_>) -> Parsed {
     // Each longhand's list: the layers' values in order.
     let joined = |items: Vec<PropertyValue>| -> PropertyValue {
         match items.first() {
-            Some(PropertyValue::Names(_)) => PropertyValue::Names(items.into_iter().flat_map(|v| if let PropertyValue::Names(n) = v { n } else { Vec::new() }).collect()),
-            Some(PropertyValue::Times(_)) => PropertyValue::Times(items.into_iter().flat_map(|v| if let PropertyValue::Times(n) = v { n } else { Vec::new() }).collect()),
-            Some(PropertyValue::Easings(_)) => PropertyValue::Easings(items.into_iter().flat_map(|v| if let PropertyValue::Easings(n) = v { n } else { Vec::new() }).collect()),
-            _ => PropertyValue::Numbers(items.into_iter().flat_map(|v| if let PropertyValue::Numbers(n) = v { n } else { Vec::new() }).collect()),
+            Some(PropertyValue::Names(_)) => {
+                PropertyValue::Names(items.into_iter().flat_map(|v| if let PropertyValue::Names(n) = v { n } else { Vec::new() }).collect())
+            }
+            Some(PropertyValue::Times(_)) => {
+                PropertyValue::Times(items.into_iter().flat_map(|v| if let PropertyValue::Times(n) = v { n } else { Vec::new() }).collect())
+            }
+            Some(PropertyValue::Easings(_)) => PropertyValue::Easings(
+                items.into_iter().flat_map(|v| if let PropertyValue::Easings(n) = v { n } else { Vec::new() }).collect(),
+            ),
+            _ => PropertyValue::Numbers(
+                items.into_iter().flat_map(|v| if let PropertyValue::Numbers(n) = v { n } else { Vec::new() }).collect(),
+            ),
         }
     };
     Some(ANIMATION_LONGHANDS.iter().copied().zip(lists.into_iter().map(joined)).collect())
@@ -2103,7 +2123,8 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         // As a flag: whether a column break is forced.
         P::BreakBefore | P::BreakAfter => V::ColumnFill(match p.ident()?.as_str() {
             "column" | "always" => true,
-            "auto" | "avoid" | "avoid-page" | "avoid-column" | "avoid-region" | "page" | "left" | "right" | "recto" | "verso" | "all" | "region" => false,
+            "auto" | "avoid" | "avoid-page" | "avoid-column" | "avoid-region" | "page" | "left" | "right" | "recto" | "verso" | "all"
+            | "region" => false,
             _ => return None,
         }),
         // `normal` is zero.
@@ -2170,7 +2191,11 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             let mut auto = p.keyword("auto");
             let ratio = p.try_parse(|p| {
                 let w = crate::values::parse_number(p).filter(|v| *v >= 0.0)?;
-                let h = if p.try_parse(|p| matches!(p.next()?, Token::Delim('/')).then_some(())).is_some() { crate::values::parse_number(p).filter(|v| *v >= 0.0)? } else { 1.0 };
+                let h = if p.try_parse(|p| matches!(p.next()?, Token::Delim('/')).then_some(())).is_some() {
+                    crate::values::parse_number(p).filter(|v| *v >= 0.0)?
+                } else {
+                    1.0
+                };
                 Some((w, h))
             });
             if !auto {
@@ -2347,7 +2372,8 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::BackgroundClip | P::BackgroundOrigin => V::BackgroundBoxes(crate::background::boxes(p)?),
         P::PointerEvents => V::PointerEvents(match p.ident()?.as_str() {
             "none" => PointerEvents::None,
-            "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible" | "painted" | "fill" | "stroke" | "all" | "bounding-box" => PointerEvents::Auto,
+            "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible" | "painted" | "fill" | "stroke" | "all"
+            | "bounding-box" => PointerEvents::Auto,
             _ => return None,
         }),
     })
@@ -2864,7 +2890,8 @@ fn content(p: &mut Parser<'_>) -> Option<Content> {
                     "attr" => ContentItem::Attr(first?.to_ascii_lowercase()),
                     "counter" | "counters" => {
                         // counter(name [, style]); counters(name, string [, style]).
-                        let mut parts = args.split(|t| matches!(t, Token::Comma)).map(|part| part.iter().find(|t| !matches!(t, Token::Whitespace)));
+                        let mut parts =
+                            args.split(|t| matches!(t, Token::Comma)).map(|part| part.iter().find(|t| !matches!(t, Token::Whitespace)));
                         let Some(Some(Token::Ident(name))) = parts.next() else { return None };
                         let separator = if f == "counters" {
                             let Some(Some(Token::String(sep))) = parts.next() else { return None };
@@ -3032,12 +3059,19 @@ mod tests {
         // FR-CSS-21 (CSS Transitions 1 §2).
         let v = parse("transition", "opacity .2s, transform 100ms ease-in 50ms, 1s cubic-bezier(0.1, 0.7, 1, 0.1) allow-discrete");
         let get = |id| v.iter().find(|d| d.0 == id).map(|d| d.1.clone());
-        assert_eq!(get(PropertyId::TransitionProperty), Some(DeclaredValue::Value(PropertyValue::Names(vec!["opacity".into(), "transform".into(), "all".into()]))));
+        assert_eq!(
+            get(PropertyId::TransitionProperty),
+            Some(DeclaredValue::Value(PropertyValue::Names(vec!["opacity".into(), "transform".into(), "all".into()])))
+        );
         assert_eq!(get(PropertyId::TransitionDuration), Some(DeclaredValue::Value(PropertyValue::Times(vec![0.2, 0.1, 1.0]))));
         assert_eq!(get(PropertyId::TransitionDelay), Some(DeclaredValue::Value(PropertyValue::Times(vec![0.0, 0.05, 0.0]))));
         assert_eq!(
             get(PropertyId::TransitionTimingFunction),
-            Some(DeclaredValue::Value(PropertyValue::Easings(vec![Easing::EASE, Easing::CubicBezier([0.42, 0.0, 1.0, 1.0]), Easing::CubicBezier([0.1, 0.7, 1.0, 0.1])])))
+            Some(DeclaredValue::Value(PropertyValue::Easings(vec![
+                Easing::EASE,
+                Easing::CubicBezier([0.42, 0.0, 1.0, 1.0]),
+                Easing::CubicBezier([0.1, 0.7, 1.0, 0.1])
+            ])))
         );
         assert_eq!(parse("transition", "none").len(), 4);
         // Invalid: a negative duration, `none` in a list, two names, a bare number.
@@ -3046,14 +3080,23 @@ mod tests {
         }
         assert_eq!(parse("transition-duration", "1s, 20ms")[0].1, DeclaredValue::Value(PropertyValue::Times(vec![1.0, 0.02])));
         assert!(parse("transition-duration", "-1s").is_empty());
-        assert_eq!(parse("transition-timing-function", "steps(3, start), linear")[0].1, DeclaredValue::Value(PropertyValue::Easings(vec![Easing::Steps(3, true), Easing::Linear])));
+        assert_eq!(
+            parse("transition-timing-function", "steps(3, start), linear")[0].1,
+            DeclaredValue::Value(PropertyValue::Easings(vec![Easing::Steps(3, true), Easing::Linear]))
+        );
     }
 
     #[test]
     fn logical_properties_map_to_physical_sides() {
         let px = |v| val(PropertyValue::LengthPercentage(LengthPercentage::Length(Length::Px(v))));
-        assert_eq!(parse("padding-inline", "4px"), vec![(PropertyId::Padding(Side::Left), px(4.0)), (PropertyId::Padding(Side::Right), px(4.0))]);
-        assert_eq!(parse("padding-block", "1px 2px"), vec![(PropertyId::Padding(Side::Top), px(1.0)), (PropertyId::Padding(Side::Bottom), px(2.0))]);
+        assert_eq!(
+            parse("padding-inline", "4px"),
+            vec![(PropertyId::Padding(Side::Left), px(4.0)), (PropertyId::Padding(Side::Right), px(4.0))]
+        );
+        assert_eq!(
+            parse("padding-block", "1px 2px"),
+            vec![(PropertyId::Padding(Side::Top), px(1.0)), (PropertyId::Padding(Side::Bottom), px(2.0))]
+        );
         assert_eq!(parse("padding-inline-start", "3px"), vec![(PropertyId::Padding(Side::Left), px(3.0))]);
         assert_eq!(parse("margin-block-end", "auto").len(), 1);
         assert_eq!(parse("inset-inline-end", "0").first().map(|d| d.0), Some(PropertyId::Inset(Side::Right)));
@@ -3064,7 +3107,10 @@ mod tests {
         // With var(), the longhands wait for substitution.
         let v = parse("padding-inline", "calc(var(--spacing) * 4)");
         let ids: Vec<PropertyId> = v.iter().map(|d| d.0).collect();
-        assert!(ids.len() == 2 && ids.contains(&PropertyId::Padding(Side::Left)) && ids.contains(&PropertyId::Padding(Side::Right)), "{ids:?}");
+        assert!(
+            ids.len() == 2 && ids.contains(&PropertyId::Padding(Side::Left)) && ids.contains(&PropertyId::Padding(Side::Right)),
+            "{ids:?}"
+        );
     }
 
     #[test]

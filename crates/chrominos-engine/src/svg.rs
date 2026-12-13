@@ -25,7 +25,15 @@ use std::fmt::Write as _;
 /// The standalone SVG document for the outer `<svg>` element `node`, with a
 /// `width`×`height` viewport.
 pub(crate) fn serialize(doc: &Document, styles: &StyleMap, node: NodeId, width: f32, height: f32) -> String {
-    let mut w = Writer { doc, styles, out: String::new(), ids: HashSet::new(), refs: Vec::new(), in_defs: false, initial: ComputedStyle::initial() };
+    let mut w = Writer {
+        doc,
+        styles,
+        out: String::new(),
+        ids: HashSet::new(),
+        refs: Vec::new(),
+        in_defs: false,
+        initial: ComputedStyle::initial(),
+    };
     w.element(node, Some((width, height)));
     // Pull in what the subtree refers to but doesn't contain.
     let mut defs = String::new();
@@ -155,10 +163,14 @@ impl Writer<'_> {
             let _ = write!(style, ";{prop}:{}", paint(v, s));
         }
         if !self.in_defs {
-            let _ = write!(style, ";stroke-width:{}", match s.stroke_width {
-                chrominos_style::LengthPercentage::Percent(p) => format!("{p}%"),
-                l => format!("{}", l.resolve(0.0)),
-            });
+            let _ = write!(
+                style,
+                ";stroke-width:{}",
+                match s.stroke_width {
+                    chrominos_style::LengthPercentage::Percent(p) => format!("{p}%"),
+                    l => format!("{}", l.resolve(0.0)),
+                }
+            );
         }
         let _ = write!(self.out, " style=\"{}\">", escape(style.trim_start_matches(';')));
         let kids: Vec<NodeId> = self.doc.children(n).collect();

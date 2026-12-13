@@ -77,10 +77,12 @@ pub(crate) fn double_stripes(width: f32) -> (f32, f32) {
 
 /// `subject` cut to the convex polygon `clip` (Sutherland–Hodgman).
 fn clip_polygon(subject: &[Point], clip: &[Point]) -> Vec<Point> {
-    let area: f32 = (0..clip.len()).map(|i| {
-        let (a, b) = (clip[i], clip[(i + 1) % clip.len()]);
-        a.0 * b.1 - b.0 * a.1
-    }).sum();
+    let area: f32 = (0..clip.len())
+        .map(|i| {
+            let (a, b) = (clip[i], clip[(i + 1) % clip.len()]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
     let sign = if area >= 0.0 { 1.0 } else { -1.0 };
     let mut out = subject.to_vec();
     for i in 0..clip.len() {
@@ -111,15 +113,22 @@ fn clip_polygon(subject: &[Point], clip: &[Point]) -> Vec<Point> {
 fn circle(cx: f32, cy: f32, r: f32) -> Vec<Point> {
     const N: usize = 32;
     #[allow(clippy::cast_precision_loss)]
-    (0..N).map(|i| { let a = i as f32 / N as f32 * std::f32::consts::TAU; (cx + r * a.cos(), cy + r * a.sin()) }).collect()
+    (0..N)
+        .map(|i| {
+            let a = i as f32 / N as f32 * std::f32::consts::TAU;
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
 }
 
 /// Whether every point lies in the convex polygon `clip`.
 fn inside(points: &[Point], clip: &[Point]) -> bool {
-    let area: f32 = (0..clip.len()).map(|i| {
-        let (a, b) = (clip[i], clip[(i + 1) % clip.len()]);
-        a.0 * b.1 - b.0 * a.1
-    }).sum();
+    let area: f32 = (0..clip.len())
+        .map(|i| {
+            let (a, b) = (clip[i], clip[(i + 1) % clip.len()]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
     let sign = if area >= 0.0 { 1.0 } else { -1.0 };
     (0..clip.len()).all(|i| {
         let (a, b) = (clip[i], clip[(i + 1) % clip.len()]);
@@ -298,27 +307,25 @@ pub(crate) fn dashed_ring(out: &mut Vec<DisplayItem>, dotted: bool, mid: &RRect,
     // A strip bends, and only convex shapes can be cut to the wedge: one
     // that crosses the wedge's edge is cut piece by piece (`points` has
     // the left side forwards, then the right side backwards).
-    let mut emit = |points: Vec<Point>, convex: bool| {
-        match wedge {
-            Some(w) if !inside(&points, w) => {
-                if convex {
-                    let cut = clip_polygon(&points, w);
-                    if cut.len() >= 3 {
-                        out.push(DisplayItem::FillPolygon { points: cut, color });
-                    }
-                    return;
+    let mut emit = |points: Vec<Point>, convex: bool| match wedge {
+        Some(w) if !inside(&points, w) => {
+            if convex {
+                let cut = clip_polygon(&points, w);
+                if cut.len() >= 3 {
+                    out.push(DisplayItem::FillPolygon { points: cut, color });
                 }
-                let n = points.len() / 2;
-                for k in 0..n.saturating_sub(1) {
-                    let quad = [points[k], points[k + 1], points[2 * n - 2 - k], points[2 * n - 1 - k]];
-                    let cut = clip_polygon(&quad, w);
-                    if cut.len() >= 3 {
-                        out.push(DisplayItem::FillPolygon { points: cut, color });
-                    }
+                return;
+            }
+            let n = points.len() / 2;
+            for k in 0..n.saturating_sub(1) {
+                let quad = [points[k], points[k + 1], points[2 * n - 2 - k], points[2 * n - 1 - k]];
+                let cut = clip_polygon(&quad, w);
+                if cut.len() >= 3 {
+                    out.push(DisplayItem::FillPolygon { points: cut, color });
                 }
             }
-            _ => out.push(DisplayItem::FillPolygon { points, color }),
         }
+        _ => out.push(DisplayItem::FillPolygon { points, color }),
     };
     let h = thickness / 2.0;
     let strip = |from: f32, to: f32| -> Vec<Point> {
@@ -330,7 +337,12 @@ pub(crate) fn dashed_ring(out: &mut Vec<DisplayItem>, dotted: bool, mid: &RRect,
         for (k, d) in ds.iter().enumerate() {
             // The direction at a vertex: of the segment after it, except
             // at the strip's end.
-            let (p, t) = if k + 1 == ds.len() { at(*d) } else { let (p, _) = at(*d); (p, at((*d + 1e-3).min(total)).1) };
+            let (p, t) = if k + 1 == ds.len() {
+                at(*d)
+            } else {
+                let (p, _) = at(*d);
+                (p, at((*d + 1e-3).min(total)).1)
+            };
             left.push((p.0 + t.1 * h, p.1 - t.0 * h));
             right.push((p.0 - t.1 * h, p.1 + t.0 * h));
         }
@@ -388,7 +400,14 @@ mod tests {
     fn clipping_cuts_to_the_trapezoid() {
         let trapezoid = [(0.0, 0.0), (20.0, 0.0), (16.0, 4.0), (4.0, 4.0)];
         let cut = clip_polygon(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)], &trapezoid);
-        let area: f32 = (0..cut.len()).map(|i| { let (a, b) = (cut[i], cut[(i + 1) % cut.len()]); a.0 * b.1 - b.0 * a.1 }).sum::<f32>().abs() / 2.0;
+        let area: f32 = (0..cut.len())
+            .map(|i| {
+                let (a, b) = (cut[i], cut[(i + 1) % cut.len()]);
+                a.0 * b.1 - b.0 * a.1
+            })
+            .sum::<f32>()
+            .abs()
+            / 2.0;
         assert!((area - 8.0).abs() < 1e-3, "half the corner square: {area}");
     }
 }

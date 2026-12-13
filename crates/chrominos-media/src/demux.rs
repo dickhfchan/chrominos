@@ -46,7 +46,9 @@ impl Track {
     pub fn open(bytes: Vec<u8>) -> Result<Option<Self>, String> {
         let size = bytes.len() as u64;
         let mut reader = mp4::Mp4Reader::read_header(Cursor::new(bytes), size).map_err(|e| format!("not an MP4 file: {e}"))?;
-        let Some((id, track)) = reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::H264)).map(|(id, t)| (*id, t)) else {
+        let Some((id, track)) =
+            reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::H264)).map(|(id, t)| (*id, t))
+        else {
             return Ok(None);
         };
         let sps = track.sequence_parameter_set().map_err(|e| format!("no SPS: {e}"))?.to_vec();
@@ -70,7 +72,12 @@ impl Track {
         for n in 1..=count {
             let Some(s) = reader.read_sample(id, n).map_err(|e| format!("sample {n}: {e}"))? else { break };
             let dts = i64::try_from(s.start_time).unwrap_or(i64::MAX);
-            samples.push(Sample { dts, pts: dts + i64::from(s.rendering_offset) - start, duration: i64::from(s.duration), sync: s.is_sync });
+            samples.push(Sample {
+                dts,
+                pts: dts + i64::from(s.rendering_offset) - start,
+                duration: i64::from(s.duration),
+                sync: s.is_sync,
+            });
         }
         if samples.is_empty() {
             return Err("the video track has no samples".into());
@@ -78,18 +85,7 @@ impl Track {
         let end = samples.iter().map(|s| s.pts + s.duration).max().unwrap_or(0);
         #[allow(clippy::cast_precision_loss)]
         let duration = end.max(0) as f64 / f64::from(timescale);
-        Ok(Some(Self {
-            reader,
-            id,
-            timescale,
-            width,
-            height,
-            duration,
-            sps,
-            pps,
-            nal_length_size,
-            samples,
-        }))
+        Ok(Some(Self { reader, id, timescale, width, height, duration, sps, pps, nal_length_size, samples }))
     }
 
     /// The coded bytes of sample `index` (0-based, decoding order): NAL

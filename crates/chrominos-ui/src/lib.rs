@@ -13,10 +13,12 @@
 //! `scripts/compare-ui.sh`.
 
 mod bookmark;
+mod bookmark_all;
 mod bookmark_bar;
 pub use bookmark_bar::{BAR_HEIGHT, BarItem, BarLayout, BarTarget, BookmarkBar};
 mod find;
 pub use bookmark::{BookmarkBubble, BubbleLayout};
+pub use bookmark_all::{BookmarkAllDialog, DialogLayout};
 mod icons;
 pub use find::{FindBar, FindLayout};
 mod menu;
@@ -119,6 +121,18 @@ pub enum UiAction {
     BubbleRemove,
     /// The bubble's Done button.
     BubbleDone,
+    /// The "Bookmark all tabs" dialog, off its controls (it is modal).
+    AllTabsDialog,
+    /// Its name field.
+    AllTabsName,
+    /// Folder row `i` of its tree.
+    AllTabsFolder(usize),
+    /// Its New folder button.
+    AllTabsNewFolder,
+    /// Its Cancel button.
+    AllTabsCancel,
+    /// Its Save button.
+    AllTabsSave,
     /// A button on the bookmarks bar (ADR-0047).
     Bar(BarTarget),
     /// The bookmarks bar between its buttons.
@@ -165,6 +179,8 @@ pub struct BrowserUi {
     pub bookmarked: bool,
     /// The bookmark bubble, while open (ADR-0046).
     pub bookmark_bubble: Option<BookmarkBubble>,
+    /// The "Bookmark all tabs" dialog, while open.
+    pub bookmark_all: Option<BookmarkAllDialog>,
     /// The bookmarks bar, while shown (ADR-0047).
     pub bookmark_bar: Option<BookmarkBar>,
 }
@@ -216,6 +232,7 @@ impl Default for BrowserUi {
             find: None,
             bookmarked: false,
             bookmark_bubble: None,
+            bookmark_all: None,
             bookmark_bar: None,
         }
     }
@@ -325,6 +342,9 @@ impl BrowserUi {
     /// Hit-tests a click at `(x, y)` in window coordinates.
     #[must_use]
     pub fn hit_test(&self, width: f32, x: f32, y: f32) -> Option<UiAction> {
+        if let Some(d) = &self.bookmark_all {
+            return Some(d.hit(width, x, y));
+        }
         if self.menu_open {
             return self.menu_hit_test(width, x, y);
         }

@@ -138,6 +138,8 @@ struct App {
     /// The last press on the page (when and where) and its click count:
     /// presses close in time and place count up (a double click).
     last_press: Option<(std::time::Instant, f32, f32, u8)>,
+    /// Wheel movement over the "Bookmark all tabs" tree not yet a row.
+    all_tabs_wheel: f32,
     /// The pointer is over the page (it was told when it left).
     page_hovered: bool,
     /// The cursor the page last asked for where the pointer is.
@@ -217,6 +219,7 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         cursor: PhysicalPosition::new(0.0, 0.0),
         page_pressed: false,
         last_press: None,
+        all_tabs_wheel: 0.0,
         page_hovered: false,
         page_cursor: CursorIcon::Default,
         devtools: None,
@@ -570,6 +573,35 @@ impl App {
                 self.close_bubble(false);
                 None
             }
+            UiAction::AllTabsDialog => None,
+            UiAction::AllTabsName => {
+                if let Some(d) = &mut self.ui.bookmark_all {
+                    d.name.focused = true;
+                }
+                None
+            }
+            UiAction::AllTabsFolder(i) => {
+                if let Some(d) = &mut self.ui.bookmark_all
+                    && let Some(f) = d.folders.get(i)
+                {
+                    d.folder = f.0;
+                }
+                None
+            }
+            UiAction::AllTabsNewFolder => {
+                if let Some(d) = &mut self.ui.bookmark_all {
+                    d.new_folder();
+                }
+                None
+            }
+            UiAction::AllTabsCancel => {
+                self.ui.bookmark_all = None;
+                None
+            }
+            UiAction::AllTabsSave => {
+                self.save_all_tabs();
+                None
+            }
             UiAction::TabSearch | UiAction::Profile => None,
             UiAction::NewTab => {
                 let url = Url::parse(browser::NEW_TAB_URL).expect("valid built-in URL");
@@ -593,6 +625,10 @@ impl App {
         match c {
             MenuCommand::BookmarkThisTab => {
                 self.bookmark_tab();
+                None
+            }
+            MenuCommand::BookmarkAllTabs => {
+                self.bookmark_all_tabs();
                 None
             }
             MenuCommand::ShowBookmarksBar => {
@@ -918,6 +954,38 @@ impl App {
             folder,
             folder_open: false,
         });
+        self.refresh();
+    }
+
+    /// ⇧⌘D, ⋮ › Bookmarks and lists › Bookmark all tabs…: Chrome's dialog
+    /// for a new folder ("New folder", selected) in the bookmarks bar.
+    fn bookmark_all_tabs(&mut self) {
+        self.ui.menu_open = false;
+        self.ui.omnibox.focused = false;
+        self.close_bubble(false);
+        self.blur_page();
+        self.ui.bookmark_all = Some(chrominos_ui::BookmarkAllDialog {
+            name: chrominos_ui::Omnibox { text: "New folder".to_owned(), focused: true, select_all: true },
+            folders: crate::bookmarks::folders(),
+            folder: crate::bookmarks::BAR,
+            scroll: 0,
+        });
+        self.refresh();
+    }
+
+    /// Save in "Bookmark all tabs": the folders made with New folder on
+    /// the way to the chosen one, the named folder in it, and a bookmark
+    /// for each tab, in tab order.
+    fn save_all_tabs(&mut self) {
+        let Some(d) = self.ui.bookmark_all.as_ref() else { return };
+        let name = d.name.text.trim().to_owned();
+        if name.is_empty() {
+            return; // Save is disabled
+        }
+        let d = self.ui.bookmark_all.take().expect("open");
+        let (parent, path) = d.destination();
+        let tabs: Vec<(String, String)> = self.browser.tabs.iter().filter_map(|t| t.url().map(|u| (t.title(), u.to_string()))).collect();
+        crate::bookmarks::add_all(parent, &path, &name, &tabs);
         self.refresh();
     }
 
@@ -1354,6 +1422,11 @@ impl App {
             self.refresh();
             return;
         }
+        // ⇧⌘D: bookmark all tabs.
+        if cmd && self.modifiers.shift_key() && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyD) {
+            self.bookmark_all_tabs();
+            return;
+        }
         // ⌘D: bookmark this tab; ⌥⌘B: Bookmark manager.
         if cmd && !self.modifiers.shift_key() && !self.modifiers.alt_key() && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyD) {
             self.bookmark_tab();
@@ -1364,6 +1437,29 @@ impl App {
             if let Some(r) = self.menu_command(MenuCommand::BookmarkManager, event_loop) {
                 self.start(r);
             }
+            return;
+        }
+        // The "Bookmark all tabs" dialog is modal: typing goes to its name.
+        if let Some(d) = &mut self.ui.bookmark_all {
+            match &event.logical_key {
+                Key::Named(NamedKey::Enter) if !cmd => self.save_all_tabs(),
+                Key::Named(NamedKey::Escape) if !cmd => self.ui.bookmark_all = None,
+                Key::Named(NamedKey::Backspace) if !cmd => d.name.backspace(),
+                Key::Character(c) if cmd && c.as_str() == "a" => d.name.select_all = true,
+                Key::Character(c) if cmd && c.as_str() == "v" => {
+                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                    d.name.insert(text.lines().next().unwrap_or("").trim());
+                }
+                _ if !cmd => {
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        d.name.insert(text);
+                    }
+                }
+                _ => {}
+            }
+            self.refresh();
             return;
         }
         // Typing goes to the bookmark bubble's name while it is open.
@@ -1848,7 +1944,19 @@ impl ApplicationHandler<UserEvent> for App {
                 let k = f64::from(self.scale());
                 #[allow(clippy::cast_possible_truncation)]
                 let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
-                if let Some(Some((x, y))) = self.over_dock() {
+                if let Some(d) = &mut self.ui.bookmark_all {
+                    // The dialog's tree scrolls by rows; nothing else does.
+                    self.all_tabs_wheel += dy;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let rows = (self.all_tabs_wheel / 28.0).trunc() as i32;
+                    if rows != 0 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let used = rows as f32 * 28.0;
+                        self.all_tabs_wheel -= used;
+                        d.scroll_by(rows);
+                        self.refresh();
+                    }
+                } else if let Some(Some((x, y))) = self.over_dock() {
                     self.dock.wheel(self.browser.active_tab().id, x, y, dx, dy, self.modifiers);
                 } else if y >= self.ui.content_top() && !self.ui.menu_open {
                     let z = self.browser.zoom;

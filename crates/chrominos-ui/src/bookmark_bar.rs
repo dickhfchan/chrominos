@@ -167,7 +167,7 @@ impl BookmarkBar {
 }
 
 /// A folder outline (the bookmark folder icon).
-fn folder_icon(dl: &mut DisplayList, r: RectF, c: Color) {
+pub(crate) fn folder_icon(dl: &mut DisplayList, r: RectF, c: Color) {
     let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
     let (l, rt, t, b) = (cx - 7.5, cx + 7.5, cy - 5.5, cy + 5.5);
     dl.push(DisplayItem::StrokePolyline {

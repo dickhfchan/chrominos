@@ -572,6 +572,10 @@ renders the "Bookmark added" bubble, and `--menu --submenu bookmarks`
 renders the submenu. Chrome's bubble can't be captured headless because
 the star is browser UI, so its geometry follows Chrome's views
 (320 px wide, under the star).
+`--bookmark-all` renders the "Bookmark all tabs" dialog. After Save
+in the window, the `Bookmarks` file has the new folder holding every
+tab, in order; open that file in a scratch Chrome profile to check it
+shows there too.
 
 **Find in page** (ADR-0045). `chrominos screenshot-ui URL --find QUERY
 --find-next N --scale 2` renders the window with the find bar open after

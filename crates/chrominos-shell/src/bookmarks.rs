@@ -291,6 +291,22 @@ pub fn remove(id: u64) {
     }
 }
 
+/// "Bookmark all tabs" (ADR-0046): in folder `parent`, the folders
+/// `path` (made by the dialog's New folder) one in another, in the last
+/// of them a folder `name` holding a bookmark for each `(title, url)`, in
+/// order. The new folder's id.
+pub fn add_all(parent: u64, path: &[String], name: &str, tabs: &[(String, String)]) -> Option<u64> {
+    let mut at = parent;
+    for p in path {
+        at = add_folder(at, p)?;
+    }
+    let folder = add_folder(at, name)?;
+    for (title, url) in tabs {
+        add(folder, title, url)?;
+    }
+    Some(folder)
+}
+
 /// Every folder, in tree order, with its depth: what the bubble's
 /// drop-down offers (Mobile bookmarks only when it holds something).
 #[must_use]
@@ -412,6 +428,21 @@ pub fn webui(name: &str, args: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bookmark all tabs makes the folders on the way, then one with
+    /// the tabs in order.
+    #[test]
+    fn all_tabs_go_in_a_new_folder() {
+        let tabs = [("A".to_owned(), "https://a.test/".to_owned()), ("B".to_owned(), "https://b.test/".to_owned())];
+        let id = add_all(OTHER, &["Trips".to_owned()], "Saved tabs", &tabs).unwrap();
+        let s = store();
+        let other = find(&s.roots, OTHER).unwrap();
+        let trips = other.children.iter().rfind(|c| c.name == "Trips").unwrap();
+        let saved = &trips.children[0];
+        assert_eq!((saved.id, saved.name.as_str()), (id, "Saved tabs"));
+        let got: Vec<_> = saved.children.iter().map(|c| (c.name.as_str(), c.url.as_deref().unwrap())).collect();
+        assert_eq!(got, [("A", "https://a.test/"), ("B", "https://b.test/")]);
+    }
 
     fn tree() -> Vec<Node> {
         let mut roots = empty_roots();

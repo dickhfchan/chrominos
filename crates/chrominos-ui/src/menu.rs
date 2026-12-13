@@ -144,6 +144,7 @@ impl MenuCommand {
                 | Self::Copy
                 | Self::Paste
                 | Self::BookmarkThisTab
+                | Self::BookmarkAllTabs
                 | Self::ShowBookmarksBar
                 | Self::BookmarkManager
                 | Self::Settings

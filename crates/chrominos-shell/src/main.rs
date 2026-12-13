@@ -107,6 +107,9 @@ enum Cmd {
         /// Show the bookmark bubble, as after ⌘D on the page.
         #[arg(long)]
         bookmark: bool,
+        /// Show the "Bookmark all tabs" dialog, as after ⇧⌘D.
+        #[arg(long)]
+        bookmark_all: bool,
         /// Show the bookmarks bar with the bookmarks in this Chrome
         /// `Bookmarks` file.
         #[arg(long)]
@@ -169,11 +172,11 @@ fn main() -> ExitCode {
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
-        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark, bookmarks, bar_menu }) => {
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark, bookmark_all, bookmarks, bar_menu }) => {
             if let Some(file) = bookmarks {
                 bookmarks::init(Some(file), Box::new(|| ()));
             }
-            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark, bar_menu.as_deref()))
+            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark, bar_menu.as_deref()), bookmark_all)
         }
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
@@ -225,7 +228,8 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
     Ok(())
 }
 
-fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark, bar_menu): (Option<(&str, u32)>, bool, Option<&str>)) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark, bar_menu): (Option<(&str, u32)>, bool, Option<&str>), bookmark_all: bool) -> Result<(), String> {
     let url = parse_url(url)?;
     // The bar, as the window shows it: on all pages once there are
     // bookmarks to show.
@@ -282,6 +286,14 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
             let _ = b.active_page().and_then(|h| h.call(|_| ()));
         }
         ui.find = Some(chrominos_ui::FindBar { field: chrominos_ui::Omnibox { text: query.to_owned(), focused: true, select_all: false }, result });
+    }
+    if bookmark_all {
+        ui.bookmark_all = Some(chrominos_ui::BookmarkAllDialog {
+            name: chrominos_ui::Omnibox { text: "New folder".to_owned(), focused: true, select_all: true },
+            folders: bookmarks::folders(),
+            folder: bookmarks::BAR,
+            scroll: 0,
+        });
     }
     if bookmark {
         // As ⌘D: bookmarked in the Bookmarks bar (in memory: headless

@@ -44,6 +44,20 @@ had only a star that did nothing.
   menus (Edit / Rename, Copy URL, Delete, Open in new tab / Open all),
   the organize menu (Sort by name, Add new bookmark, Add new folder),
   search over names and URLs, and Delete on the selection.
+* **Bookmark all tabs** (⇧⌘D, the menu's Bookmark all tabs…). This is
+  Chrome's `BookmarkEditorView` for a new folder: a window-modal dialog
+  hanging from the toolbar, centred, over a dimmed window. It has:
+  * Name, prefilled "New folder" and selected;
+  * the folder tree, with the Bookmarks bar chosen;
+  * New folder, Cancel and Save.
+
+  New folder adds "New folder" inside the chosen folder and chooses it;
+  it is made only on Save. Save (or Enter) makes the folder in the
+  chosen one, with a bookmark for each tab in tab order
+  (`bookmarks::add_all`); Cancel or Esc makes nothing. Save is disabled
+  while the name is blank. The dialog's measures follow Chrome's
+  dialogs (448 px wide, 24 px padding, pill buttons). Chrome's dialog
+  could not be driven here, so they are not measured against it.
 
 ## Consequences
 * Bookmarks are interchangeable with Chrome's: copying `Bookmarks`
@@ -52,7 +66,9 @@ had only a star that did nothing.
 * Not yet done:
   * Show bookmarks bar (⇧⌘B): done in
     [ADR-0047](0047-bookmarks-bar.md).
-  * Bookmark all tabs and Import (greyed).
+  * Import (greyed).
+  * Renaming a folder made with New folder in place (Chrome starts
+    editing it); folding the dialog's tree; tab groups as subfolders.
   * Drag and drop in the manager.
   * The Reading list.
   * Favicons in the manager. Items show the generic globe, as Chrome

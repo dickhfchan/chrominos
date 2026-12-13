@@ -169,6 +169,13 @@ pub struct PageHost {
 }
 
 impl PageHost {
+    /// The name of the page's thread (`page-N`), as the Task manager
+    /// finds it.
+    #[must_use]
+    pub fn thread_name(&self) -> String {
+        format!("page-{}", self.id)
+    }
+
     /// Moves `page` to a thread of its own; its events go to `sink`.
     #[must_use]
     pub fn new(page: Page, sink: Sink) -> Self {

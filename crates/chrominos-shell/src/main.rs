@@ -19,6 +19,7 @@ mod bookmarks;
 mod dialogs;
 mod prefs;
 mod print;
+mod task_manager;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
@@ -110,6 +111,10 @@ enum Cmd {
         /// Show the "Bookmark all tabs" dialog, as after ⇧⌘D.
         #[arg(long)]
         bookmark_all: bool,
+        /// Write the Task manager's table (sampled twice, a second apart)
+        /// instead of the window.
+        #[arg(long)]
+        task_manager: bool,
         /// Show the "Name this window" prompt with this name in it.
         #[arg(long)]
         name_window: Option<String>,
@@ -175,11 +180,11 @@ fn main() -> ExitCode {
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
-        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark, bookmark_all, name_window, bookmarks, bar_menu }) => {
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark, bookmark_all, name_window, task_manager, bookmarks, bar_menu }) => {
             if let Some(file) = bookmarks {
                 bookmarks::init(Some(file), Box::new(|| ()));
             }
-            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark, bar_menu.as_deref()), (bookmark_all, name_window.as_deref()))
+            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark, bar_menu.as_deref()), (bookmark_all, name_window.as_deref(), task_manager))
         }
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
@@ -232,7 +237,7 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
 }
 
 #[allow(clippy::too_many_arguments)]
-fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark, bar_menu): (Option<(&str, u32)>, bool, Option<&str>), (bookmark_all, name_window): (bool, Option<&str>)) -> Result<(), String> {
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark, bar_menu): (Option<(&str, u32)>, bool, Option<&str>), (bookmark_all, name_window, task_manager): (bool, Option<&str>, bool)) -> Result<(), String> {
     let url = parse_url(url)?;
     // The bar, as the window shows it: on all pages once there are
     // bookmarks to show.
@@ -315,6 +320,23 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
             folder: bookmarks::BAR,
             folder_open: false,
         });
+    }
+    if task_manager {
+        let tabs: Vec<(u64, String, Option<String>)> = b.tabs.iter().map(|t| (t.id, t.title(), t.page.as_ref().map(renderer::PageHost::thread_name))).collect();
+        let mut s = task_manager::Sampler::default();
+        s.sample(&tabs);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        s.sample(&tabs);
+        s.view.selected = Some(1);
+        let (w, h) = (640.0, 400.0);
+        let list = s.view.paint(w, h, chrominos_text::FontContext::global());
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut c = chrominos_gfx::Canvas::new((w * scale) as u32, (h * scale) as u32).map_err(|e| e.to_string())?;
+        c.set_scale(scale);
+        c.draw_display_list(&list, chrominos_text::FontContext::global(), 0.0, 0.0);
+        c.save_png(output).map_err(|e| e.to_string())?;
+        eprintln!("wrote {}", output.display());
+        return Ok(());
     }
     #[allow(clippy::cast_precision_loss)]
     let canvas = frame::compose(&b, &ui, width as f32, height as f32, scale).map_err(|e| e.to_string())?;

@@ -43,6 +43,8 @@ pub enum UserEvent {
     Prefs,
     /// Settings › Downloads › Change: show the folder chooser.
     ChooseDownloadDir,
+    /// A second passed with the Task manager open: sample it again.
+    TaskManagerTick,
     /// Tab `tab`'s print preview ended (ADR-0049).
     Print {
         /// The tab printed.
@@ -143,6 +145,10 @@ struct App {
     /// The window's name (⋮ › More tools › Name window…): shown as its
     /// title in place of the tab's, as Chrome's `user_title`.
     window_name: String,
+    /// The Task manager's window, while open (ADR-0052).
+    task_manager: Option<crate::task_manager::TaskManager>,
+    /// Its last click (when and which row), for double clicks.
+    task_click: Option<(std::time::Instant, usize)>,
     /// The pointer is over the page (it was told when it left).
     page_hovered: bool,
     /// The cursor the page last asked for where the pointer is.
@@ -224,6 +230,8 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         last_press: None,
         all_tabs_wheel: 0.0,
         window_name: String::new(),
+        task_manager: None,
+        task_click: None,
         page_hovered: false,
         page_cursor: CursorIcon::Default,
         devtools: None,
@@ -647,6 +655,11 @@ impl App {
                 self.bookmark_tab();
                 None
             }
+            MenuCommand::TaskManager => {
+                self.ui.menu_open = false;
+                self.open_task_manager(event_loop);
+                None
+            }
             MenuCommand::NameWindow => {
                 self.ui.menu_open = false;
                 self.ui.omnibox.focused = false;
@@ -982,6 +995,83 @@ impl App {
             folder_open: false,
         });
         self.refresh();
+    }
+
+    /// ⋮ › More tools › Task manager: its window, or brings it forward.
+    fn open_task_manager(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(t) = &self.task_manager {
+            t.window.focus_window();
+            return;
+        }
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let tick = move || proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send_event(UserEvent::TaskManagerTick).is_ok();
+        self.task_manager = crate::task_manager::TaskManager::open(event_loop, tick);
+        self.sample_tasks();
+    }
+
+    /// Samples the Task manager's values and draws it.
+    fn sample_tasks(&mut self) {
+        let tabs: Vec<(u64, String, Option<String>)> = self.browser.tabs.iter().map(|t| (t.id, t.title(), t.page.as_ref().map(PageHost::thread_name))).collect();
+        if let Some(t) = &mut self.task_manager {
+            t.s.sample(&tabs);
+            t.window.request_redraw();
+        }
+    }
+
+    /// An event in the Task manager's window.
+    fn task_manager_event(&mut self, event: &WindowEvent) {
+        use crate::task_manager::Task;
+        let Some(t) = &mut self.task_manager else { return };
+        match event {
+            WindowEvent::CloseRequested => {
+                self.task_manager = None;
+                self.task_click = None;
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => t.window.request_redraw(),
+            WindowEvent::RedrawRequested => t.redraw(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let k = t.window.scale_factor();
+                #[allow(clippy::cast_possible_truncation)]
+                let p = ((position.x / k) as f32, (position.y / k) as f32);
+                t.cursor = p;
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                let (w, h) = t.size();
+                match t.s.view.hit(w, h, t.cursor.0, t.cursor.1) {
+                    Some(chrominos_ui::TaskHit::Row(i)) => {
+                        t.s.view.selected = Some(i);
+                        t.window.request_redraw();
+                        // A double click on a tab shows it, as in Chrome.
+                        let now = std::time::Instant::now();
+                        let double = self.task_click.is_some_and(|(at, row)| row == i && now.duration_since(at).as_millis() < 500);
+                        self.task_click = Some((now, i));
+                        if double && let Some(&Task::Tab(id)) = t.s.tasks.get(i) {
+                            if let Some(index) = self.browser.tabs.iter().position(|tab| tab.id == id) {
+                                self.browser.select(index);
+                            }
+                            if let Some(s) = &self.state {
+                                s.window.focus_window();
+                            }
+                            self.refresh();
+                        }
+                    }
+                    Some(chrominos_ui::TaskHit::EndProcess) if t.s.view.can_end() => {
+                        let task = t.s.view.selected.and_then(|i| t.s.tasks.get(i)).copied();
+                        match task {
+                            Some(Task::Tab(id)) => {
+                                self.browser.end_tab_page(id);
+                                self.refresh();
+                            }
+                            Some(Task::Process(pid)) => crate::task_manager::end_process(pid),
+                            Some(Task::Browser) | None => {}
+                        }
+                        self.sample_tasks();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     /// OK in a prompt: "Name this window" names the window (blank: the
@@ -1861,6 +1951,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh();
             }
             UserEvent::Print { tab, outcome } => self.end_print(tab, outcome),
+            UserEvent::TaskManagerTick => self.sample_tasks(),
             UserEvent::ChooseDownloadDir => {
                 if let Some(dir) = crate::dialogs::choose_folder(&crate::prefs::download_dir()) {
                     crate::prefs::set_download_dir(&dir);
@@ -1947,7 +2038,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.task_manager.as_ref().is_some_and(|t| t.window.id() == id) {
+            self.task_manager_event(&event);
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(PhysicalSize { .. }) | WindowEvent::ScaleFactorChanged { .. } => {

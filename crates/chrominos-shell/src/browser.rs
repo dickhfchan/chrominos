@@ -564,6 +564,21 @@ impl Browser {
         true
     }
 
+    /// Task manager › End process on a tab (ADR-0052): its page (and the
+    /// page's thread) ends, and Chrome's "Aw, Snap!" page takes its place
+    /// at the same URL; Reload loads it again.
+    pub fn end_tab_page(&mut self, tab_id: u64) {
+        let viewport = self.viewport;
+        let sink = self.sink.clone();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
+        let title = tab.title();
+        let page = crate::task_manager::ended_page(tab.url(), &title, viewport);
+        tab.printing = None;
+        tab.loading = false;
+        tab.scroll_y = 0.0;
+        tab.page = Some(PageHost::new(page, sink));
+    }
+
     /// The next zoom level in or out (`steps` = 1 or -1), or 100%.
     pub fn step_zoom(&mut self, steps: i32) {
         self.zoom = if steps == 0 {

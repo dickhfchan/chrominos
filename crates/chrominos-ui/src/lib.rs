@@ -15,12 +15,14 @@
 mod bookmark;
 mod bookmark_all;
 mod prompt;
+mod task_manager;
 mod bookmark_bar;
 pub use bookmark_bar::{BAR_HEIGHT, BarItem, BarLayout, BarTarget, BookmarkBar};
 mod find;
 pub use bookmark::{BookmarkBubble, BubbleLayout};
 pub use bookmark_all::{BookmarkAllDialog, DialogLayout};
 pub use prompt::{Prompt, PromptKind, PromptLayout};
+pub use task_manager::{TaskHit, TaskManagerView, TaskRow, format_memory, format_rate};
 mod icons;
 pub use find::{FindBar, FindLayout};
 mod menu;

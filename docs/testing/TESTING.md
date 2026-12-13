@@ -496,6 +496,12 @@ hand.
 NAME` renders the prompt. In the window, OK sets the title to "NAME -
 Chrominos"; OK with a blank field brings the tab's title back.
 
+**Task manager** (ADR-0052). `chrominos screenshot-ui URL
+--task-manager` writes the table sampled from that process. Compare its
+Browser row with Activity Monitor's Memory column for the same pid; both
+are `phys_footprint`. In the window, End process on a tab shows "Aw,
+Snap!" with `RESULT_CODE_KILLED`, and Reload brings the page back.
+
 **Selection against Chrome** (ADR-0050). Open the same page in a
 scratch Chrome and run `getSelection().selectAllChildren(document.body);
 getSelection().toString()` over DevTools. The string is the expectation

@@ -112,6 +112,9 @@ struct LoadedFace {
     /// The macOS system font (SF): its optical-size axis and its tracking
     /// table follow the font size, as Core Text applies them for Chrome.
     optical: bool,
+    /// The font file and the face's index in it, for hinting; `None` for
+    /// instances of variable fonts, which are drawn unhinted.
+    source: Option<(&'static [u8], u32)>,
 }
 
 impl LoadedFace {
@@ -140,6 +143,9 @@ struct Inner {
     /// An optical face at a size (bits of the px size).
     sized: HashMap<(FaceId, u32), Arc<rustybuzz::Face<'static>>>,
     fallback_cache: HashMap<(FaceId, char), FaceId>,
+    /// Hinting instances by face and px size (bits); `None` where the face
+    /// cannot be hinted.
+    hinters: HashMap<(FaceId, u32), Option<Arc<skrifa::outline::HintingInstance>>>,
 }
 
 /// Font database plus caches for selection, shaping and fallback.
@@ -235,7 +241,7 @@ impl FontContext {
         let hb = rustybuzz::Face::from_slice(data, index)?;
         let mac_ascent_hack = cfg!(target_os = "macos") && matches!(family.as_str(), "Times" | "Helvetica" | "Courier");
         let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
-        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack, optical: false }));
+        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack, optical: false, source: Some((data, index)) }));
         inner.by_db_id.insert(db_id, id);
         Some(id)
     }
@@ -335,7 +341,13 @@ impl FontContext {
         let id = data.and_then(|d| rustybuzz::Face::from_slice(d, 0)).and_then(|mut hb| {
             hb.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(weight));
             let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
-            inner.faces.push(Arc::new(LoadedFace { family: "system-ui".to_owned(), hb, mac_ascent_hack: false, optical: true }));
+            inner.faces.push(Arc::new(LoadedFace {
+                family: "system-ui".to_owned(),
+                hb,
+                mac_ascent_hack: false,
+                optical: true,
+                source: None,
+            }));
             Some(id)
         });
         inner.system_faces.insert((weight, italic), id);
@@ -365,7 +377,13 @@ impl FontContext {
             return i;
         }
         let Ok(n) = u32::try_from(inner.faces.len()) else { return id };
-        inner.faces.push(Arc::new(LoadedFace { family: f.family.clone(), hb, mac_ascent_hack: f.mac_ascent_hack, optical: f.optical }));
+        inner.faces.push(Arc::new(LoadedFace {
+            family: f.family.clone(),
+            hb,
+            mac_ascent_hack: f.mac_ascent_hack,
+            optical: f.optical,
+            source: None,
+        }));
         inner.instances.insert((id, weight), FaceId(n));
         FaceId(n)
     }
@@ -422,7 +440,7 @@ impl FontContext {
         let leaked: &'static [u8] = Box::leak(sfnt.into_boxed_slice());
         let hb = rustybuzz::Face::from_slice(leaked, 0)?;
         let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
-        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack: false, optical: false }));
+        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack: false, optical: false, source: Some((leaked, 0)) }));
         inner.web_faces.insert(hash, id);
         Some(id)
     }
@@ -431,6 +449,26 @@ impl FontContext {
     #[must_use]
     pub fn family_name(&self, face: FaceId) -> String {
         self.face(face).family.clone()
+    }
+
+    /// The font's average character width (OS/2 `xAvgCharWidth`, `None`
+    /// where it is missing or zero) and the width of its bounding box
+    /// (`head` `xMax - xMin`), in px at `font`'s size: what Skia gives
+    /// Blink as `fAvgCharWidth` and `fXMax - fXMin` off macOS.
+    #[must_use]
+    pub fn char_width_metrics(&self, font: Font) -> (Option<f32>, f32) {
+        let f = self.face(font.face);
+        let face: &ttf_parser::Face<'_> = &f.hb;
+        let k = font.size / f32::from(f.upem());
+        // xAvgCharWidth: the int16 after the OS/2 table's version.
+        let avg = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+            .and_then(|t| Some(i16::from_be_bytes([*t.get(2)?, *t.get(3)?])))
+            .filter(|w| *w > 0)
+            .map(|w| f32::from(w) * k);
+        let b = face.global_bounding_box();
+        (avg, (f32::from(b.x_max) - f32::from(b.x_min)) * k)
     }
 
     /// Font units per em of `face`.
@@ -558,6 +596,79 @@ impl FontContext {
             return self.sized(face, size).outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some();
         }
         f.hb.outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some()
+    }
+
+    /// Feeds the outline of `glyph_id` at `size` px, hinted, to `builder`,
+    /// in pixels (y up): FreeType's light hinting, as Chrome draws text on
+    /// Linux with fontconfig's default `hintslight`. `false` if the glyph
+    /// has no outline or the face cannot be hinted (draw it unhinted).
+    pub fn outline_glyph_hinted(&self, face: FaceId, glyph_id: u16, size: f32, builder: &mut dyn OutlineBuilder) -> bool {
+        use skrifa::MetadataProvider;
+        let Some((data, index)) = self.face(face).source else { return false };
+        let Ok(font) = skrifa::FontRef::from_index(data, index) else { return false };
+        let outlines = font.outline_glyphs();
+        let key = (face, size.to_bits());
+        let cached = self.inner.read().ok().and_then(|i| i.hinters.get(&key).cloned());
+        let hinter = cached.unwrap_or_else(|| {
+            let h = skrifa::outline::HintingInstance::new(
+                &outlines,
+                skrifa::instance::Size::new(size),
+                skrifa::instance::LocationRef::default(),
+                hinting_options(),
+            )
+            .ok()
+            .map(Arc::new);
+            if let Ok(mut inner) = self.inner.write() {
+                if inner.hinters.len() > 256 {
+                    inner.hinters.clear();
+                }
+                inner.hinters.insert(key, h.clone());
+            }
+            h
+        });
+        let Some(hinter) = hinter else { return false };
+        let Some(glyph) = outlines.get(skrifa::GlyphId::new(u32::from(glyph_id))) else { return false };
+        let mut pen = Pen { builder, drawn: false };
+        glyph.draw(skrifa::outline::DrawSettings::hinted(&hinter, false), &mut pen).is_ok() && pen.drawn
+    }
+}
+
+/// What FreeType does for `FT_LOAD_TARGET_LIGHT`: its automatic hinter,
+/// adjusting outlines vertically only. That matches Chrome on Linux more
+/// closely than the fonts' own instructions (`CHROMINOS_TEXT_HINTING=
+/// interpreter` or `fallback` selects those, for experiments).
+fn hinting_options() -> skrifa::outline::HintingOptions {
+    use skrifa::outline::{Engine, HintingOptions, SmoothMode, Target};
+    let engine = match std::env::var("CHROMINOS_TEXT_HINTING").as_deref() {
+        Ok("interpreter") => Engine::Interpreter,
+        Ok("fallback") => Engine::AutoFallback,
+        _ => Engine::Auto(None),
+    };
+    HintingOptions { engine, target: Target::Smooth { mode: SmoothMode::Light, symmetric_rendering: true, preserve_linear_metrics: true } }
+}
+
+/// Passes skrifa's outline commands on to a ttf-parser builder.
+struct Pen<'a> {
+    builder: &'a mut dyn OutlineBuilder,
+    drawn: bool,
+}
+
+impl skrifa::outline::OutlinePen for Pen<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.drawn = true;
+        self.builder.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.builder.line_to(x, y);
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.builder.quad_to(cx0, cy0, x, y);
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.builder.curve_to(cx0, cy0, cx1, cy1, x, y);
+    }
+    fn close(&mut self) {
+        self.builder.close();
     }
 }
 

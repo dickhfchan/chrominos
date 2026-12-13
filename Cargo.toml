@@ -51,6 +51,7 @@ rquickjs = "0.15"
 # downloaded at build time.
 v8 = "158"
 rustybuzz = "0.20"
+skrifa = "0.50"
 serde_json = "1"
 softbuffer = "0.4"
 tiny-skia = "0.12"

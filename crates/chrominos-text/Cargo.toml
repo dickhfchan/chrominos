@@ -13,6 +13,7 @@ workspace = true
 fontdb.workspace = true
 miniz_oxide.workspace = true
 rustybuzz.workspace = true
+skrifa.workspace = true
 ttf-parser.workspace = true
 wuff.workspace = true
 

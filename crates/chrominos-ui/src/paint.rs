@@ -46,6 +46,7 @@ impl BrowserUi {
         }
         // Modal: over everything (the window clips the scrim).
         self.paint_bookmark_all(&mut dl, width, 16384.0, &t, fonts);
+        self.paint_prompt(&mut dl, width, 16384.0, &t, fonts);
         dl
     }
 

@@ -140,6 +140,9 @@ struct App {
     last_press: Option<(std::time::Instant, f32, f32, u8)>,
     /// Wheel movement over the "Bookmark all tabs" tree not yet a row.
     all_tabs_wheel: f32,
+    /// The window's name (⋮ › More tools › Name window…): shown as its
+    /// title in place of the tab's, as Chrome's `user_title`.
+    window_name: String,
     /// The pointer is over the page (it was told when it left).
     page_hovered: bool,
     /// The cursor the page last asked for where the pointer is.
@@ -220,6 +223,7 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         page_pressed: false,
         last_press: None,
         all_tabs_wheel: 0.0,
+        window_name: String::new(),
         page_hovered: false,
         page_cursor: CursorIcon::Default,
         devtools: None,
@@ -392,7 +396,8 @@ impl App {
         self.publish_targets();
         if let Some(s) = &self.state {
             let incognito = if std::env::var_os("CHROMINOS_INCOGNITO").is_some() { " (Incognito)" } else { "" };
-            s.window.set_title(&format!("{} - Chrominos{incognito}", self.browser.active_tab().title()));
+            let title = if self.window_name.is_empty() { self.browser.active_tab().title() } else { self.window_name.clone() };
+            s.window.set_title(&format!("{title} - Chrominos{incognito}"));
             s.window.request_redraw();
         }
     }
@@ -573,6 +578,21 @@ impl App {
                 self.close_bubble(false);
                 None
             }
+            UiAction::Prompt => None,
+            UiAction::PromptField => {
+                if let Some(p) = &mut self.ui.prompt {
+                    p.field.focused = true;
+                }
+                None
+            }
+            UiAction::PromptCancel => {
+                self.ui.prompt = None;
+                None
+            }
+            UiAction::PromptOk => {
+                self.prompt_ok();
+                None
+            }
             UiAction::AllTabsDialog => None,
             UiAction::AllTabsName => {
                 if let Some(d) = &mut self.ui.bookmark_all {
@@ -625,6 +645,13 @@ impl App {
         match c {
             MenuCommand::BookmarkThisTab => {
                 self.bookmark_tab();
+                None
+            }
+            MenuCommand::NameWindow => {
+                self.ui.menu_open = false;
+                self.ui.omnibox.focused = false;
+                self.blur_page();
+                self.ui.prompt = Some(chrominos_ui::Prompt::name_window(&self.window_name));
                 None
             }
             MenuCommand::BookmarkAllTabs => {
@@ -954,6 +981,16 @@ impl App {
             folder,
             folder_open: false,
         });
+        self.refresh();
+    }
+
+    /// OK in a prompt: "Name this window" names the window (blank: the
+    /// tab's title again).
+    fn prompt_ok(&mut self) {
+        let Some(p) = self.ui.prompt.take() else { return };
+        match p.kind {
+            chrominos_ui::PromptKind::NameWindow => self.window_name = p.field.text.trim().to_owned(),
+        }
         self.refresh();
     }
 
@@ -1376,6 +1413,53 @@ impl App {
         #[allow(clippy::cast_precision_loss)]
         let page_step = self.browser.viewport.height as f32 * 0.875;
 
+        // A prompt is modal: typing goes to its field.
+        if let Some(p) = &mut self.ui.prompt {
+            match &event.logical_key {
+                Key::Named(NamedKey::Enter) if !cmd => self.prompt_ok(),
+                Key::Named(NamedKey::Escape) if !cmd => self.ui.prompt = None,
+                Key::Named(NamedKey::Backspace) if !cmd => p.field.backspace(),
+                Key::Character(c) if cmd && c.as_str() == "a" => p.field.select_all = true,
+                Key::Character(c) if cmd && c.as_str() == "v" => {
+                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                    p.field.insert(text.lines().next().unwrap_or("").trim());
+                }
+                _ if !cmd => {
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        p.field.insert(text);
+                    }
+                }
+                _ => {}
+            }
+            self.refresh();
+            return;
+        }
+        // The "Bookmark all tabs" dialog is modal: typing goes to its name.
+        if let Some(d) = &mut self.ui.bookmark_all {
+            match &event.logical_key {
+                Key::Named(NamedKey::Enter) if !cmd => self.save_all_tabs(),
+                Key::Named(NamedKey::Escape) if !cmd => self.ui.bookmark_all = None,
+                Key::Named(NamedKey::Backspace) if !cmd => d.name.backspace(),
+                Key::Character(c) if cmd && c.as_str() == "a" => d.name.select_all = true,
+                Key::Character(c) if cmd && c.as_str() == "v" => {
+                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                    d.name.insert(text.lines().next().unwrap_or("").trim());
+                }
+                _ if !cmd => {
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        d.name.insert(text);
+                    }
+                }
+                _ => {}
+            }
+            self.refresh();
+            return;
+        }
+
         // ⌥⌘I and ⌥⌘J: Developer tools (by key position: Option changes
         // the character).
         if cmd
@@ -1437,29 +1521,6 @@ impl App {
             if let Some(r) = self.menu_command(MenuCommand::BookmarkManager, event_loop) {
                 self.start(r);
             }
-            return;
-        }
-        // The "Bookmark all tabs" dialog is modal: typing goes to its name.
-        if let Some(d) = &mut self.ui.bookmark_all {
-            match &event.logical_key {
-                Key::Named(NamedKey::Enter) if !cmd => self.save_all_tabs(),
-                Key::Named(NamedKey::Escape) if !cmd => self.ui.bookmark_all = None,
-                Key::Named(NamedKey::Backspace) if !cmd => d.name.backspace(),
-                Key::Character(c) if cmd && c.as_str() == "a" => d.name.select_all = true,
-                Key::Character(c) if cmd && c.as_str() == "v" => {
-                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
-                    d.name.insert(text.lines().next().unwrap_or("").trim());
-                }
-                _ if !cmd => {
-                    if let Some(text) = &event.text
-                        && !text.chars().any(char::is_control)
-                    {
-                        d.name.insert(text);
-                    }
-                }
-                _ => {}
-            }
-            self.refresh();
             return;
         }
         // Typing goes to the bookmark bubble's name while it is open.

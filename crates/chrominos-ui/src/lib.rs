@@ -14,11 +14,13 @@
 
 mod bookmark;
 mod bookmark_all;
+mod prompt;
 mod bookmark_bar;
 pub use bookmark_bar::{BAR_HEIGHT, BarItem, BarLayout, BarTarget, BookmarkBar};
 mod find;
 pub use bookmark::{BookmarkBubble, BubbleLayout};
 pub use bookmark_all::{BookmarkAllDialog, DialogLayout};
+pub use prompt::{Prompt, PromptKind, PromptLayout};
 mod icons;
 pub use find::{FindBar, FindLayout};
 mod menu;
@@ -133,6 +135,14 @@ pub enum UiAction {
     AllTabsCancel,
     /// Its Save button.
     AllTabsSave,
+    /// A prompt ("Name this window"), off its controls (it is modal).
+    Prompt,
+    /// The prompt's field.
+    PromptField,
+    /// The prompt's Cancel.
+    PromptCancel,
+    /// The prompt's OK.
+    PromptOk,
     /// A button on the bookmarks bar (ADR-0047).
     Bar(BarTarget),
     /// The bookmarks bar between its buttons.
@@ -181,6 +191,8 @@ pub struct BrowserUi {
     pub bookmark_bubble: Option<BookmarkBubble>,
     /// The "Bookmark all tabs" dialog, while open.
     pub bookmark_all: Option<BookmarkAllDialog>,
+    /// A one-field prompt, while open.
+    pub prompt: Option<Prompt>,
     /// The bookmarks bar, while shown (ADR-0047).
     pub bookmark_bar: Option<BookmarkBar>,
 }
@@ -233,6 +245,7 @@ impl Default for BrowserUi {
             bookmarked: false,
             bookmark_bubble: None,
             bookmark_all: None,
+            prompt: None,
             bookmark_bar: None,
         }
     }
@@ -342,6 +355,9 @@ impl BrowserUi {
     /// Hit-tests a click at `(x, y)` in window coordinates.
     #[must_use]
     pub fn hit_test(&self, width: f32, x: f32, y: f32) -> Option<UiAction> {
+        if let Some(p) = &self.prompt {
+            return Some(p.hit(width, x, y));
+        }
         if let Some(d) = &self.bookmark_all {
             return Some(d.hit(width, x, y));
         }

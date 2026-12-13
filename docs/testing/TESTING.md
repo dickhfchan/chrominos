@@ -492,6 +492,10 @@ unrelated key, and drive `chrominos.send('settings.*')` over
 The folder chooser and the save panel are the system's and are tried by
 hand.
 
+**Name window** (ADR-0051). `chrominos screenshot-ui URL --name-window
+NAME` renders the prompt. In the window, OK sets the title to "NAME -
+Chrominos"; OK with a blank field brings the tab's title back.
+
 **Selection against Chrome** (ADR-0050). Open the same page in a
 scratch Chrome and run `getSelection().selectAllChildren(document.body);
 getSelection().toString()` over DevTools. The string is the expectation

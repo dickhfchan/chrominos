@@ -66,7 +66,14 @@ fn client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(300))
             .http2_keep_alive_interval(crate::STALL_TIMEOUT)
             .http2_keep_alive_timeout(crate::STALL_TIMEOUT)
-            .http2_adaptive_window(true)
+            // Chrome's flow-control windows (6 MB a stream, 15 MB a
+            // connection): hyper's adaptive window starts at HTTP/2's
+            // 64 KB and grows only as it measures the link, so on a
+            // link with a long round trip (300 ms through a VPN) a
+            // large response arrived at a fraction of the line's speed:
+            // 10 MB in 12–37 s where these windows take 6 s, as curl does.
+            .http2_initial_stream_window_size(6 * 1024 * 1024)
+            .http2_initial_connection_window_size(15 * 1024 * 1024)
             .user_agent(crate::USER_AGENT)
             // Redirects are followed by `send_following`, which keeps
             // each response's cookies.

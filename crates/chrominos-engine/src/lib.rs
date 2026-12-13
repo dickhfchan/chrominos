@@ -3173,7 +3173,14 @@ mod tests {
 
     /// Polls `p` until `done(p)` or 10 s pass (frames load on threads).
     fn poll_until(p: &mut Page, done: impl Fn(&Page) -> bool) {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        poll_until_for(p, 10, done);
+    }
+
+    /// [`poll_until`] with a longer deadline, for what plays in real time:
+    /// on a loaded machine (the whole workspace testing in parallel) a
+    /// clip's decoding and clock take longer than the default allows.
+    fn poll_until_for(p: &mut Page, secs: u64, done: impl Fn(&Page) -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         while !done(p) && std::time::Instant::now() < end {
             p.poll_scripts();
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -3477,10 +3484,10 @@ mod tests {
         assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size");
         let red = |p: &Page| pixel_at(p, 0.0, 160, 200)[0];
         let start = red(&p);
-        poll_until(&mut p, |p| red(p) > start.saturating_add(80));
+        poll_until_for(&mut p, 60, |p| red(p) > start.saturating_add(80));
         let mid = red(&p);
         assert!(start < 100 && mid > start + 80, "the frames advance as it plays: red {start} then {mid}");
-        poll_until(&mut p, |p| p.title().contains("ended"));
+        poll_until_for(&mut p, 60, |p| p.title().contains("ended"));
         assert_eq!(
             p.title(),
             "loadstart durationchange resize loadedmetadata progress suspend loadeddata canplay play playing canplaythrough pause ended",
@@ -3543,7 +3550,7 @@ mod tests {
              });\
              </script>";
         let mut p = Page::from_html(&html.replace("HEX", &hex), Some(base), Viewport::new(400, 300));
-        poll_until(&mut p, |p| p.title().contains("ended") || p.title().contains("error"));
+        poll_until_for(&mut p, 60, |p| p.title().contains("ended") || p.title().contains("error"));
         assert!(p.title().starts_with("buffered:") && p.title().ends_with(":true") && !p.title().contains("ended:0x0"), "{}", p.title());
     }
 
@@ -3584,7 +3591,7 @@ mod tests {
              </script>";
         let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4")).replace("AUDIO", &hex("frames-320x240-high.audio.frag.mp4"));
         let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
-        poll_until(&mut p, |p| p.title().ends_with(" ended") || p.title().contains("error"));
+        poll_until_for(&mut p, 60, |p| p.title().ends_with(" ended") || p.title().contains("error"));
         // AV1 is supported where the hardware decodes it (ADR-0039); sizes
         // are not checked, as in Chrome.
         let av1 = u8::from(chrominos_media::av1_supported());
@@ -3658,7 +3665,7 @@ mod tests {
              </script>";
         let html = html.replace("VIDEO", &hex("frames-320x240-high.video.frag.mp4"));
         let mut p = Page::from_html(&html, Some(base), Viewport::new(400, 300));
-        poll_until(&mut p, |p| p.title().ends_with(" ended"));
+        poll_until_for(&mut p, 60, |p| p.title().ends_with(" ended"));
         // A busy machine may stall playback: `waiting`, then `playing`
         // again (HTML §4.8.11.7), as Chrome does.
         let log = p.title().replace(" waiting playing", "");

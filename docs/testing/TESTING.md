@@ -756,3 +756,25 @@ chrominos-compare --filter text` and pick the minimum mismatch (ADR-0006).
 
 * **check** (Linux): fmt, clippy (`-D warnings`), tests.
 * **compare** (macOS, with Chrome installed): the content comparison with `--check`. The report is uploaded as an artifact.
+
+### Tests on a loaded machine
+
+`cargo test --workspace` runs every test binary at once, alongside the GPU
+suites, so the tests must not depend on the machine being idle. Tests whose
+work happens in real time (video and audio playback, workers, timers)
+allow for it:
+
+* The engine's media tests (`videos_play_…`, `media_sources_play_…`,
+  `av1_media_sources_play`, `play_before_a_media_source_opens_…`) poll for
+  up to 60 s (`poll_until_for`). An idle machine needs about 3 s. With two
+  busy threads per core, playback completes in about 15 s, more than the
+  10 s other tests allow.
+* Tests that compare a sequence of states record the first state before
+  polling, since by the first poll a timer may already be due
+  (`a_busy_worker_does_not_block_its_page`).
+
+To check a change against load, run tests under two busy loops per core,
+stopped afterwards, e.g. with a script that starts
+`(while :; do :; done) &` 2×`hw.ncpu` times, `trap`s their kill on exit and
+runs `cargo test …`. On 2026-12-13, `chrominos-js` (twice), `chrominos-engine`,
+`chrominos-shell`, `-devtools`, `-ui`, `-net` and `-media` passed that way.

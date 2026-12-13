@@ -2797,7 +2797,9 @@ document.getElementById('o').textContent = out.join(' | ');
         let s = s.unwrap();
         let b = by_id(&doc, "b");
         s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
-        let (mut longest, mut seen) = (Duration::ZERO, Vec::new());
+        // The text before any poll: on a loaded machine the timer may be
+        // due by the first one.
+        let (mut longest, mut seen) = (Duration::ZERO, vec![doc.text_content(by_id(&doc, "out"))]);
         let deadline = Instant::now() + Duration::from_secs(8);
         while !doc.text_content(by_id(&doc, "out")).ends_with("done") && Instant::now() < deadline {
             let t = Instant::now();

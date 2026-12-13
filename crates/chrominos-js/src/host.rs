@@ -475,6 +475,32 @@ impl Host {
                 let want = s(0);
                 opt(self.doc.descendants(self.doc.root()).find(|&n| self.doc.node(n).as_element().and_then(|e| e.id()) == Some(&want)))
             }
+            // Window's named properties (HTML §7.2.2.3): the document's
+            // elements with this id, and embed, form, img and object
+            // elements with this name, in tree order; then the iframes
+            // whose name it is (their windows win). One walk, as a lookup
+            // that misses runs for every global name not found elsewhere.
+            "named" => {
+                let want = s(0);
+                if want.is_empty() {
+                    return HostValue::Null;
+                }
+                let (mut found, mut frames) = (Vec::new(), Vec::new());
+                for n in self.doc.descendants(self.doc.root()) {
+                    let Some(e) = self.doc.node(n).as_element() else { continue };
+                    let name = e.attr("name") == Some(want.as_str());
+                    if name && e.local_name == "iframe" {
+                        frames.push(n);
+                    }
+                    if e.id() == Some(want.as_str()) || (name && matches!(e.local_name.as_str(), "embed" | "form" | "img" | "object")) {
+                        found.push(n);
+                    }
+                }
+                if found.is_empty() && frames.is_empty() {
+                    return HostValue::Null;
+                }
+                HostValue::Array(vec![ids(found), ids(frames)])
+            }
             "qsa" => {
                 let (Some(scope), Some(sels)) = (self.node(arg(0)), parse_selectors(&s(1))) else { return HostValue::Null };
                 let indices = chrominos_style::SiblingIndices::default();

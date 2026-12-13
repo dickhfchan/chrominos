@@ -286,6 +286,11 @@ storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
 compilation, imports, link errors and traps, settling order, every
 `compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
 QuickJS, which has no WebAssembly) and
+`named` (FR-JS-25, ADR-0063: named access on the Window object: ids and
+embed/form/img/object names as globals, below window's own members and its
+prototypes', repeated names as live HTMLCollections, named iframes as their
+windows, the named properties object's traps, child windows by index,
+`Location`; 65 cases, skipped under QuickJS) and
 `webgl` (FR-WEBGL-1, ADR-0056: contexts and attributes, the interfaces'
 shape and key order, parameters, extensions, errors, shaders and programs,
 drawing, blending, depth, stencil, culling, textures from arrays, images and

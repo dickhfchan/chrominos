@@ -7415,12 +7415,79 @@
     Object.defineProperty(f, 'length', { value: ET[k].length, configurable: true });
     Object.defineProperty(g, k, { value: f, writable: true, configurable: true });
   }
+  // Window's named properties object (Web IDL §3.7.4, HTML §7.2.2.3): the
+  // document's elements with an id, and embed, form, img and object
+  // elements with a name, as properties of window and so as globals, below
+  // everything window and its prototypes have. One element is itself; two
+  // or more a live HTMLCollection; a named iframe its window.
+  function namedProperties(target) {
+    const has = Object.prototype.hasOwnProperty;
+    // The named property visibility algorithm (Web IDL §3.10).
+    const lookup = (k) => {
+      if (typeof k !== 'string' || k === '' || has.call(g, k)) return undefined;
+      // Child windows by index (WindowProxy [[GetOwnProperty]], HTML
+      // §7.2.3.3): served here, as window itself is no proxy.
+      if (/^(0|[1-9]\d*)$/.test(k)) {
+        const f = document.querySelectorAll('iframe, frame')[+k];
+        return (f && f.contentWindow) || undefined;
+      }
+      for (let p = Window.prototype; p; p = Object.getPrototypeOf(p)) {
+        if (p === proxy) continue;
+        if (has.call(p, k)) return undefined;
+      }
+      let r;
+      try { r = H('named', k); } catch (e) { return undefined; }
+      if (!r) return undefined;
+      const [found, frames] = r;
+      if (frames.length) {
+        const w = wrap(frames[0]).contentWindow;
+        if (w) return w;
+      }
+      if (found.length === 1) return wrap(found[0]);
+      return found.length ? namedCollection(k) : undefined;
+    };
+    const proxy = new Proxy(target, {
+      getOwnPropertyDescriptor(t, k) {
+        const v = lookup(k);
+        return v === undefined ? Reflect.getOwnPropertyDescriptor(t, k) : { value: v, writable: true, enumerable: false, configurable: true };
+      },
+      has(t, k) { return lookup(k) !== undefined || Reflect.has(t, k); },
+      get(t, k, r) { const v = lookup(k); return v === undefined ? Reflect.get(t, k, r) : v; },
+      defineProperty() { return false; },
+      deleteProperty(t, k) { return lookup(k) === undefined && Reflect.deleteProperty(t, k); },
+      setPrototypeOf(t, p) { return p === Object.getPrototypeOf(t); },
+      preventExtensions() { return false; },
+    });
+    return proxy;
+  }
+  // The live HTMLCollection of the document's elements named `k`.
+  function namedCollection(k) {
+    const items = () => { const r = H('named', k); return r ? r[0].map(wrap) : []; };
+    const index = (p) => typeof p === 'string' && /^(0|[1-9]\d*)$/.test(p);
+    const base = Object.create(Object.prototype, {
+      [Symbol.toStringTag]: { value: 'HTMLCollection', configurable: true },
+      length: { get: () => items().length },
+      item: { value: (i) => items()[i >>> 0] || null },
+      namedItem: { value: (n) => { n = String(n); const a = items(); return (n && (a.find((e) => e.id === n) || a.find((e) => e.getAttribute('name') === n))) || null; } },
+      [Symbol.iterator]: { value: function* values() { yield* items(); } },
+    });
+    return new Proxy(base, {
+      get(t, p, r) { return index(p) ? items()[+p] : Reflect.get(t, p, r); },
+      has(t, p) { return index(p) ? +p < items().length : Reflect.has(t, p); },
+      ownKeys(t) { return items().map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
+      getOwnPropertyDescriptor(t, p) { const v = index(p) ? items()[+p] : undefined; return v ? { value: v, enumerable: true, configurable: true, writable: false } : Reflect.getOwnPropertyDescriptor(t, p); },
+    });
+  }
   // window → Window.prototype → EventTarget.prototype, as in Chrome, so
   // code reading EventTarget.prototype's methods (polyfills that keep the
   // native ones) sees them on window too.
   if (!isWorker) {
     // Web IDL §3.7.6: the named properties object sits between them.
-    const windowProperties = Object.create(EventTarget.prototype, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } });
+    // On V8 only: QuickJS reads a global through the prototype chain's
+    // [[Get]] without [[HasProperty]], so a proxy there would turn every
+    // undeclared name into undefined instead of a ReferenceError.
+    const plain = Object.create(EventTarget.prototype, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } });
+    const windowProperties = realmRun ? namedProperties(plain) : plain;
     Object.setPrototypeOf(Window.prototype, windowProperties);
     Object.setPrototypeOf(g, Window.prototype);
   }
@@ -7679,6 +7746,14 @@
   replaceable('event', () => currentEvent);
   // `location` is an accessor: assigning to it navigates (HTML §7.2.2).
   if (!isWorker) Object.defineProperty(g, 'location', { get() { return location; }, set(v) { location.assign(v); }, enumerable: true, configurable: false });
+  // Location (HTML §7.10.1): its members are the instance's own; the
+  // interface gives it its prototype and name.
+  if (!isWorker) {
+    function Location() { throw new TypeError('Illegal constructor'); }
+    Object.defineProperty(Location.prototype, Symbol.toStringTag, { value: 'Location', configurable: true });
+    Object.setPrototypeOf(location, Location.prototype);
+    Object.defineProperty(g, 'Location', { value: Location, writable: true, configurable: true, enumerable: false });
+  }
 
   // A dedicated worker's global scope (HTML §10.2.1.3): the window's
   // document, frames and UI are gone; postMessage() goes to the owner.

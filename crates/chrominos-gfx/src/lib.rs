@@ -2295,7 +2295,8 @@ impl Bitmap {
     /// # Errors
     /// Fails for unsupported formats, corrupt data, or zero-sized images.
     pub fn decode(bytes: &[u8]) -> Result<Self, GfxError> {
-        // AVIF and HEIC (ISO media files) are the system's to decode.
+        // AVIF and HEIC (ISO media files) are the system's to decode on
+        // macOS; elsewhere `image` decodes AVIF with dav1d.
         #[cfg(target_os = "macos")]
         if bytes.get(4..8) == Some(b"ftyp")
             && let Some((width, height, rgba)) = imageio::decode(bytes)
@@ -2569,8 +2570,7 @@ mod tests {
     }
 
     /// FR-LAYOUT-14: AVIF (what YouTube serves its thumbnails as) decodes, with
-    /// the system's decoder.
-    #[cfg(target_os = "macos")]
+    /// the system's decoder on macOS and dav1d elsewhere.
     #[test]
     fn avif_decodes() {
         let b = Bitmap::decode(include_bytes!("../testdata/red-blue.avif")).unwrap();

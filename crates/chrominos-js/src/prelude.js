@@ -136,17 +136,171 @@
     a.item = (i) => a[i] || null;
     return a;
   };
-  // An HTMLCollection (DOM §4.2.10.2) as a snapshot: item(), and
-  // namedItem() matching an element's id, then an HTML element's name.
-  const htmlCollection = (elements) => {
-    const a = elements;
-    a.item = (i) => a[i] || null;
-    a.namedItem = (n) => {
-      n = String(n);
-      return (n && (a.find((e) => e.id === n) || a.find((e) => aGet(e, 'name') === n))) || null;
-    };
-    return a;
+  // ---- Collections (DOM §4.2.10): NodeList and HTMLCollection ------------
+  // Live collections recompute their members only after the DOM changed:
+  // every change script makes bumps `layoutGeneration`, and `collectionEpoch`
+  // moves on after the current task's microtasks, since the embedder may
+  // change the document between tasks.
+  let collectionEpoch = 0, epochQueued = false;
+  const epochNow = () => {
+    if (!epochQueued) { epochQueued = true; Promise.resolve().then(() => { epochQueued = false; collectionEpoch++; }); }
+    return collectionEpoch;
   };
+  // `compute` cached until the DOM changes.
+  function liveItems(compute) {
+    let gen = -1, ep = -1, items = null;
+    return () => {
+      if (items === null || gen !== layoutGeneration || ep !== collectionEpoch) {
+        items = compute();
+        gen = layoutGeneration;
+        ep = epochNow();
+      }
+      return items;
+    };
+  }
+  // An array index property name's value (Web IDL "is an array index"), or -1.
+  const arrayIndex = (p) => {
+    if (typeof p !== 'string' || p.length === 0 || p.length > 10) return -1;
+    const c = p.charCodeAt(0);
+    if (c < 48 || c > 57 || (c === 48 && p.length > 1)) return -1;
+    const n = Number(p);
+    return Number.isInteger(n) && n < 4294967295 && String(n) === p ? n : -1;
+  };
+  const NEW_COLLECTION = Symbol('collection');
+  const collections = new WeakMap(); // the proxy → { items, named }
+  const collectionOf = (c) => {
+    const st = collections.get(c);
+    if (!st) throw new TypeError('Illegal invocation');
+    return st;
+  };
+  // The names an HTMLCollection supports (DOM §4.2.10.2): ids, then the
+  // names of HTML elements, in tree order, without repeats.
+  function supportedNames(items) {
+    const out = [];
+    for (const e of items) {
+      const id = aGet(e, 'id');
+      if (id && !out.includes(id)) out.push(id);
+      const n = e.namespaceURI === 'http://www.w3.org/1999/xhtml' ? aGet(e, 'name') : null;
+      if (n && !out.includes(n)) out.push(n);
+    }
+    return out;
+  }
+  function namedIn(items, name) {
+    if (name === '') return null;
+    return items.find((e) => aGet(e, 'id') === name) || items.find((e) => e.namespaceURI === 'http://www.w3.org/1999/xhtml' && aGet(e, 'name') === name) || null;
+  }
+  // A legacy platform object (Web IDL §3.9) over `st.items()`: indices,
+  // and named properties if `st.named` (unenumerable, hidden by anything
+  // on the prototype chain).
+  function collectionProxy(proto, st) {
+    const target = Object.create(proto);
+    const named = (t, p) => (st.named && typeof p === 'string' && !(p in t) ? st.named(p) : null);
+    const proxy = new Proxy(target, {
+      get(t, p, r) {
+        const i = arrayIndex(p);
+        if (i >= 0) return st.items()[i];
+        const v = named(t, p);
+        return v === null ? Reflect.get(t, p, r) : v;
+      },
+      has(t, p) {
+        const i = arrayIndex(p);
+        if (i >= 0) return i < st.items().length;
+        return named(t, p) !== null || Reflect.has(t, p);
+      },
+      getOwnPropertyDescriptor(t, p) {
+        const i = arrayIndex(p);
+        if (i >= 0) { const v = st.items()[i]; return v ? { value: v, writable: false, enumerable: true, configurable: true } : undefined; }
+        const v = named(t, p);
+        return v === null ? Reflect.getOwnPropertyDescriptor(t, p) : { value: v, writable: false, enumerable: false, configurable: true };
+      },
+      ownKeys(t) {
+        const keys = st.items().map((_, i) => String(i));
+        if (st.named) for (const n of st.names()) if (!keys.includes(n)) keys.push(n);
+        return keys.concat(Reflect.ownKeys(t));
+      },
+      set(t, p, v, r) {
+        if (arrayIndex(p) >= 0) return false;
+        if (named(t, p) !== null) return false;
+        return Reflect.set(t, p, v, r);
+      },
+      defineProperty(t, p, d) {
+        if (arrayIndex(p) >= 0) return false;
+        if (named(t, p) !== null) return false;
+        return Reflect.defineProperty(t, p, d);
+      },
+      deleteProperty(t, p) {
+        const i = arrayIndex(p);
+        if (i >= 0) return i >= st.items().length;
+        if (named(t, p) !== null) return false;
+        return Reflect.deleteProperty(t, p);
+      },
+      preventExtensions() { return false; },
+    });
+    collections.set(proxy, st);
+    return proxy;
+  }
+  class NodeList {
+    constructor(k) { if (k !== NEW_COLLECTION) throw new TypeError('Illegal constructor'); }
+    get length() { return collectionOf(this).items().length; }
+    item(i) { return collectionOf(this).items()[i >>> 0] || null; }
+  }
+  for (const k of ['forEach', 'entries', 'keys', 'values']) {
+    Object.defineProperty(NodeList.prototype, k, { value: Array.prototype[k], writable: true, enumerable: true, configurable: true });
+  }
+  Object.defineProperty(NodeList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  class RadioNodeList extends NodeList {
+    // HTML §2.6.2.4: the checked radio button's value.
+    get value() {
+      const r = collectionOf(this).items().find((e) => e.localName === 'input' && String(e.type) === 'radio' && e.checked);
+      return r ? r.value : '';
+    }
+    set value(v) {
+      v = String(v);
+      const r = collectionOf(this).items().find((e) => e.localName === 'input' && String(e.type) === 'radio' && e.value === v);
+      if (r) r.checked = true;
+    }
+  }
+  class HTMLCollection {
+    constructor(k) { if (k !== NEW_COLLECTION) throw new TypeError('Illegal constructor'); }
+    get length() { return collectionOf(this).items().length; }
+    item(i) { return collectionOf(this).items()[i >>> 0] || null; }
+    namedItem(name) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'namedItem' on 'HTMLCollection': 1 argument required, but only 0 present.");
+      return namedIn(collectionOf(this).items(), String(name));
+    }
+  }
+  Object.defineProperty(HTMLCollection.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  class HTMLFormControlsCollection extends HTMLCollection {
+    // HTML §2.6.2.3: one control, or a RadioNodeList of them all.
+    namedItem(name) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'namedItem' on 'HTMLFormControlsCollection': 1 argument required, but only 0 present.");
+      return collectionOf(this).named(String(name));
+    }
+  }
+  for (const C of [NodeList, RadioNodeList, HTMLCollection, HTMLFormControlsCollection]) {
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    for (const k of Object.getOwnPropertyNames(C.prototype)) {
+      if (k === 'constructor') continue;
+      const d = Object.getOwnPropertyDescriptor(C.prototype, k);
+      if (!d.enumerable) Object.defineProperty(C.prototype, k, Object.assign(d, { enumerable: true }));
+    }
+  }
+  // A NodeList of `items()` (live when it recomputes), or of a fixed array.
+  const nodeList = (items) => collectionProxy(NodeList.prototype, { items: typeof items === 'function' ? items : () => items });
+  const htmlCollectionOf = (items) => collectionProxy(HTMLCollection.prototype, {
+    items, named: (n) => namedIn(items(), n), names: () => supportedNames(items()),
+  });
+  // One collection per node and key, as Chrome hands out the same object
+  // while it lives (`el.children === el.children`).
+  const nodeCollections = new WeakMap();
+  function cachedCollection(node, key, make) {
+    let m = nodeCollections.get(node);
+    if (!m) nodeCollections.set(node, (m = new Map()));
+    let c = m.get(key);
+    if (!c) m.set(key, (c = make()));
+    return c;
+  }
+  const liveHTMLCollection = (node, key, compute) => cachedCollection(node, key, () => htmlCollectionOf(liveItems(compute)));
   const idOf = (n) => {
     if (n === null || n === undefined || typeof nid(n) !== 'number') throw new TypeError('parameter is not of type \'Node\'');
     return nid(n);
@@ -184,7 +338,7 @@
   let moScheduled = false;
   class MutationRecord {
     constructor(type, target, f, old) {
-      const nl = (a) => { a = a || []; a.item = (i) => a[i] || null; return a; };
+      const nl = (a) => nodeList(a || []);
       this.type = type;
       this.target = target;
       this.addedNodes = nl(f.addedNodes);
@@ -234,9 +388,9 @@
   // Records a replacement of `node`'s children done by `change()`.
   function moReplaceChildren(node, change) {
     if (!moRegs.length) return change();
-    const removed = node.childNodes.slice();
+    const removed = list(H('children', nid(node)));
     const r = change();
-    const added = node.childNodes.slice();
+    const added = list(H('children', nid(node)));
     if (removed.length || added.length) moQueue('childList', node, { addedNodes: added, removedNodes: removed });
     return r;
   }
@@ -877,7 +1031,7 @@
     get nodeName() { return this.nodeType === 3 ? '#text' : this.nodeType === 8 ? '#comment' : '#node'; }
     get parentNode() { return wrap(H('parent', nid(this))); }
     get parentElement() { const p = nParent(this); return p && nType(p) === 1 ? p : null; }
-    get childNodes() { return list(H('children', nid(this))); }
+    get childNodes() { return cachedCollection(this, 'childNodes', () => nodeList(liveItems(() => list(H('children', nid(this)))))); }
     get firstChild() { return wrap(H('firstChild', nid(this))); }
     get lastChild() { return wrap(H('lastChild', nid(this))); }
     get nextSibling() { return sibling(this, 1, false); }
@@ -952,16 +1106,17 @@
 
   // Mixin: ParentNode / ChildNode.
   const parentNodeMixin = {
-    get children() { return htmlCollection(nKids(this).filter((n) => nType(n) === 1)); },
+    get children() { return liveHTMLCollection(this, 'children', () => nKids(this).filter((n) => nType(n) === 1)); },
     get firstElementChild() { return wrap(H('firstChild', nid(this), true)); },
     get lastElementChild() { return wrap(H('lastChild', nid(this), true)); },
     get childElementCount() { return nKids(this).filter((n) => nType(n) === 1).length; },
     querySelector(s) { return qsa(this, s)[0] || null; },
-    querySelectorAll(s) { return qsa(this, s); },
-    getElementsByTagName(t) { return htmlCollection(t === '*' ? qsa(this, '*') : qsa(this, String(t).replace(/[^\w-]/g, ''))); },
+    querySelectorAll(s) { return nodeList(qsa(this, s)); },
+    getElementsByTagName(t) { t = String(t); const sel = t === '*' ? '*' : t.replace(/[^\w-]/g, ''); return liveHTMLCollection(this, 'tag:' + t, () => (sel ? qsa(this, sel) : [])); },
     getElementsByClassName(c) {
-      const names = String(c).trim().split(/\s+/).filter(Boolean);
-      return htmlCollection(names.length ? qsa(this, names.map((n) => '.' + CSS.escape(n)).join('')) : list([]));
+      c = String(c);
+      const names = c.trim().split(/[\t\n\f\r ]+/).filter(Boolean);
+      return liveHTMLCollection(this, 'class:' + c, () => (names.length ? qsa(this, names.map((n) => '.' + CSS.escape(n)).join('')) : []));
     },
     append(...nodes) { for (const n of nodes) insert(this, toNode(n), null); },
     prepend(...nodes) { const f = wrap(H('firstChild', nid(this))); for (const n of nodes) insert(this, toNode(n), f); },
@@ -1553,6 +1708,10 @@
     str('content', on(['HTMLMetaElement']));
     str('charset', on(['HTMLScriptElement']));
     str('media', on(['HTMLLinkElement', 'HTMLMetaElement', 'HTMLSourceElement', 'HTMLStyleElement']));
+    // A label's `htmlFor` reflects `for` (HTML §4.10.4).
+    if (g.HTMLLabelElement) {
+      Object.defineProperty(g.HTMLLabelElement.prototype, 'htmlFor', { get() { return aGet(this, 'for') || ''; }, set(v) { aSet(this, 'for', v); }, configurable: true, enumerable: true });
+    }
     url('action', on(['HTMLFormElement']));
     url('src', on(['HTMLEmbedElement', 'HTMLIFrameElement', 'HTMLImageElement', 'HTMLInputElement', 'HTMLScriptElement', 'HTMLSourceElement', 'HTMLTrackElement',
       'HTMLVideoElement', 'HTMLAudioElement']));
@@ -2453,9 +2612,73 @@
     reset() {},
   });
   Object.defineProperty(g.HTMLFormElement.prototype, 'elements', {
-    get() { return this.querySelectorAll('input,select,textarea,button'); },
+    get() {
+      // HTML §4.10.3: the listed elements whose form owner this is, in
+      // tree order (image buttons excluded).
+      return cachedCollection(this, 'elements', () => {
+        const items = liveItems(() => {
+          const id = aGet(this, 'id');
+          const sel = 'button,fieldset,input,object,output,select,textarea';
+          const owned = (e) => { const f = aGet(e, 'form'); return f === null ? e.closest('form') === this : !!id && f === id; };
+          const all = id ? qsa(document, sel) : qsa(this, sel);
+          return all.filter((e) => !(e.localName === 'input' && String(aGet(e, 'type')).toLowerCase() === 'image') && owned(e));
+        });
+        const matching = (n) => items().filter((e) => aGet(e, 'id') === n || aGet(e, 'name') === n);
+        const radios = new Map(); // one RadioNodeList per name, as Chrome keeps
+        return collectionProxy(HTMLFormControlsCollection.prototype, {
+          items,
+          named: (n) => {
+            if (n === '') return null;
+            const m = matching(n);
+            if (m.length < 2) return m[0] || null;
+            if (!radios.has(n)) radios.set(n, collectionProxy(RadioNodeList.prototype, { items: liveItems(() => matching(n)) }));
+            return radios.get(n);
+          },
+          names: () => supportedNames(items()),
+        });
+      });
+    },
     configurable: true,
   });
+  // Checking a radio button unchecks the others in its group (HTML
+  // §4.10.5.1.15): same name, same form owner, same tree.
+  {
+    const d = Object.getOwnPropertyDescriptor(g.HTMLInputElement.prototype, 'checked');
+    Object.defineProperty(g.HTMLInputElement.prototype, 'checked', Object.assign({}, d, {
+      set(v) {
+        d.set.call(this, v);
+        if (!v || String(aGet(this, 'type')).toLowerCase() !== 'radio') return;
+        const name = aGet(this, 'name');
+        if (!name) return;
+        const form = this.form;
+        for (const r of qsa(form || nRoot(this, false), 'input')) {
+          if (r !== this && String(aGet(r, 'type')).toLowerCase() === 'radio' && aGet(r, 'name') === name && r.form === form && aHas(r, 'checked')) d.set.call(r, false);
+        }
+      },
+    }));
+  }
+  // Form-associated elements that can have labels (HTML §4.10.2), and
+  // the <label>s that label them (HTML §4.10.4).
+  const LABELABLE = new Set(['button', 'input', 'meter', 'output', 'progress', 'select', 'textarea']);
+  const labelable = (e) => LABELABLE.has(e.localName) && !(e.localName === 'input' && String(aGet(e, 'type')).toLowerCase() === 'hidden');
+  function labeledControl(label) {
+    const f = aGet(label, 'for');
+    if (f !== null) {
+      const t = nRoot(label, false).getElementById ? nRoot(label, false).getElementById(f) : null;
+      return t && labelable(t) ? t : null;
+    }
+    return qsa(label, 'button,input,meter,output,progress,select,textarea').find(labelable) || null;
+  }
+  for (const C of ['HTMLButtonElement', 'HTMLInputElement', 'HTMLMeterElement', 'HTMLOutputElement', 'HTMLProgressElement', 'HTMLSelectElement', 'HTMLTextAreaElement']) {
+    if (!g[C]) continue;
+    Object.defineProperty(g[C].prototype, 'labels', {
+      get() {
+        if (!labelable(this)) return null;
+        return cachedCollection(this, 'labels', () => nodeList(liveItems(() => qsa(nRoot(this, false), 'label').filter((l) => labeledControl(l) === this))));
+      },
+      enumerable: true, configurable: true,
+    });
+  }
   // HTMLHyperlinkElementUtils (HTML §4.6.1): URL parts of `href` on <a>
   // and <area>; libraries (axios's isURLSameOrigin) parse URLs this way.
   for (const cls of [g.HTMLAnchorElement, g.HTMLAreaElement]) {
@@ -2480,13 +2703,15 @@
     }
     cls.prototype.toString = function () { return this.href; };
   }
-  class SVGElement extends Element {}
+  class SVGElement extends Element {
+    get namespaceURI() { return 'http://www.w3.org/2000/svg'; }
+  }
   elementClasses.svg = SVGElement;
 
   // ---- document -------------------------------------------------------------
   // The document's element collections (HTML §3.1.3), as snapshots with
   // item() and namedItem() (by id, then name).
-  const collection = (sel) => htmlCollection(qsa(document, sel));
+  const collection = (sel) => liveHTMLCollection(document, 'sel:' + sel, () => qsa(document, sel));
   // `document.all` (HTML §2.7.2.1, HTMLAllCollection): every element in
   // tree order, indexable, callable and looked up by id or name; it has
   // [[IsHTMLDDA]], so it is falsy and `typeof` gives "undefined" (code
@@ -2502,11 +2727,11 @@
       k = String(k);
       if (/^(0|[1-9]\d*)$/.test(k)) return items()[+k] || null;
       const m = named(k);
-      return m.length === 0 ? null : m.length === 1 ? m[0] : htmlCollection(m);
+      return m.length === 0 ? null : m.length === 1 ? m[0] : htmlCollectionOf(() => m);
     };
     const methods = {
       item(k) { return k === undefined ? null : byKey(k); },
-      namedItem(k) { const m = named(String(k)); return m.length === 0 ? null : m.length === 1 ? m[0] : htmlCollection(m); },
+      namedItem(k) { const m = named(String(k)); return m.length === 0 ? null : m.length === 1 ? m[0] : htmlCollectionOf(() => m); },
     };
     const target = function () {};
     p = new Proxy(target, {
@@ -7025,7 +7250,7 @@
     get shadowRoot() { return shadowRootOf(this.__el); }
     get states() { return this.__states || (this.__states = new CustomStateSet()); }
     get form() { return this.__el.closest('form'); }
-    get labels() { return list([]); }
+    get labels() { return nodeList([]); }
     get willValidate() { return true; }
     get validity() { return { valid: true, valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false, rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: false }; }
     get validationMessage() { return ''; }
@@ -7220,9 +7445,9 @@
   // Documents scripts create: their own tree, without scripting or
   // custom element upgrades (DOM §4.5.1 DOMImplementation).
   for (const [k, get] of [
-    ['documentElement', (d) => d.children.find((c) => c.localName === 'html') || d.firstElementChild],
-    ['head', (d) => { const h = d.documentElement; return h ? h.children.find((c) => c.localName === 'head') || null : null; }],
-    ['body', (d) => { const h = d.documentElement; return h ? h.children.find((c) => c.localName === 'body') || null : null; }],
+    ['documentElement', (d) => [...d.children].find((c) => c.localName === 'html') || d.firstElementChild],
+    ['head', (d) => { const h = d.documentElement; return h ? [...h.children].find((c) => c.localName === 'head') || null : null; }],
+    ['body', (d) => { const h = d.documentElement; return h ? [...h.children].find((c) => c.localName === 'body') || null : null; }],
   ]) {
     const base = Object.getOwnPropertyDescriptor(Document.prototype, k).get;
     Object.defineProperty(Document.prototype, k, { get() { return this === document ? base.call(this) : get(this); }, configurable: true, enumerable: true });
@@ -7273,7 +7498,7 @@
     while (i < a.length && i < b.length && a[i] === b[i]) i++;
     if (i === a.length) return 16 | 4; // other is a descendant: contained by, following
     if (i === b.length) return 8 | 2; // other is an ancestor: contains, preceding
-    const kids = a[i - 1].childNodes;
+    const kids = list(H('children', nid(a[i - 1])));
     return kids.indexOf(b[i]) < kids.indexOf(a[i]) ? 2 : 4;
   };
   Node.prototype.isEqualNode = function (o) {
@@ -7582,7 +7807,7 @@
     }
   }
   const props = {
-    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, WebSocket, CloseEvent, EventSource, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
+    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, NodeList, RadioNodeList, HTMLCollection, HTMLFormControlsCollection, WebSocket, CloseEvent, EventSource, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
     window: g, self: g, top: framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
     MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,
@@ -8599,30 +8824,12 @@
       replaceable('screen', ((sc) => () => sc)(new Screen(KEY, {})));
       Object.assign(expose, { Screen, ScreenOrientation });
 
-      // NodeList (DOM §4.2.10.1), live, for getElementsByName.
-      const NodeList = iface('NodeList', null, {
-        get length() { return state(this)().length; },
-        item(i) { return state(this)()[i >>> 0] || null; },
-        forEach(f, self) { state(this)().forEach((n, i) => f.call(self, n, i, this)); },
-        entries() { return state(this)().entries(); },
-        keys() { return state(this)().keys(); },
-        values() { return state(this)().values(); },
-      });
-      Object.defineProperty(NodeList.prototype, Symbol.iterator, { value: NodeList.prototype.values, writable: true, configurable: true });
-      const index = (p) => typeof p === 'string' && /^(0|[1-9]\d*)$/.test(p);
-      const liveNodeList = (compute) => new Proxy(new NodeList(KEY, compute), {
-        get(t, p, r) { return index(p) ? compute()[+p] : Reflect.get(t, p, r); },
-        has(t, p) { return index(p) ? +p < compute().length : Reflect.has(t, p); },
-        ownKeys() { return compute().map((_, i) => String(i)); },
-        getOwnPropertyDescriptor(t, p) { const v = index(p) ? compute()[+p] : undefined; return v ? { value: v, enumerable: true, configurable: true, writable: false } : undefined; },
-      });
-      expose.NodeList = NodeList;
 
       // Document members (HTML §3.1, Storage Access, Prerendering).
       Object.defineProperties(Document.prototype, {
         getElementsByName: { value: function getElementsByName(name) {
           const sel = `[name="${String(name).replace(/["\\]/g, '\\$&')}"]`;
-          return liveNodeList(() => [...qsa(this, sel)]);
+          return nodeList(liveItems(() => qsa(this, sel)));
         }, writable: true, enumerable: true, configurable: true },
         contentType: { get() { return 'text/html'; }, enumerable: true, configurable: true },
         prerendering: { get() { return false; }, enumerable: true, configurable: true },
@@ -8927,7 +9134,7 @@
       // prototype.
       if (!Object.prototype.hasOwnProperty.call(Document.prototype, 'doctype')) {
         const own = Object.getOwnPropertyDescriptor(document, 'doctype');
-        Object.defineProperty(Document.prototype, 'doctype', own && own.get ? own : accessor(function () { return this.childNodes.find((n) => n.nodeType === 10) || null; }));
+        Object.defineProperty(Document.prototype, 'doctype', own && own.get ? own : accessor(function () { return [...this.childNodes].find((n) => n.nodeType === 10) || null; }));
         if (own) delete document.doctype;
       }
       // Ranges (DOM §5.5): boundary comparisons and content operations.

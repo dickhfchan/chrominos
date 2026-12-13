@@ -286,7 +286,12 @@ storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
 compilation, imports, link errors and traps, settling order, every
 `compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
 QuickJS, which has no WebAssembly) and
-`named` (FR-JS-25, ADR-0063: named access on the Window object: ids and
+`collections` (FR-JS-26, ADR-0065: NodeList, HTMLCollection,
+HTMLFormControlsCollection and RadioNodeList: the interfaces, which members
+return which, indexed and named properties with their descriptors and
+strict-mode rejections, liveness through adds, removes, id/class/name
+changes, identity, iteration, form owners, labels, radio groups; 78 cases)
+and `named` (FR-JS-25, ADR-0063: named access on the Window object: ids and
 embed/form/img/object names as globals, below window's own members and its
 prototypes', repeated names as live HTMLCollections, named iframes as their
 windows, the named properties object's traps, child windows by index,

@@ -77,6 +77,9 @@ struct WindowState {
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     /// The frame on screen, repainted where the next one differs.
     frame: Option<frame::Retained>,
+    /// The damage of the frames presented through softbuffer, newest
+    /// first (`None`: all of it), to bring a buffer of some age up to date.
+    damage_history: Vec<Option<Vec<[u32; 4]>>>,
     /// macOS: frames go to the window's layer through IOSurface
     /// (ADR-0032); softbuffer is what is left if that fails.
     #[cfg(target_os = "macos")]
@@ -282,11 +285,60 @@ impl App {
                 return;
             }
             let Ok(mut buffer) = state.surface.buffer_mut() else { return };
-            for (dst, px) in buffer.iter_mut().zip(canvas.data().as_chunks::<4>().0) {
-                *dst = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+            // Only what changed since this buffer was last shown is copied
+            // and presented (its age: frames since then), else all of it.
+            let damage = state.frame.as_ref().and_then(frame::Retained::damage).map(<[_]>::to_vec);
+            state.damage_history.insert(0, damage);
+            state.damage_history.truncate(4);
+            let age = usize::from(buffer.age());
+            let rects: Option<Vec<[u32; 4]>> = (age > 0 && age <= state.damage_history.len())
+                .then(|| {
+                    state.damage_history[..age].iter().try_fold(Vec::new(), |mut all, d| {
+                        d.as_ref().map(|d| {
+                            all.extend_from_slice(d);
+                            all
+                        })
+                    })
+                })
+                .flatten();
+            let src = canvas.data().as_chunks::<4>().0;
+            let width = pw.get() as usize;
+            match &rects {
+                Some(rects) => {
+                    for &[x0, y0, x1, y1] in rects {
+                        for y in y0 as usize..y1 as usize {
+                            let row = y * width;
+                            for x in x0 as usize..x1 as usize {
+                                let px = src[row + x];
+                                buffer[row + x] = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (dst, px) in buffer.iter_mut().zip(src) {
+                        *dst = (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+                    }
+                }
             }
             composed = started.elapsed();
-            let _ = buffer.present();
+            let _ = match &rects {
+                Some(rects) => {
+                    let damage: Vec<softbuffer::Rect> = rects
+                        .iter()
+                        .filter_map(|&[x0, y0, x1, y1]| {
+                            Some(softbuffer::Rect {
+                                x: x0,
+                                y: y0,
+                                width: NonZeroU32::new(x1.checked_sub(x0)?)?,
+                                height: NonZeroU32::new(y1.checked_sub(y0)?)?,
+                            })
+                        })
+                        .collect();
+                    if damage.is_empty() { buffer.present() } else { buffer.present_with_damage(&damage) }
+                }
+                None => buffer.present(),
+            };
         }
         // Slow frames, with the layout log (TESTING.md).
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -851,6 +903,7 @@ impl ApplicationHandler<UserEvent> for App {
             window,
             surface,
             frame: None,
+            damage_history: Vec::new(),
             #[cfg(target_os = "macos")]
             presenter,
             #[cfg(target_os = "macos")]

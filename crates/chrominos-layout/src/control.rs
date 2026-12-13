@@ -163,9 +163,12 @@ pub(crate) fn build(doc: &Document, styles: &StyleMap, node: NodeId, el: &Elemen
             let mut inner = inner_editor(style, selected, None, WhiteSpace::Pre);
             if auto {
                 // Blink's menu-list inner padding: 4px before the text, and
-                // room for the arrow after it; 1px above and below.
+                // room for the arrow after it (4px more in the default theme
+                // than on macOS, measured against Chrome on Linux); 1px above
+                // and below.
+                let arrow = if cfg!(target_os = "macos") { 12.0 } else { 16.0 };
                 let s = Arc::make_mut(&mut inner.style);
-                s.padding = [LengthPercentage::Px(1.0), LengthPercentage::Px(12.0), LengthPercentage::Px(1.0), LengthPercentage::Px(4.0)];
+                s.padding = [LengthPercentage::Px(1.0), LengthPercentage::Px(arrow), LengthPercentage::Px(1.0), LengthPercentage::Px(4.0)];
             }
             let mut b = outer(control(ControlKind::Select { labels }, unstyled), vec![inner], None);
             let s = Arc::make_mut(&mut b.style);
@@ -355,20 +358,29 @@ const INVALID_AVG_CHAR_WIDTH: &[&str] = &[
 ];
 
 /// Blink's `GetAvgCharWidth` and max-char-width term for `style`:
-/// `(avg, Some(max))` for a trusted named family (macOS: the rounded width
-/// of "x", and the rounded larger of that and the ascent), else
-/// `(width of "0", None)` — generic families have no family name and are
-/// never trusted.
+/// `(avg, Some(max))` for a trusted family, else `(width of "0", None)` —
+/// on macOS generic families have no family name and are never trusted.
+/// On macOS `avg` is the rounded width of "x" and `max` the rounded larger
+/// of that and the ascent; elsewhere Skia gives the font's OS/2 average
+/// character width (or the width of "x" without one) and its bounding
+/// box's width, each rounded.
 fn char_widths(ctx: &LayoutContext<'_>, style: &ComputedStyle) -> (f32, Option<f32>) {
     let font: Font = ctx.font_for(style);
     let trusted = match style.font_family.first() {
         Some(FontFamily::Named(n)) => !n.starts_with('.') && !INVALID_AVG_CHAR_WIDTH.iter().any(|f| f.eq_ignore_ascii_case(n)),
-        _ => false,
+        // Off macOS a generic family keeps its name ("monospace") and is
+        // trusted like any other (measured against Chrome on Linux).
+        Some(_) => !cfg!(target_os = "macos"),
+        None => false,
     };
-    if trusted {
+    if trusted && cfg!(target_os = "macos") {
         let x = ctx.fonts.shape("x", font).width;
         let ascent = ctx.fonts.metrics(font).ascent;
         (x.round(), Some(x.max(ascent).round()))
+    } else if trusted {
+        let (avg, bbox) = ctx.fonts.char_width_metrics(font);
+        let avg = avg.unwrap_or_else(|| ctx.fonts.shape("x", font).width);
+        (avg.round(), Some(bbox.round()))
     } else {
         (ctx.fonts.shape("0", font).width, None)
     }

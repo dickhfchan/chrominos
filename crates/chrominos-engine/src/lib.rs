@@ -2812,16 +2812,20 @@ mod tests {
             let ok = [(r.0, want.0), (r.1, want.1), (r.2, want.2), (r.3, want.3)].iter().all(|(a, b)| (a - b).abs() < 0.05);
             assert!(ok, "{id}: {r:?} != {want:?}");
         };
-        near("t", (0.0, 0.0, 153.0, 21.0));
-        near("s", (0.0, 21.0, 83.0, 21.0));
+        // Chrome sizes text fields from different font metrics on macOS
+        // and on Linux (where Arial is Liberation Sans): the widths of each.
+        let mac = cfg!(target_os = "macos");
+        let (field, small, area, select) = if mac { (153.0, 83.0, 183.0, 104.0) } else { (185.0, 105.0, 182.0, 108.0) };
+        near("t", (0.0, 0.0, field, 21.0));
+        near("s", (0.0, 21.0, small, 21.0));
         near("b", (0.0, 42.0, 57.5, 21.0));
-        near("ta", (0.0, 63.0, 183.0, 36.0));
-        near("sel", (0.0, 103.0, 104.0, 19.0));
-        near("blk", (0.0, 122.0, 153.0, 21.0));
+        near("ta", (0.0, 63.0, area, 36.0));
+        near("sel", (0.0, 103.0, select, 19.0));
+        near("blk", (0.0, 122.0, field, 21.0));
         near("line", (0.0, 143.0, 800.0, 20.0));
         near("c", (12.0, 146.0, 13.0, 13.0));
-        near("tall", (0.0, 163.0, 153.0, 46.0));
-        near("pw", (153.0, 175.5, 153.0, 21.0));
+        near("tall", (0.0, 163.0, field, 46.0));
+        near("pw", (field, 175.5, field, 21.0));
         assert!(by_id(p.layout().root.as_ref().unwrap(), p.document(), "h").is_none(), "hidden inputs have no box");
     }
 

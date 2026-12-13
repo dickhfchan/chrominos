@@ -402,6 +402,10 @@ pub struct ContextFeatures {
     /// The [`state`] bits tested anywhere: a change of the others
     /// changes no style.
     pub dynamic: u8,
+    /// `:defined` is tested on an element other than the one styled (an
+    /// ancestor or sibling): defining a custom element can then change
+    /// the style of others.
+    pub defined: bool,
 }
 
 impl ContextFeatures {
@@ -499,7 +503,9 @@ impl ContextFeatures {
     }
 
     fn pseudo(&mut self, p: &PseudoClass, subject: bool, own: bool) {
-        let _ = own;
+        if matches!(p, PseudoClass::Defined) && !own {
+            self.defined = true;
+        }
         let mut attrs = |names: &[&str]| self.attrs.extend(names.iter().map(|n| (*n).to_owned()));
         match p {
             PseudoClass::NthChild(0, 1) | PseudoClass::NthLastChild(0, 1) | PseudoClass::OnlyChild => {}

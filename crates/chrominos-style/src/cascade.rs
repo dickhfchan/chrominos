@@ -293,6 +293,8 @@ pub struct StyleCache {
     /// The number of the last pass; an entry counts only if it is from it.
     pass: u64,
     root_font_size: f32,
+    /// The custom element names defined at the last pass.
+    defined: std::collections::HashSet<String>,
     /// Elements the last pass took from the cache.
     pub reused: usize,
     /// Elements the last pass matched and computed.
@@ -314,17 +316,49 @@ struct CacheKey {
     sheets: Vec<Arc<Stylesheet>>,
     viewport: MediaEnvironment,
     flags: [bool; 3],
-    /// Of the defined custom element names and the open popovers.
-    sets: u64,
+    /// Of the open popovers.
+    popovers: u64,
+    /// Of the defined custom element names.
+    defined: u64,
 }
 
 impl CacheKey {
-    fn same(&self, o: &Self) -> bool {
+    /// The same rules, and so the same index of them.
+    fn same_rules(&self, o: &Self) -> bool {
         self.viewport == o.viewport
             && self.flags == o.flags
-            && self.sets == o.sets
+            && self.popovers == o.popovers
             && self.sheets.len() == o.sheets.len()
             && self.sheets.iter().zip(&o.sheets).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    fn same(&self, o: &Self) -> bool {
+        self.same_rules(o) && self.defined == o.defined
+    }
+
+    /// When `new` differs from this key only in sheets added or removed
+    /// (the others keeping their order) and in custom elements defined:
+    /// the sheets added and removed. Only elements their rules could
+    /// match can then have another style (with what inherits from them,
+    /// which the parent check catches), as Blink's rule-set invalidation
+    /// restyles only those. `None` when anything else changed, or a sheet
+    /// added or removed has cascade layers, whose order is shared with
+    /// the other sheets.
+    fn changed_sheets(&self, new: &Self, media: &dyn Fn(&MediaQueryList) -> bool) -> Option<Vec<Arc<Stylesheet>>> {
+        if self.viewport != new.viewport || self.flags != new.flags || self.popovers != new.popovers {
+            return None;
+        }
+        let has = |list: &[Arc<Stylesheet>], s: &Arc<Stylesheet>| list.iter().any(|t| Arc::ptr_eq(t, s));
+        let kept_old = self.sheets.iter().filter(|s| has(&new.sheets, s));
+        let kept_new = new.sheets.iter().filter(|s| has(&self.sheets, s));
+        if !kept_old.zip(kept_new).all(|(a, b)| Arc::ptr_eq(a, b)) {
+            return None;
+        }
+        let changed: Vec<Arc<Stylesheet>> = (self.sheets.iter().filter(|s| !has(&new.sheets, s)))
+            .chain(new.sheets.iter().filter(|s| !has(&self.sheets, s)))
+            .cloned()
+            .collect();
+        changed.iter().all(|s| s.layer_names(media).is_empty() && s.style_rules(media).all(|r| r.layer.is_none())).then_some(changed)
     }
 }
 
@@ -490,23 +524,25 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     // What every style of the pass depends on: with the same key as the
     // last pass, the rules are the same and so is their index.
     let mut key = cache.is_some().then(|| {
-        let mut sets = FNV_SEED;
         // Order-independent: the sets are unordered.
+        let mut defined = FNV_SEED;
         for n in &doc.defined_custom_elements {
-            sets ^= fnv(FNV_SEED, n.as_bytes());
+            defined ^= fnv(FNV_SEED, n.as_bytes());
         }
+        let mut popovers = FNV_SEED;
         for n in &doc.open_popovers {
-            sets ^= fnv(1, &n.index().to_le_bytes());
+            popovers ^= fnv(1, &n.index().to_le_bytes());
         }
         CacheKey {
             sheets: ctx.author_sheets.iter().chain(adopted_doc.iter()).cloned().collect(),
             viewport: env,
             flags: [ctx.scripting, ctx.undisplayed, doc.quirks_mode],
-            sets,
+            popovers,
+            defined,
         }
     });
     let kept_index = match (cache.as_deref(), &key) {
-        (Some(c), Some(k)) if c.key.as_ref().is_some_and(|ck| ck.same(k)) => c.index.clone(),
+        (Some(c), Some(k)) if c.key.as_ref().is_some_and(|ck| ck.same_rules(k)) => c.index.clone(),
         _ => None,
     };
     let mut scopes = vec![Scope::with(rules, kept_index)];
@@ -547,21 +583,47 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     if shadows && let Some(c) = cache.take() {
         *c = StyleCache::default();
     }
+    // Sheets added or removed since the last pass, and custom element
+    // names defined (or not) since: the styles they can change are
+    // recomputed, the others kept.
+    let mut changed_sheets: Vec<Arc<Stylesheet>> = Vec::new();
+    let mut toggled: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let (Some(c), Some(key)) = (cache.as_deref_mut(), key.take()) {
         if !c.key.as_ref().is_some_and(|k| k.same(&key)) {
-            *c = StyleCache { key: Some(key), index: Some(Arc::clone(&scopes[0].index)), ..StyleCache::default() };
+            let mut features = chrominos_css::ContextFeatures::default();
             for (_, rule, _) in &scopes[0].rules {
                 for s in &rule.selectors {
-                    c.features.add(s);
+                    features.add(s);
                 }
             }
             // A table's `cellpadding` and `border` reach its cells
             // (`legacy_hints`).
-            c.features.attrs.extend(["cellpadding", "border"].map(str::to_owned));
+            features.attrs.extend(["cellpadding", "border"].map(str::to_owned));
+            toggled = c.defined.symmetric_difference(&doc.defined_custom_elements).cloned().collect();
+            // Kept only where `:defined` is read on the styled element
+            // alone.
+            let partial = c.key.as_ref().and_then(|k| k.changed_sheets(&key, &media)).filter(|_| toggled.is_empty() || !features.defined);
+            let index = Some(Arc::clone(&scopes[0].index));
+            match partial {
+                Some(sheets) => {
+                    changed_sheets = sheets;
+                    (c.key, c.index, c.features) = (Some(key), index, features);
+                }
+                None => {
+                    toggled.clear();
+                    *c = StyleCache { key: Some(key), index, features, ..StyleCache::default() };
+                }
+            }
+            c.defined.clone_from(&doc.defined_custom_elements);
         }
         c.entries.resize_with(doc.len().max(c.entries.len()), || None);
         (c.reused, c.computed) = (0, 0);
     }
+    let changed_refs: Vec<&Stylesheet> = changed_sheets.iter().map(|s| &**s).collect();
+    let mut changed_rules = Vec::new();
+    push_author_rules(&mut changed_rules, &changed_refs, &media);
+    let changed_index = (!changed_rules.is_empty()).then(|| RuleIndex::new(&changed_rules));
+    let mut changed_candidates: Vec<u32> = Vec::new();
     let last_pass = cache.as_ref().map_or(0, |c| c.pass);
     let features = cache.as_deref().map(|c| c.features.clone());
     // Set when the root's font size changed: every `rem` with it.
@@ -646,6 +708,12 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         _ => false,
                     }
+            })
+            && !toggled.contains(el.local_name.as_str())
+            && changed_index.as_ref().is_none_or(|ix| {
+                ix.candidates(el, &mut changed_candidates);
+                let dom_el = DomElement::new(doc, node).indexed(&indices);
+                !changed_candidates.iter().any(|&i| changed_rules[i as usize].1.selectors.iter().any(|s| s.matches(dom_el)))
             });
         let features = features.as_ref();
         // The flat-tree children, with their tree and slot.
@@ -3221,5 +3289,111 @@ mod tests {
             assert_eq!(cache.computed, 0, "seed {seed}");
             assert!(reused > computed, "seed {seed}: reused {reused}, computed {computed}");
         }
+    }
+
+    /// Sheets added, removed, replaced and reordered, and custom elements
+    /// defined, between cached passes: the styles are those of full
+    /// passes, and adding a sheet keeps the styles it cannot change.
+    #[test]
+    fn cached_passes_follow_sheets_and_definitions() {
+        use chrominos_dom::NodeData;
+        const POOL: [&str; 9] = [
+            ".a .b { color: blue } .q::before { content: 'x' } li:first-child { margin-left: 9px }",
+            ".b { color: red } x-foo { width: 5px } x-foo:defined { height: 3px } x-bar:not(:defined) { display: none }",
+            ".c + .d { padding-left: 2px } .e:hover .f { top: 1px } [data-x] span { left: 2px } .q::after { content: 'y' }",
+            "@media (min-width: 100px) { .a { font-size: 20px } } .big { font-size: 2rem } html { font-size: 11px }",
+            "@layer base { .b { color: green } .d { color: olive } } .d { color: navy }",
+            "x-foo:defined .b { color: teal } :not(:defined) > span { margin-top: 4px }",
+            ".em { font-size: 1.5em } .f { color: inherit; margin-left: 1px } span { color: purple }",
+            // Layers' order is shared: this one restyles by order alone.
+            "@layer top, base;",
+            "@layer top { .b { color: maroon } .d { color: lime } }",
+        ];
+        let tags = ["div", "span", "p", "li", "x-foo", "x-bar"];
+        let classes = ["a", "b", "c", "d", "e", "f", "big", "em", "q"];
+        let mut kept_on_add = 0;
+        for seed in 1..=6u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: usize| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                usize::try_from((state >> 33) % (n as u64)).unwrap()
+            };
+            let mut doc = Document::new();
+            let html = doc.create_element("html", Vec::new());
+            doc.append_child(doc.root(), html);
+            let body = doc.create_element("body", Vec::new());
+            doc.append_child(html, body);
+            let mut nodes = vec![body];
+            for _ in 0..60 {
+                let class = vec![chrominos_dom::Attribute::new("class", classes[rnd(classes.len())])];
+                let el = doc.create_element(tags[rnd(tags.len())], class);
+                let parent = nodes[rnd(nodes.len())];
+                doc.append_child(parent, el);
+                nodes.push(el);
+            }
+            let mut sheets: Vec<Arc<Stylesheet>> = vec![Arc::new(Stylesheet::parse(POOL[0]))];
+            let mut cache = StyleCache::default();
+            for step in 0..300 {
+                let what = rnd(10);
+                let n = nodes[1 + rnd(nodes.len() - 1)];
+                let mut added = false;
+                match what {
+                    0 | 1 => {
+                        sheets.insert(rnd(sheets.len() + 1), Arc::new(Stylesheet::parse(POOL[rnd(POOL.len())])));
+                        added = true;
+                    }
+                    2 if sheets.len() > 1 => {
+                        sheets.remove(rnd(sheets.len()));
+                    }
+                    3 if !sheets.is_empty() => {
+                        // A `<style>` whose text changed: another sheet in its place.
+                        let i = rnd(sheets.len());
+                        sheets[i] = Arc::new(Stylesheet::parse(POOL[rnd(POOL.len())]));
+                    }
+                    4 if sheets.len() > 1 => {
+                        let (i, j) = (rnd(sheets.len()), rnd(sheets.len()));
+                        sheets.swap(i, j);
+                    }
+                    5 => {
+                        let name = ["x-foo", "x-bar"][rnd(2)].to_owned();
+                        if !doc.defined_custom_elements.remove(&name) {
+                            doc.defined_custom_elements.insert(name);
+                        }
+                    }
+                    6 => {
+                        if let NodeData::Element(e) = doc.data_mut(n) {
+                            e.set_attr("class", classes[rnd(classes.len())]);
+                        }
+                    }
+                    7 => {
+                        let el = doc.create_element(tags[rnd(tags.len())], Vec::new());
+                        doc.append_child(n, el);
+                        nodes.push(el);
+                    }
+                    8 => {
+                        if let NodeData::Element(e) = doc.data_mut(n) {
+                            if rnd(2) == 0 { e.set_attr("data-x", "1") } else { e.remove_attr("data-x") }
+                        }
+                    }
+                    _ => doc.interaction.hover = (rnd(3) > 0).then_some(n),
+                }
+                let ctx = StyleContext {
+                    author_sheets: &sheets,
+                    viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+                    scripting: false,
+                    undisplayed: seed % 2 == 0,
+                    container_sizes: None,
+                };
+                let full = compute_styles(&doc, &ctx);
+                let cached = compute_styles_cached(&doc, &ctx, &mut cache);
+                if let Some(d) = difference(&doc, &full, &cached) {
+                    panic!("seed {seed}, step {step} (change {what}): {d}");
+                }
+                if added && cache.reused > 0 {
+                    kept_on_add += 1;
+                }
+            }
+        }
+        assert!(kept_on_add > 50, "adding a sheet kept styles {kept_on_add} times");
     }
 }

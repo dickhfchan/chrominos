@@ -8,7 +8,9 @@ ADR-0060 gave extensions one-off messages (`runtime.sendMessage`,
 `tabs.sendMessage`) but no long-lived connections. `runtime.connect`
 threw. Extensions that keep a channel open between a content script, the
 popup and the background worker could not run. There was no
-`chrome.windows` either, though tabs already carried a `windowId`.
+`chrome.windows` either, though tabs already carried a `windowId`. And
+the background worker, once started, ran until the extension was turned
+off, where Chrome stops an idle one.
 
 Chrome's behaviour was recorded with test extensions in a scratch headless
 Chrome (TESTING › Extensions against Chrome). The extensions and Chrome's
@@ -117,6 +119,41 @@ answers are kept in `crates/chrominos-js/tests/extensions/`.
   `windows_as_in_chrome` names these lines and holds Chrominos to its own
   answers there.
 
+### The service worker's lifetime
+Recorded in Chrome (`tests/extensions/lifetime`, with Chrome's 30 s):
+* An idle worker stops after 30 s and is started again by the next event
+  it listens to. Its globals start afresh.
+* A port held open without messages does not keep it running. When it
+  stops, the port's other end hears `onDisconnect`, without an error.
+* A message it has not yet answered (its listener returned `true`) keeps
+  it running.
+* Messages on a port, in either direction, keep it running.
+
+Chrominos does the same:
+* **What counts as activity.** Each worker has a last-active time. Any
+  mail to it (an event, a message, a port message, a reply) and any
+  `chrome.*` call it makes sets that time to now.
+* **Stopping.** The worker's thread stops it once all of these hold:
+  * the idle time has passed (`set_worker_idle_timeout`, 30 s);
+  * no mail is waiting;
+  * it holds no unanswered message less than five minutes old (Chrome's
+    limit for one event). A message stops counting when it is answered
+    or when its sender goes away.
+* **When it stops.** Its context ends (its ports disconnect) and the
+  extension's card shows "service worker (Inactive)".
+* **Starting again.** The worker reports each event it adds a listener
+  to: Chrome's lazily registered listeners. A stopped worker is started
+  again before an event, message (`runtime.onMessage`) or connection
+  (`runtime.onConnect`) it listens to is sent. The new worker's context
+  is known before its script runs, so what is sent to it waits in its
+  mailbox and is delivered after its top-level script has added its
+  listeners.
+* **Turned off.** An extension turned off or removed
+  (`stop_background`) is not started again by events.
+* **Differs from Chrome.** This differs from the request that started
+  this work, which said an open port would keep the worker alive.
+  Chrome's own behaviour, recorded above, is what Chrominos follows.
+
 ### The clock after load
 Recording the ports cases showed a fault in the engine's timers. After load,
 the prelude's clock (`vnow`, which `performance.now()` also reads) moved
@@ -139,5 +176,8 @@ using a `__setNow(t)` hook (it never moves the clock back).
   every page, not only extensions.
 * Extensions that read or focus the window (`windows.getCurrent`,
   `getLastFocused`, `update({focused: true})`) get Chrome's answers.
+* A worker no longer runs for ever. Extensions that rely on globals
+  surviving more than 30 s of quiet break in Chrominos as they do in
+  Chrome.
 * **Not done:** `runtime.onConnectExternal`, `connectNative` and
   structured-clone messaging, which Chrome has only behind a flag.

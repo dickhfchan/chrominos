@@ -115,6 +115,13 @@
     const ev = (name) => {
       const e = new ChromeEvent();
       events.set(name, e);
+      // A worker's listeners are what start it again once it has stopped.
+      if (kind === 'background') {
+        e.addListener = function addListener(f) {
+          ChromeEvent.prototype.addListener.call(this, f);
+          call('listen', { ext: id, event: name });
+        };
+      }
       return e;
     };
     let lastError;

@@ -81,6 +81,16 @@ pub(crate) fn register(ctx: u64, url: Option<&Url>, framed: bool, worker: bool) 
 /// Context `ctx` has ended.
 pub(crate) fn forget(ctx: u64) {
     contexts(|m| m.remove(&ctx));
+    // Its unanswered messages no longer hold their receivers.
+    let asked: Vec<u64> = lock(&PENDING).as_mut().map(|p| {
+        let ports = p.iter().filter(|(_, x)| x.sender == ctx).map(|(&k, _)| k).collect::<Vec<_>>();
+        p.retain(|_, x| x.sender != ctx);
+        ports
+    }).unwrap_or_default();
+    if let Some(a) = lock(&AWAITING).as_mut() {
+        a.remove(&ctx);
+        a.values_mut().for_each(|w| w.retain(|(port, _)| !asked.contains(port)));
+    }
     drop_ends(|e| e.0 == ctx);
 }
 
@@ -131,6 +141,7 @@ pub(crate) fn add_world(ctx: u64, ext: &str) {
 }
 
 fn post(ctx: u64, v: &Value) {
+    touch(ctx);
     mail::send(ctx, Mail::Extension(v.to_string()));
 }
 
@@ -237,6 +248,7 @@ fn storage_change(ext: &str, area: &str, change: impl FnOnce(&mut Map<String, Va
 /// Sends event `name` to every context of extension `ext`: its worker and
 /// pages, and with `worlds` its content scripts' worlds too.
 fn event_to_extension(ext: &str, name: &str, args: &Value, worlds: bool) {
+    revive(ext, name);
     let targets: Vec<(u64, bool)> = contexts(|m| {
         m.iter()
             .filter_map(|(&ctx, c)| {
@@ -295,6 +307,7 @@ fn send_message(sender: u64, req: u64, targets: Vec<(u64, Option<String>)>, mess
     let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
     lock(&PENDING).get_or_insert_with(HashMap::new).insert(port, Pending { sender, req, outstanding: targets.len(), listener: false, gather: None });
     for (ctx, world) in targets {
+        lock(&AWAITING).get_or_insert_with(HashMap::new).entry(ctx).or_default().push((port, std::time::Instant::now()));
         let mut m = json!({"t": "message", "msg": message, "sender": from, "port": port});
         if let Some(w) = world {
             m["world"] = json!(w);
@@ -874,9 +887,50 @@ struct Background {
     ctx: u64,
     stop: Arc<AtomicBool>,
     thread: std::thread::Thread,
+    /// When it last had an event, a message or a call of its own.
+    active: Arc<Mutex<std::time::Instant>>,
 }
 
 static BACKGROUNDS: Mutex<Option<HashMap<String, Background>>> = Mutex::new(None);
+
+/// Workers stopped for being idle, started again by the next event they
+/// listen to.
+static STOPPED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// The events each extension's worker has listeners for (Chrome's lazy
+/// listeners): what wakes it once stopped.
+static LISTENING: Mutex<Option<HashMap<String, std::collections::HashSet<String>>>> = Mutex::new(None);
+
+/// Messages sent to a context and not yet answered: `(port, since)` by
+/// context. A worker with one keeps running (Chrome: up to five minutes).
+type Awaiting = HashMap<u64, Vec<(u64, std::time::Instant)>>;
+static AWAITING: Mutex<Option<Awaiting>> = Mutex::new(None);
+
+/// How long a worker may be idle before it is stopped, in ms (Chrome's
+/// 30 s).
+static IDLE_MS: AtomicU64 = AtomicU64::new(30_000);
+
+/// The longest an unanswered message keeps a worker running (Chrome's
+/// five minutes for one event).
+const EVENT_LIMIT: Duration = Duration::from_secs(300);
+
+/// Sets how long a background worker may be idle before it is stopped
+/// (30 s, as Chrome; tests shorten it).
+pub fn set_worker_idle_timeout(idle: Duration) {
+    IDLE_MS.store(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+fn idle_timeout() -> Duration {
+    Duration::from_millis(IDLE_MS.load(Ordering::Relaxed))
+}
+
+/// Context `ctx` had something to do: if it is a worker, its idle time
+/// starts again.
+fn touch(ctx: u64) {
+    if let Some(b) = lock(&BACKGROUNDS).as_ref().and_then(|m| m.values().find(|b| b.ctx == ctx)) {
+        *lock(&b.active) = std::time::Instant::now();
+    }
+}
 
 /// Wakes the thread running the worker that is context `ctx`, if it is
 /// one, to take the mail just sent to it.
@@ -887,19 +941,52 @@ pub(crate) fn wake(ctx: u64) {
     }
 }
 
+/// Starts extension `ext`'s worker again if it was stopped for being idle
+/// and listens to `event`, before the event is sent.
+fn revive(ext: &str, event: &str) {
+    if !lock(&STOPPED).as_ref().is_some_and(|s| s.contains(ext)) {
+        return;
+    }
+    let listens = lock(&LISTENING).as_ref().and_then(|l| l.get(ext)).is_some_and(|l| {
+        l.contains(event) || (event == "storage.onChanged" && l.iter().any(|e| e.starts_with("storage.")))
+    });
+    if listens {
+        start_worker(ext, None);
+    }
+}
+
+/// Whether the worker that is context `ctx` is idle: nothing for the idle
+/// timeout, no mail waiting, no message it has yet to answer.
+fn idle(ctx: u64, active: &Mutex<std::time::Instant>) -> bool {
+    let answering = lock(&AWAITING).as_ref().and_then(|a| a.get(&ctx)).is_some_and(|w| w.iter().any(|(_, since)| since.elapsed() < EVENT_LIMIT));
+    lock(active).elapsed() >= idle_timeout() && !answering && !mail::has_mail(ctx)
+}
+
 /// Starts extension `id`'s background service worker, if it has one, and
 /// keeps it running until [`stop_background`]. `installed` is
 /// `runtime.onInstalled`'s reason (`install`, `update`), when it fires.
+/// As in Chrome, a worker idle for 30 s stops; the next event it listens
+/// to starts it again.
 pub fn start_background(id: &str, installed: Option<&str>) {
     stop_background(id);
+    start_worker(id, installed);
+}
+
+fn start_worker(id: &str, installed: Option<&str>) {
+    if let Some(s) = lock(&STOPPED).as_mut() {
+        s.remove(id);
+    }
     let Some(ext) = extensions::enabled(id) else { return };
     let Some(url) = ext.background.as_deref().and_then(|p| ext.url(p)) else {
         return;
     };
     let ctx = mail::new_context();
+    // Known now, so what is sent to it while it starts reaches it.
+    contexts(|m| m.insert(ctx, Context { kind: Kind::Background, url: Some(url.clone()), ext: Some(id.to_owned()), ..Context::default() }));
     let stop = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(Mutex::new(std::time::Instant::now()));
     let first = installed.map(|reason| json!({"t": "event", "name": "runtime.onInstalled", "args": [{"reason": reason}]}));
-    let (stop2, id2) = (Arc::clone(&stop), id.to_owned());
+    let (stop2, id2, active2) = (Arc::clone(&stop), id.to_owned(), Arc::clone(&active));
     let spawned = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
         set_thread_tab(None);
         let echo = std::env::var("CHROMINOS_JS_LOG").map_or(true, |v| v != "0");
@@ -907,20 +994,51 @@ pub fn start_background(id: &str, installed: Option<&str>) {
         if let Some(m) = first {
             post(ctx, &m);
         }
+        let mut stopped_idle = false;
         while !stop2.load(Ordering::Relaxed) && !worker.ended() {
             let next = worker.pump(true).unwrap_or(Duration::from_millis(500));
-            std::thread::park_timeout(next.min(Duration::from_millis(500)));
+            if idle(ctx, &active2) {
+                stopped_idle = true;
+                break;
+            }
+            let check = idle_timeout().saturating_sub(lock(&active2).elapsed()).max(Duration::from_millis(10));
+            std::thread::park_timeout(next.min(check).min(Duration::from_millis(500)));
         }
         drop(worker);
-        let _ = id2;
+        if stopped_idle {
+            stopped(&id2, ctx);
+        }
     });
     if let Ok(handle) = spawned {
-        lock(&BACKGROUNDS).get_or_insert_with(HashMap::new).insert(id.to_owned(), Background { ctx, stop, thread: handle.thread().clone() });
+        lock(&BACKGROUNDS).get_or_insert_with(HashMap::new).insert(id.to_owned(), Background { ctx, stop, thread: handle.thread().clone(), active });
+        changed();
     }
 }
 
-/// Stops extension `id`'s background worker.
+/// Extension `id`'s worker (context `ctx`) stopped for being idle: its
+/// ports disconnect, and it waits for its next event.
+fn stopped(id: &str, ctx: u64) {
+    let mut b = lock(&BACKGROUNDS);
+    if let Some(m) = b.as_mut()
+        && m.get(id).is_some_and(|w| w.ctx == ctx)
+    {
+        m.remove(id);
+        lock(&STOPPED).get_or_insert_with(std::collections::HashSet::new).insert(id.to_owned());
+    }
+    drop(b);
+    mail::end_context(ctx);
+    changed();
+}
+
+/// Stops extension `id`'s background worker (it was turned off or
+/// removed): it does not start again until [`start_background`].
 pub fn stop_background(id: &str) {
+    if let Some(s) = lock(&STOPPED).as_mut() {
+        s.remove(id);
+    }
+    if let Some(l) = lock(&LISTENING).as_mut() {
+        l.remove(id);
+    }
     let bg = lock(&BACKGROUNDS).as_mut().and_then(|m| m.remove(id));
     if let Some(bg) = bg {
         bg.stop.store(true, Ordering::Relaxed);
@@ -974,6 +1092,7 @@ fn sender_of(c: &Context, ext: &str, world: bool) -> Value {
 /// Calls answered later take `args.req`; their answer arrives as mail.
 pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
     let Some(c) = contexts(|m| m.get(&ctx).cloned()) else { return Value::Null };
+    touch(ctx);
     if name == "info" {
         return match (&c.ext, c.kind) {
             (Some(id), kind) => json!({"id": id, "kind": if kind == Kind::Background { "background" } else { "page" }}),
@@ -1015,6 +1134,7 @@ pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
             json!(all.as_object().map_or(0, |m| m.iter().map(|(k, v)| k.len() + v.to_string().len()).sum::<usize>()))
         }
         "runtime.sendMessage" => {
+            revive(id, "runtime.onMessage");
             // To the extension's worker and pages, not to content scripts
             // and not back to the sender.
             let targets: Vec<(u64, Option<String>)> = contexts(|m| m.iter().filter(|(k, x)| **k != ctx && x.ext.as_deref() == Some(id)).map(|(&k, _)| (k, None)).collect());
@@ -1034,10 +1154,21 @@ pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
             Value::Null
         }
         "respond" => {
+            if let (Some(a), Some(port)) = (lock(&AWAITING).as_mut().and_then(|a| a.get_mut(&ctx)), args["port"].as_u64()) {
+                a.retain(|(p, _)| *p != port);
+            }
             respond(args);
             Value::Null
         }
+        "listen" => {
+            if c.kind == Kind::Background {
+                let event = args["event"].as_str().unwrap_or_default().to_owned();
+                lock(&LISTENING).get_or_insert_with(HashMap::new).entry(id.to_owned()).or_default().insert(event);
+            }
+            Value::Null
+        }
         "runtime.connect" => {
+            revive(id, "runtime.onConnect");
             // Another extension's `onConnectExternal` is not offered: no one
             // receives.
             let targets: Vec<End> = if args["target"].as_str().is_none_or(|t| t == id) {
@@ -1539,6 +1670,38 @@ mod tests {
         stop_background(&id);
         extensions::uninstall(&id);
         *lock(&WINDOW) = None;
+    }
+
+    /// The worker stops when idle and starts again for its next event, as
+    /// Chrome's (`tests/extensions/lifetime/expected.txt`, recorded with
+    /// Chrome's 30 s; here the idle time is 400 ms): a port held without
+    /// messages does not keep it, an unanswered message or a port in use
+    /// does.
+    #[test]
+    fn worker_stops_when_idle_as_in_chrome() {
+        let _serial = lock(&TAB_TESTS);
+        set_worker_idle_timeout(Duration::from_millis(400));
+        let id = install("lifetime", &[
+            ("manifest.json", include_str!("../tests/extensions/lifetime/manifest.json")),
+            ("bg.js", include_str!("../tests/extensions/lifetime/bg.js")),
+        ]);
+        start_background(&id, None);
+        assert!(background_running(&id));
+        let html = format!(
+            "<pre id=out></pre><script>{}</script><script>lifetime(400).then((out) => {{ document.getElementById('out').textContent = out.join('\\n'); }});</script>",
+            include_str!("../tests/extensions/lifetime/page.js")
+        );
+        let out = live_page(&format!("chrome-extension://{id}/run.html"), &html, 0);
+        assert_eq!(out.lines().collect::<Vec<_>>(), include_str!("../tests/extensions/lifetime/expected.txt").lines().collect::<Vec<_>>());
+        // Left alone, it stops; its extension card says so.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while background_running(&id) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!background_running(&id));
+        stop_background(&id);
+        set_worker_idle_timeout(Duration::from_secs(30));
+        extensions::uninstall(&id);
     }
 
     /// Tests that set the tab list (and share the ports extension) take

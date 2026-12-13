@@ -798,3 +798,8 @@ stopped afterwards, e.g. with a script that starts
 `(while :; do :; done) &` 2×`hw.ncpu` times, `trap`s their kill on exit and
 runs `cargo test …`. On 2026-12-13, `chrominos-js` (twice), `chrominos-engine`,
 `chrominos-shell`, `-devtools`, `-ui`, `-net` and `-media` passed that way.
+
+`videos_play_their_frames_and_fire_media_events` takes its "before" frame
+from a paused seek to 0, not from the first look after load: on a loaded
+machine the 2 s clip could already be at its last frame by then. Playing
+again at half speed, it checks only that the frames advance.

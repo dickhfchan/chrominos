@@ -3477,16 +3477,17 @@ mod tests {
              const v = document.getElementById('v'); const log = [];\
              for (const t of ['loadstart','durationchange','resize','loadedmetadata','progress','suspend','loadeddata','canplay','canplaythrough','play','playing','pause','seeking','seeked','ended'])\
                v.addEventListener(t, () => {{ if (!log.includes(t)) log.push(t); document.title = log.join(' '); }});\
+             let clicks = 0;\
+             v.addEventListener('click', () => {{\
+               if (clicks++ === 0) {{ v.addEventListener('seeked', () => {{ document.title = 'at start'; }}, {{ once: true }}); v.currentTime = 0; }}\
+               else {{ v.playbackRate = 0.5; v.play(); }}\
+             }});\
              </script>",
             Url::from_file_path(&clip).unwrap()
         );
         let mut p = Page::from_html(&html, Some(Url::from_file_path(&clip).unwrap()), Viewport::new(400, 300));
         assert_eq!(rect(&p, "v"), (0.0, 0.0, 320.0, 240.0), "the video's own size");
         let red = |p: &Page| pixel_at(p, 0.0, 160, 200)[0];
-        let start = red(&p);
-        poll_until_for(&mut p, 60, |p| red(p) > start.saturating_add(80));
-        let mid = red(&p);
-        assert!(start < 100 && mid > start + 80, "the frames advance as it plays: red {start} then {mid}");
         poll_until_for(&mut p, 60, |p| p.title().contains("ended"));
         assert_eq!(
             p.title(),
@@ -3496,6 +3497,16 @@ mod tests {
         // The frame number along the top band (8 blocks of 40 px).
         let number = |p: &Page| (0..8).fold(0, |n, bit| (n << 1) | u32::from(pixel_at(p, 0.0, bit * 40 + 20, 30)[0] > 128));
         assert_eq!(number(&p), 59, "the last frame shows at the end");
+        // Back to the first frame (paused, so no race with the clock),
+        // then playing again: the frames advance. Half speed leaves time
+        // to see it on a loaded machine.
+        p.click(160.0, 120.0);
+        poll_until_for(&mut p, 60, |p| p.title() == "at start" && red(p) < 100);
+        let start = red(&p);
+        p.click(160.0, 120.0);
+        poll_until_for(&mut p, 60, |p| red(p) > start.saturating_add(80));
+        let later = red(&p);
+        assert!(later > start + 80, "the frames advance as it plays: red {start} then {later}");
     }
 
     /// What a streaming site asks before choosing a format: 1080p at 60

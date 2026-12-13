@@ -1804,6 +1804,41 @@ mod tests {
         assert_eq!(output(&doc), "fetch first first;fetch rest -rest;xhr first|first-rest first-rest;");
     }
 
+    /// The last part of a body that a throttled `progress` left
+    /// unreported gets its own event before `load`, as Chrome's throttle
+    /// sends its deferred one (XHR §3.6.1 "handle response end-of-body").
+    #[test]
+    fn xhr_reports_the_last_bytes_before_load() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stream = listener.incoming().next().unwrap().unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 && !line.ends_with("\r\n\r\n") {}
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n");
+            let _ = stream.flush();
+            // Within the 50 ms throttle of the first event; the end later.
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = write!(stream, "5\r\n-rest\r\n");
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = write!(stream, "0\r\n\r\n");
+        });
+        let (doc, r) = run_at(
+            "<body><script>\
+            const x = new XMLHttpRequest(); let last = '';\
+            x.onprogress = () => { last = x.responseText; };\
+            x.onload = () => document.body.append(last + ' ' + x.responseText);\
+            x.open('GET', '/stream'); x.send();\
+            </script>",
+            &base,
+        );
+        assert!(r.errors.is_empty(), "{:?} {:?}", r.errors, r.console);
+        assert_eq!(output(&doc), "first-rest first-rest");
+    }
+
     #[test]
     fn cross_origin_without_cors_is_a_network_error() {
         let other = serve(2);

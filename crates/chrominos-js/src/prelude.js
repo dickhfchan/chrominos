@@ -4379,8 +4379,10 @@
       const decoder = new TextDecoder();
       let bin = '';
       let lastProgress = -Infinity;
+      let reported = 0;
       const progress = () => {
         lastProgress = performance.now();
+        reported = bin.length;
         this.__state(3);
         this.__event('progress');
       };
@@ -4402,7 +4404,9 @@
           this.__id = null;
           if (decode) this.__text += decoder.decode();
           this.__raw = bin;
-          if (this.readyState !== 3 || r[0].length) progress();
+          // Bytes a throttled event left unreported get one at the end,
+          // as Chrome's throttle sends its deferred event.
+          if (this.readyState !== 3 || bin.length !== reported) progress();
           this.__finish(h, 'load');
           return;
         }

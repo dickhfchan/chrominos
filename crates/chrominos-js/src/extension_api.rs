@@ -81,6 +81,17 @@ pub(crate) fn register(ctx: u64, url: Option<&Url>, framed: bool, worker: bool) 
 /// Context `ctx` has ended.
 pub(crate) fn forget(ctx: u64) {
     contexts(|m| m.remove(&ctx));
+    // Its unanswered messages no longer hold their receivers.
+    let asked: Vec<u64> = lock(&PENDING).as_mut().map(|p| {
+        let ports = p.iter().filter(|(_, x)| x.sender == ctx).map(|(&k, _)| k).collect::<Vec<_>>();
+        p.retain(|_, x| x.sender != ctx);
+        ports
+    }).unwrap_or_default();
+    if let Some(a) = lock(&AWAITING).as_mut() {
+        a.remove(&ctx);
+        a.values_mut().for_each(|w| w.retain(|(port, _)| !asked.contains(port)));
+    }
+    drop_ends(|e| e.0 == ctx);
 }
 
 /// The extension whose context `ctx` is (for its uncaught errors).
@@ -130,6 +141,7 @@ pub(crate) fn add_world(ctx: u64, ext: &str) {
 }
 
 fn post(ctx: u64, v: &Value) {
+    touch(ctx);
     mail::send(ctx, Mail::Extension(v.to_string()));
 }
 
@@ -236,6 +248,7 @@ fn storage_change(ext: &str, area: &str, change: impl FnOnce(&mut Map<String, Va
 /// Sends event `name` to every context of extension `ext`: its worker and
 /// pages, and with `worlds` its content scripts' worlds too.
 fn event_to_extension(ext: &str, name: &str, args: &Value, worlds: bool) {
+    revive(ext, name);
     let targets: Vec<(u64, bool)> = contexts(|m| {
         m.iter()
             .filter_map(|(&ctx, c)| {
@@ -294,6 +307,7 @@ fn send_message(sender: u64, req: u64, targets: Vec<(u64, Option<String>)>, mess
     let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
     lock(&PENDING).get_or_insert_with(HashMap::new).insert(port, Pending { sender, req, outstanding: targets.len(), listener: false, gather: None });
     for (ctx, world) in targets {
+        lock(&AWAITING).get_or_insert_with(HashMap::new).entry(ctx).or_default().push((port, std::time::Instant::now()));
         let mut m = json!({"t": "message", "msg": message, "sender": from, "port": port});
         if let Some(w) = world {
             m["world"] = json!(w);
@@ -349,6 +363,118 @@ fn respond(args: &Value) {
         map.remove(&port);
         drop(pending);
         post(sender, &json!({"t": "reply", "req": req, "value": args.get("value").cloned().unwrap_or(Value::Null), "has": args.get("value").is_some()}));
+    }
+}
+
+/// One end of a port: a context, and the extension's world there (a
+/// content script) or none (the extension's own page or worker).
+type End = (u64, Option<String>);
+
+/// A long-lived connection (`runtime.connect`, `tabs.connect`): the end
+/// that opened it, and every context it was offered to that has not
+/// declined it. Messages from the opener reach every receiver; a
+/// receiver's reach the opener. `disconnect()` at any end closes it for
+/// all, as Chrome's `MessageService` does.
+struct Channel {
+    opener: End,
+    receivers: Vec<End>,
+    /// Receivers yet to say whether they had an `onConnect` listener.
+    undecided: Vec<End>,
+}
+
+static CHANNELS: Mutex<Option<HashMap<u64, Channel>>> = Mutex::new(None);
+
+fn channels<R>(f: impl FnOnce(&mut HashMap<u64, Channel>) -> R) -> R {
+    f(lock(&CHANNELS).get_or_insert_with(HashMap::new))
+}
+
+fn post_to(end: &End, mut m: Value) {
+    if let Some(w) = &end.1 {
+        m["world"] = json!(w);
+    }
+    post(end.0, &m);
+}
+
+/// Opens a channel from `opener` to `targets` named `name`; `sender` is
+/// what the receivers' `port.sender` says. Returns the port's id. With no
+/// one to receive it, the opener's port disconnects with Chrome's
+/// "Receiving end does not exist".
+fn open_channel(opener: End, targets: Vec<End>, name: &str, sender: &Value) -> u64 {
+    let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+    if targets.is_empty() {
+        post_to(&opener, json!({"t": "portClosed", "port": port, "error": NO_RECEIVER}));
+        return port;
+    }
+    channels(|m| m.insert(port, Channel { opener, receivers: targets.clone(), undecided: targets.clone() }));
+    for t in &targets {
+        post_to(t, json!({"t": "connect", "port": port, "name": name, "sender": sender}));
+    }
+    port
+}
+
+/// Receiver `end` said whether it took port `port` (had an `onConnect`
+/// listener); once none has, the opener is told no one receives it.
+fn accept_channel(port: u64, end: &End, took: bool) {
+    let closed = channels(|m| {
+        let c = m.get_mut(&port)?;
+        c.undecided.retain(|r| r != end);
+        if !took {
+            c.receivers.retain(|r| r != end);
+        }
+        if c.undecided.is_empty() && c.receivers.is_empty() {
+            return m.remove(&port).map(|c| c.opener);
+        }
+        None
+    });
+    if let Some(opener) = closed {
+        post_to(&opener, json!({"t": "portClosed", "port": port, "error": NO_RECEIVER}));
+    }
+}
+
+/// `port.postMessage` from `end`: to every receiver, or to the opener.
+fn post_on_channel(port: u64, end: &End, msg: &Value) {
+    let to: Vec<End> = channels(|m| match m.get(&port) {
+        Some(c) if c.opener == *end => c.receivers.clone(),
+        Some(c) if c.receivers.contains(end) => vec![c.opener.clone()],
+        _ => Vec::new(),
+    });
+    for t in &to {
+        post_to(t, json!({"t": "portMessage", "port": port, "msg": msg}));
+    }
+}
+
+/// `port.disconnect()` at `end`: every other end's `onDisconnect` fires.
+fn close_channel(port: u64, end: &End) {
+    let Some(c) = channels(|m| m.remove(&port)) else { return };
+    for t in std::iter::once(&c.opener).chain(&c.receivers).filter(|t| *t != end) {
+        post_to(t, json!({"t": "portClosed", "port": port}));
+    }
+}
+
+/// Ends that went away (their document closed or navigated): those for
+/// which `gone` holds. A gone opener closes its channels; a channel whose
+/// receivers are all gone disconnects its opener, without an error as in
+/// Chrome.
+fn drop_ends(gone: impl Fn(&End) -> bool) {
+    let mut notes: Vec<(End, u64)> = Vec::new();
+    channels(|m| {
+        m.retain(|&port, c| {
+            if gone(&c.opener) {
+                notes.extend(c.receivers.iter().filter(|r| !gone(r)).map(|r| (r.clone(), port)));
+                return false;
+            }
+            let before = c.receivers.len();
+            c.receivers.retain(|r| !gone(r));
+            c.undecided.retain(|r| !gone(r));
+            if before > 0 && c.receivers.is_empty() {
+                notes.push((c.opener.clone(), port));
+                return false;
+            }
+            true
+        });
+    });
+    for (end, port) in notes {
+        post_to(&end, json!({"t": "portClosed", "port": port}));
     }
 }
 
@@ -449,9 +575,16 @@ pub fn update_tabs(tabs: Vec<TabInfo>) {
             events.push(("tabs.onActivated", Box::new(move |_| json!([{"tabId": id, "windowId": window}]))));
         }
     }
-    for o in old.iter().filter(|o| !tabs.iter().any(|t| t.id == o.id)) {
+    let closed: Vec<u64> = old.iter().filter(|o| !tabs.iter().any(|t| t.id == o.id)).map(|o| o.id).collect();
+    for o in old.iter().filter(|o| closed.contains(&o.id)) {
         let (id, window) = (o.id, o.window_id);
         events.push(("tabs.onRemoved", Box::new(move |_| json!([id, {"windowId": window, "isWindowClosing": false}]))));
+    }
+    // Ports into a closed tab's documents disconnect as it closes (in
+    // Chrome without an error).
+    if !closed.is_empty() {
+        let in_closed: Vec<u64> = contexts(|m| m.iter().filter(|(_, c)| c.tab.is_some_and(|t| closed.contains(&t))).map(|(&k, _)| k).collect());
+        drop_ends(|e| in_closed.contains(&e.0));
     }
     for e in extensions::installed().into_iter().filter(|e| e.enabled) {
         for (name, args) in &events {
@@ -463,6 +596,106 @@ pub fn update_tabs(tabs: Vec<TabInfo>) {
             event_to_extension(&e.extension.id, name, &args, false);
         }
     }
+}
+
+/// The browser window, as the embedder reports it ([`update_window`]).
+/// Chrominos has one window; its tabs carry its id as `windowId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// The window's id (the tabs' `window_id`).
+    pub id: u64,
+    /// Its outer frame on screen, in CSS pixels.
+    pub left: i32,
+    /// Top edge.
+    pub top: i32,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+    /// Whether it has the keyboard focus.
+    pub focused: bool,
+    /// `normal`, `minimized`, `maximized` or `fullscreen`.
+    pub state: String,
+}
+
+static WINDOW: Mutex<Option<WindowInfo>> = Mutex::new(None);
+
+/// Chrome's `windows.WINDOW_ID_NONE` and `WINDOW_ID_CURRENT`.
+const WINDOW_ID_NONE: i64 = -1;
+const WINDOW_ID_CURRENT: i64 = -2;
+
+/// The window now: the embedder's, or, before it reports one, the window
+/// its tabs name.
+fn current_window() -> Option<WindowInfo> {
+    if let Some(w) = lock(&WINDOW).clone() {
+        return Some(w);
+    }
+    let tabs = lock(&TABS);
+    let t = tabs.first()?;
+    Some(WindowInfo { id: t.window_id, left: 0, top: 0, width: t.width, height: t.height, focused: true, state: "normal".into() })
+}
+
+/// The `windows.Window` extension `ext` sees; with `populate`, its tabs.
+fn window_json(w: &WindowInfo, populate: bool, ext: Option<&Extension>) -> Value {
+    let mut v = json!({
+        "alwaysOnTop": false, "focused": w.focused, "height": w.height, "id": w.id, "incognito": false,
+        "left": w.left, "state": w.state, "top": w.top, "type": "normal", "width": w.width,
+    });
+    if populate {
+        v["tabs"] = Value::Array(lock(&TABS).iter().filter(|t| t.window_id == w.id).map(|t| tab_json(t, ext)).collect());
+    }
+    v
+}
+
+/// The embedder's window now. A change of focus reaches extensions as
+/// `windows.onFocusChanged` (`WINDOW_ID_NONE` when the browser loses it),
+/// a change of bounds as `windows.onBoundsChanged`.
+pub fn update_window(w: WindowInfo) {
+    let old = lock(&WINDOW).replace(w.clone());
+    if old.as_ref() == Some(&w) {
+        return;
+    }
+    let mut events: Vec<(&str, Value)> = Vec::new();
+    if old.as_ref().is_some_and(|o| o.focused != w.focused) {
+        #[allow(clippy::cast_possible_wrap)]
+        events.push(("windows.onFocusChanged", json!([if w.focused { w.id as i64 } else { WINDOW_ID_NONE }])));
+    }
+    if old.as_ref().is_some_and(|o| (o.left, o.top, o.width, o.height) != (w.left, w.top, w.width, w.height)) {
+        events.push(("windows.onBoundsChanged", Value::Null));
+    }
+    for e in extensions::installed().into_iter().filter(|e| e.enabled) {
+        for (name, args) in &events {
+            let args = if args.is_null() { json!([window_json(&w, false, Some(&e.extension))]) } else { args.clone() };
+            event_to_extension(&e.extension.id, name, &args, false);
+        }
+    }
+}
+
+type TabsDone = Box<dyn FnOnce(Result<Vec<Value>, String>) + Send>;
+
+/// Asks the embedder for `reqs` (`tabs` operations) one after another;
+/// `done` gets the tabs they gave.
+fn open_tabs(ext: String, mut reqs: std::collections::VecDeque<(&'static str, Value)>, mut tabs: Vec<Value>, done: TabsDone) {
+    let Some((op, args)) = reqs.pop_front() else { return done(Ok(tabs)) };
+    let Some(browser) = BROWSER.get() else { return done(Err("No browser".into())) };
+    let id = ext.clone();
+    browser(BrowserRequest {
+        ext,
+        op: op.into(),
+        args,
+        done: Box::new(move |r| match r {
+            Ok(v) => {
+                tabs.push(v.as_u64().and_then(|t| tab(t, &id)).unwrap_or(v));
+                open_tabs(id, reqs, tabs, done);
+            }
+            Err(e) => done(Err(e)),
+        }),
+    });
+}
+
+/// The window `id` names (`WINDOW_ID_CURRENT` is the current one).
+fn window_by_id(id: i64) -> Option<WindowInfo> {
+    current_window().filter(|w| id == WINDOW_ID_CURRENT || i64::try_from(w.id).is_ok_and(|i| i == id))
 }
 
 /// Whether `t` passes a `tabs.query` filter.
@@ -654,9 +887,50 @@ struct Background {
     ctx: u64,
     stop: Arc<AtomicBool>,
     thread: std::thread::Thread,
+    /// When it last had an event, a message or a call of its own.
+    active: Arc<Mutex<std::time::Instant>>,
 }
 
 static BACKGROUNDS: Mutex<Option<HashMap<String, Background>>> = Mutex::new(None);
+
+/// Workers stopped for being idle, started again by the next event they
+/// listen to.
+static STOPPED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// The events each extension's worker has listeners for (Chrome's lazy
+/// listeners): what wakes it once stopped.
+static LISTENING: Mutex<Option<HashMap<String, std::collections::HashSet<String>>>> = Mutex::new(None);
+
+/// Messages sent to a context and not yet answered: `(port, since)` by
+/// context. A worker with one keeps running (Chrome: up to five minutes).
+type Awaiting = HashMap<u64, Vec<(u64, std::time::Instant)>>;
+static AWAITING: Mutex<Option<Awaiting>> = Mutex::new(None);
+
+/// How long a worker may be idle before it is stopped, in ms (Chrome's
+/// 30 s).
+static IDLE_MS: AtomicU64 = AtomicU64::new(30_000);
+
+/// The longest an unanswered message keeps a worker running (Chrome's
+/// five minutes for one event).
+const EVENT_LIMIT: Duration = Duration::from_secs(300);
+
+/// Sets how long a background worker may be idle before it is stopped
+/// (30 s, as Chrome; tests shorten it).
+pub fn set_worker_idle_timeout(idle: Duration) {
+    IDLE_MS.store(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+fn idle_timeout() -> Duration {
+    Duration::from_millis(IDLE_MS.load(Ordering::Relaxed))
+}
+
+/// Context `ctx` had something to do: if it is a worker, its idle time
+/// starts again.
+fn touch(ctx: u64) {
+    if let Some(b) = lock(&BACKGROUNDS).as_ref().and_then(|m| m.values().find(|b| b.ctx == ctx)) {
+        *lock(&b.active) = std::time::Instant::now();
+    }
+}
 
 /// Wakes the thread running the worker that is context `ctx`, if it is
 /// one, to take the mail just sent to it.
@@ -667,19 +941,52 @@ pub(crate) fn wake(ctx: u64) {
     }
 }
 
+/// Starts extension `ext`'s worker again if it was stopped for being idle
+/// and listens to `event`, before the event is sent.
+fn revive(ext: &str, event: &str) {
+    if !lock(&STOPPED).as_ref().is_some_and(|s| s.contains(ext)) {
+        return;
+    }
+    let listens = lock(&LISTENING).as_ref().and_then(|l| l.get(ext)).is_some_and(|l| {
+        l.contains(event) || (event == "storage.onChanged" && l.iter().any(|e| e.starts_with("storage.")))
+    });
+    if listens {
+        start_worker(ext, None);
+    }
+}
+
+/// Whether the worker that is context `ctx` is idle: nothing for the idle
+/// timeout, no mail waiting, no message it has yet to answer.
+fn idle(ctx: u64, active: &Mutex<std::time::Instant>) -> bool {
+    let answering = lock(&AWAITING).as_ref().and_then(|a| a.get(&ctx)).is_some_and(|w| w.iter().any(|(_, since)| since.elapsed() < EVENT_LIMIT));
+    lock(active).elapsed() >= idle_timeout() && !answering && !mail::has_mail(ctx)
+}
+
 /// Starts extension `id`'s background service worker, if it has one, and
 /// keeps it running until [`stop_background`]. `installed` is
 /// `runtime.onInstalled`'s reason (`install`, `update`), when it fires.
+/// As in Chrome, a worker idle for 30 s stops; the next event it listens
+/// to starts it again.
 pub fn start_background(id: &str, installed: Option<&str>) {
     stop_background(id);
+    start_worker(id, installed);
+}
+
+fn start_worker(id: &str, installed: Option<&str>) {
+    if let Some(s) = lock(&STOPPED).as_mut() {
+        s.remove(id);
+    }
     let Some(ext) = extensions::enabled(id) else { return };
     let Some(url) = ext.background.as_deref().and_then(|p| ext.url(p)) else {
         return;
     };
     let ctx = mail::new_context();
+    // Known now, so what is sent to it while it starts reaches it.
+    contexts(|m| m.insert(ctx, Context { kind: Kind::Background, url: Some(url.clone()), ext: Some(id.to_owned()), ..Context::default() }));
     let stop = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(Mutex::new(std::time::Instant::now()));
     let first = installed.map(|reason| json!({"t": "event", "name": "runtime.onInstalled", "args": [{"reason": reason}]}));
-    let (stop2, id2) = (Arc::clone(&stop), id.to_owned());
+    let (stop2, id2, active2) = (Arc::clone(&stop), id.to_owned(), Arc::clone(&active));
     let spawned = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
         set_thread_tab(None);
         let echo = std::env::var("CHROMINOS_JS_LOG").map_or(true, |v| v != "0");
@@ -687,20 +994,51 @@ pub fn start_background(id: &str, installed: Option<&str>) {
         if let Some(m) = first {
             post(ctx, &m);
         }
+        let mut stopped_idle = false;
         while !stop2.load(Ordering::Relaxed) && !worker.ended() {
             let next = worker.pump(true).unwrap_or(Duration::from_millis(500));
-            std::thread::park_timeout(next.min(Duration::from_millis(500)));
+            if idle(ctx, &active2) {
+                stopped_idle = true;
+                break;
+            }
+            let check = idle_timeout().saturating_sub(lock(&active2).elapsed()).max(Duration::from_millis(10));
+            std::thread::park_timeout(next.min(check).min(Duration::from_millis(500)));
         }
         drop(worker);
-        let _ = id2;
+        if stopped_idle {
+            stopped(&id2, ctx);
+        }
     });
     if let Ok(handle) = spawned {
-        lock(&BACKGROUNDS).get_or_insert_with(HashMap::new).insert(id.to_owned(), Background { ctx, stop, thread: handle.thread().clone() });
+        lock(&BACKGROUNDS).get_or_insert_with(HashMap::new).insert(id.to_owned(), Background { ctx, stop, thread: handle.thread().clone(), active });
+        changed();
     }
 }
 
-/// Stops extension `id`'s background worker.
+/// Extension `id`'s worker (context `ctx`) stopped for being idle: its
+/// ports disconnect, and it waits for its next event.
+fn stopped(id: &str, ctx: u64) {
+    let mut b = lock(&BACKGROUNDS);
+    if let Some(m) = b.as_mut()
+        && m.get(id).is_some_and(|w| w.ctx == ctx)
+    {
+        m.remove(id);
+        lock(&STOPPED).get_or_insert_with(std::collections::HashSet::new).insert(id.to_owned());
+    }
+    drop(b);
+    mail::end_context(ctx);
+    changed();
+}
+
+/// Stops extension `id`'s background worker (it was turned off or
+/// removed): it does not start again until [`start_background`].
 pub fn stop_background(id: &str) {
+    if let Some(s) = lock(&STOPPED).as_mut() {
+        s.remove(id);
+    }
+    if let Some(l) = lock(&LISTENING).as_mut() {
+        l.remove(id);
+    }
     let bg = lock(&BACKGROUNDS).as_mut().and_then(|m| m.remove(id));
     if let Some(bg) = bg {
         bg.stop.store(true, Ordering::Relaxed);
@@ -723,6 +1061,11 @@ fn tab_contexts(tab: u64, all_frames: bool) -> Vec<u64> {
     v.into_iter().map(|(_, c)| c).collect()
 }
 
+/// The `documentId` extensions see for the document that is context `c`.
+fn document_id(c: &Context) -> String {
+    format!("{:032X}", c.url.as_ref().map_or(0, |u| u.as_str().len()))
+}
+
 /// The sender object a message from context `c` carries.
 fn sender_of(c: &Context, ext: &str, world: bool) -> Value {
     let mut s = json!({"id": ext});
@@ -740,7 +1083,7 @@ fn sender_of(c: &Context, ext: &str, world: bool) -> Value {
         }
         s["frameId"] = json!(if c.framed { 1 } else { 0 });
         s["documentLifecycle"] = json!("active");
-        s["documentId"] = json!(format!("{:032X}", c.url.as_ref().map_or(0, |u| u.as_str().len())));
+        s["documentId"] = json!(document_id(c));
     }
     s
 }
@@ -749,6 +1092,7 @@ fn sender_of(c: &Context, ext: &str, world: bool) -> Value {
 /// Calls answered later take `args.req`; their answer arrives as mail.
 pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
     let Some(c) = contexts(|m| m.get(&ctx).cloned()) else { return Value::Null };
+    touch(ctx);
     if name == "info" {
         return match (&c.ext, c.kind) {
             (Some(id), kind) => json!({"id": id, "kind": if kind == Kind::Background { "background" } else { "page" }}),
@@ -790,6 +1134,7 @@ pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
             json!(all.as_object().map_or(0, |m| m.iter().map(|(k, v)| k.len() + v.to_string().len()).sum::<usize>()))
         }
         "runtime.sendMessage" => {
+            revive(id, "runtime.onMessage");
             // To the extension's worker and pages, not to content scripts
             // and not back to the sender.
             let targets: Vec<(u64, Option<String>)> = contexts(|m| m.iter().filter(|(k, x)| **k != ctx && x.ext.as_deref() == Some(id)).map(|(&k, _)| (k, None)).collect());
@@ -809,7 +1154,50 @@ pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
             Value::Null
         }
         "respond" => {
+            if let (Some(a), Some(port)) = (lock(&AWAITING).as_mut().and_then(|a| a.get_mut(&ctx)), args["port"].as_u64()) {
+                a.retain(|(p, _)| *p != port);
+            }
             respond(args);
+            Value::Null
+        }
+        "listen" => {
+            if c.kind == Kind::Background {
+                let event = args["event"].as_str().unwrap_or_default().to_owned();
+                lock(&LISTENING).get_or_insert_with(HashMap::new).entry(id.to_owned()).or_default().insert(event);
+            }
+            Value::Null
+        }
+        "runtime.connect" => {
+            revive(id, "runtime.onConnect");
+            // Another extension's `onConnectExternal` is not offered: no one
+            // receives.
+            let targets: Vec<End> = if args["target"].as_str().is_none_or(|t| t == id) {
+                contexts(|m| m.iter().filter(|(k, x)| **k != ctx && x.ext.as_deref() == Some(id)).map(|(&k, _)| (k, None)).collect())
+            } else {
+                Vec::new()
+            };
+            json!(open_channel((ctx, world.then(|| id.to_owned())), targets, args["name"].as_str().unwrap_or_default(), &sender_of(&c, id, world)))
+        }
+        "tabs.connect" => {
+            let tab = args["tabId"].as_u64().unwrap_or(u64::MAX);
+            let doc = args["documentId"].as_str();
+            let frames: Vec<End> = contexts(|m| {
+                m.iter()
+                    .filter(|(_, x)| x.kind == Kind::Page && x.tab == Some(tab) && x.worlds.iter().any(|w| w == id))
+                    .filter(|(_, x)| args["frameId"].as_u64().is_none_or(|f| (f == 0) != x.framed))
+                    .filter(|(_, x)| doc.is_none_or(|d| d == document_id(x)))
+                    .map(|(&k, _)| (k, Some(id.to_owned())))
+                    .collect()
+            });
+            json!(open_channel((ctx, world.then(|| id.to_owned())), frames, args["name"].as_str().unwrap_or_default(), &sender_of(&c, id, world)))
+        }
+        "port.accept" | "port.post" | "port.close" => {
+            let (port, end) = (args["port"].as_u64().unwrap_or(0), (ctx, world.then(|| id.to_owned())));
+            match name {
+                "port.accept" => accept_channel(port, &end, args["took"].as_bool() == Some(true)),
+                "port.post" => post_on_channel(port, &end, &args["msg"]),
+                _ => close_channel(port, &end),
+            }
             Value::Null
         }
         "error" => {
@@ -905,6 +1293,61 @@ pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
                 (None, _) => reply(ctx, req, Err("Could not find an active browser window.".into())),
                 (_, None) => reply(ctx, req, Err("Extension does not have a popup on the active tab.".into())),
             }
+            Value::Null
+        }
+        "windows.get" | "windows.getCurrent" | "windows.getLastFocused" => {
+            let w = if name == "windows.get" { args["windowId"].as_i64().and_then(window_by_id) } else { current_window() };
+            w.map_or(Value::Null, |w| window_json(&w, args["populate"] == true, Some(&ext)))
+        }
+        "windows.getAll" => {
+            let normal = args["windowTypes"].as_array().is_none_or(|t| t.iter().any(|t| t == "normal"));
+            Value::Array(current_window().filter(|_| normal).map(|w| window_json(&w, args["populate"] == true, Some(&ext))).into_iter().collect())
+        }
+        "windows.create" => {
+            let props = &args["props"];
+            // Chrominos has one window: the new window's tabs open in it.
+            let urls: Vec<Value> = match &props["url"] {
+                Value::String(u) => vec![json!(u)],
+                Value::Array(a) => a.clone(),
+                _ => vec![Value::Null],
+            };
+            let reqs = if props["tabId"].is_u64() {
+                std::iter::once(("update", json!({"tabId": props["tabId"], "props": {"active": true}}))).collect()
+            } else {
+                urls.into_iter()
+                    .map(|u| u.as_str().filter(|u| Url::parse(u).is_err()).and_then(|u| ext.url(u)).map_or(u, |abs| json!(abs.as_str())))
+                    .map(|u| ("create", json!({"props": {"url": u, "active": true}})))
+                    .collect()
+            };
+            let ext_id = id.to_owned();
+            open_tabs(id.to_owned(), reqs, Vec::new(), Box::new(move |r| {
+                let ext = extensions::enabled(&ext_id);
+                reply(ctx, req, r.and_then(|tabs| {
+                    let w = current_window().ok_or_else(|| "No current window".to_owned())?;
+                    let mut v = window_json(&w, false, ext.as_deref());
+                    v["tabs"] = Value::Array(tabs);
+                    Ok(v)
+                }));
+            }));
+            Value::Null
+        }
+        "windows.update" | "windows.remove" => {
+            let wid = args["windowId"].as_i64().unwrap_or(WINDOW_ID_NONE);
+            let (Some(browser), Some(w)) = (BROWSER.get(), window_by_id(wid)) else {
+                reply(ctx, req, Err(format!("No window with id: {wid}.")));
+                return Value::Null;
+            };
+            let op = if name == "windows.update" { "windowUpdate" } else { "windowRemove" };
+            let ext_id = id.to_owned();
+            browser(BrowserRequest {
+                ext: id.to_owned(),
+                op: op.into(),
+                args: json!({"windowId": w.id, "props": args["props"]}),
+                done: Box::new(move |r| {
+                    let ext = extensions::enabled(&ext_id);
+                    reply(ctx, req, r.map(|_| if op == "windowUpdate" { current_window().map_or(Value::Null, |w| window_json(&w, false, ext.as_deref())) } else { Value::Null }));
+                }),
+            });
             Value::Null
         }
         "runtime.openOptionsPage" => {
@@ -1004,6 +1447,7 @@ mod tests {
     /// calls.
     #[test]
     fn messages_and_storage_as_in_chrome() {
+        let _serial = lock(&TAB_TESTS);
         let id = install("messages", &[
             ("manifest.json", r#"{ "manifest_version": 3, "name": "Msg", "version": "1", "permissions": ["storage", "tabs"], "background": { "service_worker": "bg.js" },
                 "content_scripts": [{ "matches": ["file:///chrominos-ext-messages/*"], "js": ["cs.js"] }] }"#),
@@ -1075,6 +1519,194 @@ mod tests {
         extensions::uninstall(&id2);
         extensions::uninstall(&id);
     }
+
+    /// The ports comparison extension (`tests/extensions/ports`).
+    fn install_ports() -> String {
+        install("ports", &[
+            ("manifest.json", include_str!("../tests/extensions/ports/manifest.json")),
+            ("bg.js", include_str!("../tests/extensions/ports/bg.js")),
+            ("cs.js", include_str!("../tests/extensions/ports/cs.js")),
+            ("ep.js", include_str!("../tests/extensions/ports/ep.js")),
+        ])
+    }
+
+    fn tab_info(id: u64, url: &str) -> TabInfo {
+        TabInfo { id, window_id: 1, index: 0, url: url.into(), title: "P".into(), active: true, loading: false, width: 800, height: 600, fav_icon_url: None }
+    }
+
+    /// `runtime.connect`, `tabs.connect` and their ports, case for case
+    /// as Chrome answered them (`expected*.txt`, recorded with the same
+    /// extension in Chrome).
+    #[test]
+    fn ports_as_in_chrome() {
+        let _serial = lock(&TAB_TESTS);
+        let id = install_ports();
+        let url = "file:///chrominos-ext-ports/portpage/p.html";
+        update_tabs(vec![tab_info(31, url)]);
+        start_background(&id, None);
+        let out = live_page(url, "<title>P</title><pre id=out></pre>", 31);
+        assert_eq!(out.lines().collect::<Vec<_>>(), include_str!("../tests/extensions/ports/expected.txt").lines().collect::<Vec<_>>());
+
+        // Two receivers: the worker and an extension page.
+        let ep = format!("chrome-extension://{id}/ep.html");
+        let page = std::thread::spawn(move || live_page(&ep, &format!("<title>EP</title><script>{}</script>", include_str!("../tests/extensions/ports/ep.js")), 0));
+        std::thread::sleep(Duration::from_millis(500));
+        let out = live_page(&format!("{url}?2#multi"), "<title>P</title><pre id=out></pre>", 31);
+        assert_eq!(out.lines().collect::<Vec<_>>(), include_str!("../tests/extensions/ports/expected-multi.txt").lines().collect::<Vec<_>>());
+        let _ = page.join();
+        stop_background(&id);
+        extensions::uninstall(&id);
+    }
+
+    /// A port into a tab that closes: the opener hears that the receiving
+    /// end is gone.
+    #[test]
+    fn port_into_closed_tab_as_in_chrome() {
+        let _serial = lock(&TAB_TESTS);
+        let id = install_ports();
+        let url = "file:///chrominos-ext-ports/portpage/p.html#close";
+        update_tabs(vec![tab_info(32, url)]);
+        start_background(&id, None);
+        set_thread_tab(Some(32));
+        let mut doc = chrominos_html::parse_with_scripting("<p id=stage></p><pre id=out></pre>", true);
+        let opts = crate::ScriptOptions { virtual_time_ms: 0.0, echo_console: true, ..crate::ScriptOptions::default() };
+        let (_, session) = crate::start_session(&mut doc, Some(&Url::parse(url).unwrap()), &opts);
+        set_thread_tab(None);
+        let session = session.unwrap();
+        let text = |doc: &chrominos_dom::Document, id: &str| {
+            doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id))).map(|n| doc.text_content(n)).unwrap_or_default()
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let mut closed = false;
+        while text(&doc, "out").is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            session.poll(&mut doc);
+            if !closed && text(&doc, "stage") == "armed" {
+                closed = true;
+                update_tabs(Vec::new());
+            }
+        }
+        assert_eq!(text(&doc, "out"), include_str!("../tests/extensions/ports/expected-close.txt").trim_end());
+        stop_background(&id);
+        extensions::uninstall(&id);
+    }
+
+    /// A browser of one window for `chrome.tabs` and `chrome.windows`,
+    /// as the shell answers them.
+    fn fake_browser() {
+        set_browser(|r| {
+            let result = match r.op.as_str() {
+                "create" => {
+                    let url = r.args["props"]["url"].as_str().unwrap_or("chrome://newtab/").to_owned();
+                    let mut tabs = lock(&TABS).clone();
+                    let id = 100 + tabs.iter().map(|t| t.id).max().unwrap_or(0);
+                    tabs.iter_mut().for_each(|t| t.active = false);
+                    tabs.push(TabInfo { id, index: tabs.len(), url: url.clone(), active: true, ..tab_info(id, &url) });
+                    update_tabs(tabs);
+                    let mut t = tab(id, &r.ext).unwrap_or_default();
+                    t["pendingUrl"] = json!(url);
+                    t["status"] = json!("loading");
+                    t["url"] = json!("");
+                    Ok(t)
+                }
+                "remove" => {
+                    let ids: Vec<u64> = r.args["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    let mut tabs = lock(&TABS).clone();
+                    tabs.retain(|t| !ids.contains(&t.id));
+                    update_tabs(tabs);
+                    Ok(Value::Null)
+                }
+                "update" => Ok(r.args["tabId"].clone()),
+                "windowUpdate" => {
+                    if r.args["props"]["focused"] == true {
+                        update_window(WindowInfo { focused: true, ..current_window().unwrap_or_else(|| unreachable!()) });
+                    }
+                    Ok(Value::Null)
+                }
+                _ => Ok(Value::Null),
+            };
+            (r.done)(result);
+        });
+    }
+
+    /// `chrome.windows`, case for case as Chrome answered them
+    /// (`tests/extensions/windows/expected.txt`), but for what a browser
+    /// of one window does differently: `windows.create` opens its tabs in
+    /// that window, so no window is created or removed.
+    #[test]
+    fn windows_as_in_chrome() {
+        let _serial = lock(&TAB_TESTS);
+        fake_browser();
+        let id = install("windows", &[
+            ("manifest.json", include_str!("../tests/extensions/windows/manifest.json")),
+            ("bg.js", include_str!("../tests/extensions/windows/bg.js")),
+        ]);
+        update_tabs(vec![tab_info(41, "file:///chrominos-ext-windows/w.html")]);
+        let window = WindowInfo { id: 1, left: 0, top: 0, width: 1200, height: 860, focused: true, state: "normal".into() };
+        update_window(window.clone());
+        start_background(&id, None);
+        let page = std::thread::spawn({
+            let id = id.clone();
+            move || {
+                live_page(&format!("chrome-extension://{id}/run.html"), "<p id=stage></p><pre id=out></pre><script>chrome.runtime.sendMessage('run').then(async (r) => { document.getElementById('stage').textContent = 'ran'; let e = ''; while (!e.includes('focus')) { await new Promise((ok) => setTimeout(ok, 20)); e = await chrome.runtime.sendMessage('events'); } document.getElementById('out').textContent = r + '\\nfocus-events=' + e; });</script>", 0)
+            }
+        });
+        // Once the cases have run, the window loses the focus.
+        std::thread::sleep(Duration::from_millis(1500));
+        update_window(WindowInfo { focused: false, ..window });
+        let out = page.join().unwrap_or_default();
+        let one_window = [
+            ("create keys=", "create keys=alwaysOnTop,focused,height,id,incognito,left,state,tabs,top,type,width tabs=1 tabWindow=true type=normal new=false pendingUrl=about:blank#w active=true index=1"),
+            ("after-create ", "after-create all=1 events="),
+            ("after-remove ", "after-remove all=1 events="),
+            ("remove-again", "remove-again=undefined"),
+        ];
+        let mut expected: Vec<String> = include_str!("../tests/extensions/windows/expected.txt")
+            .lines()
+            .map(|l| one_window.iter().find(|(p, _)| l.starts_with(p)).map_or(l, |(_, ours)| ours).to_owned())
+            .collect();
+        expected.push("focus-events=focus:none".into());
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+        stop_background(&id);
+        extensions::uninstall(&id);
+        *lock(&WINDOW) = None;
+    }
+
+    /// The worker stops when idle and starts again for its next event, as
+    /// Chrome's (`tests/extensions/lifetime/expected.txt`, recorded with
+    /// Chrome's 30 s; here the idle time is 400 ms): a port held without
+    /// messages does not keep it, an unanswered message or a port in use
+    /// does.
+    #[test]
+    fn worker_stops_when_idle_as_in_chrome() {
+        let _serial = lock(&TAB_TESTS);
+        set_worker_idle_timeout(Duration::from_millis(400));
+        let id = install("lifetime", &[
+            ("manifest.json", include_str!("../tests/extensions/lifetime/manifest.json")),
+            ("bg.js", include_str!("../tests/extensions/lifetime/bg.js")),
+        ]);
+        start_background(&id, None);
+        assert!(background_running(&id));
+        let html = format!(
+            "<pre id=out></pre><script>{}</script><script>lifetime(400).then((out) => {{ document.getElementById('out').textContent = out.join('\\n'); }});</script>",
+            include_str!("../tests/extensions/lifetime/page.js")
+        );
+        let out = live_page(&format!("chrome-extension://{id}/run.html"), &html, 0);
+        assert_eq!(out.lines().collect::<Vec<_>>(), include_str!("../tests/extensions/lifetime/expected.txt").lines().collect::<Vec<_>>());
+        // Left alone, it stops; its extension card says so.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while background_running(&id) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!background_running(&id));
+        stop_background(&id);
+        set_worker_idle_timeout(Duration::from_secs(30));
+        extensions::uninstall(&id);
+    }
+
+    /// Tests that set the tab list (and share the ports extension) take
+    /// turns.
+    static TAB_TESTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn badge_colours_read_as_chromes() {

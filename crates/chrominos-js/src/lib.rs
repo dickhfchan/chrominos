@@ -1136,6 +1136,9 @@ impl Runner {
         host::SCRIPT_LAYOUTS.store(0, std::sync::atomic::Ordering::Relaxed);
         host::SCRIPT_LAYOUT_MICROS.store(0, std::sync::atomic::Ordering::Relaxed);
         self.opts.script_budget = self.opts.script_budget.max(INPUT_SCRIPT_BUDGET);
+        if self.live_clock.is_some() {
+            self.eval_hook(&format!("__setNow({})", self.live_now()));
+        }
         let allowed = input.is_none_or(|i| self.dispatch_input(i));
         self.viewport_steps();
         self.pump_workers();

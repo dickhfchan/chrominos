@@ -1,0 +1,4 @@
+idle: restarted
+port held: closed:undefined, restarted
+message unanswered: pending, same worker
+port chatting: open, same worker

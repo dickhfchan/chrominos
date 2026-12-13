@@ -105,6 +105,10 @@
   // polyfills may patch the native prototype.
   const Promise = g.Promise;
   const nativeThen = Promise.prototype.then;
+  // Script elements made by script (HTML §4.12.1: "force async", set when
+  // the element is created other than by the parser; `async = …` clears
+  // it).
+  const forceAsync = new WeakSet();
   const resolvedPromise = Promise.resolve();
 
   // ---- wrappers -----------------------------------------------------------
@@ -1727,7 +1731,18 @@
     bool('required', on(['HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement']));
     bool('readOnly', on(['HTMLInputElement', 'HTMLTextAreaElement']));
     bool('multiple', on(['HTMLInputElement', 'HTMLSelectElement']));
-    bool('async', on(['HTMLScriptElement']));
+    for (const p of on(['HTMLScriptElement'])) {
+      Object.defineProperty(p, 'async', {
+        get() { return forceAsync.has(this) || aHas(this, 'async'); },
+        set(v) { forceAsync.delete(this); aToggle(this, 'async', !!v); },
+        configurable: true, enumerable: true,
+      });
+      // HTML §4.12.1: the script types this browser runs.
+      Object.defineProperty(p.constructor, 'supports', {
+        value: function supports(type) { return ['classic', 'module', 'importmap', 'speculationrules'].includes(String(type)); },
+        writable: true, configurable: true, enumerable: true,
+      });
+    }
     bool('defer', on(['HTMLScriptElement']));
     bool('noModule', on(['HTMLScriptElement']));
     for (const p of on(['HTMLButtonElement', 'HTMLDataElement', 'HTMLInputElement', 'HTMLLIElement', 'HTMLMeterElement', 'HTMLOptionElement', 'HTMLOutputElement',
@@ -3120,6 +3135,7 @@
       const el = wrap(id);
       // A media element's `muted` starts from its attribute at creation.
       if (el instanceof HTMLMediaElement) mediaState(el);
+      if (el instanceof HTMLScriptElement) forceAsync.add(el);
       return el;
     }
     // The document keeps no namespaces; an SVG element's names keep
@@ -6770,7 +6786,11 @@
       this.onmessageerror = null;
       this.onerror = null;
       const name = options && typeof options === 'object' && options.name !== undefined ? String(options.name) : '';
-      this.__ctx = H('workerStart', u.href, source, name);
+      const type = options && typeof options === 'object' && options.type !== undefined ? String(options.type) : 'classic';
+      if (type !== 'classic' && type !== 'module') {
+        throw new TypeError(`Failed to construct 'Worker': Failed to read the 'type' property from 'WorkerOptions': The provided value '${type}' is not a valid enum value of type WorkerType.`);
+      }
+      this.__ctx = H('workerStart', u.href, source, name, type === 'module');
       if (this.__ctx !== null) workers.set(this.__ctx, this);
     }
     postMessage(data, transfer) {
@@ -8613,6 +8633,7 @@
         H('workerClose');
       },
       importScripts(...urls) {
+        if (H('workerModule')) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
         for (const s of urls) {
           const u = new URL(String(s), location.href);
           const text = scriptText(u) ?? H('importScript', u.href);
@@ -8875,6 +8896,18 @@
     __submit(id, sub) { submitSteps(wrap(id), sub === null ? null : wrap(sub)); },
     // Fires `load` / `error` on a script element after it ran or failed.
     __scriptDone(id, ok) { wrap(id).dispatchEvent(new Event(ok ? 'load' : 'error')); },
+    // A module script's evaluation promise (ADR-0068): its rejection is
+    // reported as an uncaught error (HTML §8.1.4.2 "run a module script").
+    __moduleRan() {
+      const p = g.__chrominosModule;
+      delete g.__chrominosModule;
+      if (p && typeof p === 'object') nativeThen.call(p, undefined, (e) => reportError(e));
+    },
+    // An error the host found ("Name: message"), reported as uncaught.
+    __reportErrorText(text) {
+      const m = /^(SyntaxError|TypeError): ([^]*)$/.exec(text);
+      reportError(m ? new (m[1] === 'SyntaxError' ? SyntaxError : TypeError)(m[2]) : text);
+    },
     // Extensions' mail and content scripts, taken from the host (ADR-0060).
     __extMail() {
       for (let m = H('ext', 'take'); m !== null && m !== undefined; m = H('ext', 'take')) extension().mail(JSON.parse(m));

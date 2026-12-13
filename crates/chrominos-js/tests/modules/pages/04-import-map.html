@@ -1,0 +1,6 @@
+<!doctype html><html><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); } const rel = (u) => String(u).replace(location.href.replace(/[^/]*$/, ""), "./");</script><script type=importmap>{ "imports": { "thing": "./_mapped.js", "pkg/": "./lib/" }, "scopes": { "./lib/": { "thing": "./_scoped.js" } } }</script></head><body><script type=module>
+import { name } from 'thing';
+import { util } from 'pkg/util.js';
+import './lib/_user.js';
+log('top sees ' + name + ' ' + util + ' ' + rel(import.meta.resolve('thing')) + ' ' + rel(import.meta.resolve('pkg/z.js')));
+</script></body></html>

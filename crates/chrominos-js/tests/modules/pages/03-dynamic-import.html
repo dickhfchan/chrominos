@@ -1,0 +1,4 @@
+<!doctype html><html data-log="" data-module=""><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); } const rel = (u) => String(u).replace(location.href.replace(/[^/]*$/, ""), "./");</script></head><body><script>
+import('./_dyn.js').then((ns) => { log('classic got ' + Object.keys(ns).sort().join(',') + ' ' + ns.v + ' ' + ns.default() + ' ' + Object.prototype.toString.call(ns)); return import('./_dyn.js'); }).then((ns2) => log('again'));
+log('after import call');
+</script><script type=module>const m = await import('./_dyn.js'); document.documentElement.setAttribute('data-module', 'module got ' + m.v);</script></body></html>

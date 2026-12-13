@@ -7,7 +7,9 @@ it settle (virtual time, as `--dump-dom` does) and writes
 `document.documentElement.outerHTML` for each to
 crates/chrominos-js/tests/SUITE/expected.json, which the Rust test
 crates/chrominos-js/tests/SUITE.rs compares Chrominos against. Suites:
-`docwrite` (FR-JS-1, FR-JS-28).
+`docwrite` (FR-JS-1, FR-JS-28), `modules` (FR-JS-29). A suite with a
+`serve-http` file is served from http://127.0.0.1 instead (Chrome loads no
+module script from file://).
 
     scripts/page-oracle.py docwrite
     scripts/page-oracle.py docwrite --print
@@ -20,6 +22,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import http.server
+import functools
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TESTS = os.path.join(ROOT, "crates", "chrominos-js", "tests")
@@ -44,9 +49,18 @@ def main():
     profile = tempfile.mkdtemp(prefix="page-oracle-")
     out = {}
     version = ""
+    server = None
+    if os.path.exists(os.path.join(DIR, "serve-http")):
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, ".js": "text/javascript", ".json": "application/json"}
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=os.path.join(DIR, "pages")))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         for p in pages:
-            url = "file://" + os.path.join(DIR, "pages", p)
+            url = f"http://127.0.0.1:{server.server_address[1]}/{p}" if server else "file://" + os.path.join(DIR, "pages", p)
             r = subprocess.run(
                 [chrome, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check", f"--user-data-dir={profile}",
                  "--allow-file-access-from-files", "--virtual-time-budget=5000", "--dump-dom", url],
@@ -58,6 +72,8 @@ def main():
             out[p] = dom
         version = subprocess.run([chrome, "--version"], capture_output=True, text=True).stdout.strip()
     finally:
+        if server:
+            server.shutdown()
         shutil.rmtree(profile, ignore_errors=True)
     data = {"chrome": version, "pages": out}
     if "--print" in sys.argv:

@@ -6,7 +6,8 @@
 //! scope of the promise rejection callback ([`on_rejection`]) and marking
 //! `document.all`'s object undetectable ([`new_html_dda`]).
 
-use crate::engine::{HostFn, HostValue, ScriptEngine, ScriptError};
+use crate::engine::{HostFn, HostValue, ModuleFailure, ModuleHost, ScriptEngine, ScriptError};
+use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,7 +66,41 @@ struct Shared {
     /// Promises rejected with no handler yet (HTML §8.1.7.3), with what
     /// to report if none is added by the end of the microtask checkpoint.
     rejections: RefCell<Vec<(v8::Global<v8::Promise>, String)>>,
+    /// Module scripts (ADR-0068): the module map, and what fetches them.
+    modules: RefCell<ModuleMap>,
+    module_host: RefCell<Option<Box<dyn ModuleHost>>>,
+    /// Why the module graph being linked could not be fetched.
+    fetch_failed: RefCell<Option<String>>,
+    /// `import()` calls not started yet: they start in `run_imports`, as
+    /// the tasks their fetches would be.
+    imports: RefCell<Vec<DynamicImport>>,
 }
+
+/// HTML §8.1.5 "module map": modules by URL (`json:` before the URL of a
+/// JSON module), and each module's URL by its identity hash, inline ones
+/// included, for its imports' base URL and `import.meta`.
+#[derive(Default)]
+struct ModuleMap {
+    by_key: HashMap<String, v8::Global<v8::Module>>,
+    urls: HashMap<i32, Vec<(v8::Global<v8::Module>, String)>>,
+}
+
+/// An `import()` waiting to start, its specifier resolved.
+struct DynamicImport {
+    resolver: v8::Global<v8::PromiseResolver>,
+    url: String,
+    json: bool,
+}
+
+/// Why a module could not be had: its fetch failed (nothing thrown), or
+/// an exception is pending (a syntax error).
+enum LoadError {
+    Fetch(String),
+    Thrown,
+}
+
+/// The most rounds of `import()` one microtask checkpoint starts.
+const IMPORT_ROUNDS: usize = 256;
 
 /// A V8 isolate and context for one document.
 pub struct V8 {
@@ -88,6 +123,8 @@ impl V8 {
         // microtask checkpoints (HTML §8.1.7.3).
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_promise_reject_callback(on_rejection);
+        isolate.set_host_import_module_dynamically_callback(import_dynamically);
+        isolate.set_host_initialize_import_meta_object_callback(init_import_meta);
         let watch = Arc::new(Watch { base: Instant::now(), deadline: AtomicU64::new(u64::MAX), running: Mutex::new(false), stop: AtomicBool::new(false) });
         let shared = Rc::new(Shared {
             host: RefCell::new(None),
@@ -95,6 +132,10 @@ impl V8 {
             watch: Arc::clone(&watch),
             realms: RefCell::default(),
             rejections: RefCell::default(),
+            modules: RefCell::default(),
+            module_host: RefCell::new(None),
+            fetch_failed: RefCell::new(None),
+            imports: RefCell::default(),
         });
         isolate.set_slot(Rc::clone(&shared));
         let context = {
@@ -161,6 +202,9 @@ impl Drop for V8 {
         // Handles go before the isolate they belong to.
         self.shared.realms.borrow_mut().clear();
         self.shared.rejections.borrow_mut().clear();
+        *self.shared.modules.borrow_mut() = ModuleMap::default();
+        self.shared.imports.borrow_mut().clear();
+        *self.shared.module_host.borrow_mut() = None;
         *self.shared.host.borrow_mut() = None;
     }
 }
@@ -221,6 +265,59 @@ impl ScriptEngine for V8 {
         Rc::clone(&self.shared.deadline)
     }
 
+    fn install_modules(&mut self, host: Box<dyn ModuleHost>) {
+        *self.shared.module_host.borrow_mut() = Some(host);
+    }
+
+    fn eval_module(&mut self, source: Option<&str>, url: &str, deadline: Instant, slot: &str) -> Result<(), ModuleFailure> {
+        let shared = Rc::clone(&self.shared);
+        let ran = self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            *shared.fetch_failed.borrow_mut() = None;
+            let module = match source {
+                Some(text) => compile_module(tc, &shared, url, text),
+                None => match load_module(tc, &shared, url, false) {
+                    Ok(m) => Some(m),
+                    Err(LoadError::Fetch(message)) => return Ok(Err(message)),
+                    Err(LoadError::Thrown) => None,
+                },
+            };
+            let promise = match module {
+                Some(m) if m.get_status() == v8::ModuleStatus::Errored => {
+                    let e = m.get_exception();
+                    tc.throw_exception(e);
+                    None
+                }
+                Some(m) => m.instantiate_module(tc, resolve_module).filter(|ok| *ok).and_then(|_| m.evaluate(tc)),
+                None => None,
+            };
+            if let Some(message) = shared.fetch_failed.borrow_mut().take() {
+                tc.reset();
+                return Ok(Err(message));
+            }
+            let promise = match promise {
+                Some(p) => p,
+                None if tc.has_terminated() => return Err(caught(tc)),
+                None => {
+                    let e = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                    tc.reset();
+                    let Some(r) = v8::PromiseResolver::new(tc) else { return Err(ScriptError("out of memory".into())) };
+                    r.reject(tc, e);
+                    r.get_promise(tc).into()
+                }
+            };
+            let Some(key) = v8::String::new(tc, slot) else { return Err(ScriptError("out of memory".into())) };
+            let global = tc.get_current_context().global(tc);
+            global.set(tc, key.into(), promise);
+            Ok(Ok(()))
+        });
+        match ran {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(ModuleFailure::Fetch(message)),
+            Err(e) => Err(ModuleFailure::Fatal(e)),
+        }
+    }
+
     fn run_jobs(&mut self, deadline: Instant) -> Vec<ScriptError> {
         // Foreground tasks V8 posted (finishing WebAssembly compiles and
         // instantiations, tier-up, GC): a page's tasks, run before its
@@ -247,6 +344,57 @@ impl ScriptEngine for V8 {
         }
         // Rejections nobody handled by the end of the microtask checkpoint
         // (Chrome's console: "Uncaught (in promise)").
+        for (_, msg) in shared.rejections.borrow_mut().drain(..) {
+            errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
+        }
+        errors
+    }
+
+    fn run_imports(&mut self, deadline: Instant) -> Vec<ScriptError> {
+        if self.shared.imports.borrow().is_empty() {
+            return Vec::new();
+        }
+        let shared = Rc::clone(&self.shared);
+        let mut errors = Vec::new();
+        let ran = self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            for _ in 0..IMPORT_ROUNDS {
+                let imports = std::mem::take(&mut *shared.imports.borrow_mut());
+                if imports.is_empty() {
+                    break;
+                }
+                for import in imports {
+                    let resolver = v8::Local::new(tc, &import.resolver);
+                    match start_import(tc, &shared, &import) {
+                        Ok(namespace) => {
+                            resolver.resolve(tc, namespace);
+                        }
+                        Err(Some(message)) => {
+                            let e = type_error(tc, &message);
+                            resolver.reject(tc, e);
+                        }
+                        Err(None) if tc.has_terminated() => break,
+                        Err(None) => {
+                            let e = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                            tc.reset();
+                            resolver.reject(tc, e);
+                        }
+                    }
+                }
+                tc.perform_microtask_checkpoint();
+                if tc.has_terminated() {
+                    break;
+                }
+                if tc.has_caught() {
+                    errors.push(caught(tc));
+                    tc.reset();
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = ran {
+            errors.push(e);
+        }
         for (_, msg) in shared.rejections.borrow_mut().drain(..) {
             errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
         }
@@ -375,6 +523,220 @@ extern "C" fn on_rejection(message: v8::PromiseRejectMessage<'_>) {
             shared.rejections.borrow_mut().retain(|(p, _)| *p != promise);
         }
         _ => {}
+    }
+}
+
+/// A `TypeError` with `message`.
+fn type_error<'s>(scope: &v8::PinScope<'s, '_>, message: &str) -> v8::Local<'s, v8::Value> {
+    let m = v8::String::new(scope, message).unwrap_or_else(|| v8::String::empty(scope));
+    v8::Exception::type_error(scope, m)
+}
+
+/// Whether import attributes (`stride` entries each: key, value and, for
+/// static imports, a source offset) say `type: 'json'`.
+fn json_type(scope: &v8::PinScope<'_, '_>, attributes: v8::Local<'_, v8::FixedArray>, stride: usize) -> bool {
+    let text = |i: usize| {
+        let data = attributes.get(scope, i)?;
+        let value = v8::Local::<v8::Value>::try_from(data).ok()?;
+        Some(value.to_rust_string_lossy(scope))
+    };
+    (0..attributes.length() / stride).any(|i| text(i * stride).as_deref() == Some("type") && text(i * stride + 1).as_deref() == Some("json"))
+}
+
+/// The URL of a module this engine compiled.
+fn module_url(shared: &Shared, module: v8::Local<'_, v8::Module>) -> Option<String> {
+    let map = shared.modules.borrow();
+    map.urls.get(&module.get_identity_hash().get())?.iter().find(|(m, _)| *m == module).map(|(_, url)| url.clone())
+}
+
+/// Compiles a module script with `url` as its URL, remembering the URL
+/// (not putting it in the module map: inline module scripts are not).
+fn compile_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, text: &str) -> Option<v8::Local<'s, v8::Module>> {
+    let code = v8::String::new(scope, text)?;
+    let resource = v8::String::new(scope, url)?;
+    let origin = v8::ScriptOrigin::new(scope, resource.into(), 0, 0, false, 0, None, false, false, true, None);
+    let mut source = v8::script_compiler::Source::new(code, Some(&origin));
+    let module = v8::script_compiler::compile_module(scope, &mut source)?;
+    let hash = module.get_identity_hash().get();
+    shared.modules.borrow_mut().urls.entry(hash).or_default().push((v8::Global::new(scope, module), url.to_owned()));
+    Some(module)
+}
+
+/// The module at `url` from the module map, else fetched and compiled
+/// into it. A JSON module becomes a module whose default export is the
+/// parsed value.
+fn load_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, json: bool) -> Result<v8::Local<'s, v8::Module>, LoadError> {
+    let key = if json { format!("json:{url}") } else { url.to_owned() };
+    if let Some(m) = shared.modules.borrow().by_key.get(&key) {
+        return Ok(v8::Local::new(scope, m));
+    }
+    // Waiting for the network is not script time.
+    shared.watch.deadline.store(u64::MAX, Ordering::Relaxed);
+    let fetched = shared.module_host.borrow_mut().as_mut().map_or_else(|| Err(format!("Failed to load module script {url}")), |h| h.fetch(url, json));
+    shared.watch.set(shared.deadline.get());
+    let text = fetched.map_err(LoadError::Fetch)?;
+    let text = if json {
+        if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+            let m = v8::String::new(scope, &format!("Failed to parse JSON module {url}: {e}")).unwrap_or_else(|| v8::String::empty(scope));
+            let e = v8::Exception::syntax_error(scope, m);
+            scope.throw_exception(e);
+            return Err(LoadError::Thrown);
+        }
+        format!("export default JSON.parse({});", serde_json::Value::String(text))
+    } else {
+        text
+    };
+    let module = compile_module(scope, shared, url, &text).ok_or(LoadError::Thrown)?;
+    shared.modules.borrow_mut().by_key.insert(key, v8::Global::new(scope, module));
+    Ok(module)
+}
+
+/// V8 asks for the module an `import` names while linking a graph.
+fn resolve_module<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+    referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // SAFETY: V8 calls this on its thread while linking, in `context`.
+    #[allow(unsafe_code)]
+    {
+        v8::callback_scope!(unsafe scope, context);
+        let shared = scope.get_slot::<Rc<Shared>>().cloned()?;
+        let specifier = specifier.to_rust_string_lossy(scope);
+        let json = json_type(scope, attributes, 3);
+        let referrer = module_url(&shared, referrer).unwrap_or_default();
+        let resolved = shared.module_host.borrow_mut().as_mut().map(|h| h.resolve(&referrer, &specifier));
+        let url = match resolved {
+            Some(Ok(url)) => url,
+            Some(Err(message)) => {
+                let e = type_error(scope, &message);
+                scope.throw_exception(e);
+                return None;
+            }
+            None => return None,
+        };
+        match load_module(scope, &shared, &url, json) {
+            Ok(m) => Some(m),
+            Err(LoadError::Fetch(message)) => {
+                *shared.fetch_failed.borrow_mut() = Some(message);
+                let e = type_error(scope, &format!("Failed to fetch dynamically imported module: {url}"));
+                scope.throw_exception(e);
+                None
+            }
+            Err(LoadError::Thrown) => None,
+        }
+    }
+}
+
+/// `import(specifier)`: a promise rejected at once if the specifier
+/// resolves to nothing, else settled once the module graph is fetched and
+/// evaluated ([`start_import`], from `run_imports`).
+fn import_dynamically<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _options: v8::Local<'s, v8::Data>,
+    resource: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let shared = scope.get_slot::<Rc<Shared>>().cloned()?;
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise = resolver.get_promise(scope);
+    let (referrer, specifier) = (resource.to_rust_string_lossy(scope), specifier.to_rust_string_lossy(scope));
+    let resolved = shared.module_host.borrow_mut().as_mut().map(|h| h.resolve(&referrer, &specifier));
+    match resolved {
+        Some(Ok(url)) => {
+            let json = json_type(scope, attributes, 2);
+            shared.imports.borrow_mut().push(DynamicImport { resolver: v8::Global::new(scope, resolver), url, json });
+        }
+        _ => {
+            let e = type_error(scope, &format!("Failed to resolve module specifier '{specifier}'"));
+            resolver.reject(scope, e);
+        }
+    }
+    Some(promise)
+}
+
+/// HTML §8.1.5.5 "HostLoadImportedModule" for `import()`: fetches, links
+/// and evaluates the graph, giving a promise of the module's namespace.
+/// `Err(Some)` is a `TypeError` to reject with; `Err(None)`, an exception
+/// pending in `scope`.
+fn start_import<'s>(scope: &mut v8::PinScope<'s, '_>, shared: &Shared, import: &DynamicImport) -> Result<v8::Local<'s, v8::Value>, Option<String>> {
+    let url = &import.url;
+    let fetch_error = || Some(format!("Failed to fetch dynamically imported module: {url}"));
+    let module = match load_module(scope, shared, url, import.json) {
+        Ok(m) => m,
+        Err(LoadError::Fetch(_)) => return Err(fetch_error()),
+        Err(LoadError::Thrown) => return Err(None),
+    };
+    if module.get_status() == v8::ModuleStatus::Errored {
+        let e = module.get_exception();
+        scope.throw_exception(e);
+        return Err(None);
+    }
+    *shared.fetch_failed.borrow_mut() = None;
+    let linked = module.instantiate_module(scope, resolve_module) == Some(true);
+    if shared.fetch_failed.borrow_mut().take().is_some() {
+        return Err(fetch_error());
+    }
+    if !linked {
+        return Err(None);
+    }
+    let evaluated = module.evaluate(scope).ok_or(None)?;
+    let evaluated = v8::Local::<v8::Promise>::try_from(evaluated).map_err(|_| None)?;
+    let namespace = module.get_module_namespace();
+    // A graph already evaluated gives its namespace without waiting.
+    if evaluated.state() == v8::PromiseState::Fulfilled {
+        return Ok(namespace);
+    }
+    let give = v8::Function::builder(return_data).data(namespace).build(scope).ok_or(None)?;
+    evaluated.then(scope, give).map(Into::into).ok_or(None)
+}
+
+/// A function returning its data (the module namespace `import()` gives).
+fn return_data(_scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    rv.set(args.data());
+}
+
+/// HTML §8.1.5.5 "HostGetImportMetaProperties": `import.meta.url` and
+/// `import.meta.resolve`.
+#[allow(unsafe_code)]
+extern "C" fn init_import_meta(context: v8::Local<'_, v8::Context>, module: v8::Local<'_, v8::Module>, meta: v8::Local<'_, v8::Object>) {
+    // SAFETY: V8 calls this on its thread, in `context`, while it runs
+    // the module's code.
+    v8::callback_scope!(unsafe scope, context);
+    v8::scope!(let scope, scope);
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let Some(url) = module_url(&shared, module) else { return };
+    let (Some(url_key), Some(resolve_key), Some(url)) = (v8::String::new(scope, "url"), v8::String::new(scope, "resolve"), v8::String::new(scope, &url)) else { return };
+    meta.create_data_property(scope, url_key.into(), url.into());
+    if let Some(resolve) = v8::Function::builder(meta_resolve).data(url.into()).length(1).build(scope) {
+        let name = v8::String::new(scope, "resolve");
+        if let Some(name) = name {
+            resolve.set_name(name);
+        }
+        meta.create_data_property(scope, resolve_key.into(), resolve.into());
+    }
+}
+
+/// `import.meta.resolve(specifier)`: the URL the module would import.
+fn meta_resolve(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let base = args.data().to_rust_string_lossy(scope);
+    let Some(specifier) = args.get(0).to_string(scope) else { return };
+    let specifier = specifier.to_rust_string_lossy(scope);
+    let resolved = shared.module_host.borrow_mut().as_mut().map(|h| h.resolve(&base, &specifier));
+    match resolved {
+        Some(Ok(url)) => {
+            if let Some(s) = v8::String::new(scope, &url) {
+                rv.set(s.into());
+            }
+        }
+        Some(Err(message)) => {
+            let e = type_error(scope, &message);
+            scope.throw_exception(e);
+        }
+        None => {}
     }
 }
 

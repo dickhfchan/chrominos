@@ -23,6 +23,9 @@ pub struct WorkerInit {
     pub source: Option<String>,
     /// `WorkerOptions.name` (`self.name`).
     pub name: String,
+    /// `WorkerOptions.type` is `module`: the script runs as a module
+    /// script (ADR-0068).
+    pub module: bool,
 }
 
 enum State {
@@ -55,7 +58,8 @@ impl WorkerHandle {
     /// Starts worker `ctx` running `url` (or `source`), owned by context
     /// `owner`. The script is fetched and run on a thread of its own; the
     /// owner carries on meanwhile.
-    pub(crate) fn spawn(owner: u64, ctx: u64, url: Url, source: Option<String>, name: String, echo_console: bool, limits: (Duration, Duration)) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn(owner: u64, ctx: u64, url: Url, source: Option<String>, name: String, module: bool, echo_console: bool, limits: (Duration, Duration)) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("chrominos-worker".into()).spawn(move || {
             let mut doc = chrominos_html::parse("");
@@ -69,7 +73,7 @@ impl WorkerHandle {
                 script_budget: limits.0,
                 page_budget: limits.1,
                 worker_budgets: Some(limits),
-                worker: Some(WorkerInit { owner, context: ctx, source, name }),
+                worker: Some(WorkerInit { owner, context: ctx, source, name, module }),
                 ..ScriptOptions::default()
             };
             let (report, session) = crate::start_session(&mut doc, Some(&url), &opts);

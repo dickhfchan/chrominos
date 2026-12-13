@@ -292,7 +292,15 @@ loaded from file:// with their source; the document each ends with is
 compared with Chrome's, recorded by `scripts/page-oracle.py docwrite`:
 written markup, synchronous and blocking written scripts, ad chains,
 ignored writes, open/close, and the order of blocking, async and defer
-scripts around DOMContentLoaded; 20 pages), `formtables` (FR-JS-27, ADR-0065: select.options and the select and
+scripts around DOMContentLoaded; 20 pages), `modules` (FR-JS-29,
+ADR-0068: like `docwrite`, but served over HTTP by a std TCP server in the
+test, since Chrome loads no module script from file://; the oracle serves a
+suite over HTTP when it has a `serve-http` file. Module graphs and their
+order, `import.meta`, dynamic import, import maps with scopes, errors and
+fetch failures, `async` modules, cycles, top-level await, strictness,
+inserted and written modules, JSON modules, `supports()` and module
+workers; 14 pages, under V8 and QuickJS. Chains whose order in Chrome is a
+network race log to attributes of their own), `formtables` (FR-JS-27, ADR-0065: select.options and the select and
 option members, add/remove/length and indexed setters with Chrome's
 errors, tables' sections, rows and cells and their insert/delete members,
 fieldset.elements, datalist.options, map.areas, and option selectedness

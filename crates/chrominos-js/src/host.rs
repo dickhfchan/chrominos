@@ -71,6 +71,8 @@ pub(crate) struct Host {
     /// `defer` and `async` external scripts the parser has reached.
     pub(crate) parser_deferred: Vec<NodeId>,
     pub(crate) parser_async: Vec<NodeId>,
+    /// The document's import map (ADR-0068).
+    pub(crate) import_map: crate::modules::ImportMap,
     /// HTML's ignore-destructive-writes counter: while an external script
     /// runs, `document.write` without an insertion point does nothing.
     pub(crate) ignore_destructive_writes: u32,
@@ -203,7 +205,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -1201,13 +1203,14 @@ impl Host {
             // ---- workers and transferred ports (see crate::mail) ----
             "isWorker" => HostValue::Bool(self.worker.is_some()),
             "workerName" => HostValue::String(self.worker.as_ref().map(|w| w.name.clone()).unwrap_or_default()),
-            // workerStart(url, source|null, name): the new worker's id.
+            "workerModule" => HostValue::Bool(self.worker.as_ref().is_some_and(|w| w.module)),
+            // workerStart(url, source|null, name, module): the new worker's id.
             "workerStart" => {
                 crate::mail::trace(|| format!("ctx {} {op} {:?}", self.ctx, args.iter().map(|a| a.as_str().chars().take(160).collect::<String>()).collect::<Vec<_>>()));
                 let Ok(url) = Url::parse(&s(0)) else { return HostValue::Null };
                 let source = arg(1).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
                 let ctx = crate::mail::new_context();
-                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), self.echo, self.limits));
+                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), arg(3).is_some_and(HostValue::truthy), self.echo, self.limits));
                 HostValue::Number(ctx as f64)
             }
             "workerPost" => {
@@ -1547,6 +1550,12 @@ impl Host {
             let chrominos_html::Pause::Script(n) = p.pump(&mut self.doc, bounded) else { return HostValue::Null };
             self.started.insert(n);
             if !crate::is_classic_script(&self.doc, n) {
+                // A written module script runs after parsing, as a parsed
+                // one does (ADR-0068).
+                if self.parser_driven && crate::script_kind(&self.doc, n) == crate::ScriptKind::Module {
+                    let async_ = self.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
+                    if async_ { self.parser_async.push(n) } else { self.parser_deferred.push(n) }
+                }
                 continue;
             }
             let src = crate::script_source(&self.doc, n, self.base.as_ref());

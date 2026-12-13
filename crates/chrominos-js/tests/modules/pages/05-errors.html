@@ -1,0 +1,7 @@
+<!doctype html><html data-log="" data-fetch=""><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); } const rel = (u) => String(u).replace(location.href.replace(/[^/]*$/, ""), "./");</script><script>addEventListener('error', (e) => log('window error: ' + (e.error instanceof SyntaxError ? 'Uncaught SyntaxError (the engine words its message)' : e.message || e.target.tagName) + (e.target && e.target.tagName ? ' on ' + e.target.tagName : '')), true);</script></head><body>
+<script type=module src="_missing.js" onerror="log('missing onerror')" onload="log('missing onload')"></script>
+<script type=module src="_syntax.js" onerror="log('syntax onerror')" onload="log('syntax onload')"></script>
+<script type=module src="_throws.js" onerror="log('throws onerror')" onload="log('throws onload')"></script>
+<script type=module>import 'bare-name';</script>
+<script>import('./_missing2.js').catch((e) => document.documentElement.setAttribute('data-fetch', 'dyn fail ' + e.name + ': ' + rel(e.message))); import('nope').catch((e) => log('dyn bare ' + e.name + ': ' + e.message));</script>
+</body></html>

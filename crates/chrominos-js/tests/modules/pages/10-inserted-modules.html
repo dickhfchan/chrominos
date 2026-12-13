@@ -1,0 +1,5 @@
+<!doctype html><html><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); } const rel = (u) => String(u).replace(location.href.replace(/[^/]*$/, ""), "./");</script></head><body><script>
+const s = document.createElement('script'); s.type = 'module'; s.src = '_inserted.js'; s.onload = () => log('inserted onload'); document.body.append(s);
+const t = document.createElement('script'); t.type = 'module'; t.textContent = "log('inline inserted module')"; document.body.append(t);
+log('after insert ' + s.async + ' ' + t.async);
+</script></body></html>

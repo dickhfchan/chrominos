@@ -91,6 +91,9 @@ pub struct Extension {
     pub content_scripts: Vec<ContentScript>,
     /// `background.service_worker`.
     pub background: Option<String>,
+    /// `background.type` is `module`: the service worker is a module
+    /// worker (ADR-0068).
+    pub background_module: bool,
     /// `action` (the toolbar button).
     pub action: Option<Action>,
     /// `options_page` (or `options_ui.page`).
@@ -313,6 +316,7 @@ pub fn load(dir: &Path) -> Result<Extension, String> {
         host_permissions: Vec::new(),
         content_scripts: Vec::new(),
         background: None,
+        background_module: false,
         action: None,
         options_page: None,
         web_accessible: Vec::new(),
@@ -354,6 +358,7 @@ pub fn load(dir: &Path) -> Result<Extension, String> {
         Value::String(_) => return Err("Could not load background script ''.".into()),
         _ => return Err("Invalid value for 'background.service_worker'.".into()),
     }
+    ext.background_module = manifest["background"]["type"].as_str() == Some("module");
     if let Some(a) = manifest.get("action").filter(|a| a.is_object()) {
         let action = Action {
             default_popup: a["default_popup"].as_str().filter(|p| !p.is_empty()).map(str::to_owned),
@@ -687,6 +692,11 @@ mod tests {
         assert_eq!(e.permissions, ["storage"]);
         assert_eq!(e.warnings, ["Permission 'bogus' is unknown or URL pattern is malformed."]);
         assert_eq!(e.background.as_deref(), Some("bg.js"));
+        assert!(!e.background_module);
+        write(&dir, &[("manifest.json", r#"{"manifest_version":3,"name":"m","version":"1","background":{"service_worker":"bg.js","type":"module"}}"#), ("bg.js", "")]);
+        assert!(load(&dir).unwrap().background_module);
+        write(&dir, &[("manifest.json", r#"{"manifest_version":3,"name":" Test ","version":"1.2.3","description":"d","permissions":["storage","bogus"],"host_permissions":["<all_urls>"],"background":{"service_worker":"bg.js"},"action":{"default_title":"T","default_popup":"p.html"}}"#), ("bg.js", "")]);
+        let e = load(&dir).unwrap();
         assert_eq!(e.action.as_ref().and_then(|a| a.default_popup.as_deref()), Some("p.html"));
         assert_eq!(e.id, id_for_path(&std::fs::canonicalize(&dir).unwrap()));
         assert_eq!(e.url("/x/y.html").unwrap().as_str(), format!("chrome-extension://{}/x/y.html", e.id));

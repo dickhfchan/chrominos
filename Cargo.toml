@@ -51,7 +51,7 @@ miniz_oxide = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 httpdate = "1"
-rquickjs = "0.15"
+rquickjs = { version = "0.15", features = ["loader"] }
 # Chrome's JavaScript engine (ADR-0030); a prebuilt static library is
 # downloaded at build time.
 v8 = "158"

@@ -17,8 +17,8 @@
 //! **Milestone-1 simplifications** (SRS §6): the document is parsed whole
 //! before scripts run, but each parser-blocking script sees only the part
 //! parsed up to it (`ParserView`); `defer` and `async` external scripts run
-//! after parsing, in document order; module
-//! scripts are skipped and `nomodule` fallbacks run; there is no layout
+//! after parsing, in document order; module scripts (ADR-0068) run after
+//! parsing, or once fetched if `async`; there is no layout
 //! information for scripts (`getBoundingClientRect` returns zeros).
 //!
 //! ```
@@ -40,6 +40,7 @@ mod canvas;
 mod compression;
 mod crypto;
 mod mail;
+mod modules;
 mod net;
 mod websocket;
 mod storage;
@@ -267,13 +268,48 @@ pub(crate) const WEBGL: &str = include_str!("webgl.js");
 /// WebGPU (`webgpu.js`, FR-WEBGPU-1), loaded by canvas.js on first use.
 pub(crate) const WEBGPU: &str = include_str!("webgpu.js");
 
+/// What a `<script>` element's `type` makes it (HTML §4.12.1.1 "prepare
+/// the script element": the script's type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+    Classic,
+    Module,
+    ImportMap,
+    /// A data block (or a type no browser runs): never run.
+    Data,
+}
+
+/// The kind of script element `n` is. A classic script with `nomodule`
+/// is a data block here: browsers that run modules skip it.
+pub(crate) fn script_kind(doc: &Document, n: NodeId) -> ScriptKind {
+    let Some(el) = doc.node(n).as_element() else { return ScriptKind::Data };
+    let t = el.attr("type").map(|t| t.trim().to_ascii_lowercase());
+    let classic = match t.as_deref() {
+        None => el.attr("language").is_none_or(|l| l.is_empty() || is_javascript_type(&format!("text/{}", l.trim().to_ascii_lowercase()))),
+        Some("module") => return ScriptKind::Module,
+        Some("importmap") => return ScriptKind::ImportMap,
+        Some(t) => is_javascript_type(t),
+    };
+    if classic && el.attr("nomodule").is_none() { ScriptKind::Classic } else { ScriptKind::Data }
+}
+
 /// Whether a `<script type=…>` is a classic script we run (HTML §4.12.1.1).
 pub(crate) fn is_classic_script(doc: &Document, n: NodeId) -> bool {
-    let Some(el) = doc.node(n).as_element() else { return false };
-    match el.attr("type").map(|t| t.trim().to_ascii_lowercase()) {
-        None => true,
-        Some(t) => matches!(
-            t.as_str(),
+    script_kind(doc, n) == ScriptKind::Classic
+}
+
+/// Whether script element `n` runs: a classic script, a module script or
+/// an import map.
+pub(crate) fn is_runnable_script(doc: &Document, n: NodeId) -> bool {
+    script_kind(doc, n) != ScriptKind::Data
+}
+
+/// HTML §4.12.1.1: the types that make a classic script (an empty type
+/// too).
+fn is_javascript_type(t: &str) -> bool {
+    {
+        matches!(
+            t,
             "" | "text/javascript"
                 | "application/javascript"
                 | "application/ecmascript"
@@ -289,7 +325,7 @@ pub(crate) fn is_classic_script(doc: &Document, n: NodeId) -> bool {
                 | "text/javascript1.3"
                 | "text/javascript1.4"
                 | "text/javascript1.5"
-        ),
+        )
     }
 }
 
@@ -312,6 +348,9 @@ enum Source {
     External(Url, Result<String, String>),
     /// An empty or invalid `src`: nothing runs; the element gets `error`.
     BadSrc,
+    /// A module script or an import map: the engine fetches a module's
+    /// graph itself when it runs (ADR-0068).
+    Module,
 }
 
 /// `None` without a `src` attribute; `Some(Err)` when it is empty or not
@@ -350,6 +389,7 @@ fn fetch_all(doc: &Document, scripts: &[NodeId], base: Option<&Url>) -> Vec<Sour
         let handles: Vec<_> = scripts
             .iter()
             .map(|&n| match script_source(doc, n, base) {
+                _ if matches!(script_kind(doc, n), ScriptKind::Module | ScriptKind::ImportMap) => scope.spawn(|| Source::Module),
                 Some(Err(())) => scope.spawn(|| Source::BadSrc),
                 Some(Ok(url)) => scope.spawn(move || {
                     let t = Instant::now();
@@ -801,13 +841,14 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         if opts.worker.is_some() { Vec::new() } else { doc.descendants(doc.root()).filter(|&n| host::is_script(&doc, n)).collect() };
     let runnable: Vec<NodeId> = match &opts.worker {
         Some(_) => vec![doc.root()],
-        None => parser_scripts.iter().copied().filter(|&n| is_classic_script(&doc, n)).collect(),
+        None => parser_scripts.iter().copied().filter(|&n| is_runnable_script(&doc, n)).collect(),
     };
     if runnable.is_empty() && injections.is_empty() {
         return (doc, report, None);
     }
     let t = Instant::now();
     let sources = match (&opts.worker, &base) {
+        (Some(WorkerInit { module: true, .. }), _) => vec![Source::Module],
         (Some(WorkerInit { source: Some(text), .. }), _) => vec![Source::Inline(text.clone())],
         (Some(_), Some(url)) => vec![Source::External(url.clone(), fetch(url))],
         (Some(_), None) => vec![Source::Inline(String::new())],
@@ -881,6 +922,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         }
         r
     }));
+    engine.install_modules(Box::new(modules::PageModules { host: Rc::clone(&host), deadline: engine.deadline_cell(), net_wait: Rc::clone(&net_wait) }));
 
     // Parser-blocking scripts see the document as parsed up to themselves
     // (HTML §13.2.6.3 "prepare the script element": the parser pauses
@@ -920,7 +962,14 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
             if run.out_of_time() {
                 continue;
             }
-            run.execute(n, source);
+            match run.opts.worker.clone() {
+                // A module worker's script (ADR-0068).
+                Some(WorkerInit { module: true, source, .. }) => {
+                    let url = run.host.borrow().base.as_ref().map_or_else(|| "about:blank".to_owned(), ToString::to_string);
+                    run.run_module_at(None, url, source);
+                }
+                _ => run.execute(n, source),
+            }
             run.drain_pending();
             run.progress();
         }
@@ -945,6 +994,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         // DOMContentLoaded, before `load` (as Chrome does when they
         // arrive while it parses).
         run.run_async(&mut prefetched);
+        run.run_imports();
         run.inject(&injections, extensions::RunAt::DocumentIdle);
         if let Some(layout) = run.opts.layout.clone() {
             layout.0.before_load(&run.host.borrow().doc);
@@ -985,8 +1035,12 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
 type Prefetched = std::collections::HashMap<String, std::collections::VecDeque<Source>>;
 
 /// Whether a parser-inserted script runs after parsing: an external
-/// script with `defer` or `async` (both are ignored on inline scripts).
+/// classic script with `defer` or `async` (both are ignored on inline
+/// classic scripts), and every module script (deferred unless `async`).
 fn is_deferred(doc: &Document, n: NodeId) -> bool {
+    if script_kind(doc, n) == ScriptKind::Module {
+        return true;
+    }
     doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some() && (e.attr("defer").is_some() || e.attr("async").is_some()))
 }
 
@@ -1144,6 +1198,7 @@ impl Runner {
         self.pump_workers();
         self.deliver_mail();
         self.run_arrived_scripts();
+        self.run_imports();
         self.run_timers_until(self.live_now());
         self.update_transitions();
         let ctx = self.host.borrow().ctx;
@@ -1226,6 +1281,15 @@ impl Runner {
 
     /// Runs the scripts inserted after load whose fetch has finished, in
     /// the order they arrived (they are async scripts).
+    /// Settles the `import()` calls made so far (their fetches' tasks).
+    fn run_imports(&mut self) {
+        let deadline = self.deadline();
+        for e in self.engine.run_imports(deadline) {
+            self.error(e.0);
+        }
+        self.drain_pending();
+    }
+
     fn run_arrived_scripts(&mut self) {
         while let Some(i) = self.loading.iter().position(|(_, h)| h.is_finished()) {
             let (n, handle) = self.loading.remove(i);
@@ -1421,9 +1485,13 @@ impl Runner {
             let (classic, deferred, async_) = {
                 let h = self.host.borrow();
                 let async_ = h.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
-                (is_classic_script(&h.doc, n), is_deferred(&h.doc, n), async_)
+                (is_runnable_script(&h.doc, n), is_deferred(&h.doc, n), async_)
             };
             if !classic || self.out_of_time() {
+                continue;
+            }
+            if script_kind(&self.host.borrow().doc, n) == ScriptKind::ImportMap {
+                self.execute(n, Source::Module);
                 continue;
             }
             if deferred {
@@ -1492,6 +1560,9 @@ impl Runner {
     fn parser_source(&mut self, n: NodeId, prefetched: &mut Prefetched) -> Source {
         let found = {
             let h = self.host.borrow();
+            if matches!(script_kind(&h.doc, n), ScriptKind::Module | ScriptKind::ImportMap) {
+                return Source::Module;
+            }
             script_source(&h.doc, n, h.base.as_ref()).ok_or_else(|| h.doc.text_content(n))
         };
         match found {
@@ -1508,12 +1579,21 @@ impl Runner {
 
     /// Runs one script element's source.
     fn execute(&mut self, n: NodeId, source: Source) {
+        let kind = script_kind(&self.host.borrow().doc, n);
+        if kind == ScriptKind::ImportMap {
+            self.register_import_map(n);
+            return;
+        }
+        if kind == ScriptKind::Module || matches!(source, Source::Module) {
+            self.run_module(n);
+            return;
+        }
         if matches!(source, Source::BadSrc) {
             self.eval_hook(&format!("__scriptDone({}, false)", n.index()));
             return;
         }
         let (name, text) = match source {
-            Source::BadSrc => unreachable!("handled above"),
+            Source::BadSrc | Source::Module => unreachable!("handled above"),
             Source::Inline(t) => (self.host.borrow().base.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string), Ok(t)),
             Source::External(url, r) => (url.to_string(), r),
         };
@@ -1561,6 +1641,86 @@ impl Runner {
         }
     }
 
+    /// Adds an `<script type=importmap>`'s map to the document's (HTML
+    /// §8.1.5.3 "register an import map"); one with a `src` gets `error`,
+    /// as in Chrome, which has no external import maps.
+    fn register_import_map(&mut self, n: NodeId) {
+        let (external, text, base) = {
+            let h = self.host.borrow();
+            let external = h.doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some());
+            (external, h.doc.text_content(n), modules::document_base(&h))
+        };
+        if external {
+            self.eval_hook(&format!("__scriptDone({}, false)", n.index()));
+            return;
+        }
+        let Some(base) = base else { return };
+        let registered = self.host.borrow_mut().import_map.register(&text, &base);
+        if let Err(e) = registered {
+            self.eval_hook(&format!("__reportErrorText({})", serde_json::Value::String(e)));
+        }
+    }
+
+    /// Runs a module script (HTML §8.1.4.2 "run a module script"): its
+    /// graph is fetched and linked, then evaluated; a rejection of the
+    /// evaluation (a parse, resolution or link error, or what it threw) is
+    /// reported as an uncaught error. A graph that could not be fetched
+    /// fires `error` at the element instead; an external module script
+    /// that ran fires `load`. `document.currentScript` stays null.
+    fn run_module(&mut self, n: NodeId) {
+        let (src, text, base) = {
+            let h = self.host.borrow();
+            (script_source(&h.doc, n, h.base.as_ref()), h.doc.text_content(n), modules::document_base(&h))
+        };
+        let (url, text) = match src {
+            Some(Err(())) => {
+                self.eval_hook(&format!("__scriptDone({}, false)", n.index()));
+                return;
+            }
+            Some(Ok(url)) => (url.to_string(), None),
+            None => (base.map_or_else(|| "about:blank".to_owned(), String::from), Some(text)),
+        };
+        self.run_module_at(Some(n), url, text);
+    }
+
+    /// Runs the module script at `url` (the source `text` for an inline
+    /// one, which is not in the module map), for script element `n` or,
+    /// with none, as a module worker's script.
+    fn run_module_at(&mut self, n: Option<NodeId>, url: String, text: Option<String>) {
+        let external = text.is_none();
+        self.host.borrow_mut().current_script = None;
+        let deadline = self.deadline();
+        let t = Instant::now();
+        let w0 = self.net_wait.get();
+        let r = self.engine.eval_module(text.as_deref(), &url, deadline, "__chrominosModule");
+        self.report.scripts_run += 1;
+        let ok = match r {
+            Ok(()) => {
+                self.eval_hook("__moduleRan()");
+                true
+            }
+            // A worker that cannot load its script says so to its owner.
+            Err(engine::ModuleFailure::Fetch(message)) => {
+                self.error(if n.is_some() { message } else { format!("failed to load {url}: {message}") });
+                false
+            }
+            Err(engine::ModuleFailure::Fatal(e)) => {
+                self.error(e.0);
+                true
+            }
+        };
+        self.jobs();
+        let took = t.elapsed().saturating_sub(self.net_wait.get() - w0);
+        self.report.eval_time += took;
+        let slowest = &mut self.report.slowest;
+        slowest.push((url, took));
+        slowest.sort_by_key(|s| std::cmp::Reverse(s.1));
+        slowest.truncate(5);
+        if let Some(n) = n.filter(|_| external || !ok) {
+            self.eval_hook(&format!("__scriptDone({}, {ok})", n.index()));
+        }
+    }
+
     /// Runs scripts inserted by script, until none are left. Each batch
     /// of queued scripts is fetched concurrently, then run in insertion
     /// order (they are async scripts, so any order is conforming).
@@ -1576,7 +1736,11 @@ impl Runner {
                 // practice) are not lost.
                 let mut all = std::mem::take(&mut h.inline_ready);
                 all.append(&mut h.pending);
-                all.into_iter().filter(|&n| is_classic_script(&h.doc, n)).collect()
+                let mut batch: Vec<NodeId> = all.into_iter().filter(|&n| is_runnable_script(&h.doc, n)).collect();
+                // Inline module scripts have nothing to fetch: they run
+                // before the external scripts inserted with them.
+                batch.sort_by_key(|&n| h.doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some()));
+                batch
             };
             if batch.is_empty() {
                 return;
@@ -1585,10 +1749,14 @@ impl Runner {
                 // After load, an inserted script's fetch never holds up
                 // the task: it runs once it has arrived (a later poll).
                 for n in batch {
-                    let found = {
+                    let (found, kind) = {
                         let h = self.host.borrow();
-                        script_source(&h.doc, n, h.base.as_ref())
+                        (script_source(&h.doc, n, h.base.as_ref()), script_kind(&h.doc, n))
                     };
+                    if kind != ScriptKind::Classic {
+                        self.execute(n, Source::Module);
+                        continue;
+                    }
                     match found {
                         Some(Err(())) => self.execute(n, Source::BadSrc),
                         Some(Ok(url)) => {
@@ -1740,6 +1908,7 @@ impl Runner {
                 continue;
             }
             self.update_transitions();
+            self.run_imports();
             let ran = self.eval_hook(&format!("__runNextTimer({limit})"));
             if ran != HostValue::Bool(true) {
                 return;
@@ -1938,12 +2107,14 @@ mod tests {
     }
 
     #[test]
-    fn non_classic_scripts_are_skipped() {
-        let (doc, r) = run("<body><script type=module>document.body.append('m')</script>\
-            <script type=application/json>{\"a\":1}</script><script nomodule>document.body.append('fallback')</script>");
+    fn modules_run_and_data_blocks_and_nomodule_fallbacks_do_not() {
+        let (doc, r) = run("<body><script type=module>document.body.append('m' + (this === undefined))</script>\
+            <script type=application/json>{\"a\":1}</script><script nomodule>document.body.append('fallback')</script>\
+            <script language=vbscript>document.body.append('vb')</script><script>document.body.append('c')</script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
-        assert_eq!(r.scripts_run, 1);
-        assert!(doc.text_content(doc.body().unwrap()).ends_with("fallback"));
+        assert_eq!(r.scripts_run, 2);
+        // The module script runs after parsing, as a deferred one does.
+        assert!(doc.text_content(doc.body().unwrap()).ends_with("')cmtrue"));
     }
 
     #[test]

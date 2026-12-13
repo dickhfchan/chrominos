@@ -41,6 +41,7 @@ impl BrowserUi {
         self.paint_find(&mut dl, width, &t, fonts);
         self.paint_bookmark_bar_menu(&mut dl, width, &t, fonts);
         self.paint_bookmark_bubble(&mut dl, l.bookmark, &t, fonts);
+        self.paint_qr_bubble(&mut dl, l.bookmark, &t, fonts);
         if self.menu_open {
             self.paint_menu(&mut dl, &l, &t, fonts);
         }

@@ -16,12 +16,15 @@ mod bookmark;
 mod bookmark_all;
 mod prompt;
 mod task_manager;
+pub mod qr;
+mod qr_bubble;
 mod bookmark_bar;
 pub use bookmark_bar::{BAR_HEIGHT, BarItem, BarLayout, BarTarget, BookmarkBar};
 mod find;
 pub use bookmark::{BookmarkBubble, BubbleLayout};
 pub use bookmark_all::{BookmarkAllDialog, DialogLayout};
 pub use prompt::{Prompt, PromptKind, PromptLayout};
+pub use qr_bubble::{MAX_INPUT as QR_MAX_INPUT, QrBubble, QrLayout, file_name as qr_file_name, image as qr_image};
 pub use task_manager::{TaskHit, TaskManagerView, TaskRow, format_memory, format_rate};
 mod icons;
 pub use find::{FindBar, FindLayout};
@@ -137,6 +140,16 @@ pub enum UiAction {
     AllTabsCancel,
     /// Its Save button.
     AllTabsSave,
+    /// The QR code bubble, off its controls.
+    Qr,
+    /// Its close button.
+    QrClose,
+    /// Its URL field.
+    QrField,
+    /// Its Copy button.
+    QrCopy,
+    /// Its Download button.
+    QrDownload,
     /// A prompt ("Name this window"), off its controls (it is modal).
     Prompt,
     /// The prompt's field.
@@ -193,6 +206,8 @@ pub struct BrowserUi {
     pub bookmark_bubble: Option<BookmarkBubble>,
     /// The "Bookmark all tabs" dialog, while open.
     pub bookmark_all: Option<BookmarkAllDialog>,
+    /// The "Create QR code" bubble, while open.
+    pub qr_bubble: Option<QrBubble>,
     /// A one-field prompt, while open.
     pub prompt: Option<Prompt>,
     /// The bookmarks bar, while shown (ADR-0047).
@@ -248,6 +263,7 @@ impl Default for BrowserUi {
             bookmark_bubble: None,
             bookmark_all: None,
             prompt: None,
+            qr_bubble: None,
             bookmark_bar: None,
         }
     }
@@ -365,6 +381,11 @@ impl BrowserUi {
         }
         if self.menu_open {
             return self.menu_hit_test(width, x, y);
+        }
+        if let Some(b) = &self.qr_bubble
+            && let Some(a) = b.hit(self.layout(width).bookmark, x, y)
+        {
+            return Some(a);
         }
         if let Some(b) = &self.bookmark_bubble
             && let Some(a) = b.hit(self.layout(width).bookmark, x, y)

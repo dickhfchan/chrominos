@@ -197,6 +197,26 @@ pub fn start(mut incoming: Incoming, suggested: Option<&str>, chosen: Option<Pat
         .ok();
 }
 
+/// A file the browser makes itself (Create QR code's Download): saved as
+/// `name` (made unique) in the download folder by `write`, and listed as
+/// a finished download of `url`. Where it went, if `write` succeeded.
+pub fn save_generated(url: &str, name: &str, write: impl FnOnce(&std::path::Path) -> bool) -> Option<PathBuf> {
+    let dir = crate::prefs::download_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = download::unique_path(&dir, name);
+    if !write(&path) {
+        return None;
+    }
+    let size = std::fs::metadata(&path).map(|m| m.len()).ok();
+    let mut m = manager();
+    let id = m.next;
+    m.next += 1;
+    m.items.push(Item { id, url: url.to_owned(), path: path.clone(), total: size, received: size.unwrap_or(0), state: State::Complete, started: now_ms(), speed: 0.0 });
+    save(&m);
+    wake(&m);
+    Some(path)
+}
+
 /// Writes the body to `part`; `Err(true)` when cancelled, `Err(false)` on
 /// a network or file error.
 fn write(incoming: &mut Incoming, part: &std::path::Path, id: u64, cancel: &AtomicBool) -> Result<(), bool> {

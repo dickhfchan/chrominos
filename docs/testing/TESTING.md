@@ -496,6 +496,14 @@ hand.
 NAME` renders the prompt. In the window, OK sets the title to "NAME -
 Chrominos"; OK with a blank field brings the tab's title back.
 
+**QR codes** (ADR-0054). macOS's CoreImage QR detector is the oracle
+(`CIDetector` of type `CIDetectorTypeQRCode`, in a small Swift script in
+the scratchpad). `chrominos screenshot-ui URL --qr -o out.png` renders the
+bubble, and the detector must read back the URL. With
+`CHROMINOS_QR_SWEEP=<dir>` the same run also writes the Download image
+for texts of 1 to 2,000 characters (`<len>.png` beside `<len>.txt`). Every
+one must decode to its text.
+
 **Help pages** (ADR-0053). Render `chrominos://help`,
 `chrominos://whats-new` and `chrominos://feedback?url=…` with
 `screenshot-ui`. `feedback_send_opens_a_prefilled_issue` checks the issue

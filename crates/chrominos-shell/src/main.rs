@@ -115,6 +115,9 @@ enum Cmd {
         /// instead of the window.
         #[arg(long)]
         task_manager: bool,
+        /// Show the "Create QR code" bubble for the page.
+        #[arg(long)]
+        qr: bool,
         /// Show the "Name this window" prompt with this name in it.
         #[arg(long)]
         name_window: Option<String>,
@@ -180,11 +183,11 @@ fn main() -> ExitCode {
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),
-        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark, bookmark_all, name_window, task_manager, bookmarks, bar_menu }) => {
+        Some(Cmd::ScreenshotUi { url, output, width, height, scale, menu, submenu, find, find_next, bookmark, bookmark_all, name_window, task_manager, qr, bookmarks, bar_menu }) => {
             if let Some(file) = bookmarks {
                 bookmarks::init(Some(file), Box::new(|| ()));
             }
-            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark, bar_menu.as_deref()), (bookmark_all, name_window.as_deref(), task_manager))
+            screenshot_ui(&url, &output, width, height, scale, (menu, submenu.as_deref()), (find.as_deref().map(|q| (q, find_next)), bookmark, bar_menu.as_deref()), (bookmark_all, name_window.as_deref(), task_manager, qr))
         }
         Some(Cmd::Dump { url, width }) => dump(&url, width),
     };
@@ -237,7 +240,7 @@ fn render(url: &str, output: &std::path::Path, width: u32, height: u32, full_pag
 }
 
 #[allow(clippy::too_many_arguments)]
-fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark, bar_menu): (Option<(&str, u32)>, bool, Option<&str>), (bookmark_all, name_window, task_manager): (bool, Option<&str>, bool)) -> Result<(), String> {
+fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, scale: f32, (menu, submenu): (bool, Option<&str>), (find, bookmark, bar_menu): (Option<(&str, u32)>, bool, Option<&str>), (bookmark_all, name_window, task_manager, qr): (bool, Option<&str>, bool, bool)) -> Result<(), String> {
     let url = parse_url(url)?;
     // The bar, as the window shows it: on all pages once there are
     // bookmarks to show.
@@ -297,6 +300,24 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
     }
     if let Some(name) = name_window {
         ui.prompt = Some(chrominos_ui::Prompt::name_window(name));
+    }
+    if qr {
+        ui.qr_bubble = Some(chrominos_ui::QrBubble::new(url.as_str()));
+        // `CHROMINOS_QR_SWEEP=dir`: also write the downloaded image for
+        // texts of many lengths (every version and mask), to decode.
+        if let Some(dir) = std::env::var_os("CHROMINOS_QR_SWEEP") {
+            for len in [1usize, 30, 80, 120, 150, 200, 260, 330, 400, 520, 700, 900, 1200, 1500, 1800, 2000] {
+                let text: String = (0..len).map(|i| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789/:.?=&"[(i * 7 + len) % 42])).collect();
+                let Some(code) = chrominos_ui::qr::QrCode::encode(&text) else { continue };
+                let (list, side) = chrominos_ui::qr_image(&code);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let mut c = chrominos_gfx::Canvas::new(side as u32, side as u32).map_err(|e| e.to_string())?;
+                c.draw_display_list(&list, chrominos_text::FontContext::global(), 0.0, 0.0);
+                let dir = std::path::Path::new(&dir);
+                c.save_png(&dir.join(format!("{len}.png"))).map_err(|e| e.to_string())?;
+                std::fs::write(dir.join(format!("{len}.txt")), &text).map_err(|e| e.to_string())?;
+            }
+        }
     }
     if bookmark_all {
         ui.bookmark_all = Some(chrominos_ui::BookmarkAllDialog {

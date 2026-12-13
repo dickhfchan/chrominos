@@ -148,6 +148,7 @@ impl MenuCommand {
                 | Self::NameWindow
                 | Self::TaskManager
                 | Self::HelpCenter
+                | Self::QrCode
                 | Self::WhatsNew
                 | Self::ReportIssue
                 | Self::ShowBookmarksBar

@@ -586,6 +586,25 @@ impl App {
                 self.close_bubble(false);
                 None
             }
+            UiAction::Qr => None,
+            UiAction::QrClose => {
+                self.ui.qr_bubble = None;
+                None
+            }
+            UiAction::QrField => {
+                if let Some(b) = &mut self.ui.qr_bubble {
+                    b.field.focused = true;
+                }
+                None
+            }
+            UiAction::QrCopy => {
+                self.qr_copy();
+                None
+            }
+            UiAction::QrDownload => {
+                self.qr_download();
+                None
+            }
             UiAction::Prompt => None,
             UiAction::PromptField => {
                 if let Some(p) = &mut self.ui.prompt {
@@ -662,6 +681,13 @@ impl App {
             MenuCommand::TaskManager => {
                 self.ui.menu_open = false;
                 self.open_task_manager(event_loop);
+                None
+            }
+            MenuCommand::QrCode => {
+                self.ui.menu_open = false;
+                self.close_bubble(false);
+                let url = self.browser.active_tab().url().map(ToString::to_string).unwrap_or_default();
+                self.ui.qr_bubble = Some(chrominos_ui::QrBubble::new(&url));
                 None
             }
             MenuCommand::NameWindow => {
@@ -1001,6 +1027,37 @@ impl App {
         self.refresh();
     }
 
+    /// The QR code as pixels (RGBA), `side` px square.
+    fn qr_pixels(&self) -> Option<(chrominos_gfx::Canvas, u32)> {
+        let code = self.ui.qr_bubble.as_ref()?.code.as_ref()?;
+        let (list, side) = chrominos_ui::qr_image(code);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let px = side as u32;
+        let mut canvas = chrominos_gfx::Canvas::new(px, px).ok()?;
+        canvas.draw_display_list(&list, chrominos_text::FontContext::global(), 0.0, 0.0);
+        Some((canvas, px))
+    }
+
+    /// Create QR code › Copy: the image to the clipboard.
+    fn qr_copy(&mut self) {
+        let Some((canvas, _)) = self.qr_pixels() else { return };
+        if !canvas.png().is_ok_and(|png| crate::dialogs::copy_png(&png)) {
+            eprintln!("[shell] copying the QR code failed");
+        }
+    }
+
+    /// Create QR code › Download: `qrcode_<host>.png` in the download
+    /// folder, listed in Downloads.
+    fn qr_download(&mut self) {
+        let Some((canvas, _)) = self.qr_pixels() else { return };
+        let Some(text) = self.ui.qr_bubble.as_ref().map(|b| b.field.text.clone()) else { return };
+        let name = chrominos_ui::qr_file_name(&text);
+        if crate::downloads::save_generated(&text, &name, |path| canvas.save_png(path).is_ok()).is_some() {
+            self.downloaded = true;
+        }
+        self.refresh();
+    }
+
     /// Help › Report an issue… (⌥⇧I): the report form, with the page's URL
     /// filled in (not for the browser's own pages).
     fn report_issue(&mut self) -> LoadRequest {
@@ -1246,6 +1303,10 @@ impl App {
             )
         {
             self.close_bubble(false);
+        }
+        if self.ui.qr_bubble.is_some() && !matches!(action, Some(UiAction::Qr | UiAction::QrClose | UiAction::QrField | UiAction::QrCopy | UiAction::QrDownload)) {
+            self.ui.qr_bubble = None;
+            self.refresh();
         }
         if self.ui.bookmark_bar.as_ref().is_some_and(|b| b.menu.is_some()) && !matches!(action, Some(UiAction::Bar(_) | UiAction::BarMenuItem(_))) {
             if let Some(bar) = &mut self.ui.bookmark_bar {
@@ -1637,6 +1698,35 @@ impl App {
                 self.start(r);
             }
             return;
+        }
+        // Typing goes to the QR bubble's field once clicked; Esc closes it.
+        if let Some(b) = &mut self.ui.qr_bubble {
+            if event.logical_key == Key::Named(NamedKey::Escape) {
+                self.ui.qr_bubble = None;
+                self.refresh();
+                return;
+            }
+            if b.field.focused {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Backspace) if !cmd => b.field.backspace(),
+                    Key::Character(c) if cmd && c.as_str() == "a" => b.field.select_all = true,
+                    Key::Character(c) if cmd && c.as_str() == "v" => {
+                        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                        b.field.insert(text.lines().next().unwrap_or("").trim());
+                    }
+                    _ if !cmd => {
+                        if let Some(text) = &event.text
+                            && !text.chars().any(char::is_control)
+                        {
+                            b.field.insert(text);
+                        }
+                    }
+                    _ => return,
+                }
+                b.update();
+                self.refresh();
+                return;
+            }
         }
         // Typing goes to the bookmark bubble's name while it is open.
         if !cmd && let Some(b) = &mut self.ui.bookmark_bubble {

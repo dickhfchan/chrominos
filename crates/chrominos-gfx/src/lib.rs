@@ -2046,6 +2046,14 @@ impl Canvas {
         self.pixmap.clone().take_demultiplied()
     }
 
+    /// The pixels as a PNG file's bytes.
+    ///
+    /// # Errors
+    /// When encoding fails.
+    pub fn png(&self) -> Result<Vec<u8>, GfxError> {
+        self.pixmap.encode_png().map_err(|e| GfxError::Png(e.to_string()))
+    }
+
     /// Writes a PNG.
     ///
     /// # Errors

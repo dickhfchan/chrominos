@@ -106,6 +106,22 @@ mod mac {
         })
     }
 
+    /// Puts a PNG image on the general pasteboard.
+    pub fn copy_png(png: &[u8]) -> bool {
+        let (Some(pb_cls), Some(data_cls)) = (class(c"NSPasteboard"), class(c"NSData")) else { return false };
+        // SAFETY: AppKit's documented methods with their declared types.
+        unsafe {
+            let pb: *mut AnyObject = msg_send![pb_cls, generalPasteboard];
+            if pb.is_null() {
+                return false;
+            }
+            let _: isize = msg_send![pb, clearContents];
+            let data: *mut AnyObject = msg_send![data_cls, dataWithBytes: png.as_ptr().cast::<std::ffi::c_void>(), length: png.len()];
+            let ok: Bool = msg_send![pb, setData: data, forType: ns_string("public.png")];
+            ok.as_bool()
+        }
+    }
+
     pub fn save_file(dir: &Path, name: &str) -> Option<PathBuf> {
         objc2::rc::autoreleasepool(|_| unsafe {
             let panel: *mut AnyObject = msg_send![class(c"NSSavePanel")?, savePanel];
@@ -127,6 +143,18 @@ pub fn choose_folder(start: &Path) -> Option<PathBuf> {
     {
         let _ = start;
         None
+    }
+}
+
+/// Copies a PNG image to the clipboard (Create QR code › Copy). Main
+/// thread only.
+pub fn copy_png(png: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::copy_png(png);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = png;
+        false
     }
 }
 

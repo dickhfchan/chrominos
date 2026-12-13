@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Report an issue</title>
+<style>
+  /* chrominos://feedback: Help › Report an issue… (⌥⇧I, ADR-0053), laid
+     out as Chrome's chrome://feedback. */
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/20px system-ui, sans-serif; color: #1f1f1f; background: #fff; }
+  main { max-width: 512px; margin: 0 auto; padding: 24px; }
+  h1 { font-size: 15px; line-height: 24px; font-weight: 500; margin: 0 0 16px; }
+  label { display: block; color: #474747; margin: 16px 0 4px; }
+  textarea, input[type=text] { width: 100%; border: 1px solid #747775; border-radius: 8px; padding: 8px 12px; font: 13px system-ui, sans-serif; color: #1f1f1f; }
+  textarea { height: 140px; resize: vertical; }
+  .check { display: flex; align-items: center; gap: 8px; margin-top: 12px; color: #1f1f1f; }
+  .note { color: #474747; font-size: 12px; margin-top: 16px; }
+  .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+  button { font: 500 13px system-ui, sans-serif; height: 36px; border-radius: 18px; padding: 0 16px; cursor: pointer; }
+  .cancel { border: 1px solid #a8c7fa; background: #fff; color: #0b57d0; }
+  .send { border: 0; background: #0b57d0; color: #fff; }
+  .send:disabled { background: #1f1f1f1f; color: #1f1f1f61; cursor: default; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Report an issue</h1>
+  <label for="desc">Describe the issue in detail</label>
+  <textarea id="desc" placeholder="Tell us what went wrong"></textarea>
+  <label for="url">URL (optional)</label>
+  <input type="text" id="url">
+  <label class="check"><input type="checkbox" id="sys" checked> Include the Chrominos version and system</label>
+  <p class="note">Send opens a new issue on the Chrominos project's GitHub with this report filled in. Nothing is sent until you submit it there.</p>
+  <div class="buttons">
+    <button class="cancel" id="cancel">Cancel</button>
+    <button class="send" id="send" disabled>Send</button>
+  </div>
+</main>
+<script>
+  const send = (name, args) => (globalThis.chrominos ? chrominos.send(name, args) : null);
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  $('url').value = params.get('url') || '';
+  const desc = $('desc');
+  const update = () => { $('send').disabled = desc.value.trim() === ''; };
+  desc.addEventListener('input', update);
+  $('cancel').addEventListener('click', () => history.back());
+  $('send').addEventListener('click', () => {
+    const text = desc.value.trim();
+    if (!text) return;
+    const lines = [text, ''];
+    if ($('url').value.trim()) lines.push('URL: ' + $('url').value.trim());
+    if ($('sys').checked) {
+      const s = send('settings.get', {});
+      lines.push('Chrominos: ' + (s && s.version ? s.version : 'unknown'));
+      lines.push('System: ' + navigator.userAgent);
+    }
+    const title = text.split('\n')[0].slice(0, 80);
+    location.href = 'https://github.com/dickhfchan/chrominos/issues/new?title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(lines.join('\n'));
+  });
+  desc.focus();
+</script>
+</body>
+</html>

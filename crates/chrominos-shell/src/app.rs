@@ -655,6 +655,10 @@ impl App {
                 self.bookmark_tab();
                 None
             }
+            // Help (ADR-0053): Chrominos's own pages, in a tab of their own.
+            MenuCommand::HelpCenter => Some(self.browser.show_singleton(Url::parse("chrominos://help").expect("valid"))),
+            MenuCommand::WhatsNew => Some(self.browser.show_singleton(Url::parse("chrominos://whats-new").expect("valid"))),
+            MenuCommand::ReportIssue => Some(self.report_issue()),
             MenuCommand::TaskManager => {
                 self.ui.menu_open = false;
                 self.open_task_manager(event_loop);
@@ -995,6 +999,16 @@ impl App {
             folder_open: false,
         });
         self.refresh();
+    }
+
+    /// Help › Report an issue… (⌥⇧I): the report form, with the page's URL
+    /// filled in (not for the browser's own pages).
+    fn report_issue(&mut self) -> LoadRequest {
+        let mut url = Url::parse("chrominos://feedback").expect("valid");
+        if let Some(page) = self.browser.active_tab().url().filter(|u| u.scheme() != "chrominos") {
+            url.query_pairs_mut().append_pair("url", page.as_str());
+        }
+        self.browser.show_singleton(url)
     }
 
     /// ⋮ › More tools › Task manager: its window, or brings it forward.
@@ -1558,6 +1572,17 @@ impl App {
             && matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyI | winit::keyboard::KeyCode::KeyJ))
         {
             self.open_devtools();
+            return;
+        }
+        // ⌥⇧I: Help › Report an issue… (by key position, as Option
+        // changes the character).
+        if !cmd
+            && self.modifiers.alt_key()
+            && self.modifiers.shift_key()
+            && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyI)
+        {
+            let r = self.report_issue();
+            self.start(r);
             return;
         }
         // Docked DevTools has the keyboard, but for the browser's own

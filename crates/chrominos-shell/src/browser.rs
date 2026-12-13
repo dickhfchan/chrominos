@@ -20,6 +20,9 @@ const PRINT_HTML: &str = include_str!("webui/print.html");
 const DOWNLOADS_HTML: &str = include_str!("webui/downloads.html");
 /// `chrominos://history` (ADR-0044).
 const HISTORY_HTML: &str = include_str!("webui/history.html");
+const HELP_HTML: &str = include_str!("webui/help.html");
+const WHATS_NEW_HTML: &str = include_str!("webui/whats_new.html");
+const FEEDBACK_HTML: &str = include_str!("webui/feedback.html");
 /// `chrominos://bookmarks` (ADR-0046).
 const BOOKMARKS_HTML: &str = include_str!("webui/bookmarks.html");
 
@@ -105,6 +108,9 @@ pub fn internal_page(url: &Url, viewport: Viewport) -> Page {
         Some("settings") => SETTINGS_HTML,
         Some("downloads") => DOWNLOADS_HTML,
         Some("history") => HISTORY_HTML,
+        Some("help") => HELP_HTML,
+        Some("whats-new") => WHATS_NEW_HTML,
+        Some("feedback") => FEEDBACK_HTML,
         Some("bookmarks") => BOOKMARKS_HTML,
         Some("newtab") => NEW_TAB_HTML,
         // Only as the print preview of a tab (`Browser::print`).
@@ -830,6 +836,20 @@ mod tests {
         let page = Page::from_html("<title>G</title>", Some(url("https://www.google.com/")), r.viewport);
         assert!(b.complete(r.tab_id, r.nav_id, Ok(page), &r.url));
         assert_eq!(b.active_tab().url().map(Url::as_str), Some("https://www.google.com/"));
+    }
+
+    /// Report an issue: Send opens a new GitHub issue with the report in
+    /// its title and body (the URL, no system information unchecked).
+    #[test]
+    fn feedback_send_opens_a_prefilled_issue() {
+        let mut p = internal_page(&url("chrominos://feedback?url=https%3A%2F%2Fa.test%2Fx"), Viewport::new(800, 600));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        p.set_devtools(Some(tx));
+        let js = "document.getElementById('desc').value = 'It broke\\nbadly'; document.getElementById('sys').checked = false; \
+                  document.getElementById('desc').dispatchEvent(new Event('input')); document.getElementById('send').click()";
+        let action = p.devtools_message(serde_json::json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": js}}).to_string());
+        let chrominos_engine::PageAction::Navigate(to) = action else { panic!("{action:?}") };
+        assert_eq!(to.as_str(), "https://github.com/dickhfchan/chrominos/issues/new?title=It%20broke&body=It%20broke%0Abadly%0A%0AURL%3A%20https%3A%2F%2Fa.test%2Fx");
     }
 
     #[test]

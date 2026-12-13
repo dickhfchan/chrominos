@@ -147,6 +147,9 @@ impl MenuCommand {
                 | Self::BookmarkAllTabs
                 | Self::NameWindow
                 | Self::TaskManager
+                | Self::HelpCenter
+                | Self::WhatsNew
+                | Self::ReportIssue
                 | Self::ShowBookmarksBar
                 | Self::BookmarkManager
                 | Self::Settings

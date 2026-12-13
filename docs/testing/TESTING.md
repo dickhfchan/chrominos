@@ -496,6 +496,11 @@ hand.
 NAME` renders the prompt. In the window, OK sets the title to "NAME -
 Chrominos"; OK with a blank field brings the tab's title back.
 
+**Help pages** (ADR-0053). Render `chrominos://help`,
+`chrominos://whats-new` and `chrominos://feedback?url=…` with
+`screenshot-ui`. `feedback_send_opens_a_prefilled_issue` checks the issue
+link Send opens. In the window, ⌥⇧I on a web page fills in its URL.
+
 **Task manager** (ADR-0052). `chrominos screenshot-ui URL
 --task-manager` writes the table sampled from that process. Compare its
 Browser row with Activity Monitor's Memory column for the same pid; both

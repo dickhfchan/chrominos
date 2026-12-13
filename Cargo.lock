@@ -639,9 +639,13 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "httpdate",
+ "miniz_oxide 0.8.9",
  "reqwest",
+ "ring",
+ "rustls",
  "tokio",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

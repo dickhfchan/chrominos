@@ -6220,6 +6220,263 @@
       this.__ctx = null;
     }
   }
+  // ---- WebSocket (WebSockets Standard) and EventSource (HTML §9.2) ------------
+  // A socket's connection runs on a host thread (websocket.rs, ADR-0064);
+  // its events are collected every NET_POLL_MS, as a streamed fetch body's
+  // bytes are. EventSource is a streamed fetch() read as text/event-stream.
+  const CloseEvent = simpleEvent('CloseEvent', Event, () => ({ wasClean: false, code: 0, reason: '' }));
+  const utf8Length = (str) => new TextEncoder().encode(str).length;
+  const wellFormed = (str) => (typeof str.toWellFormed === 'function' ? str.toWellFormed() : str);
+  // Hosts a page served over HTTPS may still reach with ws: (Mixed
+  // Content §3.3, "potentially trustworthy" URLs).
+  const trustworthyHost = (h) => h === 'localhost' || h.endsWith('.localhost') || /^127\.\d+\.\d+\.\d+$/.test(h) || h === '[::1]';
+  const isToken = (t) => /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(t);
+  const wsStates = new WeakMap();
+  function wsState(ws) {
+    const st = wsStates.get(ws);
+    if (!st) throw new TypeError('Illegal invocation');
+    return st;
+  }
+  // Fires the error (if the connection failed) and close events once.
+  function wsClosed(ws, st, code, reason, clean, failed) {
+    if (st.readyState === 3) return;
+    st.readyState = 3;
+    if (failed) ws.dispatchEvent(new Event('error'));
+    ws.dispatchEvent(new CloseEvent('close', { wasClean: clean, code, reason }));
+  }
+  function wsPoll(ws, st) {
+    if (st.readyState === 3) return;
+    // close() while connecting fails the connection at once.
+    if (st.aborted) { wsClosed(ws, st, 1006, '', false, true); return; }
+    const events = st.id === null ? [['close', 1006, '', false, true]] : H('wsPoll', st.id) || [['close', 1006, '', false, true]];
+    for (const ev of events) {
+      if (st.readyState === 3) break;
+      switch (ev[0]) {
+        case 'open':
+          if (st.aborted) break;
+          st.readyState = 1;
+          st.protocol = ev[1];
+          st.extensions = ev[2];
+          ws.dispatchEvent(new Event('open'));
+          break;
+        case 'text':
+        case 'binary': {
+          if (st.readyState !== 1) break;
+          let data = ev[1];
+          if (ev[0] === 'binary') {
+            const bytes = bytesOfBin(ev[1]);
+            data = st.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]);
+          }
+          ws.dispatchEvent(new MessageEvent('message', { data, origin: st.origin }));
+          break;
+        }
+        case 'sent':
+          st.buffered = Math.max(0, st.buffered - ev[1]);
+          break;
+        case 'close':
+          if (st.aborted) wsClosed(ws, st, 1006, '', false, true);
+          else wsClosed(ws, st, ev[1], ev[2], ev[3], ev[4]);
+          break;
+        default:
+      }
+    }
+    if (st.readyState !== 3) addTimer(() => wsPoll(ws, st), NET_POLL_MS, [], false);
+  }
+  class WebSocket extends EventTarget {
+    constructor(url, protocols = undefined) {
+      super();
+      const what = "Failed to construct 'WebSocket': ";
+      if (arguments.length < 1) throw new TypeError(what + '1 argument required, but only 0 present.');
+      let u;
+      try { u = new URL(String(url), location.href); } catch (e) {
+        throw domError('SyntaxError', `${what}The URL '${url}' is invalid.`);
+      }
+      if (u.protocol === 'http:') u.protocol = 'ws:';
+      else if (u.protocol === 'https:') u.protocol = 'wss:';
+      if (u.protocol !== 'ws:' && u.protocol !== 'wss:') {
+        throw domError('SyntaxError', `${what}The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol.slice(0, -1)}' is not allowed.`);
+      }
+      if (u.hash || u.href.endsWith('#')) {
+        throw domError('SyntaxError', `${what}The URL contains a fragment identifier ('${u.hash.slice(1)}'). Fragment identifiers are not allowed in WebSocket URLs.`);
+      }
+      let list = [];
+      if (protocols !== undefined) {
+        if (typeof protocols === 'object' && protocols !== null && typeof protocols[Symbol.iterator] === 'function') list = [...protocols].map(String);
+        else list = [String(protocols)];
+      }
+      for (let i = 0; i < list.length; i++) {
+        if (!isToken(list[i])) throw domError('SyntaxError', `${what}The subprotocol '${list[i]}' is invalid.`);
+        if (list.indexOf(list[i]) !== i) throw domError('SyntaxError', `${what}The subprotocol '${list[i]}' is duplicated.`);
+      }
+      if (location.protocol === 'https:' && u.protocol === 'ws:' && !trustworthyHost(u.hostname)) {
+        throw domError('SecurityError', `${what}An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.`);
+      }
+      const st = { url: u.href, origin: u.origin, readyState: 0, protocol: '', extensions: '', binaryType: 'blob', buffered: 0, aborted: false, id: null, handlers: {} };
+      wsStates.set(this, st);
+      st.id = H('wsOpen', u.href, list);
+      addTimer(() => wsPoll(this, st), 0, [], false);
+    }
+    get url() { return wsState(this).url; }
+    get readyState() { return wsState(this).readyState; }
+    get bufferedAmount() { return wsState(this).buffered; }
+    get extensions() { return wsState(this).extensions; }
+    get protocol() { return wsState(this).protocol; }
+    get binaryType() { return wsState(this).binaryType; }
+    set binaryType(v) {
+      const st = wsState(this);
+      v = String(v);
+      if (v === 'blob' || v === 'arraybuffer') st.binaryType = v;
+    }
+    send(data) {
+      const st = wsState(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
+      if (st.readyState === 0) throw domError('InvalidStateError', "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.");
+      let payload, binary = true, n;
+      if (data instanceof ArrayBuffer) payload = binOf(new Uint8Array(data)).str;
+      else if (ArrayBuffer.isView(data)) payload = binOf(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)).str;
+      else if (data instanceof Blob) payload = binOf(data.__bytes).str;
+      else { payload = wellFormed(String(data)); binary = false; }
+      n = binary ? payload.length : utf8Length(payload);
+      st.buffered += n;
+      if (st.readyState !== 1) return;
+      H('wsSend', st.id, payload, binary);
+    }
+    close(code, reason) {
+      const st = wsState(this);
+      const what = "Failed to execute 'close' on 'WebSocket': ";
+      if (code !== undefined) {
+        code = Number(code);
+        code = Number.isNaN(code) ? 0 : Math.min(65535, Math.max(0, Math.round(code)));
+        if (code !== 1000 && (code < 3000 || code > 4999)) {
+          throw domError('InvalidAccessError', `${what}The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`);
+        }
+      }
+      if (reason !== undefined) {
+        reason = wellFormed(String(reason));
+        if (utf8Length(reason) > 123) throw domError('SyntaxError', `${what}The close reason must not be greater than 123 UTF-8 bytes.`);
+      }
+      if (st.readyState >= 2) return;
+      if (st.readyState === 0) st.aborted = true;
+      st.readyState = 2;
+      if (st.id !== null) H('wsClose', st.id, code === undefined ? null : code, code === undefined ? '' : reason || '');
+    }
+  }
+  for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) {
+    for (const o of [WebSocket, WebSocket.prototype]) Object.defineProperty(o, k, { value: v, enumerable: true });
+  }
+  // Event handler IDL attributes, on the prototype as Chrome has them.
+  function handlerAttributes(C, names, stateOf) {
+    for (const n of names) {
+      Object.defineProperty(C.prototype, 'on' + n, {
+        get() { return stateOf(this).handlers[n] || null; },
+        set(f) { stateOf(this).handlers[n] = typeof f === 'function' || (typeof f === 'object' && f !== null) ? f : null; },
+        enumerable: true, configurable: true,
+      });
+    }
+  }
+  handlerAttributes(WebSocket, ['open', 'error', 'close', 'message'], wsState);
+  idl(WebSocket);
+
+  const esStates = new WeakMap();
+  function esState(es) {
+    const st = esStates.get(es);
+    if (!st) throw new TypeError('Illegal invocation');
+    return st;
+  }
+  // HTML §9.2.3 "reestablish the connection".
+  function esReconnect(es, st) {
+    if (st.readyState === 2) return;
+    st.readyState = 0;
+    es.dispatchEvent(new Event('error'));
+    addTimer(() => { if (st.readyState === 0) esConnect(es, st); }, st.retry, [], false);
+  }
+  // HTML §9.2.3 "fail the connection".
+  function esFail(es, st) {
+    if (st.readyState === 2) return;
+    st.readyState = 2;
+    es.dispatchEvent(new Event('error'));
+  }
+  function esConnect(es, st) {
+    const ctrl = new AbortController();
+    st.ctrl = ctrl;
+    const headers = { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' };
+    if (st.lastEventId) headers['Last-Event-ID'] = st.lastEventId;
+    fetch(st.url, { headers, credentials: st.withCredentials ? 'include' : 'same-origin', cache: 'no-store', signal: ctrl.signal }).then((resp) => {
+      if (st.readyState === 2) return;
+      const type = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (resp.status !== 200 || type !== 'text/event-stream') { esFail(es, st); return; }
+      st.readyState = 1;
+      es.dispatchEvent(new Event('open'));
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '', first = true, data = '', type_ = '', idBuf = st.lastEventId;
+      const line = (l) => {
+        if (l === '') {
+          st.lastEventId = idBuf;
+          if (data === '') { type_ = ''; return; }
+          if (data.endsWith('\n')) data = data.slice(0, -1);
+          const e = new MessageEvent(type_ || 'message', { data, origin: st.origin, lastEventId: st.lastEventId });
+          data = '';
+          type_ = '';
+          if (st.readyState !== 2) es.dispatchEvent(e);
+          return;
+        }
+        if (l[0] === ':') return;
+        const c = l.indexOf(':');
+        const field = c < 0 ? l : l.slice(0, c);
+        let value = c < 0 ? '' : l.slice(c + 1);
+        if (value[0] === ' ') value = value.slice(1);
+        if (field === 'event') type_ = value;
+        else if (field === 'data') data += value + '\n';
+        else if (field === 'id') { if (!value.includes('\0')) idBuf = value; }
+        else if (field === 'retry') { if (/^\d+$/.test(value)) st.retry = parseInt(value, 10); }
+      };
+      const pump = () => reader.read().then(({ value, done }) => {
+        if (st.readyState === 2) return;
+        if (done) { esReconnect(es, st); return; }
+        let text = decoder.decode(value, { stream: true });
+        if (first && text) { if (text[0] === '﻿') text = text.slice(1); first = false; }
+        buf += text;
+        for (;;) {
+          const m = /\r\n|\r|\n/.exec(buf);
+          // A trailing CR may begin a CRLF still to come.
+          if (!m || (m[0] === '\r' && m.index === buf.length - 1)) break;
+          line(buf.slice(0, m.index));
+          buf = buf.slice(m.index + m[0].length);
+          if (st.readyState === 2) return;
+        }
+        return pump();
+      }, () => { if (st.readyState !== 2) esReconnect(es, st); });
+      return pump();
+    }, () => { if (st.readyState !== 2) esReconnect(es, st); });
+  }
+  class EventSource extends EventTarget {
+    constructor(url, init = undefined) {
+      super();
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'EventSource': 1 argument required, but only 0 present.");
+      let u;
+      try { u = new URL(String(url), location.href); } catch (e) {
+        throw domError('SyntaxError', `Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`);
+      }
+      const st = { url: u.href, origin: u.origin, readyState: 0, withCredentials: !!(init && init.withCredentials), lastEventId: '', retry: 3000, ctrl: null, handlers: {} };
+      esStates.set(this, st);
+      esConnect(this, st);
+    }
+    get url() { return esState(this).url; }
+    get withCredentials() { return esState(this).withCredentials; }
+    get readyState() { return esState(this).readyState; }
+    close() {
+      const st = esState(this);
+      st.readyState = 2;
+      if (st.ctrl) st.ctrl.abort();
+    }
+  }
+  for (const [k, v] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSED: 2 })) {
+    for (const o of [EventSource, EventSource.prototype]) Object.defineProperty(o, k, { value: v, enumerable: true });
+  }
+  handlerAttributes(EventSource, ['open', 'message', 'error'], esState);
+  idl(EventSource);
+
   const isWorker = H('isWorker');
   let workerClosed = false;
 
@@ -7325,7 +7582,7 @@
     }
   }
   const props = {
-    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
+    crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, WebSocket, CloseEvent, EventSource, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
     window: g, self: g, top: framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
     MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,

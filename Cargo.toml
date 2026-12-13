@@ -48,6 +48,8 @@ clap = { version = "4.6", features = ["derive"] }
 fontdb = "0.24"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 miniz_oxide = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 httpdate = "1"
 rquickjs = "0.15"
 # Chrome's JavaScript engine (ADR-0030); a prebuilt static library is

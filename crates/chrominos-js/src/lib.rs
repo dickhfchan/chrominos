@@ -41,6 +41,7 @@ mod compression;
 mod crypto;
 mod mail;
 mod net;
+mod websocket;
 mod storage;
 pub mod webui;
 pub mod extensions;

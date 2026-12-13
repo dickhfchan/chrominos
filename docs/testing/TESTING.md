@@ -304,7 +304,18 @@ compilation info, compute, rendering, bundles, copies, queries, external
 images, the canvas context and device loss; 58 cases recorded with
 `node scripts/gpu-oracle.mjs webgpu`, which drives Chrome with its GPU over
 the DevTools protocol and waits in real time for GPU promises, which
-`--dump-dom` doesn't; skipped without a GPU). `chrominos-webgpu`'s own tests
+`--dump-dom` doesn't; skipped without a GPU) and
+`websocket` (FR-NET-16, FR-NET-17, ADR-0064: `WebSocket`'s and
+`EventSource`'s shape, constructor checks and messages, `CloseEvent`, and
+real connections to `tests/common/ws_server.rs` on 127.0.0.1:47123: echo of
+text, `Blob`, `ArrayBuffer` and views, `bufferedAmount`, closes from either
+side, dropped and rejected handshakes, a wrong accept key, subprotocols,
+`permessage-deflate`, ping, the handshake's headers; event streams with
+fields split across reads, reconnection with `Last-Event-ID`, failures; 65
+cases. Recorded in real time, as connections need it: run
+`cargo run --release -p chrominos-js --example ws-test-server` and then
+`node scripts/gpu-oracle.mjs websocket`; the connection cases run one at a
+time, as Chrome allows one connecting socket per host). `chrominos-webgpu`'s own tests
 (`tests/session.rs`) drive `Session::call` as `webgpu.js` does. `chrominos-webgl`'s own tests
 (`tests/render.rs`) draw through `Context::call` on the GPU and check pixels,
 errors and parameters; its translator has unit tests that validate the WGSL

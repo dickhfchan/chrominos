@@ -14,6 +14,7 @@ pub mod encoding;
 mod limiter;
 mod replay;
 mod transport;
+pub mod websocket;
 
 pub use cookies::{enable_cookie_store, save_if_changed as save_cookies};
 pub use disk::enable_disk_cache;

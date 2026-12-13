@@ -1397,6 +1397,10 @@ mod tests {
     /// before the page's.
     #[test]
     fn content_scripts_run_as_in_chrome() {
+        // Isolated worlds are V8 realms (ADR-0061).
+        if std::env::var_os("CHROMINOS_JS_ENGINE").is_some_and(|v| v == "quickjs") {
+            return;
+        }
         install("timing", &[
             ("manifest.json", r#"{ "manifest_version": 3, "name": "Timing", "version": "1", "content_scripts": [
                 { "matches": ["file:///chrominos-ext-timing/*"], "js": ["start.js"], "css": ["c.css"], "run_at": "document_start" },

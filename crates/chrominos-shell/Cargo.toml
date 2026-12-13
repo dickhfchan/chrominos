@@ -25,6 +25,10 @@ winit.workspace = true
 softbuffer.workspace = true
 arboard.workspace = true
 
+[features]
+# QuickJS as a second script engine (ADR-0069).
+quickjs = ["chrominos-engine/quickjs"]
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2.workspace = true

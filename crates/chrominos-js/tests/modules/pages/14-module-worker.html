@@ -1,8 +1,9 @@
-<!doctype html><html><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); } const rel = (u) => String(u).replace(location.href.replace(/[^/]*$/, ""), "./");</script></head><body><script>
+<!doctype html><html data-missing=""><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); } const rel = (u) => String(u).replace(location.href.replace(/[^/]*$/, ""), "./");</script></head><body><script>
 try { new Worker('_worker.js', { type: 'bogus' }); } catch (e) { log(e.name + ': ' + e.message); }
 const w = new Worker('_worker.js', { type: 'module', name: 'mw' });
 w.onmessage = (e) => { log('worker says ' + e.data) };
 w.onerror = () => log('worker error');
 const bad = new Worker('_missing-worker.js', { type: 'module' });
-bad.onerror = (e) => log('missing worker error ' + e.type);
+// Independent of the worker above: which settles first is network timing.
+bad.onerror = (e) => document.documentElement.setAttribute('data-missing', 'error ' + e.type);
 </script></body></html>

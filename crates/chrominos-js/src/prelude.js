@@ -100,6 +100,8 @@
   delete g.__newRealm;
   const realmRun = g.__realmRun; // V8 only: a classic script in a realm
   delete g.__realmRun;
+  const newNamedProperties = g.__newNamedProperties; // V8 only (ADR-0063)
+  delete g.__newNamedProperties;
   // Platform APIs return native promises even after a page replaces the
   // global `Promise` (core-js does); `then` is captured too, since
   // polyfills may patch the native prototype.
@@ -8261,7 +8263,11 @@
   // elements with a name, as properties of window and so as globals, below
   // everything window and its prototypes have. One element is itself; two
   // or more a live HTMLCollection; a named iframe its window.
-  function namedProperties(target) {
+  // Made natively (`newNamedProperties`), with a V8 interceptor rather
+  // than a Proxy, so strict code assigning to an undeclared name still
+  // gets its ReferenceError.
+  function namedProperties(prototype) {
+    let self;
     const has = Object.prototype.hasOwnProperty;
     // The named property visibility algorithm (Web IDL §3.10).
     const lookup = (k) => {
@@ -8273,7 +8279,7 @@
         return (f && f.contentWindow) || undefined;
       }
       for (let p = Window.prototype; p; p = Object.getPrototypeOf(p)) {
-        if (p === proxy) continue;
+        if (p === self) continue;
         if (has.call(p, k)) return undefined;
       }
       let r;
@@ -8287,19 +8293,8 @@
       if (found.length === 1) return wrap(found[0]);
       return found.length ? namedCollection(k) : undefined;
     };
-    const proxy = new Proxy(target, {
-      getOwnPropertyDescriptor(t, k) {
-        const v = lookup(k);
-        return v === undefined ? Reflect.getOwnPropertyDescriptor(t, k) : { value: v, writable: true, enumerable: false, configurable: true };
-      },
-      has(t, k) { return lookup(k) !== undefined || Reflect.has(t, k); },
-      get(t, k, r) { const v = lookup(k); return v === undefined ? Reflect.get(t, k, r) : v; },
-      defineProperty() { return false; },
-      deleteProperty(t, k) { return lookup(k) === undefined && Reflect.deleteProperty(t, k); },
-      setPrototypeOf(t, p) { return p === Object.getPrototypeOf(t); },
-      preventExtensions() { return false; },
-    });
-    return proxy;
+    self = newNamedProperties(prototype, lookup);
+    return self;
   }
   // The live HTMLCollection of the document's elements named `k`.
   function namedCollection(k) {
@@ -8324,11 +8319,10 @@
   // native ones) sees them on window too.
   if (!isWorker) {
     // Web IDL §3.7.6: the named properties object sits between them.
-    // On V8 only: QuickJS reads a global through the prototype chain's
-    // [[Get]] without [[HasProperty]], so a proxy there would turn every
-    // undeclared name into undefined instead of a ReferenceError.
-    const plain = Object.create(EventTarget.prototype, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } });
-    const windowProperties = realmRun ? namedProperties(plain) : plain;
+    // On V8 only: QuickJS has no interceptors, so there it is a plain
+    // object and named access is missing.
+    const windowProperties = newNamedProperties ? namedProperties(EventTarget.prototype)
+      : Object.create(EventTarget.prototype, { [Symbol.toStringTag]: { value: 'WindowProperties', configurable: true } });
     Object.setPrototypeOf(Window.prototype, windowProperties);
     Object.setPrototypeOf(g, Window.prototype);
   }

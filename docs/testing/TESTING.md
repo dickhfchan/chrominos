@@ -44,6 +44,16 @@ For each page the harness:
 3. Diffs the two images: **mismatch %** (pixels beyond the tolerance) and **MAE** (mean absolute channel error).
 4. Writes `<page>.chrome.png`, `<page>.chrominos.png`, `<page>.diff.png`, `index.html` (side-by-side, diff and swipe views) and `results.json`.
 
+### Planned: the top 10 sites, pixel for pixel (FR-CMP-7)
+Synthetic pages are not the end goal. The roadmap (SRS §6, item 0) is
+zero changed pixels against Chrome on the home pages of the world's 10
+most visited sites. Both browsers will replay one recording of each page
+(FR-NET-14) with the same viewport, DPR, fonts and virtual time. Pages
+are compared at the top and at fixed scroll offsets, counting every RGBA
+channel: a diff of RGBA images by alpha or bounding box alone hides RGB
+changes in opaque screenshots. Until replay works in Chrome too, the live
+`chrominos-compare url` runs are indicative only.
+
 ### Media test assets
 
 `tests/pages/assets` holds the media clips the media tests play. Most were made
@@ -313,7 +323,8 @@ and `named` (FR-JS-25, ADR-0063: named access on the Window object: ids and
 embed/form/img/object names as globals, below window's own members and its
 prototypes', repeated names as live HTMLCollections, named iframes as their
 windows, the named properties object's traps, child windows by index,
-`Location`; 65 cases, skipped under QuickJS) and
+`Location`, strict and sloppy stores to undeclared names; 71 cases,
+skipped under QuickJS) and
 `webgl` (FR-WEBGL-1, ADR-0056: contexts and attributes, the interfaces'
 shape and key order, parameters, extensions, errors, shaders and programs,
 drawing, blending, depth, stencil, culling, textures from arrays, images and
@@ -503,7 +514,7 @@ All are off by default and write to stderr (or files) only:
 | `CHROMINOS_JS_STACK=1` | full stacks in script errors |
 | `CHROMINOS_LAYOUT_LOG=1` | logs each layout a script forced (`[layout] … ms, after <cause>`) and, for those of 50 ms or more, where the time went (`[layout-parts]`: stylesheets, style with elements reused/computed, layout with boxes reused, the rest); in the window also frames that took 12 ms or more (`[paint] N ms, of which M ms to draw and C ms to copy; WxH px`: the display list drawn into the retained canvas, then copied to the screen's surface) |
 | `CHROMINOS_GPU=1` | macOS window: draws frames with the GPU (`chrominos-gpu`, ADR-0036) straight into the window's IOSurfaces, and prints the adapter; with `CHROMINOS_LAYOUT_LOG=1`, frames are drawn on the compositor thread, and slow ones log `[paint] N ms on the compositor thread; WxH px; whole | K rects; Stats {…}` (what was drawn natively and as CPU patches). In `chrominos-compare`, rasterises Chrominos's side on the GPU |
-| `CHROMINOS_JS_ENGINE=quickjs` | runs scripts on QuickJS instead of V8 (ADR-0030); run the suite and `chrominos-compare pages --check` with it too while both engines are kept |
+| `CHROMINOS_JS_ENGINE=quickjs` | runs scripts on QuickJS instead of V8 (ADR-0030) in a build with the `quickjs` feature (ADR-0069; without it, scripts fail with an error naming the feature): `CHROMINOS_JS_ENGINE=quickjs cargo test -p chrominos-js --features quickjs`, and `chrominos-compare pages --check` built with `--features chrominos-shell/quickjs` |
 | `CHROMINOS_LAYOUT_CHECK=1` | checks every layout that could reuse kept subtrees against a layout from nothing (ADR-0027) and logs `[layout-check] ok: N boxes reused, …` or `MISMATCH: …` with the first differing box |
 | `CHROMINOS_STYLE_CHECK=1` | checks every cached style pass against a full one (ADR-0026) and logs `[style-check] ok: N reused, M computed` or `MISMATCH at node …`; a mismatch is a bug in the cache's fingerprints |
 | `CHROMINOS_SAVE_DIR=<dir>` | where ⌘S (Save page) writes; default `~/Downloads/chrominos/` |

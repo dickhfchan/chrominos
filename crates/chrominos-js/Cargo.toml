@@ -1,6 +1,6 @@
 [package]
 name = "chrominos-js"
-description = "JavaScript: script execution and DOM bindings (QuickJS via rquickjs, behind an engine-agnostic boundary)"
+description = "JavaScript: script execution and DOM bindings (V8, and QuickJS with the `quickjs` feature, behind an engine-agnostic boundary)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ chrominos-css.workspace = true
 chrominos-style.workspace = true
 chrominos-net.workspace = true
 chrominos-media.workspace = true
-rquickjs.workspace = true
+rquickjs = { workspace = true, optional = true }
 v8.workspace = true
 url.workspace = true
 getrandom.workspace = true
@@ -31,5 +31,10 @@ miniz_oxide.workspace = true
 serde_json.workspace = true
 chrominos-webgl.workspace = true
 chrominos-webgpu.workspace = true
+
+[features]
+# The QuickJS backend and its bytecode cache (ADR-0069): off by default,
+# V8 is the engine.
+quickjs = ["dep:rquickjs"]
 
 [dev-dependencies]

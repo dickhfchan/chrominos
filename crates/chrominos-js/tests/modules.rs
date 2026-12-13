@@ -71,11 +71,11 @@ fn module_scripts_match_chrome() {
         let opts = ScriptOptions { source: Some(html.as_str().into()), ..ScriptOptions::default() };
         let (_, session) = start_session(&mut doc, Some(&url), &opts);
         // Let timers set after load run (top-level await waits on one),
-        // and workers answer: up to two seconds, until the page matches.
+        // and workers answer: up to five seconds (QuickJS debug builds are slow), until the page matches.
         let want = want.as_str().unwrap();
         let ours = |doc: &chrominos_dom::Document| outer_html(doc, doc.document_element().unwrap()).replace(&format!("http://127.0.0.1:{port}/"), "./");
         if let Some(s) = &session {
-            for _ in 0..40 {
+            for _ in 0..100 {
                 s.poll(&mut doc);
                 if ours(&doc) == want {
                     break;

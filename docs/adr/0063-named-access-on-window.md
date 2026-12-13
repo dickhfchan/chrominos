@@ -66,3 +66,29 @@ was an ordinary empty object. `frames[0]` and `window[0]` were missing
 * A same-origin blank iframe's window shares `Window.prototype` with the
   page. Unqualified names inside it therefore see the parent document's
   elements, not its own.
+
+## Update (2026-12-13): an interceptor, not a Proxy
+The Proxy kept V8 from throwing a `ReferenceError` when strict code
+assigned to an undeclared name. V8 sends any store that reaches a proxy in
+the prototype chain to the proxy's `[[Set]]`. The proxy then defined the
+name on the global, so V8 never saw an unresolvable reference. Inside the
+`set` trap, that store looks exactly like `window.x = …`, so no trap could
+tell them apart.
+
+The named properties object is now made natively, as Blink makes it:
+* `__newNamedProperties(prototype, lookup)` in `v8.rs` builds an object
+  from a template with named and indexed property interceptors (get,
+  query, descriptor, delete, define) and an immutable prototype.
+* The interceptors call the prelude's same `lookup` (the visibility rule
+  and the host walk).
+* An interceptor that declines lets V8 go on up the chain. A strict store
+  to an unknown name therefore fails as it should, even when an element
+  of that name is visible, as in Chrome.
+* `defineProperty` throws a `TypeError`, deleting a visible name returns
+  false, `setPrototypeOf` throws, and `Symbol.toStringTag` is
+  `WindowProperties`. All of this is as before.
+
+`tests/named` gains 6 cases recorded from Chrome 159 (71 in all): strict
+and sloppy stores to undeclared names, with and without a visible
+element, and a strict `window.x = …`.
+

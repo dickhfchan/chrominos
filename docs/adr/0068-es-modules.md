@@ -121,9 +121,8 @@ attribute. It does the same where only the engine's wording differs
   - prefetching module graphs with the preload scanner (an external
     module script's graph is fetched when it runs, one module at a time);
   - Chrome's `integrity` and `crossorigin` checks on modules.
-- **Two gaps found on the way, both older:**
-  - The tree builder drops whitespace text in `<head>`.
-  - The window's named-properties proxy keeps V8 from throwing a
+- **Two gaps found on the way, both older, since fixed (2026-12-13):**
+  - The tree builder dropped whitespace text in `<head>` (FR-HTML-4).
+  - The window's named-properties proxy kept V8 from throwing a
     `ReferenceError` for an assignment to an undeclared name in strict
-    code (classic scripts included). A proxy cannot tell that store from
-    `window.x = …`; fixing it needs a V8 named-property interceptor.
+    code. It is now a V8 interceptor (ADR-0063, update).

@@ -214,7 +214,7 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda))] {
+            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
                 let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
                 global.set(scope, key.into(), function.into());
             }
@@ -492,6 +492,155 @@ fn new_html_dda(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgu
     let Some(object) = template.new_instance(scope) else { return };
     object.set_prototype(scope, args.get(0));
     rv.set(object.into());
+}
+
+/// `__newNamedProperties(prototype, lookup)`: Window's named properties
+/// object (Web IDL §3.7.4, ADR-0063), made as Blink makes it, with a V8
+/// named-property interceptor: `lookup(name)` gives the visible named
+/// property or `undefined`. A JS Proxy there would answer every store
+/// through the chain, so V8 would never see an unresolvable reference and
+/// a strict-mode assignment to an undeclared name would define it instead
+/// of throwing a `ReferenceError`; an interceptor that declines lets the
+/// lookup go on and fail as it should.
+///
+/// The object's prototype is immutable and it has no own properties of
+/// its own but `Symbol.toStringTag` (Chrome's `[object WindowProperties]`).
+fn new_named_properties(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let (Ok(prototype), Ok(lookup)) = (v8::Local::<v8::Object>::try_from(args.get(0)), v8::Local::<v8::Function>::try_from(args.get(1))) else { return };
+    let class = v8::FunctionTemplate::new_without_callback(scope);
+    let template = class.instance_template(scope);
+    template.set_named_property_handler(
+        v8::NamedPropertyHandlerConfiguration::new()
+            .getter(named_get)
+            .query(named_query)
+            .descriptor(named_descriptor)
+            .deleter(named_delete)
+            .definer(named_define)
+            .data(lookup.into())
+            .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
+    );
+    template.set_indexed_property_handler(
+        v8::IndexedPropertyHandlerConfiguration::new()
+            .getter(indexed_get)
+            .query(indexed_query)
+            .descriptor(indexed_descriptor)
+            .deleter(indexed_delete)
+            .definer(indexed_define)
+            .data(lookup.into()),
+    );
+    template.set_immutable_proto();
+    let (Some(tag), Some(name)) = (v8::String::new(scope, "WindowProperties"), v8::String::new(scope, "prototype")) else { return };
+    let key = v8::Symbol::get_to_string_tag(scope);
+    template.set_with_attr(key.into(), tag.into(), v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM);
+    // The prototype comes from the constructor's `prototype` when the
+    // first instance is made: an immutable one cannot be set afterwards.
+    let Some(constructor) = class.get_function(scope) else { return };
+    constructor.set(scope, name.into(), prototype.into());
+    let Some(object) = template.new_instance(scope) else { return };
+    rv.set(object.into());
+}
+
+/// `lookup(key)` of a named properties object: the visible named
+/// property, if any.
+fn named_lookup<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>) -> Option<v8::Local<'s, v8::Value>> {
+    let lookup = v8::Local::<v8::Function>::try_from(args.data()).ok()?;
+    let receiver = v8::undefined(scope).into();
+    lookup.call(scope, receiver, &[key]).filter(|v| !v.is_undefined())
+}
+
+/// An index as the property name `lookup` takes (child windows by index).
+fn index_key<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32) -> v8::Local<'s, v8::Value> {
+    v8::String::new(scope, &index.to_string()).map_or_else(|| v8::undefined(scope).into(), Into::into)
+}
+
+fn lookup_get<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    match named_lookup(scope, key, args) {
+        Some(value) => {
+            rv.set(value);
+            v8::Intercepted::kYes
+        }
+        None => v8::Intercepted::kNo,
+    }
+}
+
+/// Named properties are writable, configurable and not enumerable.
+fn lookup_query<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
+    if named_lookup(scope, key, args).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    rv.set_int32(2); // DontEnum
+    v8::Intercepted::kYes
+}
+
+fn lookup_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let Some(value) = named_lookup(scope, key, args) else { return v8::Intercepted::kNo };
+    let descriptor = v8::Object::new(scope);
+    let t: v8::Local<'_, v8::Value> = v8::Boolean::new(scope, true).into();
+    let f: v8::Local<'_, v8::Value> = v8::Boolean::new(scope, false).into();
+    for (k, v) in [("value", value), ("writable", t), ("enumerable", f), ("configurable", t)] {
+        let Some(k) = v8::String::new(scope, k) else { return v8::Intercepted::kNo };
+        descriptor.set(scope, k.into(), v);
+    }
+    rv.set(descriptor.into());
+    v8::Intercepted::kYes
+}
+
+/// A visible named property cannot be deleted (Web IDL §3.7.4.4).
+fn lookup_delete<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    if named_lookup(scope, key, args).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    rv.set_bool(false);
+    v8::Intercepted::kYes
+}
+
+/// Nothing can be defined on the object (Web IDL §3.7.4.3).
+fn refuse_define<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    if args.should_throw_on_error() {
+        let name = key.to_rust_string_lossy(scope);
+        let Some(message) = v8::String::new(scope, &format!("Cannot define property {name}, object is not extensible")) else { return v8::Intercepted::kYes };
+        let error = v8::Exception::type_error(scope, message);
+        scope.throw_exception(error);
+        return v8::Intercepted::kYes;
+    }
+    rv.set_bool(false);
+    v8::Intercepted::kYes
+}
+
+fn named_get<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    lookup_get(scope, key.into(), &args, rv)
+}
+fn named_query<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
+    lookup_query(scope, key.into(), &args, rv)
+}
+fn named_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    lookup_descriptor(scope, key.into(), &args, rv)
+}
+fn named_delete<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    lookup_delete(scope, key.into(), &args, rv)
+}
+fn named_define<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, _desc: &v8::PropertyDescriptor, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    refuse_define(scope, key.into(), &args, rv)
+}
+fn indexed_get<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_get(scope, key, &args, rv)
+}
+fn indexed_query<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_query(scope, key, &args, rv)
+}
+fn indexed_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_descriptor(scope, key, &args, rv)
+}
+fn indexed_delete<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_delete(scope, key, &args, rv)
+}
+fn indexed_define<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, _desc: &v8::PropertyDescriptor, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    refuse_define(scope, key, &args, rv)
 }
 
 /// A call of `document.all(key)`: the function given to `__newHTMLDDA`.

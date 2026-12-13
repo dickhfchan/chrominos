@@ -86,6 +86,15 @@ const CASES = [
   "typeof window[0]",
   "tag(location)", "typeof Location", "Object.getPrototypeOf(location) === Location.prototype", "err(() => new Location())",
   "Object.getOwnPropertyNames(Location.prototype).sort().join()",
+  // Strict code assigning to an undeclared name throws; sloppy code makes
+  // a global; a named element does not count as declared, so the strict
+  // store throws even when one is visible, and sloppy shadows it.
+  "(0, eval)('\\'use strict\\'; try { undeclaredStrict = 1; \\'ok\\' } catch (e) { e.name + \\': \\' + e.message }')",
+  "typeof undeclaredStrict",
+  "(0, eval)('undeclaredSloppy = 2; [undeclaredSloppy, Object.getOwnPropertyDescriptor(window, \\'undeclaredSloppy\\').enumerable].join()')",
+  "withHtml('<span id=strictnamed></span>', () => (0, eval)('\\'use strict\\'; try { strictnamed = 3; [strictnamed, tag(Object.getOwnPropertyDescriptor(window, \\'strictnamed\\'))].join() } catch (e) { e.name }'))",
+  "withHtml('<span id=sloppynamed></span>', () => (0, eval)('sloppynamed = 4; [sloppynamed, Object.prototype.hasOwnProperty.call(window, \\'sloppynamed\\')].join()'))",
+  "(function () { 'use strict'; try { window.viaWindow = 5; return String(window.viaWindow); } catch (e) { return e.name; } })()",
 ];
 
 function err(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }

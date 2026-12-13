@@ -9,7 +9,8 @@
 //! | module | responsibility | Blink counterpart |
 //! |---|---|---|
 //! | [`engine`] | engine-agnostic boundary (`ScriptEngine`, `HostValue`) | `bindings/core/v8` |
-//! | [`quickjs`] | the QuickJS backend | V8 itself |
+//! | [`v8`] | the V8 backend | V8 itself |
+//! | `quickjs` | the QuickJS backend, with the `quickjs` feature (ADR-0069) | — |
 //! | `host` | DOM operations behind `__host(op, …)` | `core/dom` |
 //! | `net` | `fetch` / `XMLHttpRequest` transport, CORS check, URL parsing | `core/fetch`, `core/xmlhttprequest` |
 //! | `prelude.js` | DOM classes, events, timers in JavaScript | IDL-generated bindings |
@@ -33,6 +34,7 @@
 //! ```
 
 pub mod engine;
+#[cfg(feature = "quickjs")]
 mod bytecode;
 mod host;
 mod layout;
@@ -47,19 +49,34 @@ mod storage;
 pub mod webui;
 pub mod extensions;
 pub mod extension_api;
+#[cfg(feature = "quickjs")]
 pub mod quickjs;
 pub mod v8;
 
+/// Stack size of the thread scripts run on: the engines' recursion caps
+/// (V8's default, QuickJS's 4 MB) plus room for host calls, the prelude
+/// and Rust frames, whatever thread the caller is on.
+const THREAD_STACK: usize = 16 * 1024 * 1024;
+
 /// The engine scripts run on: V8, or QuickJS with
-/// `CHROMINOS_JS_ENGINE=quickjs` (ADR-0030).
+/// `CHROMINOS_JS_ENGINE=quickjs` in a build with the `quickjs` feature
+/// (ADR-0030, ADR-0069).
 fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
     if std::env::var_os("CHROMINOS_JS_ENGINE").is_some_and(|v| v == "quickjs") {
-        Ok(Box::new(quickjs::QuickJs::new()?))
-    } else {
-        Ok(Box::new(v8::V8::new()?))
+        #[cfg(feature = "quickjs")]
+        return Ok(Box::new(quickjs::QuickJs::new()?));
+        #[cfg(not(feature = "quickjs"))]
+        return Err(engine::ScriptError("CHROMINOS_JS_ENGINE=quickjs needs a build with the `quickjs` feature".into()));
     }
+    Ok(Box::new(v8::V8::new()?))
 }
+#[cfg(feature = "quickjs")]
 pub use bytecode::enable_bytecode_cache;
+/// Keeps compiled scripts in `dir` from now on. The cache holds QuickJS
+/// bytecode (ADR-0029), so without the `quickjs` feature there is nothing
+/// to keep and this does nothing.
+#[cfg(not(feature = "quickjs"))]
+pub fn enable_bytecode_cache(_dir: Option<&std::path::Path>) {}
 pub use storage::{enable_local_storage, save_local_storage};
 /// `localStorage` by time, for Delete browsing data.
 pub mod local_storage {
@@ -422,7 +439,7 @@ pub fn run_scripts(doc: &mut Document, base: Option<&Url>, opts: &ScriptOptions)
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("chrominos-js".into())
-            .stack_size(quickjs::THREAD_STACK)
+            .stack_size(THREAD_STACK)
             .spawn_scoped(s, || {
                 let ctx = mail::new_context();
                 let (d, report, _) = boot(std::mem::take(doc), base.cloned(), opts.clone(), ctx);
@@ -444,7 +461,7 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
     let (d, base, opts) = (std::mem::take(doc), base.cloned(), opts.clone());
     let ctx = opts.worker.as_ref().map_or_else(mail::new_context, |w| w.context);
     extension_api::register(ctx, base.as_ref(), opts.framed, opts.worker.is_some());
-    let spawned = std::thread::Builder::new().name("chrominos-js".into()).stack_size(quickjs::THREAD_STACK).spawn(move || {
+    let spawned = std::thread::Builder::new().name("chrominos-js".into()).stack_size(THREAD_STACK).spawn(move || {
         let (doc, report, runner) = boot(d, base, opts, ctx);
         let live = runner.is_some();
         if init_tx.send((doc, report, live)).is_err() {

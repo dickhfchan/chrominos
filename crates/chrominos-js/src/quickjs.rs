@@ -17,11 +17,8 @@ use std::time::Instant;
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 /// Native stack cap (deep recursion throws a `RangeError`). QuickJS checks
 /// it against its own frames only, so the thread running scripts needs
-/// headroom beyond it: see [`THREAD_STACK`].
+/// headroom beyond it: see `THREAD_STACK` in lib.rs.
 const STACK_LIMIT: usize = 4 * 1024 * 1024;
-/// Stack size of the thread scripts run on: the cap plus room for host
-/// calls, the prelude and Rust frames, whatever thread the caller is on.
-pub(crate) const THREAD_STACK: usize = 4 * STACK_LIMIT;
 
 /// Realms for the page's blank same-origin frames (HTML §7.3.1: each
 /// browsing context has a window with built-ins of its own, and pages take

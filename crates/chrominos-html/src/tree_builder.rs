@@ -443,9 +443,16 @@ impl TreeBuilder {
             return;
         }
         if self.phase != Phase::InBody {
-            // Leading whitespace before body content is dropped (it would be
-            // inserted into <head>/<html>, where it never renders).
+            // Leading whitespace is ignored before the head and kept in the
+            // head or, after it, in <html> (HTML §13.2.6.4.2–6: "in head"
+            // and "after head" insert whitespace characters); the rest opens
+            // the body.
             let trimmed = text.trim_start_matches(is_html_whitespace);
+            let space = &text[..text.len() - trimmed.len()];
+            if !space.is_empty() && matches!(self.phase, Phase::InHead | Phase::AfterHead) {
+                let cur = self.current();
+                self.doc.append_text(cur, space);
+            }
             if trimmed.is_empty() {
                 return;
             }
@@ -834,6 +841,18 @@ mod tests {
             t,
             "| <!DOCTYPE html>\n| <html>\n|   <head>\n|     <title>\n|       \"T\"\n|     <style>\n|       \"p{}\"\n|   <body>\n|     <p>\n|       \"x\"\n"
         );
+    }
+
+    #[test]
+    fn whitespace_stays_in_head_and_after_it_but_not_before_it() {
+        let t = tree(" <!DOCTYPE html> <html> <head>\n <title>T</title>\n</head>\n <body>x");
+        assert_eq!(
+            t,
+            "| <!DOCTYPE html>\n| <html>\n|   <head>\n|     \"\n \"\n|     <title>\n|       \"T\"\n|     \"\n\"\n|   \"\n \"\n|   <body>\n|     \"x\"\n"
+        );
+        // Whitespace before text that opens the body goes to the head.
+        let t = tree("<head><title>T</title>\n hi");
+        assert!(t.contains("|     \"\n \"\n|   <body>\n|     \"hi\"\n"), "{t}");
     }
 
     #[test]

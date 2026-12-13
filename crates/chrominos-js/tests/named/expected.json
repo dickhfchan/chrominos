@@ -65,6 +65,12 @@
   "function",
   true,
   "TypeError",
-  "constructor"
+  "constructor",
+  "ReferenceError: undeclaredStrict is not defined",
+  "undefined",
+  "2,true",
+  "ReferenceError",
+  "4,true",
+  "5"
  ]
 }

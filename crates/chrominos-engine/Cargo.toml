@@ -24,4 +24,8 @@ chrominos-js.workspace = true
 url.workspace = true
 serde_json.workspace = true
 
+[features]
+# QuickJS as a second script engine (ADR-0069).
+quickjs = ["chrominos-js/quickjs"]
+
 [dev-dependencies]

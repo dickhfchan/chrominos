@@ -3239,7 +3239,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn videos_play_their_frames_and_fire_media_events() {
         // FR-MEDIA-2: the test clip's frame n is drawn with red n·255/59 and
         // n in binary along the top band; 60 frames at 30 fps.
@@ -3327,7 +3326,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn media_sources_play_appended_segments() {
         // FR-MEDIA-4: the fragmented test clip (`write_fragmented_assets`),
         // fetched and appended by script as a streaming site does.
@@ -3412,7 +3410,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn play_before_a_media_source_opens_starts_playback() {
         // HTML §4.8.11.8: play() while the load is under way leaves
         // `paused` false, and playback starts once there is data. YouTube
@@ -3445,7 +3442,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn audio_elements_load_play_and_follow_the_autoplay_policy() {
         // FR-MEDIA-3. canPlayType: Chrome's answers where the players can
         // play the type (recorded from Chrome), '' where they cannot.

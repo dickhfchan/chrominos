@@ -80,7 +80,6 @@ pub(crate) struct Store {
 
 /// Frames further apart than this are not played across: playback waits
 /// at the gap, as Chrome does for all but the smallest gaps.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const GAP: i64 = 500_000;
 
 /// The most coded bytes a buffer keeps before frames well behind the
@@ -458,7 +457,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Tells the player's state what the buffers' initialization segments
 /// say: the element has its metadata once every buffer has one.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn sync_metadata(s: &mut State, store: &Store) {
     s.has_video = store.buffers.iter().any(|b| b.video);
     if store.buffers.is_empty() || store.buffers.iter().any(|b| b.init.is_none()) {
@@ -473,10 +471,9 @@ fn sync_metadata(s: &mut State, store: &Store) {
 /// Decodes the video buffer's frames a few ahead of the clock, until the
 /// player is dropped: [`crate::decode_loop`] over a store that grows,
 /// shrinks and has gaps.
-#[cfg(target_os = "macos")]
 pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
     let (state, cvar) = &**shared;
-    let mut decoder: Option<(Arc<Config>, crate::videotoolbox::Decoder)> = None;
+    let mut decoder: Option<(Arc<Config>, crate::h264::Decoder)> = None;
     let mut generation = u64::MAX;
     // The decoding time of the last frame decoded, and where it ended.
     let mut cursor: Option<(i64, i64)> = None;
@@ -495,6 +492,12 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
                 if s.seek_gen != generation {
                     generation = s.seek_gen;
                     cursor = None;
+                    // A software decoder holds pictures back for
+                    // reordering: start a fresh one at the new position.
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        decoder = None;
+                    }
                     decoded_until = i64::MIN;
                     s.frames.clear();
                     s.eof = false;
@@ -526,6 +529,12 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
                                 }
                                 Some(_) => {}
                                 None if st.ended && !s.eof => {
+                                    // The pictures held for reordering.
+                                    #[cfg(not(target_os = "macos"))]
+                                    for p in decoder.as_mut().map(|(_, d)| d.flush()).unwrap_or_default() {
+                                        s.frames.insert(p.pts, Arc::new(crate::Frame::new(p.buffer)));
+                                        s.decoded += 1;
+                                    }
                                     s.eof = true;
                                     s.complete_until = i64::MAX;
                                     s.run_clock();
@@ -549,8 +558,8 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
                 eprintln!("[media] {name} decoder for {width}x{height}");
             }
             let made = match codec {
-                VideoCodec::H264 { sps, pps, nal_length_size } => crate::videotoolbox::Decoder::new(sps, pps, *nal_length_size, 1_000_000),
-                VideoCodec::Av1 { av1c } => crate::videotoolbox::Decoder::av1(av1c, *width, *height, 1_000_000),
+                VideoCodec::H264 { sps, pps, nal_length_size } => crate::h264::Decoder::new(sps, pps, *nal_length_size, 1_000_000),
+                VideoCodec::Av1 { av1c } => crate::h264::Decoder::av1(av1c, *width, *height, 1_000_000),
             };
             match made {
                 Ok(d) => decoder = Some((Arc::clone(&sample.config), d)),
@@ -580,6 +589,11 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
             b.samples[i..].iter().take(32).take_while(|x| x.dts - (sample.dts + sample.dur) <= GAP * 4).map(|x| x.pts).min()
         });
         s.complete_until = upcoming.unwrap_or(decoded_until);
+        // Nor is a picture the decoder still holds.
+        #[cfg(not(target_os = "macos"))]
+        if let Some(held) = decoder.as_ref().and_then(|(_, d)| d.earliest_held()) {
+            s.complete_until = s.complete_until.min(held);
+        }
         drop(st);
         s.run_clock();
         cvar.notify_all();

@@ -48,6 +48,12 @@ impl Decoder {
         Ok(d)
     }
 
+    /// AV1 has no software decoder here ([`crate::av1_supported`] is
+    /// false, so sites do not offer it).
+    pub fn av1(_av1c: &[u8], _width: u32, _height: u32, _timescale: u32) -> Result<Self, String> {
+        Err("no AV1 decoder on this platform".into())
+    }
+
     /// Forgets the pictures in flight (a seek starts again at a sync
     /// sample).
     pub fn reset(&mut self) -> Result<(), String> {

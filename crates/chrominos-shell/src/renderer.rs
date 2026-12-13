@@ -330,7 +330,6 @@ mod tests {
 
     /// A page with no scripts still has its video's frames picked up:
     /// the page thread polls when the wake it slept until has come.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_video_plays_on_a_page_without_scripts() {
         let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4").canonicalize().unwrap();

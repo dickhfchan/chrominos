@@ -300,7 +300,6 @@ impl Player {
         let state = State { playing: autoplay, volume: 1.0, muted: true, ..State::default() };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let store = Arc::new(Mutex::new(mse::Store::default()));
-        #[cfg(target_os = "macos")]
         {
             let (worker, source) = (Arc::clone(&shared), Arc::clone(&store));
             let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || mse::video_loop(&worker, &source));
@@ -909,7 +908,6 @@ mod tests {
     /// appended, a stall at the end of what is buffered, the end after
     /// `endOfStream()`.
     #[test]
-    #[cfg(target_os = "macos")]
     fn plays_appended_segments() {
         let wait = |m: &Media, what: &str, f: &dyn Fn(&Status) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(10);

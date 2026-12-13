@@ -2419,6 +2419,8 @@
     ...['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLObject', 'WebGLBuffer', 'WebGLFramebuffer', 'WebGLProgram', 'WebGLRenderbuffer',
       'WebGLShader', 'WebGLTexture', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLVertexArrayObject', 'WebGLQuery',
       'WebGLSampler', 'WebGLSync', 'WebGLTransformFeedback', 'WebGLContextEvent'].map((k) => [g, k]),
+    // WebGPU (FR-WEBGPU-1): canvas.js loads webgpu.js when one is used.
+    ...["GPU", "GPUAdapter", "GPUAdapterInfo", "GPUBindGroup", "GPUBindGroupLayout", "GPUBuffer", "GPUBufferUsage", "GPUCanvasContext", "GPUColorWrite", "GPUCommandBuffer", "GPUCommandEncoder", "GPUCompilationInfo", "GPUCompilationMessage", "GPUComputePassEncoder", "GPUComputePipeline", "GPUDevice", "GPUDeviceLostInfo", "GPUError", "GPUExternalTexture", "GPUInternalError", "GPUMapMode", "GPUOutOfMemoryError", "GPUPipelineError", "GPUPipelineLayout", "GPUQuerySet", "GPUQueue", "GPURenderBundle", "GPURenderBundleEncoder", "GPURenderPassEncoder", "GPURenderPipeline", "GPUSampler", "GPUShaderModule", "GPUShaderStage", "GPUSupportedFeatures", "GPUSupportedLimits", "GPUTexture", "GPUTextureUsage", "GPUTextureView", "GPUUncapturedErrorEvent", "GPUValidationError"].map((k) => [g, k]),
   ];
   for (const [o, k] of lazyCanvas) {
     Object.defineProperty(o, k, {
@@ -7692,7 +7694,7 @@
       'CSSRule', 'CSSStyleRule', 'CSSGroupingRule', 'CSSConditionRule', 'CSSMediaRule', 'CSSSupportsRule', 'CSSImportRule', 'CSSFontFaceRule',
       'CSSPageRule', 'CSSKeyframesRule', 'CSSKeyframeRule', 'CSSRuleList', 'CSSStyleDeclaration', 'MediaList', 'StyleSheet', 'CSSStyleSheet', 'StyleSheetList'];
     for (const k of Object.getOwnPropertyNames(g)) {
-      if (gone.includes(k) || /^(HTML|SVG)\w*Element$/.test(k) || /^WebGL/.test(k) || (k.startsWith('on') && handlerNames.includes(k.slice(2)) && k !== 'onerror')) delete g[k];
+      if (gone.includes(k) || /^(HTML|SVG)\w*Element$/.test(k) || /^WebGL/.test(k) || /^GPU/.test(k) || (k.startsWith('on') && handlerNames.includes(k.slice(2)) && k !== 'onerror')) delete g[k];
     }
     for (const k of ['onhashchange', 'onpopstate', 'onpageshow', 'onpagehide', 'onbeforeunload', 'onunload', 'onstorage', 'onafterprint', 'onbeforeprint']) delete g[k];
     function WorkerGlobalScope() { throw new TypeError('Illegal constructor'); }
@@ -8207,6 +8209,11 @@
           : { get() { if (this !== navigator) throw new TypeError('Illegal invocation'); return navValues[k]; } };
         Object.defineProperty(Navigator.prototype, k, Object.assign(d, { enumerable: true, configurable: true }));
       }
+      // WebGPU's entry point (FR-WEBGPU-1), loading webgpu.js on first use.
+      Object.defineProperty(Navigator.prototype, 'gpu', {
+        get() { if (this !== navigator) throw new TypeError('Illegal invocation'); return loadCanvas().gpu(); },
+        enumerable: true, configurable: true,
+      });
       Object.defineProperty(Navigator.prototype, Symbol.toStringTag, { value: 'Navigator', configurable: true });
       Object.setPrototypeOf(navigator, Navigator.prototype);
       expose.Navigator = Navigator;

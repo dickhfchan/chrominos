@@ -253,6 +253,8 @@ pub(crate) const INTL: &str = include_str!("intl.js");
 pub(crate) const CANVAS: &str = include_str!("canvas.js");
 /// WebGL 1 and 2 (`webgl.js`, FR-WEBGL-1), loaded by canvas.js on first use.
 pub(crate) const WEBGL: &str = include_str!("webgl.js");
+/// WebGPU (`webgpu.js`, FR-WEBGPU-1), loaded by canvas.js on first use.
+pub(crate) const WEBGPU: &str = include_str!("webgpu.js");
 
 /// Whether a `<script type=…>` is a classic script we run (HTML §4.12.1.1).
 pub(crate) fn is_classic_script(doc: &Document, n: NodeId) -> bool {
@@ -811,12 +813,13 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
     let (deadline, waited) = (engine.deadline_cell(), Rc::clone(&net_wait));
     engine.install_host(Box::new(move |op, args| {
         let t = Instant::now();
-        let setup = (op == "gl").then(chrominos_webgl::setup_time);
+        let gpu_setup = || chrominos_webgl::setup_time() + chrominos_webgpu::setup_time();
+        let setup = matches!(op, "gl" | "gpu").then(gpu_setup);
         let r = h2.borrow_mut().call(op, args);
-        // So is setting up the GPU for WebGL: the device, shaders and
-        // pipelines, which Chrome makes in its GPU process.
+        // So is setting up the GPU for WebGL and WebGPU: adapters, devices,
+        // shaders and pipelines, which Chrome makes in its GPU process.
         let w = match setup {
-            Some(s) => chrominos_webgl::setup_time().saturating_sub(s),
+            Some(s) => gpu_setup().saturating_sub(s),
             None if matches!(op, "netTake" | "importScript" | "mediaOpen" | "mediaSeek" | "fontLoad") => t.elapsed(),
             None => Duration::ZERO,
         };

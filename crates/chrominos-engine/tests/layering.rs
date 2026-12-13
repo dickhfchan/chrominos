@@ -20,6 +20,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("chrominos-media", 2),
     ("chrominos-gpu", 2),
     ("chrominos-webgl", 2),
+        ("chrominos-webgpu", 2),
     ("chrominos-js", 3),
     ("chrominos-paint", 3),
     ("chrominos-engine", 4),

@@ -590,6 +590,7 @@ dependencies = [
  "chrominos-style",
  "chrominos-text",
  "chrominos-webgl",
+ "chrominos-webgpu",
  "getrandom 0.2.17",
  "image",
  "jiff",
@@ -713,6 +714,15 @@ name = "chrominos-webgl"
 version = "0.1.0"
 dependencies = [
  "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "chrominos-webgpu"
+version = "0.1.0"
+dependencies = [
+ "pollster",
+ "serde_json",
  "wgpu",
 ]
 

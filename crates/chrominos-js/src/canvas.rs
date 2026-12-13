@@ -62,6 +62,8 @@ pub(crate) struct Canvases {
     /// WebGL contexts by canvas element (FR-WEBGL-1, ADR-0056); their
     /// drawing buffers are presented into the canvas's surface.
     gl: HashMap<usize, std::cell::RefCell<chrominos_webgl::Context>>,
+    /// The page's WebGPU objects (FR-WEBGPU-1), created on first use.
+    webgpu: Option<chrominos_webgpu::Session>,
 }
 
 /// Drawing state shared by every operation.
@@ -588,7 +590,7 @@ fn parse_color(s: &str) -> Option<[f32; 4]> {
 impl Canvases {
     /// Whether some bitmap changed since the last [`Canvases::flush`].
     pub(crate) fn has_changes(&self) -> bool {
-        !self.dirty.is_empty() || !self.dirty_images.is_empty() || self.gl.values().any(|c| c.borrow().needs_present())
+        !self.dirty.is_empty() || !self.dirty_images.is_empty() || self.gl.values().any(|c| c.borrow().needs_present()) || self.webgpu.as_ref().is_some_and(chrominos_webgpu::Session::has_frames)
     }
 
     /// Copies the bitmaps script changed into the document, which owns
@@ -601,6 +603,17 @@ impl Canvases {
                     s.pixmap = pixmap_from(w, h, px);
                 }
                 self.dirty.insert(*node);
+            }
+        }
+        // WebGPU canvases' current textures (WebGPU §21.2.5).
+        if let Some(gpu) = self.webgpu.as_mut() {
+            for node in gpu.frames() {
+                if let Some((w, h, px)) = gpu.present(node) {
+                    if let Some(s) = self.surfaces.get_mut(&node) {
+                        s.pixmap = pixmap_from(w, h, px);
+                    }
+                    self.dirty.insert(node);
+                }
             }
         }
         for index in self.dirty.drain() {
@@ -1144,6 +1157,54 @@ impl Canvases {
         }
     }
 
+    /// A WebGPU operation (`gpu`, FR-WEBGPU-1): `node` is the canvas for
+    /// the canvas operations. Results: plain values, `["json", text]` for
+    /// structures, `["error", "Name: message"]` for exceptions.
+    pub(crate) fn gpu(&mut self, node: Option<usize>, args: &[HostValue]) -> HostValue {
+        let op = text(args.first());
+        let rest = args.get(1..).unwrap_or(&[]);
+        let mut vals: Vec<serde_json::Value> = rest.iter().map(to_json).collect();
+        match op.as_str() {
+            // The current texture to the canvas (after the task that drew it).
+            "present" => {
+                let Some(node) = node else { return HostValue::Null };
+                let session = self.webgpu.get_or_insert_with(chrominos_webgpu::Session::new);
+                if let Some((w, h, px)) = session.present(node) {
+                    if let Some(s) = self.surfaces.get_mut(&node) {
+                        s.pixmap = pixmap_from(w, h, px);
+                    }
+                    self.dirty.insert(node);
+                }
+                return HostValue::Null;
+            }
+            "configure" | "unconfigure" | "currentTexture" => {
+                let Some(node) = node else { return HostValue::Null };
+                if let Some(v) = vals.first_mut() {
+                    *v = serde_json::Value::from(node);
+                }
+                if op == "configure" && !self.surfaces.contains_key(&node) {
+                    self.surfaces.insert(node, Surface { pixmap: None, clip: None, saved: Vec::new(), tainted: false });
+                }
+            }
+            // copyExternal(kind, node, destination, size, options): a DOM
+            // image or canvas into a texture.
+            "copyExternal" => {
+                let (kind, src) = (text(rest.first()), f(rest.get(1)) as usize);
+                let Some((pix, tainted)) = self.source(&kind, src) else { return HostValue::Null };
+                if tainted {
+                    return HostValue::String("tainted".into());
+                }
+                let rgba = (*pix).clone().take_demultiplied();
+                let args = [vals[2].clone(), vals[3].clone(), serde_json::Value::String(chrominos_webgpu::latin1(&rgba)), serde_json::Value::from(pix.width()), vals[4].clone()];
+                let session = self.webgpu.get_or_insert_with(chrominos_webgpu::Session::new);
+                return from_json(session.call("writeTextureRgba", &args));
+            }
+            _ => {}
+        }
+        let session = self.webgpu.get_or_insert_with(chrominos_webgpu::Session::new);
+        from_json(session.call(&op, &vals))
+    }
+
     /// Encodes a canvas for `toDataURL`/`toBlob` (HTML §4.12.5.2): PNG by
     /// default, JPEG (quality 0–1, default 0.92) and WebP (lossless) on
     /// request.
@@ -1184,6 +1245,35 @@ impl Canvases {
 /// A WebGL drawing buffer (premultiplied RGBA, top row first) as a pixmap.
 fn pixmap_from(w: u32, h: u32, px: Vec<u8>) -> Option<Pixmap> {
     Pixmap::from_vec(px, IntSize::from_wh(w, h)?)
+}
+
+/// A script value for WebGPU: strings starting with U+0100 are JSON (byte
+/// strings are Latin-1, so never start with it).
+fn to_json(v: &HostValue) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        HostValue::Undefined | HostValue::Null => J::Null,
+        HostValue::Bool(b) => J::Bool(*b),
+        HostValue::Number(n) => serde_json::Number::from_f64(*n).map_or(J::Null, J::Number),
+        HostValue::String(s) => match s.strip_prefix('\u{100}') {
+            Some(json) => serde_json::from_str(json).unwrap_or(J::Null),
+            None => J::String(s.clone()),
+        },
+        HostValue::Array(a) => J::Array(a.iter().map(to_json).collect()),
+    }
+}
+
+/// A WebGPU result for script (see [`Canvases::gpu`]).
+fn from_json(r: Result<serde_json::Value, String>) -> HostValue {
+    use serde_json::Value as J;
+    match r {
+        Err(e) => HostValue::Array(vec![HostValue::String("error".into()), HostValue::String(e)]),
+        Ok(J::Null) => HostValue::Null,
+        Ok(J::Bool(b)) => HostValue::Bool(b),
+        Ok(J::Number(n)) => HostValue::Number(n.as_f64().unwrap_or(0.0)),
+        Ok(J::String(s)) => HostValue::String(s),
+        Ok(v) => HostValue::Array(vec![HostValue::String("json".into()), HostValue::String(v.to_string())]),
+    }
 }
 
 fn to_gl(v: &HostValue) -> chrominos_webgl::Value {

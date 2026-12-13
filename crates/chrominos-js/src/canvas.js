@@ -789,7 +789,16 @@
         }
         return c;
       }
-      if (type !== '2d') return null; // no WebGPU (yet) or bitmaprenderer
+      if (mode === 'webgpu') {
+        let c = contexts.get(this);
+        if (!c) {
+          c = webgpu().create(this);
+          contexts.set(this, c);
+          ctxTypes.set(this, mode);
+        }
+        return c;
+      }
+      if (type !== '2d') return null; // no bitmaprenderer
       let c = contexts.get(this);
       if (!c) {
         const a = attrs || {};
@@ -899,11 +908,39 @@
     }
   }
 
+  // WebGPU (webgpu.js, FR-WEBGPU-1), loaded on first use: by navigator.gpu,
+  // a 'webgpu' context or a GPU* global.
+  let webgpuApi = null;
+  function webgpu() {
+    if (!webgpuApi) {
+      webgpuApi = (0, eval)(H('webgpuSource'))({
+        H, g, domError, nid, canvasSize, sourceOf, bytesToStr, strToBytes, addTimer,
+        registerSurface: (c) => surfaces.set(c, canvasSize(c)),
+      });
+      for (const [k, v] of Object.entries(webgpuApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+    }
+    return webgpuApi;
+  }
+  const GPU_NAMES = ["GPU", "GPUAdapter", "GPUAdapterInfo", "GPUBindGroup", "GPUBindGroupLayout", "GPUBuffer", "GPUBufferUsage", "GPUCanvasContext", "GPUColorWrite", "GPUCommandBuffer", "GPUCommandEncoder", "GPUCompilationInfo", "GPUCompilationMessage", "GPUComputePassEncoder", "GPUComputePipeline", "GPUDevice", "GPUDeviceLostInfo", "GPUError", "GPUExternalTexture", "GPUInternalError", "GPUMapMode", "GPUOutOfMemoryError", "GPUPipelineError", "GPUPipelineLayout", "GPUQuerySet", "GPUQueue", "GPURenderBundle", "GPURenderBundleEncoder", "GPURenderPassEncoder", "GPURenderPipeline", "GPUSampler", "GPUShaderModule", "GPUShaderStage", "GPUSupportedFeatures", "GPUSupportedLimits", "GPUTexture", "GPUTextureUsage", "GPUTextureView", "GPUUncapturedErrorEvent", "GPUValidationError"];
+  if (g.HTMLCanvasElement) {
+    for (const k of GPU_NAMES) {
+      Object.defineProperty(g, k, {
+        configurable: true, enumerable: false,
+        get() { return webgpu().globals[k]; },
+        set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },
+      });
+    }
+  }
+
   return {
+    // navigator.gpu.
+    gpu: () => webgpu().gpu,
     // The canvas's width or height attribute was set: a new, blank bitmap
     // and a fresh drawing state (§4.12.5 "set bitmap dimensions").
     resized(canvas) {
       const mode = ctxTypes.get(canvas);
+      // A WebGPU canvas's next texture takes the new size.
+      if (mode === 'webgpu') return;
       if (mode === 'webgl' || mode === 'webgl2') {
         if (!contexts.get(canvas)) return;
         webglApi.resized(canvas);

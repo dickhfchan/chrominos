@@ -19,10 +19,16 @@ const MAX_REALMS: usize = 64;
 /// backend's words, which callers look for).
 const INTERRUPTED: &str = "InternalError: interrupted: script deadline passed";
 
+/// The platform V8 runs its background and foreground tasks on, kept so
+/// `run_jobs` can run the foreground tasks posted to an isolate.
+static PLATFORM: std::sync::OnceLock<v8::SharedRef<v8::Platform>> = std::sync::OnceLock::new();
+
 fn initialize() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
+        let platform = v8::new_default_platform(0, false).make_shared();
+        v8::V8::initialize_platform(platform.clone());
+        let _ = PLATFORM.set(platform);
         v8::V8::initialize();
     });
 }
@@ -216,6 +222,16 @@ impl ScriptEngine for V8 {
     }
 
     fn run_jobs(&mut self, deadline: Instant) -> Vec<ScriptError> {
+        // Foreground tasks V8 posted (finishing WebAssembly compiles and
+        // instantiations, tier-up, GC): a page's tasks, run before its
+        // microtask checkpoint.
+        if let Some(platform) = PLATFORM.get() {
+            for _ in 0..64 {
+                if !v8::Platform::pump_message_loop(platform, &self.isolate, false) {
+                    break;
+                }
+            }
+        }
         let shared = Rc::clone(&self.shared);
         let mut errors = Vec::new();
         let ran = self.run(deadline, |scope| {

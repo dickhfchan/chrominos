@@ -29,5 +29,7 @@ image.workspace = true
 chrominos-gfx.workspace = true
 miniz_oxide.workspace = true
 serde_json.workspace = true
+chrominos-webgl.workspace = true
+chrominos-webgpu.workspace = true
 
 [dev-dependencies]

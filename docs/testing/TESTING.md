@@ -281,7 +281,29 @@ Web Crypto, `DOMRect`, document collections, interface tags, body bytes,
 `TextDecoder`, `FormData`, and the members `CHROMINOS_API_LOG` showed Google's
 pages looking for: `window.chrome`, `Navigator`, permissions, battery,
 storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
-`tabIndex`, `Screen`, WHATWG Streams, Compression Streams, `DOMStringMap`; 285 cases). Event order across tasks is checked by unit tests whose expected
+`tabIndex`, `Screen`, WHATWG Streams, Compression Streams, `DOMStringMap`; 285 cases) and
+`wasm` (FR-WASM-1, ADR-0055: the namespace, synchronous and promise
+compilation, imports, link errors and traps, settling order, every
+`compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
+QuickJS, which has no WebAssembly) and
+`webgl` (FR-WEBGL-1, ADR-0056: contexts and attributes, the interfaces'
+shape and key order, parameters, extensions, errors, shaders and programs,
+drawing, blending, depth, stencil, culling, textures from arrays, images and
+canvases, framebuffers, readPixels, WebGL 2's uniform blocks, MRT, instancing
+and integer textures; 74 cases recorded with `js-oracle.py webgl --gpu`, i.e.
+Chrome with its GPU; pixel cases use flat colours and nearest filtering so
+any GPU agrees; skipped without a GPU) and
+`webgpu` (FR-WEBGPU-1, ADR-0057: the interfaces' shape and key order,
+adapters, devices, limits and features, buffers and mapping, error scopes,
+compilation info, compute, rendering, bundles, copies, queries, external
+images, the canvas context and device loss; 58 cases recorded with
+`node scripts/gpu-oracle.mjs webgpu`, which drives Chrome with its GPU over
+the DevTools protocol and waits in real time for GPU promises, which
+`--dump-dom` doesn't; skipped without a GPU). `chrominos-webgpu`'s own tests
+(`tests/session.rs`) drive `Session::call` as `webgpu.js` does. `chrominos-webgl`'s own tests
+(`tests/render.rs`) draw through `Context::call` on the GPU and check pixels,
+errors and parameters; its translator has unit tests that validate the WGSL
+with naga. Event order across tasks is checked by unit tests whose expected
 strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 

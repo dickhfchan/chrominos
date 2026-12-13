@@ -775,9 +775,30 @@
     getContext(type, attrs) {
       if (arguments.length === 0) throw new TypeError("Failed to execute 'getContext' on 'HTMLCanvasElement': 1 argument required, but only 0 present.");
       type = String(type);
+      // "experimental-webgl" is the same context mode as "webgl".
+      const mode = type === 'experimental-webgl' ? 'webgl' : type;
       const had = ctxTypes.get(this);
-      if (had && had !== type) return null;
-      if (type !== '2d') return null; // no WebGL, WebGPU or bitmaprenderer
+      if (had && had !== mode) return null;
+      if (mode === 'webgl' || mode === 'webgl2') {
+        let c = contexts.get(this);
+        if (!c) {
+          c = webgl().create(this, mode, attrs);
+          if (!c) return null;
+          contexts.set(this, c);
+          ctxTypes.set(this, mode);
+        }
+        return c;
+      }
+      if (mode === 'webgpu') {
+        let c = contexts.get(this);
+        if (!c) {
+          c = webgpu().create(this);
+          contexts.set(this, c);
+          ctxTypes.set(this, mode);
+        }
+        return c;
+      }
+      if (type !== '2d') return null; // no bitmaprenderer
       let c = contexts.get(this);
       if (!c) {
         const a = attrs || {};
@@ -862,10 +883,70 @@
     Object.defineProperty(g, C.name, { value: ctor, writable: true, configurable: true, enumerable: false });
   }
 
+  // WebGL (webgl.js, FR-WEBGL-1), loaded on first use.
+  let webglApi = null;
+  function webgl() {
+    if (!webglApi) {
+      webglApi = (0, eval)(H('webglSource'))({
+        H, g, domError, nid, canvasSize, sourceOf, bytesToStr, strToBytes, addTimer,
+        // A WebGL canvas's surface exists from the start (the host made it).
+        registerSurface: (c) => surfaces.set(c, canvasSize(c)),
+      });
+      for (const [k, v] of Object.entries(webglApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+    }
+    return webglApi;
+  }
+  if (g.HTMLCanvasElement) {
+    for (const k of ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLObject', 'WebGLBuffer', 'WebGLFramebuffer', 'WebGLProgram', 'WebGLRenderbuffer',
+      'WebGLShader', 'WebGLTexture', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLVertexArrayObject', 'WebGLQuery',
+      'WebGLSampler', 'WebGLSync', 'WebGLTransformFeedback', 'WebGLContextEvent']) {
+      Object.defineProperty(g, k, {
+        configurable: true, enumerable: false,
+        get() { return webgl().globals[k]; },
+        set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },
+      });
+    }
+  }
+
+  // WebGPU (webgpu.js, FR-WEBGPU-1), loaded on first use: by navigator.gpu,
+  // a 'webgpu' context or a GPU* global.
+  let webgpuApi = null;
+  function webgpu() {
+    if (!webgpuApi) {
+      webgpuApi = (0, eval)(H('webgpuSource'))({
+        H, g, domError, nid, canvasSize, sourceOf, bytesToStr, strToBytes, addTimer,
+        registerSurface: (c) => surfaces.set(c, canvasSize(c)),
+      });
+      for (const [k, v] of Object.entries(webgpuApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+    }
+    return webgpuApi;
+  }
+  const GPU_NAMES = ["GPU", "GPUAdapter", "GPUAdapterInfo", "GPUBindGroup", "GPUBindGroupLayout", "GPUBuffer", "GPUBufferUsage", "GPUCanvasContext", "GPUColorWrite", "GPUCommandBuffer", "GPUCommandEncoder", "GPUCompilationInfo", "GPUCompilationMessage", "GPUComputePassEncoder", "GPUComputePipeline", "GPUDevice", "GPUDeviceLostInfo", "GPUError", "GPUExternalTexture", "GPUInternalError", "GPUMapMode", "GPUOutOfMemoryError", "GPUPipelineError", "GPUPipelineLayout", "GPUQuerySet", "GPUQueue", "GPURenderBundle", "GPURenderBundleEncoder", "GPURenderPassEncoder", "GPURenderPipeline", "GPUSampler", "GPUShaderModule", "GPUShaderStage", "GPUSupportedFeatures", "GPUSupportedLimits", "GPUTexture", "GPUTextureUsage", "GPUTextureView", "GPUUncapturedErrorEvent", "GPUValidationError"];
+  if (g.HTMLCanvasElement) {
+    for (const k of GPU_NAMES) {
+      Object.defineProperty(g, k, {
+        configurable: true, enumerable: false,
+        get() { return webgpu().globals[k]; },
+        set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },
+      });
+    }
+  }
+
   return {
+    // navigator.gpu.
+    gpu: () => webgpu().gpu,
     // The canvas's width or height attribute was set: a new, blank bitmap
     // and a fresh drawing state (§4.12.5 "set bitmap dimensions").
     resized(canvas) {
+      const mode = ctxTypes.get(canvas);
+      // A WebGPU canvas's next texture takes the new size.
+      if (mode === 'webgpu') return;
+      if (mode === 'webgl' || mode === 'webgl2') {
+        if (!contexts.get(canvas)) return;
+        webglApi.resized(canvas);
+        surfaces.set(canvas, canvasSize(canvas));
+        return;
+      }
       const c = contexts.get(canvas);
       if (c) {
         c.__s = freshState(); c.__stack = []; c.__p = new PathData();

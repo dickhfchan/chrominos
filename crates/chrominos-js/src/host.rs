@@ -1236,6 +1236,35 @@ impl Host {
                 self.dirty = true;
                 HostValue::Undefined
             }
+            // WebGL (FR-WEBGL-1): gl(canvas, op, ...args) on the canvas's context.
+            "gl" => {
+                let r = match self.node(args.first()).map(NodeId::index) {
+                    Some(node) => self.canvas.gl(node, args.get(1..).unwrap_or(&[])),
+                    None => HostValue::Null,
+                };
+                self.dirty |= self.canvas.has_changes();
+                r
+            }
+            "webglSource" => HostValue::String(crate::WEBGL.to_owned()),
+            "gpu" => {
+                // args: op, then its arguments; the canvas operations name a
+                // canvas node first, copyExternal its source's second.
+                let op = args.first().map(|v| v.as_str().into_owned()).unwrap_or_default();
+                let node = match op.as_str() {
+                    "configure" | "unconfigure" | "currentTexture" | "present" => self.node(args.get(1)).map(NodeId::index),
+                    _ => None,
+                };
+                let mut a = args.to_vec();
+                if op == "copyExternal"
+                    && let Some(n) = self.node(args.get(2)).map(NodeId::index)
+                {
+                    a[2] = HostValue::Number(n as f64);
+                }
+                let r = self.canvas.gpu(node, &a);
+                self.dirty |= self.canvas.has_changes();
+                r
+            }
+            "webgpuSource" => HostValue::String(crate::WEBGPU.to_owned()),
             // Canvas 2D (canvas.rs). Most operations take the canvas element
             // first; a few need no canvas.
             "cvColor" | "cvFont" | "cvFontParts" | "cvInPath" | "cvInStroke" | "cvMeasure" => self.canvas.call(op, None, args),

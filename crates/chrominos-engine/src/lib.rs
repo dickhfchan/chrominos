@@ -2003,8 +2003,7 @@ impl Images {
                 continue;
             }
             if let Ok(b) = Bitmap::from_premultiplied(px.width, px.height, px.rgba.as_ref().clone()) {
-                #[allow(clippy::cast_precision_loss)]
-                self.sizes.insert(*node, (px.width as f32, px.height as f32));
+                self.sizes.insert(*node, px.natural);
                 self.bitmaps.insert(*node, Arc::new(b));
                 self.script_pixels.insert(*node, Arc::clone(&px.rgba));
             }
@@ -3314,6 +3313,43 @@ mod tests {
         near(45, [255, 0, 255]); // absolute, up 1 and left 2: magenta
         near(75, [0, 0, 0]); // absolute, up 2: black
         assert_eq!(pixel_at(&p, 0.0, 105, 15), [255, 255, 255, 255], "the rest is clipped");
+    }
+
+    #[test]
+    fn svg_images_scripts_load_have_their_own_size() {
+        // FR-JS-15: YouTube's logo is an SVG <img> its script loads; SVG
+        // reached script's decoder, which reads raster formats only, so
+        // the image fired `error` and stayed hidden. It loads, with the
+        // SVG's own size as its natural size (its pixels are drawn at three
+        // times that to stay sharp), lays out at that size, and draws at
+        // it on a canvas.
+        let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E\
+                   %3Crect width='40' height='20' fill='red'/%3E%3C/svg%3E";
+        let html = format!(
+            "<!doctype html><body style='margin:0'><div id=t style='line-height:0'></div><script>\
+             const i = document.createElement('img');\
+             i.onerror = () => {{ document.title = 'error'; }};\
+             i.onload = () => {{\
+               const c = document.createElement('canvas'); c.width = 60; c.height = 30;\
+               const x = c.getContext('2d'); x.drawImage(i, 0, 0);\
+               const at = (px, py) => x.getImageData(px, py, 1, 1).data[3];\
+               document.title = 'load ' + i.naturalWidth + 'x' + i.naturalHeight + ' canvas ' + at(39, 19) + ',' + at(41, 10) + ',' + at(20, 21);\
+             }};\
+             i.src = \"{svg}\"; document.getElementById('t').append(i);\
+             </script>"
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://page.test/").unwrap()), Viewport::new(200, 100));
+        poll_until(&mut p, |p| p.title().starts_with("load") || p.title() == "error");
+        assert_eq!(p.title(), "load 40x20 canvas 255,0,0", "loads at its own size, and draws at it");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pixel_at(&p, 0.0, 20, 10) == [255, 255, 255, 255] && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            p.poll_scripts();
+        }
+        assert_eq!(pixel_at(&p, 0.0, 20, 10)[..3], [255, 0, 0], "painted");
+        assert_eq!(pixel_at(&p, 0.0, 38, 18)[..3], [255, 0, 0], "to its edge");
+        assert_eq!(pixel_at(&p, 0.0, 45, 10), [255, 255, 255, 255], "40 px wide, not three times that");
+        assert_eq!(pixel_at(&p, 0.0, 20, 25), [255, 255, 255, 255], "20 px high");
     }
 
     #[test]

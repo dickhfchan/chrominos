@@ -167,7 +167,7 @@ impl chrominos_js::LayoutProvider for Shared {
         // Images scripts decoded size their boxes too.
         let mut images = i.images.clone();
         #[allow(clippy::cast_precision_loss)]
-        images.extend(doc.images.iter().map(|(&n, px)| (n, (px.width as f32, px.height as f32))));
+        images.extend(doc.images.iter().map(|(&n, px)| (n, px.natural)));
         let lctx = LayoutContext {
             fonts: FontContext::global(),
             web_fonts: Some(&i.web_fonts),

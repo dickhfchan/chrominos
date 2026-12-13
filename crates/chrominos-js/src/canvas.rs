@@ -46,6 +46,9 @@ struct Surface {
 struct Decoded {
     pixmap: Arc<Pixmap>,
     tainted: bool,
+    /// The natural size, in CSS px: the pixmap's, but an SVG's own size
+    /// (its pixmap is drawn larger, see [`ContextState::decode_image`]).
+    natural: (f32, f32),
 }
 
 /// The canvases and decoded images of one script context.
@@ -603,7 +606,10 @@ impl Canvases {
             let Some(node) = doc.node_id(index) else { continue };
             match self.surfaces.get(&index).and_then(|s| s.pixmap.as_ref()) {
                 Some(p) => {
-                    doc.canvases.insert(node, CanvasPixels { width: p.width(), height: p.height(), rgba: Arc::new(p.data().to_vec()) });
+                    #[allow(clippy::cast_precision_loss)]
+                    let natural = (p.width() as f32, p.height() as f32);
+                    doc.canvases
+                        .insert(node, CanvasPixels { width: p.width(), height: p.height(), rgba: Arc::new(p.data().to_vec()), natural });
                 }
                 None => {
                     doc.canvases.remove(&node);
@@ -617,7 +623,10 @@ impl Canvases {
             match self.images.get(&index) {
                 Some(d) => {
                     let p = &d.pixmap;
-                    doc.images.insert(node, CanvasPixels { width: p.width(), height: p.height(), rgba: Arc::new(p.data().to_vec()) });
+                    doc.images.insert(
+                        node,
+                        CanvasPixels { width: p.width(), height: p.height(), rgba: Arc::new(p.data().to_vec()), natural: d.natural },
+                    );
                 }
                 None => {
                     doc.images.remove(&node);
@@ -630,27 +639,45 @@ impl Canvases {
     /// its natural size.
     pub(crate) fn decode_image(&mut self, node: usize, bytes: &[u8], tainted: bool) -> HostValue {
         self.dirty_images.insert(node);
-        // The decoder the page's own images use: every format it reads
-        // (AVIF among them) loads from script too.
-        let decoded = chrominos_gfx::Bitmap::decode(bytes).ok().and_then(|b| {
+        // The decoders the page's own images use: every format they read
+        // (AVIF among them) loads from script too, and an SVG document is
+        // drawn at three times its size, which stays its natural size.
+        let decoded = if is_svg(bytes) {
+            chrominos_gfx::Bitmap::from_svg_intrinsic(bytes, 3.0).ok().map(|(b, w, h)| (b, (w, h)))
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            chrominos_gfx::Bitmap::decode(bytes).ok().map(|b| {
+                let size = (b.width() as f32, b.height() as f32);
+                (b, size)
+            })
+        };
+        let decoded = decoded.and_then(|(b, natural)| {
             let size = IntSize::from_wh(b.width(), b.height())?;
-            Some((b.width(), b.height(), Pixmap::from_vec(b.pixels().to_vec(), size)?))
+            Some((natural, Pixmap::from_vec(b.pixels().to_vec(), size)?))
         });
-        let Some((w, h, pixmap)) = decoded else {
+        let Some((natural, pixmap)) = decoded else {
             self.images.remove(&node);
             return HostValue::Null;
         };
-        self.images.insert(node, Decoded { pixmap: Arc::new(pixmap), tainted });
-        HostValue::Array(vec![HostValue::Number(f64::from(w)), HostValue::Number(f64::from(h))])
+        self.images.insert(node, Decoded { pixmap: Arc::new(pixmap), tainted, natural });
+        // `naturalWidth` and `naturalHeight` are whole pixels.
+        HostValue::Array(vec![HostValue::Number(f64::from(natural.0).round()), HostValue::Number(f64::from(natural.1).round())])
     }
 
-    /// The pixels of a drawable source: an `<img>`'s image or a canvas.
-    fn source(&self, kind: &str, node: usize) -> Option<(Arc<Pixmap>, bool)> {
+    /// The pixels of a drawable source (an `<img>`'s image or a canvas),
+    /// whether they are tainted, and the transform from their pixels to
+    /// the source's own units (its natural size): a scale for an SVG
+    /// image, drawn larger than it is.
+    fn source(&self, kind: &str, node: usize) -> Option<(Arc<Pixmap>, bool, Transform)> {
         match kind {
-            "img" => self.images.get(&node).map(|d| (Arc::clone(&d.pixmap), d.tainted)),
+            "img" => self.images.get(&node).map(|d| {
+                #[allow(clippy::cast_precision_loss)]
+                let scale = Transform::from_scale(d.natural.0 / d.pixmap.width() as f32, d.natural.1 / d.pixmap.height() as f32);
+                (Arc::clone(&d.pixmap), d.tainted, scale)
+            }),
             _ => {
                 let s = self.surfaces.get(&node)?;
-                Some((Arc::new(s.pixmap.clone()?), s.tainted))
+                Some((Arc::new(s.pixmap.clone()?), s.tainted, Transform::identity()))
             }
         }
     }
@@ -699,10 +726,10 @@ impl Canvases {
             "p" => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let node = f(a.get(2)) as usize;
-                let (pix, taint) = self.source(&text(a.get(1)), node)?;
+                let (pix, taint, units) = self.source(&text(a.get(1)), node)?;
                 *tainted |= taint;
                 let repetition = text(a.get(3));
-                let mut t = matrix(a.get(4));
+                let mut t = matrix(a.get(4)).pre_concat(units);
                 if repetition == "no-repeat" {
                     // Transparent outside the image: pad it with a transparent
                     // border, which the pad spread mode then extends.
@@ -965,7 +992,7 @@ impl Canvases {
             "cvImage" => {
                 // cvImage(canvas, kind, source, [sx, sy, sw, sh], [dx, dy, dw, dh], ctm, state)
                 let Some(src) = node_arg(1) else { return HostValue::Bool(false) };
-                let Some((pix, taint)) = self.source(&text(a(0)), src) else { return HostValue::Bool(false) };
+                let Some((pix, taint, units)) = self.source(&text(a(0)), src) else { return HostValue::Bool(false) };
                 let s = numbers(a(2));
                 let d = numbers(a(3));
                 if s.len() < 4 || d.len() < 4 || s[2] == 0.0 || s[3] == 0.0 || d[2] == 0.0 || d[3] == 0.0 {
@@ -981,7 +1008,7 @@ impl Canvases {
                 let quality = st.quality;
                 let alpha = st.alpha;
                 self.composite(node, &st, &|pm: &mut Pixmap, op| {
-                    let shader = tiny_skia::Pattern::new(pix.as_ref().as_ref(), SpreadMode::Pad, quality, alpha, Transform::identity());
+                    let shader = tiny_skia::Pattern::new(pix.as_ref().as_ref(), SpreadMode::Pad, quality, alpha, units);
                     let paint = Paint { shader, blend_mode: op, anti_alias: true, ..Paint::default() };
                     pm.fill_path(&path, &paint, FillRule::Winding, t, None);
                 });
@@ -1142,6 +1169,13 @@ impl Canvases {
         }
         ("image/png", out)
     }
+}
+
+/// Whether `bytes` are an SVG document rather than a raster image, as the
+/// engine tells them apart: markup after any leading whitespace.
+fn is_svg(bytes: &[u8]) -> bool {
+    let head: Vec<u8> = bytes.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect();
+    head.starts_with(b"<svg") || head.starts_with(b"<?xml") || head.starts_with(b"<!--")
 }
 
 #[cfg(test)]

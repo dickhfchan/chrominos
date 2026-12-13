@@ -179,7 +179,7 @@ impl Node {
 /// The bitmap of a `<canvas>` element as script last drew it (HTML
 /// §4.12.5): premultiplied RGBA, row-major, `width × height × 4` bytes.
 /// Shared, so copying the document does not copy pixels.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CanvasPixels {
     /// Width in pixels.
     pub width: u32,
@@ -187,6 +187,10 @@ pub struct CanvasPixels {
     pub height: u32,
     /// Premultiplied RGBA bytes.
     pub rgba: std::sync::Arc<Vec<u8>>,
+    /// The size it has in CSS px (an image's natural size): the pixel
+    /// size, but for an SVG image, drawn at a multiple of it to stay sharp
+    /// when scaled.
+    pub natural: (f32, f32),
 }
 
 /// Local name of the element nodes that stand for document fragments.

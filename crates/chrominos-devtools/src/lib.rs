@@ -52,6 +52,15 @@ pub trait Backend: Send + Sync + 'static {
     fn navigate(&self, target: &str, url: &str);
     /// Reloads the tab (Page.reload).
     fn reload(&self, target: &str);
+    /// Page.printToPDF: `page` (on its thread) printed with Chrome's
+    /// parameters, as PDF bytes.
+    ///
+    /// # Errors
+    /// The browser cannot print.
+    fn print_to_pdf(&self, page: &mut Page, params: &serde_json::Value) -> Result<Vec<u8>, String> {
+        let _ = (page, params);
+        Err("Printing is not available".into())
+    }
 }
 
 /// The browser's name and version, as `/json/version` and

@@ -99,6 +99,45 @@ impl TextMarks {
     }
 }
 
+thread_local! {
+    static PRINT_ECONOMY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Painting on this thread is for print without "Background graphics"
+/// (Chrome's default, `print-color-adjust: economy`): until turned off,
+/// boxes' background colours paint white, their background images not
+/// at all, and text too light for white paper is darkened, as Blink's
+/// `ShouldForceWhiteBackgroundForPrintEconomy` and
+/// `TextColorForWhiteBackground` do (ADR-0049).
+pub fn set_print_economy(on: bool) {
+    PRINT_ECONOMY.with(|p| p.set(on));
+}
+
+fn print_economy() -> bool {
+    PRINT_ECONOMY.with(std::cell::Cell::get)
+}
+
+/// Blink's `TextColorForWhiteBackground`: a colour within 255 (as the
+/// root of the summed squared channel differences) of white is darkened
+/// (`Color::Dark`: white to #ababab, others scaled by (v − ⅓) / v of
+/// their brightest channel).
+#[must_use]
+pub fn text_color_for_white_background(c: Rgba) -> Rgba {
+    let d = |v: u8| i32::from(255 - v).pow(2);
+    if d(c.r) + d(c.g) + d(c.b) > 65025 {
+        return c;
+    }
+    if (c.r, c.g, c.b) == (255, 255, 255) {
+        return Rgba { r: 0xab, g: 0xab, b: 0xab, a: c.a };
+    }
+    let (r, g, b) = (f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0);
+    let v = r.max(g).max(b);
+    let k = if v == 0.0 { 0.0 } else { ((v - 0.33) / v).max(0.0) };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ch = |x: f32| (x * k * 255.0).round().clamp(0.0, 255.0) as u8;
+    Rgba { r: ch(r), g: ch(g), b: ch(b), a: c.a }
+}
+
 /// Builds the display list for a laid-out document.
 ///
 /// `body` identifies the `<body>` element for background propagation;
@@ -133,7 +172,7 @@ pub fn paint_document(
     } else {
         Rgba::TRANSPARENT
     };
-    if !canvas_bg.is_transparent() {
+    if !canvas_bg.is_transparent() && !print_economy() {
         dl.push(DisplayItem::FillRect { rect: doc_rect, color: color(canvas_bg) });
     }
 
@@ -673,6 +712,7 @@ impl Painter<'_> {
         let s = &f.style;
         let bb = &f.border_box;
         let rect = RectF::new(bb.x, bb.y, bb.width, bb.height).snapped();
+        let economy = print_economy();
         let skip_bg = f.node.is_some() && f.node == self.skip_background;
         // A row's or row group's background is painted behind each of its
         // cells, not in the spacing between them, and never over a cell
@@ -692,8 +732,9 @@ impl Painter<'_> {
                         cells.extend(boxes(b).filter(|c| c.style.display == Display::TableCell).map(|c| c.border_box));
                     }
                 }
+                let bg = if economy { Color::WHITE } else { color(s.background_color) };
                 for c in cells {
-                    self.dl.push(DisplayItem::FillRect { rect: RectF::new(c.x, c.y, c.width, c.height).snapped(), color: color(s.background_color) });
+                    self.dl.push(DisplayItem::FillRect { rect: RectF::new(c.x, c.y, c.width, c.height).snapped(), color: bg });
                 }
             }
             return;
@@ -702,15 +743,16 @@ impl Painter<'_> {
         if !skip_bg && !s.background_color.is_transparent() {
             // The colour is clipped like the bottom layer (§3.7).
             let clip = s.background_clip.get(s.background_image.len().max(1) - 1).or(s.background_clip.last()).copied().unwrap_or(BgBox::BorderBox);
+            let bg = if economy { Color::WHITE } else { color(s.background_color) };
             match (rounded, clip) {
-                (None, BgBox::BorderBox) => self.dl.push(DisplayItem::FillRect { rect, color: color(s.background_color) }),
+                (None, BgBox::BorderBox) => self.dl.push(DisplayItem::FillRect { rect, color: bg }),
                 (rounded, clip) => {
                     let rrect = background::box_shape(f, clip, rounded);
-                    self.dl.push(DisplayItem::FillRRect { rrect, color: color(s.background_color) });
+                    self.dl.push(DisplayItem::FillRRect { rrect, color: bg });
                 }
             }
         }
-        if !skip_bg {
+        if !skip_bg && !economy {
             background::paint_layers(&mut self.dl, f, rounded, self.css_images);
         }
         let (first, last) = match f.kind {
@@ -1040,7 +1082,7 @@ impl Painter<'_> {
             let top = baseline - t.metrics.ascent;
             self.dl.push(DisplayItem::FillRect { rect: RectF::new(x0 + a, top, b - a, t.metrics.ascent + t.metrics.descent), color: mark });
         }
-        let c = color(t.style.color);
+        let c = color(if print_economy() { text_color_for_white_background(t.style.color) } else { t.style.color });
         let glyphs: Vec<PositionedGlyph> = t
             .run
             .glyphs

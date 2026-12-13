@@ -18,6 +18,7 @@ chrominos-net.workspace = true
 chrominos-ui.workspace = true
 chrominos-devtools.workspace = true
 serde_json.workspace = true
+miniz_oxide.workspace = true
 chrominos-gfx.workspace = true
 clap.workspace = true
 winit.workspace = true

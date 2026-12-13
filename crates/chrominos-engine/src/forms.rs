@@ -72,6 +72,8 @@ pub enum PageAction {
         /// The `download` attribute's value, if not empty.
         name: Option<String>,
     },
+    /// `window.print()`: show the print preview (ADR-0049).
+    Print,
 }
 
 /// The focused text control and its caret (a character index).
@@ -533,6 +535,7 @@ impl Page {
         let action = match outcome.navigation {
             Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
             Some(Navigation::Download(url, name)) => Some(PageAction::Download { url, name }),
+            Some(Navigation::Print) => Some(PageAction::Print),
             Some(Navigation::SubmitForm(form, submitter)) => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
             None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
         };

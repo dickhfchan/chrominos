@@ -16,6 +16,8 @@ pub struct MediaEnvironment {
     pub width: f32,
     /// Viewport height in CSS px.
     pub height: f32,
+    /// Printing (or a print preview): `print` matches, `screen` does not.
+    pub print: bool,
 }
 
 /// A parsed `<media-query-list>`; an empty list matches everything.
@@ -199,7 +201,12 @@ fn compare(actual: f32, cmp: Cmp, expected: f32) -> bool {
 
 impl MediaQuery {
     fn matches(&self, env: &MediaEnvironment) -> bool {
-        let type_ok = matches!(self.media_type, MediaType::All | MediaType::Screen);
+        let type_ok = match self.media_type {
+            MediaType::All => true,
+            MediaType::Screen => !env.print,
+            MediaType::Print => env.print,
+            MediaType::Unknown => false,
+        };
         let features_ok = self.features.iter().all(|f| match f {
             Feature::Width(c, l) => compare(env.width, *c, to_px(l, env)),
             Feature::Height(c, l) => compare(env.height, *c, to_px(l, env)),
@@ -223,7 +230,7 @@ mod tests {
     use super::*;
     use crate::tokenizer::tokenize;
 
-    const ENV: MediaEnvironment = MediaEnvironment { width: 800.0, height: 600.0 };
+    const ENV: MediaEnvironment = MediaEnvironment { width: 800.0, height: 600.0, print: false };
 
     fn m(q: &str) -> bool {
         MediaQueryList::parse(&tokenize(q)).matches(&ENV)
@@ -236,6 +243,15 @@ mod tests {
         assert!(!m("print"));
         assert!(m("not print"));
         assert!(m("print, screen"));
+    }
+
+    /// Printing (ADR-0049): `print` matches and `screen` does not.
+    #[test]
+    fn printing() {
+        let env = MediaEnvironment { print: true, ..ENV };
+        let p = |q: &str| MediaQueryList::parse(&tokenize(q)).matches(&env);
+        assert!(p("print") && p("all") && p("not screen") && p("print and (min-width: 600px)"));
+        assert!(!p("screen") && !p("not print"));
     }
 
     #[test]

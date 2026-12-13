@@ -819,6 +819,14 @@ impl Host {
                 }
                 HostValue::Undefined
             }
+            "print" => {
+                // Chrome opens print preview after the task; a later
+                // navigation in the same task wins.
+                if self.navigation.is_none() {
+                    self.navigation = Some(crate::Navigation::Print);
+                }
+                HostValue::Undefined
+            }
             "navigate" => {
                 if let Ok(u) = Url::parse(&s(0)) {
                     self.navigation = Some(crate::Navigation::Url(u));
@@ -877,7 +885,7 @@ impl Host {
             "mediaMatches" => {
                 let tokens = chrominos_css::tokenizer::tokenize(&s(0));
                 #[allow(clippy::cast_possible_truncation)]
-                let env = chrominos_css::MediaEnvironment { width: self.viewport.0 as f32, height: self.viewport.1 as f32 };
+                let env = chrominos_css::MediaEnvironment { width: self.viewport.0 as f32, height: self.viewport.1 as f32, print: false };
                 HostValue::Bool(chrominos_css::MediaQueryList::parse(&tokens).matches(&env))
             }
             "resolve" => {

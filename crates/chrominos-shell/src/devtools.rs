@@ -63,6 +63,10 @@ impl Backend for ShellBackend {
         }
     }
 
+    fn print_to_pdf(&self, page: &mut chrominos_engine::Page, params: &serde_json::Value) -> Result<Vec<u8>, String> {
+        crate::print::print_to_pdf(page, params)
+    }
+
     fn reload(&self, target: &str) {
         if let Some(tab) = tab_of(target) {
             self.post(UserEvent::DevToolsNavigate { tab, url: None });

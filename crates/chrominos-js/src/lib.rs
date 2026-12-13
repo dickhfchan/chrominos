@@ -433,6 +433,8 @@ pub enum Navigation {
     /// A script-clicked link with a `download` attribute: the URL, and
     /// the name the attribute gave (`None` when empty).
     Download(Url, Option<String>),
+    /// `window.print()`: the browser's print preview (ADR-0049).
+    Print,
 }
 
 /// A key for [`UserInput::KeyDown`] / [`UserInput::KeyUp`].

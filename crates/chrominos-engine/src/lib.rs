@@ -112,6 +112,96 @@ pub struct Timings {
     pub paint: Duration,
 }
 
+/// What pagination needs of a layout ([`PrintLayout`]).
+#[derive(Default)]
+struct PrintSpans {
+    unbreakable: Vec<(f32, f32)>,
+    starts: Vec<f32>,
+    paragraphs: Vec<Vec<(f32, f32)>>,
+}
+
+impl PrintSpans {
+    /// A block (or the root) and what is in it: its line boxes are a
+    /// paragraph; blocks in it are paragraphs of their own.
+    fn block(&mut self, f: &BoxFragment) {
+        let mut lines = Vec::new();
+        self.contents(f, &mut lines);
+        // Fragments on one line (an <em> in a sentence) are one line box.
+        lines.sort_by(|a: &(f32, f32), b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f32, f32)> = Vec::new();
+        for (t, b) in lines {
+            match merged.last_mut() {
+                Some(last) if t < last.1 - 1.0 => last.1 = last.1.max(b),
+                _ => merged.push((t, b)),
+            }
+        }
+        if !merged.is_empty() {
+            self.paragraphs.push(merged);
+        }
+    }
+
+    /// `f`'s children: text adds line boxes (a fragment's line height
+    /// around its baseline, the half-leading on each side, CSS 2 §10.8.1)
+    /// to `lines`, inline boxes add theirs, replaced elements cannot be
+    /// split, and blocks are paragraphs of their own.
+    fn contents(&mut self, f: &BoxFragment, lines: &mut Vec<(f32, f32)>) {
+        use chrominos_style::LineHeight;
+        for c in &f.children {
+            match c {
+                Fragment::Box(b) => {
+                    self.starts.push(b.border_box.y);
+                    if b.replaced_content.is_some() {
+                        self.unbreakable.push((b.border_box.y, b.border_box.y + b.border_box.height));
+                    } else if matches!(b.kind, chrominos_layout::BoxKind::InlineBox { .. }) {
+                        self.contents(b, lines);
+                    } else {
+                        self.block(b);
+                    }
+                }
+                Fragment::Text(t) => {
+                    let m = &t.metrics;
+                    let content = m.ascent + m.descent;
+                    let lh = match t.style.line_height {
+                        LineHeight::Normal => content + m.line_gap,
+                        LineHeight::Number(n) => n * t.style.font_size,
+                        LineHeight::Px(px) => px,
+                    };
+                    let top = t.origin.1 - m.ascent - (lh - content) / 2.0;
+                    self.unbreakable.push((top, top + lh));
+                    self.starts.push(top);
+                    lines.push((top, top + lh));
+                }
+                Fragment::Marker(_) => {}
+            }
+        }
+    }
+}
+
+/// A document laid out for print ([`Page::print_layout`]).
+#[derive(Clone, Debug)]
+pub struct PrintLayout {
+    /// Its display list, document coordinates.
+    pub list: Arc<DisplayList>,
+    /// The width it was laid out at.
+    pub width: u32,
+    /// Its height.
+    pub height: f32,
+    /// What a page break should not cut (ADR-0049): each line box and
+    /// replaced element, top and bottom, document coordinates.
+    pub unbreakable: Vec<(f32, f32)>,
+    /// Where boxes and lines start: a page after a break starts at the
+    /// first of them, the margin above it truncated (CSS Fragmentation 3
+    /// §5.2).
+    pub starts: Vec<f32>,
+    /// Each block's line boxes, top to bottom (for `orphans` and
+    /// `widows`).
+    pub paragraphs: Vec<Vec<(f32, f32)>>,
+    /// The document's title (headers and footers).
+    pub title: String,
+    /// The document's URL.
+    pub url: Option<Url>,
+}
+
 /// A loaded document and its rendering products.
 pub struct Page {
     url: Option<Url>,
@@ -158,6 +248,9 @@ pub struct Page {
     container_sizes: HashMap<NodeId, (f32, f32)>,
     /// The last style pass, for the next (NFR-PERF-6).
     style_cache: chrominos_style::StyleCache,
+    /// Laid out for print (`@media print`), while [`Page::print_layout`]
+    /// runs.
+    printing: bool,
     /// The last layout pass, for the next (NFR-PERF-16).
     layout_cache: chrominos_layout::LayoutCache,
     /// The focused element the styles were last computed with.
@@ -298,7 +391,7 @@ impl Page {
         let scripting = script::enabled();
         let mut document = chrominos_html::parse_with_scripting(html, scripting);
         #[allow(clippy::cast_precision_loss)]
-        let env = MediaEnvironment { width: viewport.width as f32, height: viewport.height as f32 };
+        let env = MediaEnvironment { width: viewport.width as f32, height: viewport.height as f32, print: false };
         if base_url.as_ref().is_some_and(|u| matches!(u.scheme(), "http" | "https")) {
             preload::scan(&document, base_url.as_ref(), env);
         }
@@ -382,6 +475,9 @@ impl Page {
             Some(chrominos_js::Navigation::Url(u)) => Some(u),
             // A download started during load is not a navigation.
             Some(chrominos_js::Navigation::Download(..)) => None,
+            // Printing during load: Chrome prints the loaded page; not
+            // here (ADR-0049).
+            Some(chrominos_js::Navigation::Print) => None,
             // A form submitted by script during load: GET forms only.
             Some(chrominos_js::Navigation::SubmitForm(form, submitter)) => match page.submit(form, submitter) {
                 Some(PageAction::Navigate(u)) => Some(u),
@@ -436,6 +532,7 @@ impl Page {
             sheet_memo: HashMap::new(),
             container_sizes: HashMap::new(),
             style_cache: chrominos_style::StyleCache::default(),
+            printing: false,
             layout_cache: chrominos_layout::LayoutCache::default(),
             styled_focus: None,
             // Timers set during load may be pending: look soon.
@@ -490,7 +587,7 @@ impl Page {
         let (w, h) = (self.viewport.width as f32, self.viewport.height as f32);
         let ctx = StyleContext {
             author_sheets: &self.stylesheets,
-            viewport: MediaEnvironment { width: w, height: h },
+            viewport: MediaEnvironment { width: w, height: h, print: self.printing },
             scripting: script::enabled(),
             undisplayed: false,
             container_sizes: None,
@@ -524,7 +621,7 @@ impl Page {
         self.scroll_offsets = offsets;
         // Animations follow the new styles, and draw where they are now.
         let now = Instant::now();
-        self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h }, now);
+        self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h, print: self.printing }, now);
         self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
         self.repaint();
     }
@@ -640,6 +737,36 @@ impl Page {
     #[must_use]
     pub fn viewport_scrolls(&self) -> bool {
         !matches!(self.layout.viewport_overflow_y, chrominos_style::Overflow::Hidden | chrominos_style::Overflow::Clip)
+    }
+
+    /// The document laid out for print (ADR-0049): `@media print` rules
+    /// apply and `screen` ones do not, at `width` CSS px (a page's
+    /// printable width) and `height` (its printable height, for viewport
+    /// units). The page is laid out for the screen again afterwards.
+    pub fn print_layout(&mut self, width: u32, height: u32) -> PrintLayout {
+        let screen = self.viewport;
+        let reset = |p: &mut Self| {
+            p.style_cache = chrominos_style::StyleCache::default();
+            p.layout_cache = chrominos_layout::LayoutCache::default();
+        };
+        self.printing = true;
+        reset(self);
+        self.viewport = Viewport::new(width.max(1), height.max(1));
+        // Without "Background graphics", as Chrome prints by default.
+        chrominos_paint::set_print_economy(true);
+        self.update_rendering();
+        chrominos_paint::set_print_economy(false);
+        let mut spans = PrintSpans::default();
+        if let Some(root) = &self.layout.root {
+            spans.block(root);
+        }
+        let PrintSpans { unbreakable, starts, paragraphs } = spans;
+        let printed = PrintLayout { list: Arc::clone(&self.display_list), width: self.viewport.width, height: self.layout.document_height, unbreakable, starts, paragraphs, title: self.title(), url: self.url.clone() };
+        self.printing = false;
+        reset(self);
+        self.viewport = screen;
+        self.update_rendering();
+        printed
     }
 
     /// Changes the viewport and re-renders if it differs.
@@ -2176,7 +2303,7 @@ mod tests {
                 }
             }
             page.update_rendering();
-            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: script::enabled(), undisplayed: false, container_sizes: None };
+            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: script::enabled(), undisplayed: false, container_sizes: None };
             let styles = chrominos_style::compute_styles(&page.document, &ctx);
             let lctx = LayoutContext { fonts: FontContext::global(), web_fonts: Some(page.web_fonts.as_ref()), viewport_width: 800.0, viewport_height: 600.0, images: &page.images.sizes, cache: None };
             let fresh = chrominos_layout::layout_document(&page.document, &styles, &lctx);
@@ -3924,5 +4051,30 @@ mod tests {
         let img = chrominos_gfx::Image::from_canvas(&p.render_viewport(0.0).unwrap());
         assert_eq!(img.pixel(5, 5), [255, 0, 0, 255], "z-index 2 on top");
         assert_eq!(img.pixel(30, 30), [0, 255, 0, 255], "negative z-index still above the canvas");
+    }
+
+    /// Print layout (ADR-0049): `@media print` applies and `screen` does
+    /// not, at the page's width; backgrounds paint white and white text is
+    /// darkened (Chrome without "Background graphics"); the page is laid
+    /// out for the screen again after.
+    #[test]
+    fn print_layout_uses_print_media_and_restores_the_screen() {
+        use chrominos_gfx::DisplayItem;
+        let mut p = page(
+            "<!doctype html><title>T</title><style>body{margin:0;background:#000}             .s{height:30px} @media print{.s{display:none}.p{height:50px}} @media screen{.p{display:none}}</style>             <div class=s></div><div class=p style='color:#fff'>x</div>",
+        );
+        let screen_h = p.document_height();
+        let printed = p.print_layout(300, 400);
+        assert_eq!((printed.width, printed.title.as_str()), (300, "T"));
+        assert!(printed.height >= 400.0, "laid out at the printable height");
+        let colors: Vec<chrominos_gfx::Color> = printed.list.items.iter().filter_map(|i| match i {
+            DisplayItem::Glyphs { color, .. } => Some(*color),
+            _ => None,
+        }).collect();
+        assert_eq!(colors, [chrominos_gfx::Color { r: 0xab, g: 0xab, b: 0xab, a: 255 }], "white text is darkened");
+        assert!(!printed.list.items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)), "no black background");
+        assert!(printed.unbreakable.iter().any(|(t, b)| *t >= 0.0 && b > t), "the line is kept whole");
+        assert_eq!(p.document_height(), screen_h, "screen layout again");
+        assert!(p.display_list().items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)), "screen background again");
     }
 }

@@ -18,6 +18,7 @@ mod history;
 mod bookmarks;
 mod dialogs;
 mod prefs;
+mod print;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;

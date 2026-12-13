@@ -7369,7 +7369,7 @@
     scrollTo() {}, scroll() {}, scrollBy() {}, alert() {}, confirm: () => false, prompt: () => null,
     // A single-tab simplification: `open()` navigates this tab.
     open: (u) => { if (u) navigate(u); return null; },
-    focus() {}, blur() {}, print() {}, postMessage: postToSelf,
+    focus() {}, blur() {}, print() { H('print'); }, postMessage: postToSelf,
     getComputedStyle: (el) => {
       if (!(el instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
       return computedFor(el);

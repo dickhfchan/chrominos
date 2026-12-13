@@ -376,6 +376,10 @@ impl Session {
                 self.backend.navigate(&self.target, &url);
                 self.send(reply(&id, json!({"frameId": "main", "loaderId": "main"})));
             }
+            "Page.printToPDF" => {
+                let backend = Arc::clone(&self.backend);
+                self.on_page(id, move |p| backend.print_to_pdf(p, &params).map(|pdf| json!({"data": ws::base64(&pdf)})));
+            }
             "Page.reload" => {
                 self.backend.reload(&self.target);
                 self.send(reply(&id, json!({})));

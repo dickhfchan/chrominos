@@ -409,7 +409,7 @@ mod tests {
         ui.set_hovered(Some(UiAction::Command(MenuCommand::History)));
         assert_eq!(ui.submenu, None);
         // Greyed out: the click is ignored and the menu stays open.
-        assert_eq!(ui.menu_click(MenuCommand::Print), None);
+        assert_eq!(ui.menu_click(MenuCommand::Translate), None);
         assert!(ui.menu_open);
         // Clicking a › row opens its submenu; Esc closes it, then the menu.
         assert_eq!(ui.menu_click(MenuCommand::Open(Submenu::Help)), None);

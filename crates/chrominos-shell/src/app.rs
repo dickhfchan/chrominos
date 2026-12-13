@@ -43,6 +43,13 @@ pub enum UserEvent {
     Prefs,
     /// Settings › Downloads › Change: show the folder chooser.
     ChooseDownloadDir,
+    /// Tab `tab`'s print preview ended (ADR-0049).
+    Print {
+        /// The tab printed.
+        tab: u64,
+        /// Cancelled, or the PDF to save or print.
+        outcome: crate::print::Outcome,
+    },
     /// A link's download got its response: save it, asking where first
     /// if the setting says so.
     Download(chrominos_net::download::Incoming, Option<String>),
@@ -187,7 +194,7 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
     crate::dialogs::on_request(Box::new(move || {
         let _ = told.send_event(UserEvent::ChooseDownloadDir);
     }));
-    chrominos_engine::webui::set_handler(crate::prefs::webui);
+    chrominos_engine::webui::set_handler(crate::print::webui);
     // Mail for scripts wakes the pages' threads, not the browser's.
     chrominos_engine::set_script_waker(crate::renderer::wake_all);
     let mut browser = Browser::new(Viewport::new(1200, 800));
@@ -594,6 +601,10 @@ impl App {
                 self.open_find();
                 None
             }
+            MenuCommand::Print => {
+                self.print();
+                None
+            }
             MenuCommand::History => Some(self.browser.show_singleton(Url::parse("chrominos://history").expect("valid"))),
             MenuCommand::Downloads => Some(self.browser.show_singleton(Url::parse("chrominos://downloads").expect("valid"))),
             MenuCommand::Settings => Some(self.browser.show_settings(Url::parse("chrominos://settings").expect("valid"))),
@@ -789,6 +800,10 @@ impl App {
             PageAction::Post { url, body } => self.browser.navigate_from_page(url, Some(body)),
             PageAction::Download { url, name } => {
                 self.download_link(url, name);
+                return true;
+            }
+            PageAction::Print => {
+                self.print();
                 return true;
             }
             PageAction::Ignored | PageAction::Repaint => return false,
@@ -1151,6 +1166,49 @@ impl App {
     /// ⌘S: writes the page as it is now (after its scripts) with the
     /// resources the cache holds, for offline debugging (TESTING §4), to
     /// `$CHROMINOS_SAVE_DIR` or `~/Downloads/chrominos/<host>-<time>/`.
+    /// ⌘P: the print preview over the active tab (ADR-0049).
+    fn print(&mut self) {
+        // The system's paper, looked up here on the main thread.
+        let _ = crate::dialogs::default_paper();
+        let tab = self.browser.active_tab().id;
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let done = std::sync::Arc::new(move |outcome| {
+            let _ = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send_event(UserEvent::Print { tab, outcome });
+        });
+        if !self.browser.print(|doc| crate::print::begin(doc, done)) {
+            return;
+        }
+        self.ui.find = None;
+        self.refresh();
+    }
+
+    /// The print preview ended: the tab's page comes back, and the PDF is
+    /// saved where the user says (Chrome's save panel, named after the
+    /// title) or sent to the printer (`lp`).
+    fn end_print(&mut self, tab: u64, outcome: crate::print::Outcome) {
+        if !self.browser.end_print(tab) {
+            return;
+        }
+        self.refresh();
+        match outcome {
+            crate::print::Outcome::Cancel => {}
+            crate::print::Outcome::Save(bytes, title) => {
+                let name = format!("{}.pdf", crate::print::file_stem(&title));
+                if let Some(path) = crate::dialogs::save_file(&crate::prefs::download_dir(), &name) {
+                    match std::fs::write(&path, bytes) {
+                        Ok(()) => eprintln!("[shell] saved the PDF to {}", path.display()),
+                        Err(e) => eprintln!("[shell] saving the PDF failed: {e}"),
+                    }
+                }
+            }
+            crate::print::Outcome::Print(bytes, printer) => {
+                if let Err(e) = crate::print::send_to_printer(&bytes, &printer) {
+                    eprintln!("[shell] printing failed: {e}");
+                }
+            }
+        }
+    }
+
     fn save_page(&self) {
         let Some(page) = self.browser.active_page() else {
             eprintln!("[shell] nothing to save: the tab has no page yet");
@@ -1312,6 +1370,12 @@ impl App {
                     }
                     "s" => {
                         self.save_page();
+                        return;
+                    }
+                    "p" if !self.modifiers.shift_key() && !self.modifiers.alt_key() => {
+                        if event.state.is_pressed() && !event.repeat {
+                            self.print();
+                        }
                         return;
                     }
                     "=" | "+" | "-" | "0" => {
@@ -1587,6 +1651,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.browser.default_zoom = zoom;
                 self.refresh();
             }
+            UserEvent::Print { tab, outcome } => self.end_print(tab, outcome),
             UserEvent::ChooseDownloadDir => {
                 if let Some(dir) = crate::dialogs::choose_folder(&crate::prefs::download_dir()) {
                     crate::prefs::set_download_dir(&dir);

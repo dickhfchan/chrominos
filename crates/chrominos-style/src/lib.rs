@@ -15,7 +15,7 @@
 //! let sheets = [std::sync::Arc::new(Stylesheet::parse("html { color: red }"))];
 //! let ctx = StyleContext {
 //!     author_sheets: &sheets,
-//!     viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+//!     viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
 //!     scripting: false,
 //!     undisplayed: false,
 //!     container_sizes: None,

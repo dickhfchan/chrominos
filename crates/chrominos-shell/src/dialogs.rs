@@ -89,6 +89,23 @@ mod mac {
         })
     }
 
+    /// The paper the system's print settings default to: `NSPrintInfo`'s
+    /// paper name, e.g. "iso-a4" or "na-letter".
+    pub fn default_paper() -> Option<String> {
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let info: *mut AnyObject = msg_send![class(c"NSPrintInfo")?, sharedPrintInfo];
+            if info.is_null() {
+                return None;
+            }
+            let name: *mut AnyObject = msg_send![info, paperName];
+            if name.is_null() {
+                return None;
+            }
+            let utf8: *const c_char = msg_send![name, UTF8String];
+            (!utf8.is_null()).then(|| CStr::from_ptr(utf8).to_string_lossy().into_owned())
+        })
+    }
+
     pub fn save_file(dir: &Path, name: &str) -> Option<PathBuf> {
         objc2::rc::autoreleasepool(|_| unsafe {
             let panel: *mut AnyObject = msg_send![class(c"NSSavePanel")?, savePanel];
@@ -121,4 +138,19 @@ pub fn save_file(dir: &Path, name: &str) -> Option<PathBuf> {
     return mac::save_file(dir, name);
     #[cfg(not(target_os = "macos"))]
     Some(dir.join(name))
+}
+
+/// The system's default paper name, e.g. "iso-a4"; looked up once, on
+/// the first call (make it on the main thread).
+#[must_use]
+pub fn default_paper() -> Option<String> {
+    static PAPER: OnceLock<Option<String>> = OnceLock::new();
+    PAPER
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            return mac::default_paper();
+            #[cfg(not(target_os = "macos"))]
+            None
+        })
+        .clone()
 }

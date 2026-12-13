@@ -492,6 +492,40 @@ unrelated key, and drive `chrominos.send('settings.*')` over
 The folder chooser and the save panel are the system's and are tried by
 hand.
 
+**Print against Chrome** (ADR-0049).
+
+*PDFs.* Print the same page with `Page.printToPDF` in a scratch headless
+Chrome and in Chrominos (scratch profile, `--remote-debugging-port`).
+Use the same parameters, e.g. A4 with `displayHeaderFooter`. Render both
+PDFs at 96 and 192 dpi (PDFKit) and compare:
+* `tests/pages/020-document.html`: the header (date at x 32, title
+  around the middle + 60, first baseline 30 px down) and the footer (URL
+  and "1/1", 23 px up) within 1 px. "Chrominos Weekly" (white on dark)
+  prints #ababab-ish on white, as in Chrome.
+* An 80-paragraph page (`line-height: 1.5`, `@media print` and
+  `@media screen` rules): the same page count (5), and each page's
+  first and last line at the same height within 1 px. One page breaks a
+  paragraph two-and-one (orphans win), and one moves a two-line
+  paragraph to the next page. `pageRanges: "2-3"` gives 2 pages.
+* Chrome's print viewport, read with a ladder of `@media print and
+  (min-width: …)` rules: 720 px for A4 with 0.4 in margins; 712 px for
+  8 in paper with 0.3 in margins.
+
+*Dialog.* Call `print()` from a page with a script, then capture the
+window (`screencapture -l`) and compare it with Chrome's `chrome://print`
+at 1200×713:
+* the "Print" title centred at y 36; Destination, Pages and Layout
+  rows at 91, 195 and 249; More settings at 322;
+* Cancel and Save 42 px from the bottom.
+
+Over DevTools, in the preview page, check that:
+* Landscape and More settings work;
+* a Custom range past the last page shows the error and disables Save;
+* Cancel returns the same document, its script state kept;
+* navigating while the preview shows loads the new page, laid out for
+  the screen.
+
+The save panel is left to a person to try.
 **Bookmarks bar against Chrome** (ADR-0047).
 1. Seed a scratch Chrome profile with a `Default/Bookmarks` file and a
    `Default/Preferences` containing `{"bookmark_bar":

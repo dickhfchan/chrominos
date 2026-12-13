@@ -2365,7 +2365,7 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -2657,7 +2657,7 @@ mod tests {
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
         let sheets = [Arc::new(Stylesheet::parse("noscript { display: block !important }"))];
         for (scripting, shown) in [(false, true), (true, false)] {
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting, undisplayed: false, container_sizes: None };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting, undisplayed: false, container_sizes: None };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
         }
     }
@@ -2672,7 +2672,7 @@ mod tests {
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
         ))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");
@@ -2688,7 +2688,7 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse(&format!("<html><body>{html}</body></html>"));
         doc.quirks_mode = quirks;
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -2937,7 +2937,7 @@ mod tests {
                         None => doc.append_text(n, "t"),
                     },
                 }
-                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
                 let full = compute_styles(&doc, &ctx);
                 let cached = compute_styles_cached(&doc, &ctx, &mut cache);
                 if let Some(d) = difference(&doc, &full, &cached) {
@@ -2947,7 +2947,7 @@ mod tests {
                 computed += cache.computed;
             }
             // Nothing changed: nothing is computed.
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0 }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
             let again = compute_styles_cached(&doc, &ctx, &mut cache);
             assert!(difference(&doc, &compute_styles(&doc, &ctx), &again).is_none());
             assert_eq!(cache.computed, 0, "seed {seed}");

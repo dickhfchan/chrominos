@@ -15,6 +15,7 @@ pub const NEW_TAB_URL: &str = "chrominos://newtab/";
 
 /// chrominos://settings: Settings, with Delete browsing data (ADR-0042).
 const SETTINGS_HTML: &str = include_str!("webui/settings.html");
+const PRINT_HTML: &str = include_str!("webui/print.html");
 /// `chrominos://downloads` (ADR-0043).
 const DOWNLOADS_HTML: &str = include_str!("webui/downloads.html");
 /// `chrominos://history` (ADR-0044).
@@ -106,6 +107,8 @@ pub fn internal_page(url: &Url, viewport: Viewport) -> Page {
         Some("history") => HISTORY_HTML,
         Some("bookmarks") => BOOKMARKS_HTML,
         Some("newtab") => NEW_TAB_HTML,
+        // Only as the print preview of a tab (`Browser::print`).
+        Some("print") => return error_page(url, "ERR_INVALID_URL", viewport),
         _ => return error_page(url, "ERR_INVALID_URL", viewport),
     };
     Page::from_html(html, Some(url.clone()), viewport)
@@ -150,6 +153,9 @@ pub struct Tab {
     pub favicon: Option<std::sync::Arc<chrominos_gfx::Bitmap>>,
     /// The navigation whose page `favicon` belongs to.
     favicon_nav: u64,
+    /// While the print preview shows in the tab's place (ADR-0049): the
+    /// document's page, held aside, and where it was scrolled.
+    pub printing: Option<(PageHost, f32)>,
 }
 
 impl Tab {
@@ -164,7 +170,7 @@ impl Tab {
     /// the address bar follows the page.
     pub fn sync_url_from_page(&mut self) {
         let Some(u) = self.page.as_ref().and_then(|h| h.view().url.clone()) else { return };
-        if self.loading {
+        if self.loading || self.printing.is_some() {
             return; // the page is a preview or about to be replaced
         }
         if let Some(cur) = self.history.get_mut(self.index)
@@ -177,7 +183,10 @@ impl Tab {
     /// The title shown in the tab strip.
     #[must_use]
     pub fn title(&self) -> String {
-        let t = self.page.as_ref().map(|h| h.view().title.clone()).unwrap_or_default();
+        // While printing, the document's (the preview is not a page of
+        // the tab's own, as in Chrome).
+        let page = self.printing.as_ref().map(|(h, _)| h).or(self.page.as_ref());
+        let t = page.map(|h| h.view().title.clone()).unwrap_or_default();
         if !t.is_empty() {
             return t;
         }
@@ -262,7 +271,7 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, pending_url: None, previewing: false, favicon: None, favicon_nav: 0 });
+        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, pending_url: None, previewing: false, favicon: None, favicon_nav: 0, printing: None });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
     }
@@ -271,6 +280,9 @@ impl Browser {
     pub fn close_tab(&mut self, i: usize) -> bool {
         if i >= self.tabs.len() {
             return true;
+        }
+        if self.tabs[i].printing.is_some() {
+            crate::print::end();
         }
         self.tabs.remove(i);
         if self.tabs.is_empty() {
@@ -283,6 +295,9 @@ impl Browser {
     }
 
     fn request(&mut self, url: Url) -> LoadRequest {
+        // Navigating ends a print preview (Chrome closes it).
+        let active = self.tabs[self.active].id;
+        self.end_print(active);
         let nav_id = self.alloc_id();
         let viewport = self.viewport;
         let tab = &mut self.tabs[self.active];
@@ -424,6 +439,46 @@ impl Browser {
     pub fn reload(&mut self) -> Option<LoadRequest> {
         let url = self.active_tab().url()?.clone();
         Some(self.request(url))
+    }
+
+    /// Opens the print preview over the active tab (⌘P, ADR-0049): the
+    /// tab's page is held aside and `chrominos://print` shows in its place.
+    /// `begin` gets a handle to the document's page before the preview
+    /// loads (its script asks for the pages at once). Returns `false`
+    /// when there is nothing to print (no page yet, a load under way, or
+    /// already printing).
+    pub fn print(&mut self, begin: impl FnOnce(crate::renderer::PageHandle)) -> bool {
+        let viewport = self.viewport;
+        let sink = self.sink.clone();
+        let tab = &mut self.tabs[self.active];
+        if tab.printing.is_some() || tab.loading {
+            return false;
+        }
+        let Some(doc) = tab.page.take() else { return false };
+        begin(doc.handle());
+        let url = Url::parse("chrominos://print/").expect("valid");
+        let preview = Page::from_html(PRINT_HTML, Some(url), viewport);
+        tab.page = Some(PageHost::new(preview, sink));
+        tab.printing = Some((doc, tab.scroll_y));
+        tab.scroll_y = 0.0;
+        true
+    }
+
+    /// Closes tab `tab_id`'s print preview: its page comes back as it was.
+    /// Returns whether it was printing.
+    pub fn end_print(&mut self, tab_id: u64) -> bool {
+        let viewport = self.viewport;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return false };
+        let Some((doc, scroll)) = tab.printing.take() else { return false };
+        crate::print::end();
+        // The document may have been laid out for a window size since.
+        doc.send(move |p, _| {
+            p.set_viewport(viewport);
+            PageAction::Ignored
+        });
+        tab.page = Some(doc);
+        tab.scroll_y = scroll;
+        true
     }
 
     /// Shows an early preview of navigation `nav_id` while it keeps

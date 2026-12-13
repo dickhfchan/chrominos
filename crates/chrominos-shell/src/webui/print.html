@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Print</title>
+<style>
+  /* chrominos://print (Chrome's print preview, chrome://print, ADR-0049):
+     the pages on the left, the settings on the right. Sizes and colours
+     measured from Chrome at 1200×713. */
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font: 13px system-ui, sans-serif; color: #1f1f1f; display: flex; overflow: hidden; }
+  svg { display: block; }
+  #preview { flex: 1; min-width: 0; height: 100%; background: #dadce0; border-right: 1px solid #eaecef; overflow: auto; position: relative; }
+  #pages { display: flex; flex-direction: column; align-items: center; padding: 16px 0; }
+  #pages img { display: block; margin-bottom: 16px; background: #fff; box-shadow: 0 1px 3px rgba(60, 64, 67, 0.3), 0 4px 8px 3px rgba(60, 64, 67, 0.15); }
+  #message { position: absolute; left: 0; right: 0; top: 50%; text-align: center; color: #1f1f1f; margin-top: -8px; }
+  #sidebar { width: 384px; flex: none; height: 100%; display: flex; flex-direction: column; background: #fff; }
+  #settings { flex: 1; overflow: auto; }
+  .head { display: flex; align-items: baseline; justify-content: space-between; padding: 24px 24px 0; height: 64px; }
+  .head h1 { margin: 0; font-size: 16px; font-weight: 400; line-height: 24px; }
+  #count { color: #474747; }
+  .row { display: flex; align-items: center; justify-content: space-between; padding: 0 24px; min-height: 54px; }
+  .row .label { font-size: 13px; }
+  .indent { padding: 0 24px 8px 168px; }
+  /* Chrome's md-select: a box with the value and a ▾. */
+  .select { position: relative; width: 192px; height: 36px; border: 1px solid #c4c7c5; border-radius: 8px; display: flex; align-items: center; padding: 0 26px 0 10px; font-size: 13px; cursor: pointer; flex: none; white-space: nowrap; }
+  .select > span { overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; }
+  .select > span svg { width: 16px; height: 18px; margin: 0 12px 0 0; fill: #747775; }
+  .select::after { content: ''; position: absolute; right: 10px; top: 15px; border: 4px solid transparent; border-top: 5px solid #474747; }
+  .options { position: absolute; left: -1px; top: 36px; width: 192px; max-height: 300px; overflow: auto; background: #fff; border-radius: 4px; box-shadow: 0 2px 6px 2px rgba(0, 0, 0, 0.15), 0 1px 2px rgba(0, 0, 0, 0.3); padding: 4px 0; z-index: 2; display: none; }
+  .select.open .options { display: block; }
+  .options div { padding: 0 10px; line-height: 28px; }
+  .options div:hover { background: #f2f2f2; }
+  .options div.chosen { background: #d3e3fd; }
+  .link { color: #0b57d0; font-weight: 500; cursor: pointer; font-size: 14px; }
+  .see-more { display: flex; justify-content: flex-end; padding: 0 40px 0 0; height: 50px; align-items: center; }
+  input[type=text] { width: 192px; height: 36px; border: 1px solid #c4c7c5; border-radius: 8px; padding: 0 10px; font: 13px system-ui, sans-serif; color: #1f1f1f; outline: none; }
+  input[type=text]:focus { border: 2px solid #0b57d0; padding: 0 9px; }
+  input.invalid { border-color: #b3261e; }
+  .error { color: #b3261e; font-size: 12px; padding-top: 4px; }
+  hr { border: 0; border-top: 1px solid #e3e3e3; margin: 9px 0 0; }
+  .more { display: flex; align-items: center; justify-content: space-between; padding: 0 24px; height: 72px; cursor: pointer; font-size: 14px; }
+  .more svg { width: 20px; height: 20px; fill: #1f1f1f; margin-right: -8px; }
+  .more.open svg { transform: rotate(180deg); }
+  .check { display: flex; align-items: center; gap: 12px; cursor: pointer; height: 32px; }
+  .box { width: 16px; height: 16px; border: 2px solid #474747; border-radius: 2px; }
+  .check.on .box { background: #0b57d0; border-color: #0b57d0; }
+  .check.on .box::after { content: ''; display: block; width: 4px; height: 8px; margin: 0 0 0 4px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  .buttons { display: flex; justify-content: flex-end; gap: 8px; padding: 0 24px 24px; }
+  button { height: 36px; border-radius: 18px; font: 500 14px system-ui, sans-serif; padding: 0 16px; cursor: pointer; }
+  #cancel { border: 1px solid #a8c7fa; background: #fff; color: #0b57d0; }
+  #go { border: 0; background: #0b57d0; color: #fff; }
+  #go:disabled { background: #e3e3e3; color: #a8a8a8; cursor: default; }
+</style>
+</head>
+<body>
+  <div id="preview"><div id="pages"></div><div id="message">Loading preview ...</div></div>
+  <div id="sidebar">
+    <div id="settings">
+      <div class="head"><h1>Print</h1><span id="count"></span></div>
+      <div class="row"><span class="label">Destination</span><div class="select" id="destination"></div></div>
+      <div class="see-more"><span class="link" id="see-more">See more</span></div>
+      <div class="row"><span class="label">Pages</span><div class="select" id="pages-select"></div></div>
+      <div class="indent" id="custom" hidden><input type="text" id="ranges" placeholder="e.g. 1-5, 8, 11-13"><div class="error" id="ranges-error" hidden>Invalid page range, use e.g. 1-5, 8, 11-13</div></div>
+      <div class="row"><span class="label">Layout</span><div class="select" id="layout"></div></div>
+      <hr>
+      <div class="more" id="more"><span>More settings</span><svg viewBox="0 0 24 24"><path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg></div>
+      <div id="more-settings" hidden>
+        <div class="row"><span class="label">Paper size</span><div class="select" id="paper"></div></div>
+        <div class="row"><span class="label">Margins</span><div class="select" id="margins"></div></div>
+        <div class="row"><span class="label">Scale</span><div class="select" id="scale"></div></div>
+        <div class="indent" id="custom-scale" hidden><input type="text" id="scale-value" value="100"></div>
+        <div class="row" style="align-items:flex-start;padding-top:12px"><span class="label">Options</span><div style="width:192px"><div class="check" id="headers"><div class="box"></div><span>Headers and footers</span></div></div></div>
+      </div>
+    </div>
+    <div class="buttons"><button id="cancel">Cancel</button><button id="go">Save</button></div>
+  </div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const send = (name, args) => (globalThis.chrominos ? chrominos.send(name, args) : null);
+  const info = send('print.get', {}) || { papers: ['A4'], paper: 0, printers: [] };
+  const PDF = '';
+  const state = { printer: PDF, paper: info.paper, landscape: false, margins: true, scale: 1, headers: true, pages: null, customScale: false };
+  const doc = '<svg viewBox="0 0 16 20"><path d="M10 0H2C.9 0 0 .9 0 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V6l-6-6zm4 18H2V2h7v5h5v11z"/></svg>';
+
+  const select = (el, options, value, onPick) => {
+    el.textContent = '';
+    const shown = document.createElement('span');
+    const pick = options.find(([v]) => v === value) || options[0];
+    if (pick[2]) shown.innerHTML = pick[2];
+    shown.append(pick[1]);
+    const list = document.createElement('div');
+    list.className = 'options';
+    for (const [v, label] of options) {
+      const o = document.createElement('div');
+      o.textContent = label;
+      if (v === value) o.className = 'chosen';
+      o.addEventListener('click', (e) => { e.stopPropagation(); el.classList.remove('open'); onPick(v); });
+      list.append(o);
+    }
+    el.append(shown, list);
+    el.onclick = (e) => { e.stopPropagation(); const was = el.classList.contains('open'); closeSelects(); if (!was) el.classList.add('open'); };
+  };
+  const closeSelects = () => { for (const s of document.querySelectorAll('.select.open')) s.classList.remove('open'); };
+  document.addEventListener('click', closeSelects);
+
+  const options = () => ({ printer: state.printer, paper: state.paper, landscape: state.landscape, margins: state.margins, scale: state.scale, headers: state.headers, pages: state.pages });
+
+  let total = 0;
+  let valid = true;
+  const preview = () => {
+    const r = send('print.preview', options());
+    const pages = $('pages');
+    pages.textContent = '';
+    if (!r || r.error) { $('message').textContent = 'Print preview failed.'; $('message').hidden = false; return; }
+    total = r.total;
+    valid = !r.invalid;
+    $('ranges').classList.toggle('invalid', !valid);
+    $('ranges-error').hidden = valid;
+    $('go').disabled = !valid;
+    if (!valid) return;
+    $('message').hidden = true;
+    // Each page fits the preview, as Chrome's viewer fits a page.
+    const area = $('preview');
+    const k = Math.min((area.clientWidth - 64) / r.width, (area.clientHeight - 32) / r.height);
+    for (const src of r.images) {
+      const img = document.createElement('img');
+      img.src = src;
+      img.style.width = `${Math.floor(r.width * k)}px`;
+      img.style.height = `${Math.floor(r.height * k)}px`;
+      pages.append(img);
+    }
+    const n = r.pages.length;
+    $('count').textContent = state.printer === PDF ? `${n} ${n === 1 ? 'page' : 'pages'}` : `${n} ${n === 1 ? 'sheet' : 'sheets'} of paper`;
+  };
+  // The preview is made after the dialog shows (it takes a moment).
+  const refresh = () => { $('message').textContent = 'Loading preview ...'; setTimeout(preview, 0); };
+
+  const render = () => {
+    const dests = [[PDF, 'Save as PDF', doc], ...info.printers.map((p) => [p, p])];
+    select($('destination'), dests, state.printer, (v) => { state.printer = v; render(); refresh(); });
+    $('go').textContent = state.printer === PDF ? 'Save' : 'Print';
+    select($('pages-select'), [['all', 'All'], ['custom', 'Custom']], state.pages === null ? 'all' : 'custom', (v) => {
+      state.pages = v === 'all' ? null : ($('ranges').value || '');
+      render();
+      if (v === 'custom') $('ranges').focus(); else refresh();
+    });
+    $('custom').hidden = state.pages === null;
+    select($('layout'), [[false, 'Portrait'], [true, 'Landscape']], state.landscape, (v) => { state.landscape = v; render(); refresh(); });
+    select($('paper'), info.papers.map((p, i) => [i, p]), state.paper, (v) => { state.paper = v; render(); refresh(); });
+    select($('margins'), [[true, 'Default'], [false, 'None']], state.margins, (v) => { state.margins = v; render(); refresh(); });
+    select($('scale'), [[false, 'Default'], [true, 'Custom']], state.customScale, (v) => {
+      state.customScale = v;
+      state.scale = v ? Math.min(200, Math.max(10, Number($('scale-value').value) || 100)) / 100 : 1;
+      render();
+      refresh();
+    });
+    $('custom-scale').hidden = !state.customScale;
+    $('headers').classList.toggle('on', state.headers);
+  };
+
+  $('ranges').addEventListener('change', () => { state.pages = $('ranges').value; refresh(); });
+  $('ranges').addEventListener('keydown', (e) => { if (e.key === 'Enter') { state.pages = $('ranges').value; refresh(); } });
+  $('scale-value').addEventListener('change', () => { state.scale = Math.min(200, Math.max(10, Number($('scale-value').value) || 100)) / 100; refresh(); });
+  $('headers').addEventListener('click', () => { state.headers = !state.headers; render(); refresh(); });
+  $('more').addEventListener('click', () => { const open = $('more-settings').hidden; $('more-settings').hidden = !open; $('more').classList.toggle('open', open); });
+  $('see-more').addEventListener('click', (e) => { e.stopPropagation(); $('destination').click(); });
+  $('cancel').addEventListener('click', () => send('print.cancel', {}));
+  $('go').addEventListener('click', () => {
+    if (!valid) return;
+    $('go').disabled = true;
+    send(state.printer === PDF ? 'print.save' : 'print.print', options());
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { if (document.querySelector('.select.open')) closeSelects(); else send('print.cancel', {}); }
+  });
+
+  render();
+  refresh();
+</script>
+</body>
+</html>

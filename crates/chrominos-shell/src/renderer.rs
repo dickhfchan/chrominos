@@ -215,6 +215,13 @@ impl PageHost {
         rx.recv().ok()
     }
 
+    /// A handle that runs jobs on the page's thread from other threads
+    /// (the print preview's page asks the document it prints, ADR-0049).
+    #[must_use]
+    pub fn handle(&self) -> PageHandle {
+        PageHandle { tx: self.tx.clone() }
+    }
+
     /// Waits until the page has done what was sent before.
     #[cfg(test)]
     pub fn sync(&self) {
@@ -227,6 +234,27 @@ impl PageHost {
         let (tx, rx) = mpsc::channel();
         let _ = self.tx.send(Msg::Give(tx));
         drop(self);
+        rx.recv().ok()
+    }
+}
+
+/// [`PageHost::handle`]: jobs for a page's thread, from any thread. The
+/// page lives while its host does; after that, calls return `None`.
+#[derive(Clone)]
+pub struct PageHandle {
+    tx: mpsc::Sender<Msg>,
+}
+
+impl PageHandle {
+    /// Runs `f` on the page's thread and waits for its result.
+    pub fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Page) -> R + Send + 'static) -> Option<R> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Msg::Job(Box::new(move |p, _| {
+                let _ = tx.send(f(p));
+                PageAction::Ignored
+            })))
+            .ok()?;
         rx.recv().ok()
     }
 }

@@ -150,7 +150,7 @@ impl chrominos_js::LayoutProvider for Shared {
         let sheets = gather_stylesheets(doc, i.base.as_ref(), &mut i.sheets);
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (i.viewport.width as f32, i.viewport.height as f32);
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h }, scripting: true, undisplayed: true, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h, print: false }, scripting: true, undisplayed: true, container_sizes: None };
         // Images scripts decoded size their boxes too.
         let mut images = i.images.clone();
         #[allow(clippy::cast_precision_loss)]

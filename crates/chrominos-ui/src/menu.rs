@@ -139,6 +139,7 @@ impl MenuCommand {
                 | Self::Downloads
                 | Self::History
                 | Self::Find
+                | Self::Print
                 | Self::BookmarkThisTab
                 | Self::ShowBookmarksBar
                 | Self::BookmarkManager

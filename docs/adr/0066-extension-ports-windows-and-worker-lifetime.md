@@ -7,7 +7,8 @@
 ADR-0060 gave extensions one-off messages (`runtime.sendMessage`,
 `tabs.sendMessage`) but no long-lived connections. `runtime.connect`
 threw. Extensions that keep a channel open between a content script, the
-popup and the background worker could not run.
+popup and the background worker could not run. There was no
+`chrome.windows` either, though tabs already carried a `windowId`.
 
 Chrome's behaviour was recorded with test extensions in a scratch headless
 Chrome (TESTING › Extensions against Chrome). The extensions and Chrome's
@@ -75,6 +76,47 @@ answers are kept in `crates/chrominos-js/tests/extensions/`.
   * `… Unexpected property: 'x'.`
   * `… Invalid extension id: 'x'`
 
+### Windows
+* **One window.** Chrominos has a single browser window. `chrome.windows`
+  describes it as Chrome describes a window:
+  * `id` 1, `type` `normal`, `state`, `focused`;
+  * `left`, `top`, `width` and `height`: its outer frame in CSS pixels;
+  * `incognito` and `alwaysOnTop` false;
+  * `tabs` only when `populate` is asked for.
+* **Reporting.** The shell reports the window to
+  `extension_api::update_window` on every refresh, on focus changes, and
+  on moves and resizes. Its tabs carry the same id as `windowId`.
+  `WINDOW_ID_CURRENT` (-2) names it wherever a window id is taken,
+  including `tabs.query`; `WINDOW_ID_NONE` is -1.
+* **Reading.** `get`, `getCurrent`, `getLastFocused` and `getAll`
+  (`populate`, `windowTypes`) answer at once. An unknown id gives "No
+  window with id: N." through `lastError` or a rejection.
+* **`update`.** It runs on the main thread: `focused` raises the window,
+  `state` minimises, maximises or makes it full screen, the bounds move
+  and size it, and `drawAttention` asks the dock for attention. It answers
+  with the window as it now is.
+* **`create`.** It opens its tabs in the one window, through the same
+  request `tabs.create` makes, one tab per URL in order (relative URLs are
+  the extension's). With `tabId`, that tab is selected. It answers with
+  the window and the new tabs, which carry Chrome's `pendingUrl`.
+* **`remove`.** It closes the window, as closing it by hand does: the
+  browser quits.
+* **Events.** `onFocusChanged` fires with the window's id when it gains
+  the focus and with `WINDOW_ID_NONE` when the browser loses it.
+  `onBoundsChanged` fires with the window when it moves or is resized.
+* **Argument checks.** These are Chrome's. For example, `windows.get('x')`
+  gives "Error in invocation of windows.get(integer windowId, optional
+  windows.QueryOptions queryOptions, optional function callback): No
+  matching signature.", and an unknown property in `createData` gives
+  "Unexpected property: 'urll'."
+* **Not as Chrome.** With one window:
+  * `create` gives no second window, no `onCreated`, and no focus change;
+  * `remove` of that window quits;
+  * `onCreated` and `onRemoved` never fire.
+
+  `windows_as_in_chrome` names these lines and holds Chrominos to its own
+  answers there.
+
 ### The clock after load
 Recording the ports cases showed a fault in the engine's timers. After load,
 the prelude's clock (`vnow`, which `performance.now()` also reads) moved
@@ -95,5 +137,7 @@ using a `__setNow(t)` hook (it never moves the clock back).
   not ordered against a message on another, as in Chrome.
 * **Timers after load count from the moment they are set.** This affects
   every page, not only extensions.
+* Extensions that read or focus the window (`windows.getCurrent`,
+  `getLastFocused`, `update({focused: true})`) get Chrome's answers.
 * **Not done:** `runtime.onConnectExternal`, `connectNative` and
   structured-clone messaging, which Chrome has only behind a flag.

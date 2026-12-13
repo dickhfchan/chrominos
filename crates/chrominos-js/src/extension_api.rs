@@ -585,6 +585,106 @@ pub fn update_tabs(tabs: Vec<TabInfo>) {
     }
 }
 
+/// The browser window, as the embedder reports it ([`update_window`]).
+/// Chrominos has one window; its tabs carry its id as `windowId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// The window's id (the tabs' `window_id`).
+    pub id: u64,
+    /// Its outer frame on screen, in CSS pixels.
+    pub left: i32,
+    /// Top edge.
+    pub top: i32,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+    /// Whether it has the keyboard focus.
+    pub focused: bool,
+    /// `normal`, `minimized`, `maximized` or `fullscreen`.
+    pub state: String,
+}
+
+static WINDOW: Mutex<Option<WindowInfo>> = Mutex::new(None);
+
+/// Chrome's `windows.WINDOW_ID_NONE` and `WINDOW_ID_CURRENT`.
+const WINDOW_ID_NONE: i64 = -1;
+const WINDOW_ID_CURRENT: i64 = -2;
+
+/// The window now: the embedder's, or, before it reports one, the window
+/// its tabs name.
+fn current_window() -> Option<WindowInfo> {
+    if let Some(w) = lock(&WINDOW).clone() {
+        return Some(w);
+    }
+    let tabs = lock(&TABS);
+    let t = tabs.first()?;
+    Some(WindowInfo { id: t.window_id, left: 0, top: 0, width: t.width, height: t.height, focused: true, state: "normal".into() })
+}
+
+/// The `windows.Window` extension `ext` sees; with `populate`, its tabs.
+fn window_json(w: &WindowInfo, populate: bool, ext: Option<&Extension>) -> Value {
+    let mut v = json!({
+        "alwaysOnTop": false, "focused": w.focused, "height": w.height, "id": w.id, "incognito": false,
+        "left": w.left, "state": w.state, "top": w.top, "type": "normal", "width": w.width,
+    });
+    if populate {
+        v["tabs"] = Value::Array(lock(&TABS).iter().filter(|t| t.window_id == w.id).map(|t| tab_json(t, ext)).collect());
+    }
+    v
+}
+
+/// The embedder's window now. A change of focus reaches extensions as
+/// `windows.onFocusChanged` (`WINDOW_ID_NONE` when the browser loses it),
+/// a change of bounds as `windows.onBoundsChanged`.
+pub fn update_window(w: WindowInfo) {
+    let old = lock(&WINDOW).replace(w.clone());
+    if old.as_ref() == Some(&w) {
+        return;
+    }
+    let mut events: Vec<(&str, Value)> = Vec::new();
+    if old.as_ref().is_some_and(|o| o.focused != w.focused) {
+        #[allow(clippy::cast_possible_wrap)]
+        events.push(("windows.onFocusChanged", json!([if w.focused { w.id as i64 } else { WINDOW_ID_NONE }])));
+    }
+    if old.as_ref().is_some_and(|o| (o.left, o.top, o.width, o.height) != (w.left, w.top, w.width, w.height)) {
+        events.push(("windows.onBoundsChanged", Value::Null));
+    }
+    for e in extensions::installed().into_iter().filter(|e| e.enabled) {
+        for (name, args) in &events {
+            let args = if args.is_null() { json!([window_json(&w, false, Some(&e.extension))]) } else { args.clone() };
+            event_to_extension(&e.extension.id, name, &args, false);
+        }
+    }
+}
+
+type TabsDone = Box<dyn FnOnce(Result<Vec<Value>, String>) + Send>;
+
+/// Asks the embedder for `reqs` (`tabs` operations) one after another;
+/// `done` gets the tabs they gave.
+fn open_tabs(ext: String, mut reqs: std::collections::VecDeque<(&'static str, Value)>, mut tabs: Vec<Value>, done: TabsDone) {
+    let Some((op, args)) = reqs.pop_front() else { return done(Ok(tabs)) };
+    let Some(browser) = BROWSER.get() else { return done(Err("No browser".into())) };
+    let id = ext.clone();
+    browser(BrowserRequest {
+        ext,
+        op: op.into(),
+        args,
+        done: Box::new(move |r| match r {
+            Ok(v) => {
+                tabs.push(v.as_u64().and_then(|t| tab(t, &id)).unwrap_or(v));
+                open_tabs(id, reqs, tabs, done);
+            }
+            Err(e) => done(Err(e)),
+        }),
+    });
+}
+
+/// The window `id` names (`WINDOW_ID_CURRENT` is the current one).
+fn window_by_id(id: i64) -> Option<WindowInfo> {
+    current_window().filter(|w| id == WINDOW_ID_CURRENT || i64::try_from(w.id).is_ok_and(|i| i == id))
+}
+
 /// Whether `t` passes a `tabs.query` filter.
 fn tab_matches(t: &TabInfo, q: &Value, ext: &Extension) -> bool {
     let bool_is = |k: &str, v: bool| q[k].as_bool().is_none_or(|want| want == v);
@@ -1064,6 +1164,61 @@ pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
             }
             Value::Null
         }
+        "windows.get" | "windows.getCurrent" | "windows.getLastFocused" => {
+            let w = if name == "windows.get" { args["windowId"].as_i64().and_then(window_by_id) } else { current_window() };
+            w.map_or(Value::Null, |w| window_json(&w, args["populate"] == true, Some(&ext)))
+        }
+        "windows.getAll" => {
+            let normal = args["windowTypes"].as_array().is_none_or(|t| t.iter().any(|t| t == "normal"));
+            Value::Array(current_window().filter(|_| normal).map(|w| window_json(&w, args["populate"] == true, Some(&ext))).into_iter().collect())
+        }
+        "windows.create" => {
+            let props = &args["props"];
+            // Chrominos has one window: the new window's tabs open in it.
+            let urls: Vec<Value> = match &props["url"] {
+                Value::String(u) => vec![json!(u)],
+                Value::Array(a) => a.clone(),
+                _ => vec![Value::Null],
+            };
+            let reqs = if props["tabId"].is_u64() {
+                std::iter::once(("update", json!({"tabId": props["tabId"], "props": {"active": true}}))).collect()
+            } else {
+                urls.into_iter()
+                    .map(|u| u.as_str().filter(|u| Url::parse(u).is_err()).and_then(|u| ext.url(u)).map_or(u, |abs| json!(abs.as_str())))
+                    .map(|u| ("create", json!({"props": {"url": u, "active": true}})))
+                    .collect()
+            };
+            let ext_id = id.to_owned();
+            open_tabs(id.to_owned(), reqs, Vec::new(), Box::new(move |r| {
+                let ext = extensions::enabled(&ext_id);
+                reply(ctx, req, r.and_then(|tabs| {
+                    let w = current_window().ok_or_else(|| "No current window".to_owned())?;
+                    let mut v = window_json(&w, false, ext.as_deref());
+                    v["tabs"] = Value::Array(tabs);
+                    Ok(v)
+                }));
+            }));
+            Value::Null
+        }
+        "windows.update" | "windows.remove" => {
+            let wid = args["windowId"].as_i64().unwrap_or(WINDOW_ID_NONE);
+            let (Some(browser), Some(w)) = (BROWSER.get(), window_by_id(wid)) else {
+                reply(ctx, req, Err(format!("No window with id: {wid}.")));
+                return Value::Null;
+            };
+            let op = if name == "windows.update" { "windowUpdate" } else { "windowRemove" };
+            let ext_id = id.to_owned();
+            browser(BrowserRequest {
+                ext: id.to_owned(),
+                op: op.into(),
+                args: json!({"windowId": w.id, "props": args["props"]}),
+                done: Box::new(move |r| {
+                    let ext = extensions::enabled(&ext_id);
+                    reply(ctx, req, r.map(|_| if op == "windowUpdate" { current_window().map_or(Value::Null, |w| window_json(&w, false, ext.as_deref())) } else { Value::Null }));
+                }),
+            });
+            Value::Null
+        }
         "runtime.openOptionsPage" => {
             if let (Some(browser), Some(url)) = (BROWSER.get(), ext.options_page.as_deref().and_then(|p| ext.url(p))) {
                 browser(BrowserRequest { ext: id.to_owned(), op: "create".into(), args: json!({"props": {"url": url.as_str()}}), done: Box::new(move |_| reply(ctx, req, Ok(Value::Null))) });
@@ -1303,6 +1458,87 @@ mod tests {
         assert_eq!(text(&doc, "out"), include_str!("../tests/extensions/ports/expected-close.txt").trim_end());
         stop_background(&id);
         extensions::uninstall(&id);
+    }
+
+    /// A browser of one window for `chrome.tabs` and `chrome.windows`,
+    /// as the shell answers them.
+    fn fake_browser() {
+        set_browser(|r| {
+            let result = match r.op.as_str() {
+                "create" => {
+                    let url = r.args["props"]["url"].as_str().unwrap_or("chrome://newtab/").to_owned();
+                    let mut tabs = lock(&TABS).clone();
+                    let id = 100 + tabs.iter().map(|t| t.id).max().unwrap_or(0);
+                    tabs.iter_mut().for_each(|t| t.active = false);
+                    tabs.push(TabInfo { id, index: tabs.len(), url: url.clone(), active: true, ..tab_info(id, &url) });
+                    update_tabs(tabs);
+                    let mut t = tab(id, &r.ext).unwrap_or_default();
+                    t["pendingUrl"] = json!(url);
+                    t["status"] = json!("loading");
+                    t["url"] = json!("");
+                    Ok(t)
+                }
+                "remove" => {
+                    let ids: Vec<u64> = r.args["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    let mut tabs = lock(&TABS).clone();
+                    tabs.retain(|t| !ids.contains(&t.id));
+                    update_tabs(tabs);
+                    Ok(Value::Null)
+                }
+                "update" => Ok(r.args["tabId"].clone()),
+                "windowUpdate" => {
+                    if r.args["props"]["focused"] == true {
+                        update_window(WindowInfo { focused: true, ..current_window().unwrap_or_else(|| unreachable!()) });
+                    }
+                    Ok(Value::Null)
+                }
+                _ => Ok(Value::Null),
+            };
+            (r.done)(result);
+        });
+    }
+
+    /// `chrome.windows`, case for case as Chrome answered them
+    /// (`tests/extensions/windows/expected.txt`), but for what a browser
+    /// of one window does differently: `windows.create` opens its tabs in
+    /// that window, so no window is created or removed.
+    #[test]
+    fn windows_as_in_chrome() {
+        let _serial = lock(&TAB_TESTS);
+        fake_browser();
+        let id = install("windows", &[
+            ("manifest.json", include_str!("../tests/extensions/windows/manifest.json")),
+            ("bg.js", include_str!("../tests/extensions/windows/bg.js")),
+        ]);
+        update_tabs(vec![tab_info(41, "file:///chrominos-ext-windows/w.html")]);
+        let window = WindowInfo { id: 1, left: 0, top: 0, width: 1200, height: 860, focused: true, state: "normal".into() };
+        update_window(window.clone());
+        start_background(&id, None);
+        let page = std::thread::spawn({
+            let id = id.clone();
+            move || {
+                live_page(&format!("chrome-extension://{id}/run.html"), "<p id=stage></p><pre id=out></pre><script>chrome.runtime.sendMessage('run').then(async (r) => { document.getElementById('stage').textContent = 'ran'; let e = ''; while (!e.includes('focus')) { await new Promise((ok) => setTimeout(ok, 20)); e = await chrome.runtime.sendMessage('events'); } document.getElementById('out').textContent = r + '\\nfocus-events=' + e; });</script>", 0)
+            }
+        });
+        // Once the cases have run, the window loses the focus.
+        std::thread::sleep(Duration::from_millis(1500));
+        update_window(WindowInfo { focused: false, ..window });
+        let out = page.join().unwrap_or_default();
+        let one_window = [
+            ("create keys=", "create keys=alwaysOnTop,focused,height,id,incognito,left,state,tabs,top,type,width tabs=1 tabWindow=true type=normal new=false pendingUrl=about:blank#w active=true index=1"),
+            ("after-create ", "after-create all=1 events="),
+            ("after-remove ", "after-remove all=1 events="),
+            ("remove-again", "remove-again=undefined"),
+        ];
+        let mut expected: Vec<String> = include_str!("../tests/extensions/windows/expected.txt")
+            .lines()
+            .map(|l| one_window.iter().find(|(p, _)| l.starts_with(p)).map_or(l, |(_, ours)| ours).to_owned())
+            .collect();
+        expected.push("focus-events=focus:none".into());
+        assert_eq!(out.lines().collect::<Vec<_>>(), expected);
+        stop_background(&id);
+        extensions::uninstall(&id);
+        *lock(&WINDOW) = None;
     }
 
     /// Tests that set the tab list (and share the ports extension) take

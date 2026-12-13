@@ -2139,6 +2139,36 @@ impl App {
             })
             .collect();
         chrominos_engine::extension_api::update_tabs(tabs);
+        self.report_window();
+    }
+
+    /// The browser window as `chrome.windows` sees it (one window, id 1,
+    /// its bounds in CSS pixels).
+    fn report_window(&self) {
+        let Some(s) = &self.state else { return };
+        let w = &s.window;
+        let k = f64::from(self.scale());
+        let pos = w.outer_position().unwrap_or_default();
+        let size = w.outer_size();
+        let state = if w.is_minimized() == Some(true) {
+            "minimized"
+        } else if w.fullscreen().is_some() {
+            "fullscreen"
+        } else if w.is_maximized() {
+            "maximized"
+        } else {
+            "normal"
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        chrominos_engine::extension_api::update_window(chrominos_engine::extension_api::WindowInfo {
+            id: 1,
+            left: (f64::from(pos.x) / k).round() as i32,
+            top: (f64::from(pos.y) / k).round() as i32,
+            width: (f64::from(size.width) / k).round() as u32,
+            height: (f64::from(size.height) / k).round() as u32,
+            focused: w.has_focus(),
+            state: state.to_owned(),
+        });
     }
 
     /// Extension `i`'s button (or its row in the menu): its popup, or
@@ -2310,6 +2340,53 @@ impl App {
                 }
                 None => Err("Could not find an active browser window.".into()),
             },
+            // `chrome.windows.update` on the one window.
+            "windowUpdate" => {
+                if let Some(s) = &self.state {
+                    let w = &s.window;
+                    let k = f64::from(self.scale());
+                    match props["state"].as_str() {
+                        Some("minimized") => w.set_minimized(true),
+                        Some("maximized") => w.set_maximized(true),
+                        Some("fullscreen" | "locked-fullscreen") => w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None))),
+                        Some("normal") => {
+                            w.set_fullscreen(None);
+                            w.set_maximized(false);
+                            w.set_minimized(false);
+                        }
+                        _ => {}
+                    }
+                    let pos = w.outer_position().unwrap_or_default();
+                    let num = |key: &str| props[key].as_f64();
+                    if num("left").is_some() || num("top").is_some() {
+                        let x = num("left").map_or(f64::from(pos.x), |v| v * k);
+                        let y = num("top").map_or(f64::from(pos.y), |v| v * k);
+                        w.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                    }
+                    if num("width").is_some() || num("height").is_some() {
+                        // The frame's size: what it adds around the content stays.
+                        let (outer, inner) = (w.outer_size(), w.inner_size());
+                        let (dw, dh) = (f64::from(outer.width) - f64::from(inner.width), f64::from(outer.height) - f64::from(inner.height));
+                        let width = num("width").map_or(f64::from(inner.width), |v| v * k - dw);
+                        let height = num("height").map_or(f64::from(inner.height), |v| v * k - dh);
+                        let _ = w.request_inner_size(PhysicalSize::new(width.max(1.0), height.max(1.0)));
+                    }
+                    if props["focused"] == true {
+                        w.focus_window();
+                    }
+                    if props["drawAttention"] == true {
+                        w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                    }
+                }
+                self.report_window();
+                Ok(serde_json::Value::Null)
+            }
+            // `chrome.windows.remove`: the window closes with its tabs.
+            "windowRemove" => {
+                (r.done)(Ok(serde_json::Value::Null));
+                event_loop.exit();
+                return;
+            }
             _ => Err("Unknown operation".into()),
         };
         (r.done)(result);
@@ -2528,7 +2605,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(PhysicalSize { .. }) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.update_viewport();
                 self.refresh();
+                self.report_window();
             }
+            WindowEvent::Focused(_) | WindowEvent::Moved(_) => self.report_window(),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {

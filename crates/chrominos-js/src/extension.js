@@ -263,6 +263,85 @@
       onActivated: ev('tabs.onActivated'),
       onRemoved: ev('tabs.onRemoved'),
     };
+    // `chrome.windows`: Chrominos's one window.
+    const winSig = {
+      get: 'windows.get(integer windowId, optional windows.QueryOptions queryOptions, optional function callback)',
+      getCurrent: 'windows.getCurrent(optional windows.QueryOptions queryOptions, optional function callback)',
+      getLastFocused: 'windows.getLastFocused(optional windows.QueryOptions queryOptions, optional function callback)',
+      getAll: 'windows.getAll(optional windows.QueryOptions queryOptions, optional function callback)',
+      create: 'windows.create(optional object createData, optional function callback)',
+      update: 'windows.update(integer windowId, object updateInfo, optional function callback)',
+      remove: 'windows.remove(integer windowId, optional function callback)',
+    };
+    const winStates = ['normal', 'minimized', 'maximized', 'fullscreen', 'locked-fullscreen'];
+    // `(id?, object?, callback?)` as the signature `fn` has: checked, with
+    // the callback split off.
+    function winArgs(fn, a, withId, objName, props, objRequired) {
+      const sig = `Error in invocation of ${winSig[fn]}`;
+      a = [...a];
+      const cb = typeof a[a.length - 1] === 'function' ? a.pop() : undefined;
+      while (a.length && a[a.length - 1] === undefined) a.pop();
+      const id = withId ? a.shift() : undefined;
+      const obj = a.shift();
+      const idOk = !withId || typeName(id) === 'integer';
+      const objOk = objName === null ? obj === undefined : (obj === undefined || obj === null) ? !objRequired : typeof obj === 'object' && !Array.isArray(obj);
+      if (a.length || !idOk || !objOk) throw new TypeError(`${sig}: No matching signature.`);
+      for (const k of Object.keys(obj || {})) {
+        const v = obj[k];
+        if (!(k in props)) throw new TypeError(`${sig}: Error at parameter '${objName}': Unexpected property: '${k}'.`);
+        if (v === undefined || v === null) continue;
+        const want = props[k];
+        if (Array.isArray(want)) {
+          if (!want.includes(v)) throw new TypeError(`${sig}: Error at parameter '${objName}': Error at property '${k}': Value must be one of ${want.join(', ')}.`);
+          continue;
+        }
+        const t = typeName(v);
+        if (want !== 'any' && t !== want && !(want === 'number' && t === 'integer')) throw new TypeError(`${sig}: Error at parameter '${objName}': Error at property '${k}': Invalid type: expected ${want}, found ${t}.`);
+      }
+      return { id, obj: obj || {}, cb };
+    }
+    const queryProps = { populate: 'boolean', windowTypes: 'array' };
+    const bounds = { left: 'integer', top: 'integer', width: 'integer', height: 'integer' };
+    const found = (v, error) => Promise.resolve(v ? { value: v } : { error });
+    const windows = {
+      WINDOW_ID_NONE: -1,
+      WINDOW_ID_CURRENT: -2,
+      WindowType: { APP: 'app', CUSTOM_TAB: 'custom-tab', DEVTOOLS: 'devtools', NORMAL: 'normal', PANEL: 'panel', POPUP: 'popup' },
+      WindowState: { FULLSCREEN: 'fullscreen', LOCKED_FULLSCREEN: 'locked-fullscreen', MAXIMIZED: 'maximized', MINIMIZED: 'minimized', NORMAL: 'normal' },
+      CreateType: { NORMAL: 'normal', PANEL: 'panel', POPUP: 'popup' },
+      get(...a) {
+        const { id: w, obj, cb } = winArgs('get', a, true, 'queryOptions', queryProps);
+        return settle(found(call('windows.get', at({ windowId: w, populate: !!obj.populate })), `No window with id: ${w}.`), cb);
+      },
+      getCurrent(...a) {
+        const { obj, cb } = winArgs('getCurrent', a, false, 'queryOptions', queryProps);
+        return settle(found(call('windows.getCurrent', at({ populate: !!obj.populate })), 'No current window'), cb);
+      },
+      getLastFocused(...a) {
+        const { obj, cb } = winArgs('getLastFocused', a, false, 'queryOptions', queryProps);
+        return settle(found(call('windows.getLastFocused', at({ populate: !!obj.populate })), 'No last-focused window'), cb);
+      },
+      getAll(...a) {
+        const { obj, cb } = winArgs('getAll', a, false, 'queryOptions', queryProps);
+        return settle(now(call('windows.getAll', at({ populate: !!obj.populate, windowTypes: obj.windowTypes }))), cb);
+      },
+      create(...a) {
+        const { obj, cb } = winArgs('create', a, false, 'createData', Object.assign({ url: 'any', tabId: 'integer', focused: 'boolean', incognito: 'boolean', type: ['normal', 'panel', 'popup'], state: winStates, setSelfAsOpener: 'boolean' }, bounds));
+        return settle(request('windows.create', at({ props: json(obj) })), cb);
+      },
+      update(...a) {
+        const { id: w, obj, cb } = winArgs('update', a, true, 'updateInfo', Object.assign({ focused: 'boolean', drawAttention: 'boolean', state: winStates }, bounds), true);
+        return settle(request('windows.update', at({ windowId: w, props: json(obj) })), cb);
+      },
+      remove(...a) {
+        const { id: w, cb } = winArgs('remove', a, true, null, {});
+        return settle(request('windows.remove', at({ windowId: w })), cb, () => undefined);
+      },
+      onCreated: ev('windows.onCreated'),
+      onRemoved: ev('windows.onRemoved'),
+      onFocusChanged: ev('windows.onFocusChanged'),
+      onBoundsChanged: ev('windows.onBoundsChanged'),
+    };
     const actionGet = (details, key) => call('action.get', at({ tabId: details && details.tabId }))[key];
     const action = {
       setBadgeText: (d, cb) => settle(now(call('action.setBadgeText', at(json(d)))), cb),
@@ -285,7 +364,7 @@
     };
     const manifest = runtime.getManifest() || {};
     const granted = new Set(manifest.permissions || []);
-    api.chrome = { runtime, storage, tabs, action, i18n, extension };
+    api.chrome = { runtime, storage, tabs, windows, action, i18n, extension };
     if (granted.has('scripting')) api.chrome.scripting = scripting;
     if (!granted.has('storage')) delete api.chrome.storage;
     if (!manifest.action) delete api.chrome.action;

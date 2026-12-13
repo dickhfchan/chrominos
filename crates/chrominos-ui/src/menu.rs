@@ -29,6 +29,8 @@ pub enum Submenu {
     MoreTools,
     /// About Chrominos and the help pages.
     Help,
+    /// Extensions: Manage Extensions, Visit Chrome Web Store.
+    Extensions,
 }
 
 /// A menu command.
@@ -50,8 +52,10 @@ pub enum MenuCommand {
     Bookmarks,
     /// Tab groups.
     TabGroups,
-    /// Extensions.
+    /// Extensions › Manage Extensions (`chrominos://extensions`).
     Extensions,
+    /// Extensions › Visit Chrome Web Store (greyed: no Web Store).
+    WebStore,
     /// Delete browsing data.
     DeleteBrowsingData,
     /// Zoom the page out one step.
@@ -143,6 +147,7 @@ impl MenuCommand {
                 | Self::Cut
                 | Self::Copy
                 | Self::Paste
+                | Self::Extensions
                 | Self::BookmarkThisTab
                 | Self::BookmarkAllTabs
                 | Self::NameWindow
@@ -219,7 +224,7 @@ const YOURS: [Row; 7] = [
     row(C::Downloads, "Downloads", Icon::Download, Keys("⌥⌘L")),
     row(C::Open(Submenu::Bookmarks), "Bookmarks and lists", Icon::Star, Chevron),
     row(C::TabGroups, "Tab groups", Icon::Grid, Chevron),
-    row(C::Extensions, "Extensions", Icon::Puzzle, Chevron),
+    row(C::Open(Submenu::Extensions), "Extensions", Icon::Puzzle, Chevron),
     row(C::DeleteBrowsingData, "Delete browsing data", Icon::Trash, Keys("⇧⌘⌫")),
 ];
 
@@ -260,6 +265,7 @@ fn submenu_rows(s: Submenu) -> &'static [Option<Row>] {
         None,
         sub(C::ReportIssue, "Report an issue…", "⌥⇧I"),
     ];
+    const EXTENSIONS: [Option<Row>; 2] = [sub(C::Extensions, "Manage Extensions", ""), sub(C::WebStore, "Visit Chrome Web Store", "")];
     const HISTORY: [Option<Row>; 1] = [sub(C::History, "History", "⌘Y")];
     const BOOKMARKS: [Option<Row>; 5] = [
         sub(C::BookmarkThisTab, "Bookmark this tab…", "⌘D"),
@@ -271,6 +277,7 @@ fn submenu_rows(s: Submenu) -> &'static [Option<Row>] {
     match s {
         Submenu::Bookmarks => &BOOKMARKS,
         Submenu::History => &HISTORY,
+        Submenu::Extensions => &EXTENSIONS,
         Submenu::FindAndEdit => &FIND,
         Submenu::CastSaveShare => &SHARE,
         Submenu::MoreTools => &TOOLS,

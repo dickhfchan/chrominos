@@ -71,6 +71,10 @@ pub(crate) struct Host {
     /// The document is one of the browser's own pages (loaded from a
     /// `chrominos:` URL): it gets `chrominos.send` (ADR-0042).
     webui: bool,
+    /// Extension mail and content scripts waiting for the prelude to take
+    /// them (`__extMail()`, `__extInject()` take no arguments, so a page
+    /// calling them cannot pass its own).
+    pub(crate) ext_queue: std::collections::VecDeque<String>,
     /// Print console output to stderr as it happens.
     pub echo: bool,
     /// The script and page time limits of this context, which the workers
@@ -182,7 +186,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -806,6 +810,37 @@ impl Host {
                 let input = serde_json::from_str(&s(1)).unwrap_or_default();
                 HostValue::String(crate::webui::call(&s(0), &input).to_string())
             }
+            // `chrome.*` for extensions (ADR-0060): the API's script, an
+            // injected stylesheet, or a call answered in `extension_api`.
+            "ext" => match s(0).as_str() {
+                "api" => HostValue::String(crate::extension_api::SOURCE.to_owned()),
+                "take" => self.ext_queue.pop_front().map_or(HostValue::Null, HostValue::String),
+                "sheet" => {
+                    let css = s(1);
+                    if matches!(arg(2), Some(HostValue::Bool(true))) {
+                        if let Some(i) = self.doc.injected_sheets.iter().position(|t| *t == css) {
+                            self.doc.injected_sheets.remove(i);
+                        }
+                    } else {
+                        self.doc.injected_sheets.push(css);
+                    }
+                    self.dirty = true;
+                    self.laid_out = None;
+                    self.style_stale = true;
+                    HostValue::Undefined
+                }
+                "world" => {
+                    crate::extension_api::add_world(self.ctx, &s(1));
+                    HostValue::Undefined
+                }
+                name => {
+                    let input = serde_json::from_str(&s(1)).unwrap_or_default();
+                    match crate::extension_api::call(self.ctx, name, &input) {
+                        serde_json::Value::Null => HostValue::Null,
+                        v => HostValue::String(v.to_string()),
+                    }
+                }
+            },
             "devtools" => {
                 self.devtools_out.push(s(0));
                 HostValue::Undefined

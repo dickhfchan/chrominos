@@ -170,7 +170,7 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda))] {
+            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda))] {
                 let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
                 global.set(scope, key.into(), function.into());
             }
@@ -294,6 +294,24 @@ fn new_realm(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArgume
     realm.set_security_token(token);
     shared.realms.borrow_mut().push(v8::Global::new(scope, realm));
     rv.set(realm.global(scope).into());
+}
+
+/// `__realmRun(global, source, name)`: runs `source` as a classic script
+/// in the realm whose global object is `global` (one `__newRealm` made),
+/// so its top-level `let`, `const` and `class` declarations stay for the
+/// realm's later scripts, as across `<script>` elements: an extension's
+/// isolated world runs its content scripts this way (ADR-0061). Returns
+/// the completion value; an exception propagates to the caller.
+fn realm_run(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let (Some(realm), Some(code), Some(name)) = (realm, args.get(1).to_string(scope), args.get(2).to_string(scope)) else { return };
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, false, None);
+    if let Some(value) = v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)) {
+        rv.set(value);
+    }
 }
 
 /// `__newHTMLDDA(prototype, call)`: an object with the [[IsHTMLDDA]]

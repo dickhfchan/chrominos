@@ -25,6 +25,8 @@ pub(crate) enum Mail {
     WorkerError(u64, String),
     /// To end `end` of channel `channel`: a message posted on its other end.
     Port { channel: u64, end: u8, data: String },
+    /// An extension's reply, message or event (JSON, ADR-0060).
+    Extension(String),
 }
 
 impl Mail {
@@ -34,6 +36,7 @@ impl Mail {
             Mail::FromWorker(w, _) => format!("from worker {w}"),
             Mail::WorkerError(w, e) => format!("error from worker {w}: {e}"),
             Mail::Port { channel, end, .. } => format!("port {channel}:{end}"),
+            Mail::Extension(_) => "extension".into(),
         }
     }
 }
@@ -134,6 +137,7 @@ pub(crate) fn end_context(ctx: u64) {
         r.live.remove(&ctx);
         r.mailboxes.remove(&ctx);
     });
+    crate::extension_api::forget(ctx);
 }
 
 /// Whether `ctx` is still live (a worker that called `close()` is not).
@@ -143,6 +147,8 @@ pub(crate) fn is_live(ctx: u64) -> bool {
 
 pub(crate) fn send(ctx: u64, mail: Mail) {
     with(|r| r.deliver(ctx, mail));
+    // An extension's background worker sleeps until it has mail.
+    crate::extension_api::wake(ctx);
 }
 
 pub(crate) fn has_mail(ctx: u64) -> bool {

@@ -24,6 +24,9 @@ impl BrowserUi {
         self.paint_bookmark_bar(&mut dl, width, &t, fonts);
         self.paint_tab_strip(&mut dl, &l, &t, fonts);
         self.paint_toolbar(&mut dl, &l, &t);
+        if let Some(e) = &l.extensions {
+            self.paint_extensions(&mut dl, e, &t, fonts);
+        }
         self.paint_omnibox(&mut dl, &l, &t, fonts);
         if let Some(pane) = &self.devtools {
             // Chrome's docked DevTools: a 1 px divider, then the front-end.
@@ -42,6 +45,8 @@ impl BrowserUi {
         self.paint_bookmark_bar_menu(&mut dl, width, &t, fonts);
         self.paint_bookmark_bubble(&mut dl, l.bookmark, &t, fonts);
         self.paint_qr_bubble(&mut dl, l.bookmark, &t, fonts);
+        self.paint_extension_popup(&mut dl, width);
+        self.paint_extensions_menu(&mut dl, width, &t, fonts);
         if self.menu_open {
             self.paint_menu(&mut dl, &l, &t, fonts);
         }

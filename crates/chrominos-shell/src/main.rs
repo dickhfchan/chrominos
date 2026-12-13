@@ -17,6 +17,7 @@ mod downloads;
 mod history;
 mod bookmarks;
 mod dialogs;
+mod extensions;
 mod prefs;
 mod print;
 mod task_manager;
@@ -47,6 +48,10 @@ struct Cli {
     /// flag of the same name does.
     #[arg(long)]
     auto_open_devtools_for_tabs: bool,
+    /// Load these unpacked extensions (comma-separated folders) for this
+    /// run, as Chromium's flag of the same name does (ADR-0062).
+    #[arg(long, value_delimiter = ',')]
+    load_extension: Vec<std::path::PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -176,7 +181,7 @@ fn main() -> ExitCode {
             // The download list beside them too (none in Incognito).
             // The download list and history beside them too (none in
             // Incognito).
-            let profile = app::Profile { downloads: cookie_file().map(|f| f.with_file_name("Downloads.json")), history: cookie_file().map(|f| f.with_file_name("History.json")), bookmarks: cookie_file().map(|f| f.with_file_name("Bookmarks")) };
+            let profile = app::Profile { downloads: cookie_file().map(|f| f.with_file_name("Downloads.json")), history: cookie_file().map(|f| f.with_file_name("History.json")), bookmarks: cookie_file().map(|f| f.with_file_name("Bookmarks")), extensions: cookie_file().and_then(|f| f.parent().map(std::path::Path::to_path_buf)), load_extensions: cli.load_extension.clone() };
             let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs, profile).map_err(|e| e.to_string()));
             chrominos_net::save_cookies();
             chrominos_engine::save_local_storage();
@@ -273,6 +278,7 @@ fn screenshot_ui(url: &str, output: &std::path::Path, width: u32, height: u32, s
         Some("help") => Some(Submenu::Help),
         Some("history") => Some(Submenu::History),
         Some("bookmarks") => Some(Submenu::Bookmarks),
+        Some("extensions") => Some(Submenu::Extensions),
         Some(other) => return Err(format!("unknown submenu {other}")),
     };
     let mut ui = chrominos_ui::BrowserUi { menu_open: menu || submenu.is_some(), submenu, bookmark_bar: bar, ..chrominos_ui::BrowserUi::default() };

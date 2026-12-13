@@ -8,6 +8,7 @@
   'use strict';
   const hostCall = g.__host;
   delete g.__host;
+  const startEval = g.eval; // the realm's own, before any page script
   // Changes to anything layout depends on, counted: observers recompute
   // only after one (or now and then, for changes the embedder made).
   let layoutGeneration = 0;
@@ -97,6 +98,8 @@
   delete g.__newHTMLDDA;
   const newRealm = g.__newRealm;
   delete g.__newRealm;
+  const realmRun = g.__realmRun; // V8 only: a classic script in a realm
+  delete g.__realmRun;
   // Platform APIs return native promises even after a page replaces the
   // global `Promise` (core-js does); `then` is captured too, since
   // polyfills may patch the native prototype.
@@ -7969,7 +7972,35 @@
     __submit(id, sub) { submitSteps(wrap(id), sub === null ? null : wrap(sub)); },
     // Fires `load` / `error` on a script element after it ran or failed.
     __scriptDone(id, ok) { wrap(id).dispatchEvent(new Event(ok ? 'load' : 'error')); },
+    // Extensions' mail and content scripts, taken from the host (ADR-0060).
+    __extMail() {
+      for (let m = H('ext', 'take'); m !== null && m !== undefined; m = H('ext', 'take')) extension().mail(JSON.parse(m));
+    },
   };
+  // Extensions (ADR-0060, ADR-0061). A content script runs in an isolated
+  // world of its extension's: a realm of its own (its own built-ins and
+  // global variables) whose global has this page's platform APIs as they
+  // were before the page's scripts ran, and the page's DOM. `window` there
+  // is the world's global; its listeners go to the page's window.
+  let extApi = null;
+  const extension = () => extApi || (extApi = startEval(H('ext', 'api'))({ H, g, isolatedWorld, realmRun, pageChrome: () => platformChrome }));
+  let platformChrome = null;
+  function isolatedWorld() {
+    const w = newRealm && newRealm();
+    if (!w) return null;
+    const own = { window: w, self: w, frames: w, document: g.document, location: g.location, top: g.top, parent: g.parent };
+    for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) own[k] = (...a) => ET[k].apply(g, a);
+    for (const [k, d] of platformGlobals) {
+      if (k === 'chrome' || k in own || Object.prototype.hasOwnProperty.call(w, k)) continue;
+      try { Object.defineProperty(w, k, d); } catch (e) { /* fixed in the realm */ }
+    }
+    for (const [k, v] of Object.entries(own)) {
+      try { Object.defineProperty(w, k, { value: v, writable: true, configurable: true, enumerable: true }); } catch (e) { /* fixed in the realm */ }
+    }
+    Object.setPrototypeOf(w, g.Window.prototype);
+    if (nativeToString && w.Function) w.Function.prototype.toString = nativeToString(w.Function.prototype.toString);
+    return w;
+  }
   for (const [k, v] of Object.entries(hooks)) Object.defineProperty(g, k, { value: v });
 
   // ---- WebAssembly (WebAssembly JS API §5, Web API §3) ------------------------
@@ -8684,6 +8715,12 @@
   // What a blank frame's window is given: the globals as they are now,
   // before any page script.
   if (!isWorker) platformGlobals = Object.getOwnPropertyNames(g).map((k) => [k, Object.getOwnPropertyDescriptor(g, k)]);
+  platformChrome = g.chrome || null;
+  // An extension's own page or background worker has `chrome` (ADR-0060).
+  {
+    const info = H('ext', 'info', '{}');
+    if (info) Object.defineProperty(g, 'chrome', { value: extension().own(JSON.parse(info)), writable: true, configurable: true, enumerable: true });
+  }
 
   // Platform functions are built-in function objects: converted to a
   // string they give the NativeFunction form (ECMA-262 §20.2.3.5), not

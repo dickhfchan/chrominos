@@ -43,6 +43,8 @@ mod mail;
 mod net;
 mod storage;
 pub mod webui;
+pub mod extensions;
+pub mod extension_api;
 pub mod quickjs;
 pub mod v8;
 
@@ -392,6 +394,7 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
     let (d, base, opts) = (std::mem::take(doc), base.cloned(), opts.clone());
     let ctx = opts.worker.as_ref().map_or_else(mail::new_context, |w| w.context);
+    extension_api::register(ctx, base.as_ref(), opts.framed, opts.worker.is_some());
     let spawned = std::thread::Builder::new().name("chrominos-js".into()).stack_size(quickjs::THREAD_STACK).spawn(move || {
         let (doc, report, runner) = boot(d, base, opts, ctx);
         let live = runner.is_some();
@@ -761,8 +764,16 @@ fn js_string(s: &str) -> String {
 
 /// Parses and runs `doc`'s scripts; returns the document, the report and,
 /// when there were scripts, the runner holding the live context.
-fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Document, ScriptReport, Option<Runner>) {
+fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Document, ScriptReport, Option<Runner>) {
     let mut report = ScriptReport::default();
+    // Extensions' content scripts for this document (ADR-0061): their
+    // stylesheets apply from the start, whatever their `run_at`.
+    let injections = match (&opts.worker, &base) {
+        (None, Some(url)) => extension_api::injections(url, opts.framed),
+        _ => Vec::new(),
+    };
+    doc.injected_sheets.extend(injections.iter().flat_map(|i| i.css.iter().cloned()));
+    let injections: Vec<_> = injections.into_iter().filter(|i| !i.js.is_empty()).collect();
 
     // Parser-inserted scripts, in document order; external ones are
     // fetched concurrently up front (Blink's preload scanner). A worker
@@ -773,7 +784,7 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
         Some(_) => vec![doc.root()],
         None => parser_scripts.iter().copied().filter(|&n| is_classic_script(&doc, n)).collect(),
     };
-    if runnable.is_empty() {
+    if runnable.is_empty() && injections.is_empty() {
         return (doc, report, None);
     }
     let t = Instant::now();
@@ -839,7 +850,15 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
     // `defer` and `async` external scripts run after parsing, with the
     // whole document, in document order.
     let (blocking, deferred): (Vec<_>, Vec<_>) = runnable.iter().copied().zip(sources).partition(|(n, _)| opts.worker.is_some() || !is_deferred(&host.borrow().doc, *n));
-    let mut parsing = ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n));
+    // `document_start` scripts see the document before the parser has
+    // added anything to `<html>`.
+    let at_start = injections.iter().any(|i| i.run_at == extensions::RunAt::DocumentStart);
+    let mut parsing = if at_start {
+        let root = host.borrow().doc.document_element();
+        ParserView::hold_back_inside(&mut host.borrow_mut().doc, root)
+    } else {
+        ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n))
+    };
     let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new(), last_progress: None };
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
@@ -848,6 +867,10 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
         run.error(format!("prelude: {e}"));
         false
     } else {
+        for i in &injections {
+            extension_api::add_world(ctx, &i.ext);
+        }
+        run.inject(&injections, extensions::RunAt::DocumentStart);
         for (n, source) in blocking {
             parsing.parse_through(&mut run.host.borrow_mut().doc, Some(n));
             if run.out_of_time() {
@@ -867,6 +890,8 @@ fn boot(doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> (Doc
             run.progress();
         }
         run.eval_hook("__fire('DOMContentLoaded')");
+        run.inject(&injections, extensions::RunAt::DocumentEnd);
+        run.inject(&injections, extensions::RunAt::DocumentIdle);
         if let Some(layout) = run.opts.layout.clone() {
             layout.0.before_load(&run.host.borrow().doc);
         }
@@ -931,6 +956,20 @@ impl ParserView {
                 for &(n, _) in pending.iter().rev() {
                     doc.detach(n);
                 }
+            }
+        }
+        Self { pending }
+    }
+
+    /// Detaches everything inside `root` (the document element): the
+    /// document as it is before the parser has added anything to it.
+    fn hold_back_inside(doc: &mut Document, root: Option<NodeId>) -> Self {
+        let mut pending = std::collections::VecDeque::new();
+        if let Some(root) = root {
+            let inside: Vec<NodeId> = doc.descendants(root).filter(|&n| n != root).collect();
+            pending.extend(inside.iter().filter_map(|&n| Some((n, doc.node(n).parent()?))));
+            for &(n, _) in pending.iter().rev() {
+                doc.detach(n);
             }
         }
         Self { pending }
@@ -1115,6 +1154,10 @@ impl Runner {
                     mail::Mail::FromWorker(id, data) => format!("__workerMessage({id}, {})", js_string(&data)),
                     mail::Mail::WorkerError(id, msg) => format!("__workerError({id}, {})", js_string(&msg)),
                     mail::Mail::Port { channel, end, data } => format!("__portMessage({channel}, {end}, {})", js_string(&data)),
+                    mail::Mail::Extension(data) => {
+                        self.host.borrow_mut().ext_queue.push_back(data);
+                        "__extMail()".to_owned()
+                    }
                 };
                 self.eval_hook(&hook);
             }
@@ -1270,7 +1313,22 @@ impl Runner {
         self.eval_hook(&format!("__devtoolsEvaluated({}, {}, {threw})", js_string(message), js_string(slot)));
     }
 
+    /// Runs the content scripts due at `at` in their extensions' isolated
+    /// worlds.
+    fn inject(&mut self, injections: &[extension_api::Injection], at: extensions::RunAt) {
+        let due: Vec<serde_json::Value> = injections.iter().filter(|i| i.run_at == at).map(|i| serde_json::json!({"ext": i.ext, "js": i.js})).collect();
+        if !due.is_empty() {
+            self.host.borrow_mut().ext_queue.push_back(serde_json::json!({"t": "inject", "scripts": due}).to_string());
+            self.eval_hook("__extMail()");
+            self.drain_pending();
+        }
+    }
+
     fn error(&mut self, msg: String) {
+        // An extension's worker or page: its card lists the error.
+        if let Some(id) = extension_api::owner(self.host.borrow().ctx) {
+            extension_api::record_error(&id, &format!("Uncaught {msg}"));
+        }
         self.host.borrow_mut().log_entry("error", &format!("Uncaught {msg}"));
         self.host.borrow_mut().log(format!("Uncaught {msg}"));
         self.report.errors.push(msg);

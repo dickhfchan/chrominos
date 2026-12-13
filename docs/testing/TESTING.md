@@ -418,6 +418,14 @@ Branded Chrome ignores `--load-extension`. A scratch Chrome loads an unpacked ex
 
 The unit tests `manifest_errors_are_chromes`, `content_scripts_run_as_in_chrome` and `messages_and_storage_as_in_chrome` hold Chrome's answers from such runs. Each replays the same extension and page in Chrominos.
 
+The browser's side (ADR-0062) is compared by eye and by pixel against a headed scratch Chrome:
+1. Start Chrome as above but without `--headless`, at `--window-size=1000,700`. Load the extension over the pipe.
+2. Capture Chrome's window with `screencapture -l <window id>`. Capture the extensions page the same way at 1200 × 800 (`chrome://extensions`, with Developer mode turned on through `developerPrivate` or by hand in the scratch window).
+3. Run Chrominos with a scratch profile and the same folder: `CHROMINOS_PROFILE_DIR=$(mktemp -d) chrominos --load-extension=<folder> <page>`. Capture its window the same way.
+4. Compare positions: toolbar buttons, badge, separator, the popup's place and size.
+
+Chrome's own UI cannot be clicked from outside, so its popup and puzzle menu are opened by the extension (`chrome.action.openPopup()` from the worker) or not at all. `buttons_and_popup_sit_where_chromes_do` and `popups_take_their_contents_size` hold the measured numbers.
+
 ### Debugging live sites: environment switches
 
 All are off by default and write to stderr (or files) only:

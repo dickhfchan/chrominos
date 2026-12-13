@@ -94,6 +94,29 @@ pub enum UserEvent {
         /// The tab.
         tab: u64,
     },
+    /// What the window shows of extensions changed (ADR-0062).
+    Extensions,
+    /// `chrominos://extensions`' "Load unpacked": show the folder chooser.
+    LoadUnpacked,
+    /// An extension asked for a tab to be made, changed, closed or
+    /// reloaded (`chrome.tabs`).
+    ExtensionTabs(chrominos_engine::extension_api::BrowserRequest),
+    /// An extension's popup page loaded.
+    PopupLoaded {
+        /// The extension.
+        ext: String,
+        /// Its page, laid out at the popup's size.
+        page: Box<Page>,
+    },
+    /// The popup drew a new picture.
+    PopupFrame {
+        /// The popup's host.
+        host: u64,
+        /// Its size in CSS px.
+        size: (u32, u32),
+        /// What it drew.
+        frame: Option<std::sync::Arc<chrominos_gfx::Bitmap>>,
+    },
     /// A page's `<meta http-equiv=refresh>` delay ran out.
     Refresh {
         /// The tab.
@@ -155,6 +178,8 @@ struct App {
     /// The last query searched for, offered when the find bar opens again
     /// (Chrome's find pasteboard).
     last_find: String,
+    /// The extension popup open: its extension and page (ADR-0062).
+    popup: Option<(String, PageHost)>,
 }
 
 /// Runs the browser until the window closes, with a tab for each of
@@ -170,6 +195,10 @@ pub struct Profile {
     pub history: Option<std::path::PathBuf>,
     /// Bookmarks, in Chrome's format (ADR-0046).
     pub bookmarks: Option<std::path::PathBuf>,
+    /// The profile folder, where extensions are kept (ADR-0062).
+    pub extensions: Option<std::path::PathBuf>,
+    /// `--load-extension`: unpacked extensions for this run only.
+    pub load_extensions: Vec<std::path::PathBuf>,
 }
 
 pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: bool, profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
@@ -194,7 +223,27 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
     crate::dialogs::on_request(Box::new(move || {
         let _ = told.send_event(UserEvent::ChooseDownloadDir);
     }));
-    chrominos_engine::webui::set_handler(crate::print::webui);
+    let told = event_loop.create_proxy();
+    let pick = event_loop.create_proxy();
+    crate::extensions::init(
+        profile.extensions,
+        Box::new(move || {
+            let _ = told.send_event(UserEvent::Extensions);
+        }),
+        Box::new(move || {
+            let _ = pick.send_event(UserEvent::LoadUnpacked);
+        }),
+    );
+    for dir in &profile.load_extensions {
+        if let Err(e) = crate::extensions::load_for_run(dir) {
+            eprintln!("[extensions] {}: {e}", dir.display());
+        }
+    }
+    let tabs = std::sync::Mutex::new(event_loop.create_proxy());
+    chrominos_engine::extension_api::set_browser(move |r| {
+        let _ = tabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send_event(UserEvent::ExtensionTabs(r));
+    });
+    chrominos_engine::webui::set_handler(crate::extensions::webui);
     // Mail for scripts wakes the pages' threads, not the browser's.
     chrominos_engine::set_script_waker(crate::renderer::wake_all);
     let mut browser = Browser::new(Viewport::new(1200, 800));
@@ -221,6 +270,7 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         downloaded: false,
         titled: None,
         last_find: String::new(),
+        popup: None,
     };
     if let Some(port) = debugging_port {
         app.start_devtools(port);
@@ -306,6 +356,9 @@ impl App {
         std::thread::Builder::new()
             .name(format!("loader-{}", req.nav_id))
             .spawn(move || {
+                // Scripts started here belong to this tab (extensions
+                // see which, ADR-0060).
+                chrominos_engine::extension_api::set_thread_tab(Some(req.tab_id));
                 let early = proxy.clone();
                 let preview_req = req.clone();
                 let result = browser::execute_progressive(&req, move |page| {
@@ -376,6 +429,7 @@ impl App {
             bar.result = self.browser.active_page().and_then(|h| h.view().find).map(|r| (r.active, r.total));
         }
         self.ui.downloads = crate::downloads::button(self.downloaded);
+        self.sync_extensions();
         let tabs: Vec<u64> = self.browser.tabs.iter().map(|t| t.id).collect();
         self.dock.retain(&tabs);
         self.sync_dock();
@@ -567,6 +621,27 @@ impl App {
                 None
             }
             UiAction::TabSearch | UiAction::Profile => None,
+            UiAction::Extensions => {
+                self.close_popup();
+                self.ui.extensions.menu_open = !self.ui.extensions.menu_open;
+                None
+            }
+            UiAction::ExtensionAction(i) => {
+                self.ui.extensions.menu_open = false;
+                self.extension_clicked(i);
+                None
+            }
+            UiAction::ExtensionPin(i) => {
+                if let Some(e) = self.ui.extensions.items.get(i) {
+                    crate::extensions::pin(&e.id, !e.pinned);
+                }
+                None
+            }
+            UiAction::ManageExtensions => {
+                self.ui.extensions.menu_open = false;
+                Some(self.browser.show_singleton(Url::parse("chrominos://extensions").expect("valid")))
+            }
+            UiAction::ExtensionsPanel | UiAction::ExtensionPopup => None,
             UiAction::NewTab => {
                 let url = Url::parse(browser::NEW_TAB_URL).expect("valid built-in URL");
                 let req = self.browser.new_tab(url);
@@ -597,6 +672,7 @@ impl App {
                 None
             }
             MenuCommand::BookmarkManager => Some(self.browser.show_singleton(Url::parse("chrominos://bookmarks").expect("valid"))),
+            MenuCommand::Extensions => Some(self.browser.show_singleton(Url::parse("chrominos://extensions").expect("valid"))),
             MenuCommand::Find => {
                 self.open_find();
                 None
@@ -729,6 +805,10 @@ impl App {
 
     /// What a page's thread told the browser.
     fn page_event(&mut self, host: u64, event: PageEvent) {
+        if self.popup.as_ref().is_some_and(|(_, h)| h.id() == host) {
+            self.popup_event(event);
+            return;
+        }
         // A scroll the page asked for applies to its tab, active or not.
         if let PageEvent::ScrollTo(y) = event {
             if self.browser.scroll_page_to(host, y) {
@@ -1017,6 +1097,20 @@ impl App {
         let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
         let (w, _) = self.css_size();
         let action = self.ui.hit_test(w, x, y);
+        // A click off the extensions menu closes it, and off the popup
+        // closes that, as Chrome's bubbles close.
+        if self.ui.extensions.menu_open && !matches!(action, Some(UiAction::Extensions | UiAction::ExtensionAction(_) | UiAction::ExtensionPin(_) | UiAction::ManageExtensions | UiAction::ExtensionsPanel)) {
+            self.ui.extensions.menu_open = false;
+            self.refresh();
+        }
+        if action == Some(UiAction::ExtensionPopup) {
+            self.popup_pointer(x, y, Some(true));
+            return;
+        }
+        if self.popup.is_some() && !matches!(action, Some(UiAction::ExtensionAction(_) | UiAction::Extensions)) {
+            self.close_popup();
+            self.refresh();
+        }
         // A click anywhere else closes the bookmark bubble (keeping it).
         if self.ui.bookmark_bubble.is_some()
             && !matches!(
@@ -1112,6 +1206,12 @@ impl App {
             }
             return;
         }
+        if self.popup.is_some() {
+            let k = f64::from(self.scale());
+            #[allow(clippy::cast_possible_truncation)]
+            let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
+            self.popup_pointer(x, y, Some(false));
+        }
         if !std::mem::take(&mut self.page_pressed) {
             return;
         }
@@ -1122,6 +1222,14 @@ impl App {
     /// Tells the page where the pointer is: moves over it (or anywhere
     /// during a drag that began in it), or that it left.
     fn pointer_to_page(&mut self) {
+        if self.popup.is_some() {
+            let k = f64::from(self.scale());
+            #[allow(clippy::cast_possible_truncation)]
+            let (x, y) = ((self.cursor.x / k) as f32, (self.cursor.y / k) as f32);
+            if self.popup_pointer(x, y, None) {
+                return;
+            }
+        }
         let (x, doc_y, over_page) = self.page_point();
         let over_page = over_page && self.over_dock().is_none() && !self.dock.pressed;
         if over_page || self.page_pressed {
@@ -1538,6 +1646,16 @@ impl App {
             Key::Named(NamedKey::End) => Some(f32::MAX),
             _ => None,
         };
+        // An open extension popup has the keyboard; Escape closes it.
+        if let Some((_, h)) = &self.popup {
+            if event.logical_key == Key::Named(NamedKey::Escape) {
+                self.close_popup();
+                self.refresh();
+            } else {
+                h.send(move |p, _| if p.focused_control().is_some() { edit.map_or(PageAction::Ignored, |e| p.edit(e)) } else { PageAction::Ignored });
+            }
+            return;
+        }
         if self.browser.active_page().is_none() {
             if let Some(dy) = scroll
                 && self.browser.scroll_by(dy)
@@ -1558,6 +1676,230 @@ impl App {
             }
             PageAction::Ignored
         });
+    }
+}
+
+/// Extensions in the window (ADR-0062): the toolbar's buttons, the
+/// popup, and `chrome.tabs` asking for tabs.
+impl App {
+    /// The toolbar's extensions as the active tab sees them, and the tabs
+    /// as extensions see them.
+    fn sync_extensions(&mut self) {
+        let tab = self.browser.active_tab().id;
+        let items = crate::extensions::toolbar(Some(tab));
+        self.ui.extensions.pinned_order = crate::extensions::pinned_order(&items);
+        if let Some(p) = &self.popup
+            && let Some(i) = items.iter().position(|e| e.id == p.0)
+            && let Some(up) = &mut self.ui.extensions.popup
+        {
+            up.item = i;
+        }
+        // An extension turned off or removed takes its popup with it.
+        if self.popup.as_ref().is_some_and(|p| !items.iter().any(|e| e.id == p.0)) {
+            self.close_popup();
+        }
+        self.ui.extensions.items = items;
+        let (w, h) = self.css_size();
+        let top = self.ui.content_top();
+        let tabs = self
+            .browser
+            .tabs
+            .iter()
+            .zip(&self.ui.tabs)
+            .enumerate()
+            .map(|(index, (t, m))| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let (width, height) = (w as u32, (h - top).max(0.0) as u32);
+                chrominos_engine::extension_api::TabInfo {
+                    id: t.id,
+                    window_id: 1,
+                    index,
+                    url: m.url.clone(),
+                    title: m.title.clone(),
+                    active: index == self.browser.active,
+                    loading: m.loading,
+                    width,
+                    height,
+                    fav_icon_url: t.page.as_ref().and_then(|p| p.view().favicon_url.as_ref().map(ToString::to_string)),
+                }
+            })
+            .collect();
+        chrominos_engine::extension_api::update_tabs(tabs);
+    }
+
+    /// Extension `i`'s button (or its row in the menu): its popup, or
+    /// `action.onClicked` when it has none.
+    fn extension_clicked(&mut self, i: usize) {
+        let Some(id) = self.ui.extensions.items.get(i).map(|e| e.id.clone()) else { return };
+        let was = self.popup.as_ref().map(|p| p.0.clone());
+        self.close_popup();
+        // A second click on the button closes its popup.
+        if was.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        let tab = self.browser.active_tab().id;
+        let Some(url) = crate::extensions::popup_url(&id, Some(tab)) else {
+            chrominos_engine::extension_api::action_clicked(&id, tab);
+            return;
+        };
+        let proxy = self.proxy.clone();
+        let _ = std::thread::Builder::new().name(format!("popup-{id}")).spawn(move || {
+            chrominos_engine::extension_api::set_thread_tab(None);
+            let Ok(mut page) = Page::load(&url, Viewport::new(25, 25)) else { return };
+            crate::extensions::fit_popup(&mut page);
+            let _ = proxy.send_event(UserEvent::PopupLoaded { ext: id, page: Box::new(page) });
+        });
+    }
+
+    /// The popup page loaded: it shows under its button.
+    fn show_popup(&mut self, ext: String, page: Page) {
+        let Some(item) = self.ui.extensions.items.iter().position(|e| e.id == ext) else { return };
+        self.close_popup();
+        let v = page.viewport();
+        let proxy = self.proxy.clone();
+        let host = PageHost::new(page, std::sync::Arc::new(move |host, event| {
+            let _ = proxy.send_event(UserEvent::Page { host, event });
+        }));
+        #[allow(clippy::cast_precision_loss)]
+        let size = (v.width as f32, v.height as f32);
+        self.ui.extensions.popup = Some(chrominos_ui::ExtensionPopup { item, size, frame: None });
+        self.popup = Some((ext, host));
+        self.paint_popup();
+        self.refresh();
+    }
+
+    /// Asks the popup's thread for a new picture, at the content's size.
+    fn paint_popup(&self) {
+        let Some((_, h)) = &self.popup else { return };
+        let (proxy, host, scale) = (self.proxy.clone(), h.id(), self.scale());
+        h.send(move |p, _| {
+            let size = crate::extensions::fit_popup(p);
+            let frame = crate::extensions::paint_popup(p, scale);
+            let _ = proxy.send_event(UserEvent::PopupFrame { host, size, frame });
+            PageAction::Ignored
+        });
+    }
+
+    fn close_popup(&mut self) {
+        // The page's thread ends with its host, as a popup's renderer
+        // closes with its bubble.
+        self.popup = None;
+        self.ui.extensions.popup = None;
+    }
+
+    /// What the popup's thread told the browser.
+    fn popup_event(&mut self, event: PageEvent) {
+        match event {
+            PageEvent::Action(PageAction::Repaint) => self.paint_popup(),
+            // `window.close()` and links: a link opens in a new tab, as
+            // from Chrome's popups.
+            PageEvent::Action(PageAction::Navigate(url)) => {
+                let req = self.browser.new_tab(url);
+                self.close_popup();
+                self.start(req);
+            }
+            PageEvent::Cursor { link, .. } => {
+                if let Some(s) = &self.state {
+                    s.window.set_cursor(if link { CursorIcon::Pointer } else { CursorIcon::Default });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The pointer at window `(x, y)` over the popup: a press (`Some(true)`),
+    /// a release (`Some(false)`) or a move. Returns whether it was over
+    /// the popup.
+    fn popup_pointer(&mut self, x: f32, y: f32, press: Option<bool>) -> bool {
+        let (w, _) = self.css_size();
+        let Some(r) = self.ui.popup_rect(w) else { return false };
+        let Some((_, h)) = &self.popup else { return false };
+        let (px, py) = (x - r.x, y - r.y);
+        let inside = r.contains(x, y);
+        match press {
+            Some(true) => h.send(move |p, _| p.pointer_down(px, py)),
+            Some(false) => h.send(move |p, _| p.pointer_up(px, py)),
+            None if inside => h.send(move |p, ctx| {
+                let action = p.pointer_move(px, py, 0);
+                ctx.post(PageEvent::Cursor { link: p.link_at(px, py).is_some(), field: p.is_text_control_at(px, py) });
+                action
+            }),
+            None => {}
+        }
+        inside
+    }
+
+    /// `chrome.tabs.create`, `update`, `remove` and `reload`.
+    fn extension_tabs(&mut self, r: chrominos_engine::extension_api::BrowserRequest, event_loop: &ActiveEventLoop) {
+        let props = &r.args["props"];
+        let index_of = |b: &Browser, id: Option<u64>| match id {
+            Some(id) => b.tabs.iter().position(|t| t.id == id),
+            None => Some(b.active),
+        };
+        let url = props["url"].as_str().and_then(|u| Url::parse(u).ok());
+        let result = match r.op.as_str() {
+            "create" => {
+                let before = self.browser.active;
+                let url = url.unwrap_or_else(|| Url::parse(browser::NEW_TAB_URL).expect("valid"));
+                let req = self.browser.new_tab(url.clone());
+                let id = req.tab_id;
+                self.start(req);
+                if props["active"] == false {
+                    self.browser.select(before);
+                }
+                self.sync_extensions();
+                let mut tab = chrominos_engine::extension_api::tab(id, &r.ext).unwrap_or(serde_json::Value::Null);
+                // Chrome's answer before the load commits.
+                tab["pendingUrl"] = serde_json::json!(url.as_str());
+                tab["status"] = serde_json::json!("loading");
+                tab["url"] = serde_json::json!("");
+                Ok(tab)
+            }
+            "update" | "reload" => match index_of(&self.browser, r.args["tabId"].as_u64()) {
+                None => Err(format!("No tab with id: {}.", r.args["tabId"])),
+                Some(i) => {
+                    let id = self.browser.tabs[i].id;
+                    let before = self.browser.active;
+                    self.browser.select(i);
+                    let req = if r.op == "reload" { self.browser.reload() } else { url.map(|u| self.browser.navigate(u)) };
+                    if let Some(req) = req {
+                        self.start(req);
+                    }
+                    if r.op == "reload" || props["active"] != true {
+                        self.browser.select(before);
+                    }
+                    Ok(serde_json::json!(id))
+                }
+            },
+            "remove" => {
+                let ids: Vec<u64> = r.args["tabIds"].as_array().map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect()).unwrap_or_default();
+                match ids.iter().find(|id| !self.browser.tabs.iter().any(|t| t.id == **id)) {
+                    Some(bad) => Err(format!("No tab with id: {bad}.")),
+                    None => {
+                        for id in ids {
+                            if let Some(i) = self.browser.tabs.iter().position(|t| t.id == id)
+                                && !self.browser.close_tab(i)
+                            {
+                                event_loop.exit();
+                            }
+                        }
+                        Ok(serde_json::Value::Null)
+                    }
+                }
+            }
+            "openPopup" => match self.ui.extensions.items.iter().position(|e| e.id == r.ext) {
+                Some(i) => {
+                    if self.popup.as_ref().is_none_or(|p| p.0 != r.ext) {
+                        self.extension_clicked(i);
+                    }
+                    Ok(serde_json::Value::Null)
+                }
+                None => Err("Could not find an active browser window.".into()),
+            },
+            _ => Err("Unknown operation".into()),
+        };
+        (r.done)(result);
+        self.refresh();
     }
 }
 
@@ -1622,7 +1964,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.browser.select(0);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Page { host, event } => self.page_event(host, event),
             #[cfg(target_os = "macos")]
@@ -1652,6 +1994,29 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh();
             }
             UserEvent::Print { tab, outcome } => self.end_print(tab, outcome),
+            UserEvent::Extensions => self.refresh(),
+            UserEvent::LoadUnpacked => {
+                let start = std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("/"), std::path::PathBuf::from);
+                if let Some(dir) = crate::dialogs::choose_folder(&start) {
+                    let _ = crate::extensions::load_unpacked(&dir);
+                }
+                self.refresh();
+            }
+            UserEvent::ExtensionTabs(r) => self.extension_tabs(r, event_loop),
+            UserEvent::PopupLoaded { ext, page } => self.show_popup(ext, *page),
+            UserEvent::PopupFrame { host, size, frame } => {
+                if self.popup.as_ref().is_some_and(|(_, h)| h.id() == host)
+                    && let Some(p) = &mut self.ui.extensions.popup
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    let size = (size.0 as f32, size.1 as f32);
+                    p.size = size;
+                    p.frame = frame;
+                    if let Some(s) = &self.state {
+                        s.window.request_redraw();
+                    }
+                }
+            }
             UserEvent::ChooseDownloadDir => {
                 if let Some(dir) = crate::dialogs::choose_folder(&crate::prefs::download_dir()) {
                     crate::prefs::set_download_dir(&dir);

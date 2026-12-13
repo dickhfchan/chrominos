@@ -36,6 +36,9 @@ pub use chrominos_js::enable_bytecode_cache;
 pub use chrominos_js::{enable_local_storage, save_local_storage};
 /// `chrominos.send` for the browser's own pages (ADR-0042).
 pub use chrominos_js::webui;
+/// Extensions: their manifests and the browser's side of `chrome.*`
+/// (ADR-0060).
+pub use chrominos_js::{extension_api, extensions};
 /// A decoded video frame (ADR-0034).
 pub use chrominos_media::Frame as VideoFrame;
 /// Where a video was left transparent for a layer to show it (ADR-0034).

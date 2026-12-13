@@ -551,8 +551,9 @@ pub struct ActionState {
     pub popup: Option<String>,
 }
 
-/// Chrome's badge colour when none is set (`getBadgeBackgroundColor`).
-pub const DEFAULT_BADGE_COLOR: [u8; 4] = [95, 99, 104, 255];
+/// Chrome's badge colour when none is set (`getBadgeBackgroundColor`):
+/// transparent, drawn in the toolbar's light grey.
+pub const DEFAULT_BADGE_COLOR: [u8; 4] = [0, 0, 0, 0];
 
 /// Extension `id`'s button in tab `tab`.
 #[must_use]
@@ -893,6 +894,16 @@ pub(crate) fn call(ctx: u64, name: &str, args: &Value) -> Value {
                     m["remove"] = json!(true);
                 }
                 post(f, &m);
+            }
+            Value::Null
+        }
+        // Chrome 127+: opens the popup as a click on the button would.
+        "action.openPopup" => {
+            let tab = lock(&TABS).iter().find(|t| t.active).map(|t| t.id);
+            match (BROWSER.get(), action_state(id, tab).popup) {
+                (Some(browser), Some(_)) => browser(BrowserRequest { ext: id.to_owned(), op: "openPopup".into(), args: json!({}), done: Box::new(move |r| reply(ctx, req, r.map(|_| Value::Null))) }),
+                (None, _) => reply(ctx, req, Err("Could not find an active browser window.".into())),
+                (_, None) => reply(ctx, req, Err("Extension does not have a popup on the active tab.".into())),
             }
             Value::Null
         }

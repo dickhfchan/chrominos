@@ -134,6 +134,18 @@ fn set(key: &str, value: Value) {
     }
 }
 
+/// The setting at dotted `key` (for other modules' own keys, such as
+/// the extensions'.)
+#[must_use]
+pub fn value(key: &str) -> Value {
+    get(key)
+}
+
+/// Sets dotted `key` and saves; `Null` removes it.
+pub fn set_value(key: &str, value: Value) {
+    set(key, value);
+}
+
 /// Whether the bookmarks bar is shown on every page (⇧⌘B).
 #[must_use]
 pub fn show_bookmarks_bar() -> bool {

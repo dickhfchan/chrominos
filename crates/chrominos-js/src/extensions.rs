@@ -440,16 +440,24 @@ pub struct MatchPattern {
     /// The path glob (`*` any run of characters), matched against the
     /// path and query.
     path: String,
+    /// The pattern as written.
+    source: String,
 }
 
 impl MatchPattern {
+    /// The pattern as the manifest wrote it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.source
+    }
+
     /// Parses `s`, allowing `schemes`.
     ///
     /// # Errors
     /// Chrome's words for what is wrong.
     pub fn parse(s: &str, schemes: &[&str]) -> Result<Self, &'static str> {
         if s == "<all_urls>" {
-            return Ok(Self { schemes: schemes.iter().map(|&s| s.to_owned()).collect(), any_host: true, host: String::new(), subdomains: false, port: None, path: "/*".into() });
+            return Ok(Self { schemes: schemes.iter().map(|&s| s.to_owned()).collect(), any_host: true, host: String::new(), subdomains: false, port: None, path: "/*".into(), source: s.to_owned() });
         }
         let Some(colon) = s.find(':') else { return Err("Missing scheme separator.") };
         let scheme = &s[..colon];
@@ -486,7 +494,7 @@ impl MatchPattern {
         if host.contains('*') {
             return Err("Invalid host wildcard.");
         }
-        Ok(Self { schemes, any_host: any_host || (file && host.is_empty()), host: host.to_ascii_lowercase(), subdomains, port, path: path.to_owned() })
+        Ok(Self { schemes, any_host: any_host || (file && host.is_empty()), host: host.to_ascii_lowercase(), subdomains, port, path: path.to_owned(), source: s.to_owned() })
     }
 
     /// Whether `url` matches.

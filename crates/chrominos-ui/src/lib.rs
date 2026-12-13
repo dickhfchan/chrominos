@@ -14,6 +14,8 @@
 
 mod bookmark;
 mod bookmark_bar;
+mod extensions;
+pub use extensions::{ExtensionPopup, ExtensionsLayout, ExtensionsMenuLayout, ExtensionsUi, ToolbarExtension};
 pub use bookmark_bar::{BAR_HEIGHT, BarItem, BarLayout, BarTarget, BookmarkBar};
 mod find;
 pub use bookmark::{BookmarkBubble, BubbleLayout};
@@ -125,6 +127,18 @@ pub enum UiAction {
     BarEmpty,
     /// Row `i` of the bookmarks bar's open drop-down.
     BarMenuItem(usize),
+    /// The puzzle button: opens or closes the extensions menu (ADR-0062).
+    Extensions,
+    /// Extension `i`'s button (pinned, or its row in the menu).
+    ExtensionAction(usize),
+    /// Pins or unpins extension `i` (its row's pin in the menu).
+    ExtensionPin(usize),
+    /// "Manage extensions" in the menu.
+    ManageExtensions,
+    /// The extensions menu, off its controls.
+    ExtensionsPanel,
+    /// The open extension popup.
+    ExtensionPopup,
     /// The app menu (⋮): opens or closes it.
     Menu,
     /// A command chosen in the app menu.
@@ -167,6 +181,8 @@ pub struct BrowserUi {
     pub bookmark_bubble: Option<BookmarkBubble>,
     /// The bookmarks bar, while shown (ADR-0047).
     pub bookmark_bar: Option<BookmarkBar>,
+    /// Installed extensions' buttons, menu and popup (ADR-0062).
+    pub extensions: ExtensionsUi,
 }
 
 /// DevTools docked to the right of the page, as Chrome docks it by
@@ -217,6 +233,7 @@ impl Default for BrowserUi {
             bookmarked: false,
             bookmark_bubble: None,
             bookmark_bar: None,
+            extensions: ExtensionsUi::default(),
         }
     }
 }
@@ -248,6 +265,8 @@ pub struct UiLayout {
     pub downloads: Option<RectF>,
     /// App menu button.
     pub menu: RectF,
+    /// The extensions' buttons, once an extension is installed.
+    pub extensions: Option<ExtensionsLayout>,
     /// Total height of the chrome; page content starts below it.
     pub top_height: f32,
 }
@@ -296,13 +315,12 @@ impl BrowserUi {
         // Chrome puts the downloads button before the profile button.
         let downloads = self.downloads.map(|_| RectF::new(profile.x - pitch, by, b, b));
         let before_buttons = downloads.unwrap_or(profile);
+        // Extensions sit between the omnibox and those buttons (Chrome
+        // leaves 14 px before them).
+        let extensions = self.extensions_layout(before_buttons, by, b);
+        let omnibox_end = extensions.as_ref().map_or(before_buttons.x - m::OMNIBOX_TRAILING_GAP, |e| e.start() - 14.0);
         let ox = m::OMNIBOX_X;
-        let omnibox = RectF::new(
-            ox,
-            ty + (m::TOOLBAR_HEIGHT - m::OMNIBOX_HEIGHT) / 2.0,
-            (before_buttons.x - m::OMNIBOX_TRAILING_GAP - ox).max(40.0),
-            m::OMNIBOX_HEIGHT,
-        );
+        let omnibox = RectF::new(ox, ty + (m::TOOLBAR_HEIGHT - m::OMNIBOX_HEIGHT) / 2.0, (omnibox_end - ox).max(40.0), m::OMNIBOX_HEIGHT);
         let bs = m::OMNIBOX_ICON_BUTTON_SIZE;
         let bookmark = RectF::new(omnibox.x + omnibox.w - 4.0 - bs, omnibox.y + (omnibox.h - bs) / 2.0, bs, bs);
         UiLayout {
@@ -318,6 +336,7 @@ impl BrowserUi {
             profile,
             downloads,
             menu,
+            extensions,
             top_height: Self::top_height(),
         }
     }
@@ -327,6 +346,9 @@ impl BrowserUi {
     pub fn hit_test(&self, width: f32, x: f32, y: f32) -> Option<UiAction> {
         if self.menu_open {
             return self.menu_hit_test(width, x, y);
+        }
+        if let Some(a) = self.extensions_hit(width, x, y) {
+            return Some(a);
         }
         if let Some(b) = &self.bookmark_bubble
             && let Some(a) = b.hit(self.layout(width).bookmark, x, y)

@@ -175,6 +175,7 @@
       getPopup: (d, cb) => settle(now(actionGet(d, 'popup')), cb),
       enable: (t, cb) => settle(now(undefined), typeof t === 'function' ? t : cb),
       disable: (t, cb) => settle(now(undefined), typeof t === 'function' ? t : cb),
+      openPopup: (o, cb) => settle(request('action.openPopup', at(json(o) || {})), typeof o === 'function' ? o : cb, () => undefined),
       onClicked: ev('action.onClicked'),
     };
     const scripting = {

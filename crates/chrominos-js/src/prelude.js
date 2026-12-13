@@ -121,7 +121,7 @@
     let w = cache.get(id);
     if (w) return w;
     const t = H('type', id);
-    if (t === 1) w = new (elementClasses[H('name', id)] || HTMLElement)(id);
+    if (t === 1) { const name = H('name', id); w = new (elementClasses[name] || HTMLElement)(id); if (name === 'select') w = selectProxy(w); }
     else if (t === 3) w = new Text(id);
     else if (t === 8) w = new Comment(id);
     else if (t === 11) w = H('shadowHost', id) !== null ? new ShadowRoot(id) : new DocumentFragment(id);
@@ -211,7 +211,7 @@
         const i = arrayIndex(p);
         if (i >= 0) { const v = st.items()[i]; return v ? { value: v, writable: false, enumerable: true, configurable: true } : undefined; }
         const v = named(t, p);
-        return v === null ? Reflect.getOwnPropertyDescriptor(t, p) : { value: v, writable: false, enumerable: false, configurable: true };
+        return v === null ? Reflect.getOwnPropertyDescriptor(t, p) : { value: v, writable: false, enumerable: !!st.enumNamed, configurable: true };
       },
       ownKeys(t) {
         const keys = st.items().map((_, i) => String(i));
@@ -219,7 +219,8 @@
         return keys.concat(Reflect.ownKeys(t));
       },
       set(t, p, v, r) {
-        if (arrayIndex(p) >= 0) return false;
+        const i = arrayIndex(p);
+        if (i >= 0) { if (!st.setIndex) return false; st.setIndex(i, v); return true; }
         if (named(t, p) !== null) return false;
         return Reflect.set(t, p, v, r);
       },
@@ -1086,8 +1087,11 @@
     isEqualNode(o) { return o === this; }
     isSameNode(o) { return o === this; }
   }
-  const nid = Node.nid;
+  const nidOwn = Node.nid;
   delete Node.nid;
+  // Selects are proxies (indexed like their options); the node is the target.
+  const proxiedNodes = new WeakMap();
+  const nid = (n) => { const i = nidOwn(n); return i !== undefined || n === null || typeof n !== 'object' ? i : nidOwn(proxiedNodes.get(n)); };
   function sibling(node, dir, elementsOnly) {
     return wrap(H(dir > 0 ? 'nextSibling' : 'prevSibling', nid(node), elementsOnly));
   }
@@ -1757,7 +1761,7 @@
   }
   // The form owner of a form control (HTML §4.10.17.3): the form its `form`
   // attribute names, else its nearest form ancestor.
-  for (const cls of [g.HTMLInputElement, g.HTMLButtonElement, g.HTMLSelectElement, g.HTMLTextAreaElement]) {
+  for (const cls of [g.HTMLInputElement, g.HTMLButtonElement, g.HTMLSelectElement, g.HTMLTextAreaElement, g.HTMLFieldSetElement, g.HTMLOutputElement, g.HTMLObjectElement]) {
     Object.defineProperty(cls.prototype, 'form', {
       get() {
         const id = aGet(this, 'form');
@@ -2677,6 +2681,329 @@
         return cachedCollection(this, 'labels', () => nodeList(liveItems(() => qsa(nRoot(this, false), 'label').filter((l) => labeledControl(l) === this))));
       },
       enumerable: true, configurable: true,
+    });
+  }
+  // ---- Selects, options, tables, fieldsets, datalists, maps -----------
+  // HTML §4.10.7 (select), §4.10.10 (option), §4.9 (tables), §4.10.15
+  // (fieldset), §4.10.8 (datalist), §4.8.13 (map). An option's selectedness
+  // is its `selected` attribute, as layout and form submission read it;
+  // `noSelection` marks a select script left with nothing selected.
+  const isOption = (e) => e instanceof g.HTMLOptionElement;
+  const isA = (e, n) => e instanceof Element && e.namespaceURI === 'http://www.w3.org/1999/xhtml' && e.localName === n;
+  const elKids = (n) => nKids(n).filter((c) => nType(c) === 1);
+  // The select's list of options: option children, and option children of
+  // optgroup children, in tree order.
+  function optionList(sel) {
+    const out = [];
+    for (const c of elKids(sel)) {
+      if (isA(c, 'option')) out.push(c);
+      else if (isA(c, 'optgroup')) for (const o of elKids(c)) if (isA(o, 'option')) out.push(o);
+    }
+    return out;
+  }
+  const noSelection = new WeakSet();
+  const displaySize1 = (sel) => !aHas(sel, 'multiple') && !(parseInt(aGet(sel, 'size') || '', 10) > 1);
+  function selectedIn(sel) {
+    const opts = optionList(sel);
+    const marked = opts.filter((o) => aHas(o, 'selected'));
+    if (aHas(sel, 'multiple')) return marked;
+    if (marked.length) return [marked[marked.length - 1]];
+    if (noSelection.has(sel) || !displaySize1(sel)) return [];
+    const first = opts.find((o) => !aHas(o, 'disabled'));
+    return first ? [first] : [];
+  }
+  const selectOf = (o) => {
+    const p = nParent(o);
+    if (p && isA(p, 'select')) return p;
+    if (p && isA(p, 'optgroup')) { const q = nParent(p); if (q && isA(q, 'select')) return q; }
+    return null;
+  };
+  // Select `o` alone (or nothing, for null).
+  function selectOnly(sel, o) {
+    for (const x of optionList(sel)) if (x !== o && aHas(x, 'selected')) aRemove(x, 'selected');
+    if (o) { aSet(o, 'selected', ''); noSelection.delete(sel); } else noSelection.add(sel);
+  }
+  const collapse = (t) => t.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
+  const optionText = (o) => collapse(qsa(o, 'script').reduce((t, sc) => t.replace(sc.textContent, ''), o.textContent));
+  const optionValue = (o) => { const v = aGet(o, 'value'); return v === null ? optionText(o) : v; };
+  function selectAdd(sel, el, before, where) {
+    if (!isOption(el) && !(el instanceof g.HTMLOptGroupElement)) {
+      throw new TypeError(`Failed to execute 'add' on '${where}': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.`);
+    }
+    let parent = sel, ref = null;
+    if (typeof before === 'number' || (before !== null && before !== undefined && !(before instanceof Node))) {
+      const o = optionList(sel)[Number(before) | 0];
+      if (o) { ref = o; parent = nParent(o); }
+    } else if (before) {
+      if (nParent(before) !== sel) throw domError('NotFoundError', `Failed to execute 'add' on '${where}': The node before which the new node is to be inserted is not a child of this node.`);
+      ref = before;
+    }
+    if (el === ref) return;
+    parent.insertBefore(el, ref);
+  }
+  function selectRemoveAt(sel, i) {
+    const o = optionList(sel)[i];
+    if (o && i >= 0) o.remove();
+  }
+  function setSelectLength(sel, n) {
+    n = n >>> 0;
+    const opts = optionList(sel);
+    if (n > 100000) return;
+    if (n > opts.length) {
+      const f = document.createDocumentFragment();
+      for (let i = opts.length; i < n; i++) f.appendChild(document.createElement('option'));
+      sel.appendChild(f);
+    } else for (let i = opts.length - 1; i >= n; i--) opts[i].remove();
+  }
+  // `options[i] = v` and `select[i] = v` (HTML §4.10.7 "setter").
+  function setOptionAt(sel, i, v, where) {
+    if (v === null || v === undefined) { selectRemoveAt(sel, i); return; }
+    if (!isOption(v)) throw new TypeError(`Failed to set an indexed property [${i}] on '${where}': parameter 2 is not of type 'HTMLOptionElement'.`);
+    const opts = optionList(sel);
+    let before = null;
+    if (i < opts.length) {
+      before = opts[i + 1] || null;
+      if (before && nParent(before) !== sel) throw domError('NotFoundError', `Failed to set an indexed property [${i}] on '${where}': The node before which the new node is to be inserted is not a child of this node.`);
+      opts[i].remove();
+    } else if (i > opts.length) setSelectLength(sel, i);
+    sel.insertBefore(v, before);
+  }
+  function selectedIndexOf(sel) {
+    const s = selectedIn(sel)[0];
+    return s ? optionList(sel).indexOf(s) : -1;
+  }
+  function setSelectedIndex(sel, i) { selectOnly(sel, optionList(sel)[i | 0] || null); }
+  class HTMLOptionsCollection extends HTMLCollection {
+    get length() { return collectionOf(this).items().length; }
+    set length(n) { setSelectLength(collectionOf(this).sel, n); }
+    get selectedIndex() { return selectedIndexOf(collectionOf(this).sel); }
+    set selectedIndex(i) { setSelectedIndex(collectionOf(this).sel, i); }
+    add(el, before = null) { selectAdd(collectionOf(this).sel, el, before, 'HTMLOptionsCollection'); }
+    remove(i) { selectRemoveAt(collectionOf(this).sel, i | 0); }
+  }
+  Object.defineProperty(HTMLOptionsCollection.prototype, Symbol.toStringTag, { value: 'HTMLOptionsCollection', configurable: true });
+  for (const k of Object.getOwnPropertyNames(HTMLOptionsCollection.prototype)) {
+    if (k === 'constructor') continue;
+    const d = Object.getOwnPropertyDescriptor(HTMLOptionsCollection.prototype, k);
+    Object.defineProperty(HTMLOptionsCollection.prototype, k, Object.assign(d, { enumerable: true }));
+  }
+  const optionsOf = (sel) => cachedCollection(sel, 'options', () => {
+    const items = liveItems(() => optionList(sel));
+    return collectionProxy(HTMLOptionsCollection.prototype, {
+      sel, items, enumNamed: true,
+      named: (n) => namedIn(items(), n), names: () => supportedNames(items()),
+      setIndex: (i, v) => setOptionAt(sel, i, v, 'HTMLOptionsCollection'),
+    });
+  });
+  // A select indexes like its options (`select[0]`, `select[0] = opt`).
+  function selectProxy(el) {
+    const p = new Proxy(el, {
+      get(t, k, r) { const i = arrayIndex(k); return i >= 0 ? optionList(p)[i] : Reflect.get(t, k, r); },
+      has(t, k) { const i = arrayIndex(k); return i >= 0 ? i < optionList(p).length : Reflect.has(t, k); },
+      getOwnPropertyDescriptor(t, k) {
+        const i = arrayIndex(k);
+        if (i < 0) return Reflect.getOwnPropertyDescriptor(t, k);
+        const o = optionList(p)[i];
+        return o ? { value: o, writable: true, enumerable: true, configurable: true } : undefined;
+      },
+      ownKeys(t) { return optionList(p).map((_, i) => String(i)).concat(Reflect.ownKeys(t)); },
+      set(t, k, v, r) { const i = arrayIndex(k); if (i < 0) return Reflect.set(t, k, v, r); setOptionAt(p, i, v, 'HTMLSelectElement'); return true; },
+      defineProperty(t, k, d) { return arrayIndex(k) >= 0 ? false : Reflect.defineProperty(t, k, d); },
+      deleteProperty(t, k) { const i = arrayIndex(k); return i >= 0 ? i >= optionList(p).length : Reflect.deleteProperty(t, k); },
+    });
+    proxiedNodes.set(p, el);
+    return p;
+  }
+  {
+    const childRemove = Object.getOwnPropertyDescriptor(Element.prototype, 'remove') || Object.getOwnPropertyDescriptor(Node.prototype, 'remove');
+    const S = g.HTMLSelectElement.prototype;
+    const members = {
+      get options() { return optionsOf(this); },
+      get length() { return optionList(this).length; },
+      set length(n) { setSelectLength(this, n); },
+      get type() { return aHas(this, 'multiple') ? 'select-multiple' : 'select-one'; },
+      get selectedIndex() { return selectedIndexOf(this); },
+      set selectedIndex(i) { setSelectedIndex(this, i); },
+      get selectedOptions() { return liveHTMLCollection(this, 'selectedOptions', () => selectedIn(this)); },
+      get value() { const o = selectedIn(this)[0]; return o ? optionValue(o) : ''; },
+      set value(v) { v = String(v); selectOnly(this, optionList(this).find((o) => optionValue(o) === v) || null); },
+      item(i) { return optionList(this)[i >>> 0] || null; },
+      namedItem(n) { return namedIn(optionList(this), String(n)); },
+      add(el, before = null) { selectAdd(this, el, before, 'HTMLSelectElement'); },
+      remove(...a) { if (a.length === 0) return childRemove.value.call(this); selectRemoveAt(this, a[0] | 0); },
+    };
+    for (const k of Object.keys(Object.getOwnPropertyDescriptors(members))) {
+      const d = Object.getOwnPropertyDescriptor(members, k);
+      Object.defineProperty(S, k, Object.assign(d, { enumerable: true, configurable: true }, 'value' in d ? { writable: true } : {}));
+    }
+    const O = g.HTMLOptionElement.prototype;
+    const opt = {
+      get index() { const s = selectOf(this); return s ? optionList(s).indexOf(this) : 0; },
+      get text() { return optionText(this); },
+      set text(v) { this.textContent = v; },
+      get label() { const l = aGet(this, 'label'); return l !== null ? l : optionText(this); },
+      set label(v) { aSet(this, 'label', v); },
+      get value() { return optionValue(this); },
+      set value(v) { aSet(this, 'value', v); },
+      get defaultSelected() { return aHas(this, 'selected'); },
+      set defaultSelected(v) { if (v) aSet(this, 'selected', ''); else aRemove(this, 'selected'); },
+      get selected() { const s = selectOf(this); return s ? selectedIn(s).includes(this) : aHas(this, 'selected'); },
+      set selected(v) {
+        const s = selectOf(this);
+        if (v && s && !aHas(s, 'multiple')) selectOnly(s, this);
+        else if (v) { aSet(this, 'selected', ''); if (s) noSelection.delete(s); }
+        else if (aHas(this, 'selected')) aRemove(this, 'selected');
+        else if (s && !aHas(s, 'multiple') && selectedIn(s)[0] === this) noSelection.add(s);
+      },
+      get form() { const s = selectOf(this); return s ? s.form : null; },
+    };
+    for (const k of Object.keys(Object.getOwnPropertyDescriptors(opt))) {
+      Object.defineProperty(O, k, Object.assign(Object.getOwnPropertyDescriptor(opt, k), { enumerable: true, configurable: true }));
+    }
+    // new Option(text, value, defaultSelected, selected) (HTML §4.10.10).
+    const Option = function Option(text = undefined, value = undefined, defaultSelected = false, selected = false) {
+      if (!new.target) throw new TypeError("Failed to construct 'Option': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      const o = document.createElement('option');
+      if (text !== undefined && String(text) !== '') o.appendChild(document.createTextNode(String(text)));
+      if (value !== undefined) aSet(o, 'value', String(value));
+      if (defaultSelected) aSet(o, 'selected', '');
+      if (selected) aSet(o, 'selected', '');
+      return o;
+    };
+    Object.defineProperty(Option, 'prototype', { value: O, writable: false });
+    Object.defineProperty(g, 'Option', { value: Option, writable: true, configurable: true });
+    Object.defineProperty(g, 'HTMLOptionsCollection', { value: HTMLOptionsCollection, writable: true, configurable: true });
+    const def = (C, members) => {
+      for (const k of Object.keys(Object.getOwnPropertyDescriptors(members))) {
+        const d = Object.getOwnPropertyDescriptor(members, k);
+        Object.defineProperty(C.prototype, k, Object.assign(d, { enumerable: true, configurable: true }, 'value' in d ? { writable: true } : {}));
+      }
+    };
+    // Fieldsets, datalists, maps.
+    def(g.HTMLFieldSetElement, {
+      get elements() { return liveHTMLCollection(this, 'elements', () => qsa(this, 'button,fieldset,input,object,output,select,textarea')); },
+      get type() { return 'fieldset'; },
+    });
+    def(g.HTMLDataListElement, { get options() { return liveHTMLCollection(this, 'options', () => qsa(this, 'option')); } });
+    def(g.HTMLMapElement, {
+      get areas() { return liveHTMLCollection(this, 'areas', () => qsa(this, 'area')); },
+      get name() { return aGet(this, 'name') || ''; },
+      set name(v) { aSet(this, 'name', v); },
+    });
+    // Tables (HTML §4.9.1).
+    const kidsNamed = (n, names) => elKids(n).filter((c) => names.some((x) => isA(c, x)));
+    const tableRows = (t) => {
+      const out = [];
+      for (const s of kidsNamed(t, ['thead'])) out.push(...kidsNamed(s, ['tr']));
+      for (const c of elKids(t)) {
+        if (isA(c, 'tr')) out.push(c);
+        else if (isA(c, 'tbody')) out.push(...kidsNamed(c, ['tr']));
+      }
+      for (const s of kidsNamed(t, ['tfoot'])) out.push(...kidsNamed(s, ['tr']));
+      return out;
+    };
+    const firstKid = (t, n) => kidsNamed(t, [n])[0] || null;
+    const indexError = (m) => domError('IndexSizeError', m);
+    const setPart = (t, n, v, prop, place) => {
+      if (v !== null && !isA(v, n)) throw domError('HierarchyRequestError', `Failed to set the '${prop}' property on 'HTMLTableElement': Not a ${n} element.`);
+      const old = firstKid(t, n);
+      if (old) old.remove();
+      if (v) place(v);
+    };
+    const theadPlace = (t) => (v) => t.insertBefore(v, elKids(t).find((c) => !isA(c, 'caption') && !isA(c, 'colgroup')) || null);
+    def(g.HTMLTableElement, {
+      get caption() { return firstKid(this, 'caption'); },
+      set caption(v) { setPart(this, 'caption', v, 'caption', (c) => this.insertBefore(c, this.firstChild)); },
+      get tHead() { return firstKid(this, 'thead'); },
+      set tHead(v) { setPart(this, 'thead', v, 'tHead', theadPlace(this)); },
+      get tFoot() { return firstKid(this, 'tfoot'); },
+      set tFoot(v) { setPart(this, 'tfoot', v, 'tFoot', (f) => this.appendChild(f)); },
+      get tBodies() { return liveHTMLCollection(this, 'tBodies', () => kidsNamed(this, ['tbody'])); },
+      get rows() { return liveHTMLCollection(this, 'rows', () => tableRows(this)); },
+      createCaption() { return this.caption || this.insertBefore(document.createElement('caption'), this.firstChild); },
+      deleteCaption() { const c = this.caption; if (c) c.remove(); },
+      createTHead() { const h = this.tHead; if (h) return h; const n = document.createElement('thead'); theadPlace(this)(n); return n; },
+      deleteTHead() { const h = this.tHead; if (h) h.remove(); },
+      createTFoot() { return this.tFoot || this.appendChild(document.createElement('tfoot')); },
+      deleteTFoot() { const f = this.tFoot; if (f) f.remove(); },
+      createTBody() {
+        const b = document.createElement('tbody');
+        const last = kidsNamed(this, ['tbody']).pop();
+        return this.insertBefore(b, last ? last.nextSibling : null);
+      },
+      insertRow(index = -1) {
+        index = index | 0;
+        const rows = tableRows(this);
+        if (index < -1) throw indexError(`Failed to execute 'insertRow' on 'HTMLTableElement': The index provided (${index}) is less than the minimum bound (-1).`);
+        if (index > rows.length) throw indexError(`Failed to execute 'insertRow' on 'HTMLTableElement': The index provided (${index}) is greater than the number of rows in the table (${rows.length}).`);
+        const tr = document.createElement('tr');
+        if (rows.length === 0) {
+          const bodies = kidsNamed(this, ['tbody']);
+          if (bodies.length) bodies[bodies.length - 1].appendChild(tr);
+          else this.appendChild(document.createElement('tbody')).appendChild(tr);
+        } else if (index === -1 || index === rows.length) nParent(rows[rows.length - 1]).appendChild(tr);
+        else nParent(rows[index]).insertBefore(tr, rows[index]);
+        return tr;
+      },
+      deleteRow(index) {
+        index = index | 0;
+        const rows = tableRows(this);
+        if (index === -1) { if (rows.length) rows[rows.length - 1].remove(); return; }
+        if (index < -1) throw indexError(`Failed to execute 'deleteRow' on 'HTMLTableElement': The index provided (${index}) is less than the minimum bound (-1).`);
+        if (index >= rows.length) throw indexError(`Failed to execute 'deleteRow' on 'HTMLTableElement': The index provided (${index}) is greater than the number of rows in the table (${rows.length}).`);
+        rows[index].remove();
+      },
+    });
+    def(g.HTMLTableSectionElement, {
+      get rows() { return liveHTMLCollection(this, 'rows', () => kidsNamed(this, ['tr'])); },
+      insertRow(index = -1) {
+        index = index | 0;
+        const rows = kidsNamed(this, ['tr']);
+        if (index < -1 || index > rows.length) throw indexError(`Failed to execute 'insertRow' on 'HTMLTableSectionElement': The index provided (${index}) is outside the range [-1, ${rows.length}].`);
+        return this.insertBefore(document.createElement('tr'), index === -1 || index === rows.length ? null : rows[index]);
+      },
+      deleteRow(index) {
+        index = index | 0;
+        const rows = kidsNamed(this, ['tr']);
+        if (index === -1) { if (rows.length) rows[rows.length - 1].remove(); return; }
+        if (index < -1 || index >= rows.length) throw indexError(`Failed to execute 'deleteRow' on 'HTMLTableSectionElement': The index provided (${index}) is outside the range [-1, ${rows.length}].`);
+        rows[index].remove();
+      },
+    });
+    const cellsOf = (tr) => kidsNamed(tr, ['td', 'th']);
+    def(g.HTMLTableRowElement, {
+      get cells() { return liveHTMLCollection(this, 'cells', () => cellsOf(this)); },
+      get rowIndex() {
+        const p = nParent(this);
+        if (!p) return -1;
+        let t = null;
+        if (isA(p, 'table')) t = p;
+        else if (isA(p, 'thead') || isA(p, 'tbody') || isA(p, 'tfoot')) { const q = nParent(p); if (q && isA(q, 'table')) t = q; }
+        return t ? tableRows(t).indexOf(this) : -1;
+      },
+      get sectionRowIndex() {
+        const p = nParent(this);
+        if (!p) return -1;
+        if (isA(p, 'table')) return tableRows(p).indexOf(this);
+        if (isA(p, 'thead') || isA(p, 'tbody') || isA(p, 'tfoot')) return kidsNamed(p, ['tr']).indexOf(this);
+        return -1;
+      },
+      insertCell(index = -1) {
+        index = index | 0;
+        const cells = cellsOf(this);
+        if (index < -1 || index > cells.length) throw indexError(`Failed to execute 'insertCell' on 'HTMLTableRowElement': The value provided (${index}) is outside the range [-1, ${cells.length}].`);
+        return this.insertBefore(document.createElement('td'), index === -1 || index === cells.length ? null : cells[index]);
+      },
+      deleteCell(index) {
+        index = index | 0;
+        const cells = cellsOf(this);
+        if (index === -1) { if (cells.length) cells[cells.length - 1].remove(); return; }
+        if (index < 0 || index >= cells.length) throw indexError(`Failed to execute 'deleteCell' on 'HTMLTableRowElement': The value provided (${index}) is outside the range [0, ${cells.length}).`);
+        cells[index].remove();
+      },
+    });
+    def(g.HTMLTableCellElement, {
+      get cellIndex() { const p = nParent(this); return p && isA(p, 'tr') ? cellsOf(p).indexOf(this) : -1; },
     });
   }
   // HTMLHyperlinkElementUtils (HTML §4.6.1): URL parts of `href` on <a>

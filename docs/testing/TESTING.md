@@ -286,7 +286,10 @@ storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
 compilation, imports, link errors and traps, settling order, every
 `compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
 QuickJS, which has no WebAssembly) and
-`collections` (FR-JS-26, ADR-0065: NodeList, HTMLCollection,
+`formtables` (FR-JS-27, ADR-0065: select.options and the select and
+option members, add/remove/length and indexed setters with Chrome's
+errors, tables' sections, rows and cells and their insert/delete members,
+fieldset.elements, datalist.options, map.areas; 60 cases), `collections` (FR-JS-26, ADR-0065: NodeList, HTMLCollection,
 HTMLFormControlsCollection and RadioNodeList: the interfaces, which members
 return which, indexed and named properties with their descriptors and
 strict-mode rejections, liveness through adds, removes, id/class/name

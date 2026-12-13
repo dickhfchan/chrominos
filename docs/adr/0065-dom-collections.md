@@ -70,14 +70,44 @@ ways:
 ## Consequences
 * 78 cases recorded from Chrome 159 match (`tests/collections`), under
   V8 and QuickJS. All 52 comparison pages stay within their budgets.
-* **Still not done:**
-  * `select.options` (`HTMLOptionsCollection`);
-  * `table.rows`, `tBodies` and `tr.cells`;
-  * `map.areas`;
-  * `datalist.options`;
-  * `fieldset.elements`.
-
-  These members are still missing or arrays.
+* The form and table collections followed (FR-JS-27, below).
 * Each index read goes through a Proxy trap, roughly 100 ns. That is
   slower than an array read, but far cheaper than the rebuild it
   replaces.
+
+## Addendum (2026-12-13): selects, tables, fieldsets, datalists, maps
+* **`select.options`.** An `HTMLOptionsCollection`: an `HTMLCollection`
+  with a settable `length`, an indexed setter (`options[i] = opt` / `null`),
+  `add`, `remove` and `selectedIndex`. Its named properties are
+  enumerable, because it lacks `[LegacyUnenumerableNamedProperties]`;
+  `form.elements` gets the same treatment.
+* **Indexing a select.** A select indexes like its options (`select[0]`,
+  `select[0] = opt`). So `wrap` hands out select elements as Proxies over
+  the element. `nid` looks through them, since `#id` is the only private
+  field in the prelude.
+* **Selection state.**
+  * An option's selectedness stays its `selected` attribute, which is what
+    layout (`control.rs`) and form submission read. Chrome keeps a
+    separate "dirty" selectedness. So `defaultSelected` and serialisation
+    differ from Chrome after script selects an option. The suite avoids
+    those cases.
+  * Setting `selectedIndex = -1`, or a `value` no option has, leaves a
+    single select with nothing selected, as in Chrome. This is a per-select
+    mark that the next selection clears.
+* **`add` and the setters follow Chrome, not the spec's wording:**
+  * an element `before` must be a child of the select (otherwise
+    `NotFoundError`);
+  * a numeric `before` inserts into that option's parent;
+  * replacing an option inserts the new one before the next option, so
+    replacing inside an optgroup throws.
+* **Tables.**
+  * `rows` lists rows in this order: thead rows, then the table's own rows
+    and tbody rows, then tfoot rows.
+  * `insertRow` and `deleteRow` on tables and sections,
+    `insertCell` and `deleteCell`, `create*`/`delete*`, and the `caption` /
+    `tHead` / `tFoot` setters all use Chrome's exception messages.
+* **Fieldsets, datalists, maps.** `fieldset.elements` (listed
+  descendants, image buttons included), `datalist.options` and
+  `map.areas` are live, cached HTMLCollections.
+* **Tests.** 60 cases recorded from Chrome 159 (`tests/formtables`) match,
+  under V8 and QuickJS.

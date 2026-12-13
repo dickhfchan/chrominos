@@ -492,6 +492,14 @@ unrelated key, and drive `chrominos.send('settings.*')` over
 The folder chooser and the save panel are the system's and are tried by
 hand.
 
+**Selection against Chrome** (ADR-0050). Open the same page in a
+scratch Chrome and run `getSelection().selectAllChildren(document.body);
+getSelection().toString()` over DevTools. The string is the expectation
+in `select_all_copies_chromes_text`. In Chrominos, drive drags and double
+clicks with `Input.dispatchMouseEvent` (scratch profile) and capture the
+window with `screencapture -l`: the highlight is #b3d7ff under the text,
+the spaces between selected words filled.
+
 **Print against Chrome** (ADR-0049).
 
 *PDFs.* Print the same page with `Page.printToPDF` in a scratch headless

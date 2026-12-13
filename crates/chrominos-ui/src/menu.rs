@@ -140,6 +140,9 @@ impl MenuCommand {
                 | Self::History
                 | Self::Find
                 | Self::Print
+                | Self::Cut
+                | Self::Copy
+                | Self::Paste
                 | Self::BookmarkThisTab
                 | Self::ShowBookmarksBar
                 | Self::BookmarkManager

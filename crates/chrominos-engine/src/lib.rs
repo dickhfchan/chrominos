@@ -67,6 +67,7 @@ pub use chrominos_js::clock as log_clock;
 mod animations;
 mod devtools;
 mod find;
+mod selection;
 pub use find::FindResult;
 mod preload;
 mod script;
@@ -241,6 +242,16 @@ pub struct Page {
     timings: Timings,
     /// The focused text control (FR-FORM-4).
     focus: Option<forms::Focus>,
+    /// The focused field's selection anchor (FR-UI-28): the field and the
+    /// value index the selection began at.
+    field_anchor: Option<(NodeId, usize)>,
+    /// The page's text selection, and whether a press is dragging it.
+    selection: Option<selection::Selection>,
+    selecting: bool,
+    /// Shift is held for the edit under way ([`Page::edit_extending`]).
+    extending: bool,
+    /// Clicks in the press under way (2 a double click).
+    click_count: u8,
     /// Parsed stylesheets by source (linked by URL, inline by a hash of
     /// their text), for restyling after scripts change the document.
     sheet_memo: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
@@ -521,6 +532,11 @@ impl Page {
             display_list: Arc::default(),
             timings: Timings { parse, ..Timings::default() },
             focus: None,
+            field_anchor: None,
+            selection: None,
+            selecting: false,
+            extending: false,
+            click_count: 1,
             user_edited: Vec::new(),
             load_navigation: None,
             frames: HashMap::new(),
@@ -649,7 +665,8 @@ impl Page {
     fn repaint(&mut self) {
         let t = Instant::now();
         self.images.sync_canvases(&self.document);
-        let marks = self.find_marks();
+        let mut marks = self.find_marks();
+        self.selection_marks(&mut marks);
         self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.
@@ -863,6 +880,12 @@ impl Page {
             }
             at = self.document.node(n).parent();
         }
+    }
+
+    /// The viewport's scroll offset (CSS px).
+    #[must_use]
+    pub fn viewport_scroll(&self) -> (f32, f32) {
+        self.viewport_scroll
     }
 
     /// Tells the page where the embedder scrolled its viewport to

@@ -359,6 +359,30 @@ impl Session {
                 let on = params["mode"].as_str().is_some_and(|m| m != "none");
                 self.on_page_action(id, move |p| (Ok(json!({})), p.devtools_inspect(on)))
             }
+            // Mouse input as Chrome's automation sends it: viewport CSS px,
+            // the left button; `clickCount` makes double clicks.
+            "Input.dispatchMouseEvent" => {
+                let kind = params["type"].as_str().unwrap_or_default().to_owned();
+                #[allow(clippy::cast_possible_truncation)]
+                let (x, y) = (params["x"].as_f64().unwrap_or(0.0) as f32, params["y"].as_f64().unwrap_or(0.0) as f32);
+                let left = params["button"].as_str().is_none_or(|b| b == "left" || b == "none");
+                let clicks = params["clickCount"].as_u64().and_then(|c| u8::try_from(c).ok()).unwrap_or(1);
+                let buttons = params["buttons"].as_u64().and_then(|b| u16::try_from(b).ok()).unwrap_or(0);
+                self.on_page_action(id, move |p| {
+                    let (sx, sy) = p.viewport_scroll();
+                    let (x, y) = (x + sx, y + sy);
+                    let action = match kind.as_str() {
+                        "mousePressed" if left => {
+                            p.set_click_count(clicks);
+                            p.pointer_down(x, y)
+                        }
+                        "mouseReleased" if left => p.pointer_up(x, y),
+                        "mouseMoved" => p.pointer_move(x, y, buttons),
+                        _ => PageAction::Ignored,
+                    };
+                    (Ok(json!({})), action)
+                });
+            }
             "Page.enable" => {
                 self.lock().page_events = true;
                 self.send(reply(&id, json!({})));

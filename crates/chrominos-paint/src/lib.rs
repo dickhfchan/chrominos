@@ -1080,7 +1080,10 @@ impl Painter<'_> {
         let (x0, baseline) = t.origin;
         for &(a, b, mark) in self.marks.of(t) {
             let top = baseline - t.metrics.ascent;
-            self.dl.push(DisplayItem::FillRect { rect: RectF::new(x0 + a, top, b - a, t.metrics.ascent + t.metrics.descent), color: mark });
+            // Whole pixels, so the marks of neighbouring words meet without
+            // a seam.
+            let (l, r) = ((x0 + a).round(), (x0 + b).round());
+            self.dl.push(DisplayItem::FillRect { rect: RectF::new(l, top, r - l, t.metrics.ascent + t.metrics.descent), color: mark });
         }
         let c = color(if print_economy() { text_color_for_white_background(t.style.color) } else { t.style.color });
         let glyphs: Vec<PositionedGlyph> = t

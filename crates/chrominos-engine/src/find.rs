@@ -54,12 +54,26 @@ impl Match<'_> {
     }
 }
 
-/// A character of the page's text as find sees it: folded for matching,
-/// and where it came from (`None` for a separator added between pieces).
-struct Ch<'a> {
-    folded: char,
-    from: Option<(&'a TextFragment, usize)>,
+/// A character of the page's text as find and selection see it: folded
+/// for matching, as written, and where it came from (`None` for a
+/// separator added between pieces).
+pub(crate) struct Ch<'a> {
+    pub folded: char,
+    /// The character; for separators `' '` (a gap on a line), `'\n'` (a
+    /// block's edge), [`PARA`] (the extra line after a paragraph) or
+    /// [`OBJECT`] (a form control or image).
+    pub ch: char,
+    pub from: Option<(&'a TextFragment, usize)>,
+    /// Inside a form control (its value: not part of a page selection's
+    /// text, as in Chrome).
+    pub in_control: bool,
 }
+
+/// The extra line break after a `<p>` in selected text (Blink's
+/// `ShouldEmitExtraNewlineForNode`).
+pub(crate) const PARA: char = '\u{2029}';
+/// A form control or replaced element in the text.
+pub(crate) const OBJECT: char = '\u{fffc}';
 
 /// Folds a character for case-insensitive matching (whitespace to a
 /// space).
@@ -75,14 +89,22 @@ fn fold(c: char) -> char {
 /// the same line, or a later line of the same block (a wrap), is a space;
 /// a block boundary is a line break, which a query does not match across,
 /// as in Chrome.
-fn flatten<'a>(root: &'a BoxFragment) -> Vec<Ch<'a>> {
+pub(crate) fn flatten<'a>(root: &'a BoxFragment, doc: &chrominos_dom::Document) -> Vec<Ch<'a>> {
     /// The previous fragment's baseline and end x.
     type Last = Option<(f32, f32)>;
-    fn walk<'a>(b: &'a BoxFragment, out: &mut Vec<Ch<'a>>, last_baseline: &mut Last) {
+    fn sep<'a>(c: char) -> Ch<'a> {
+        Ch { folded: if c == ' ' { ' ' } else { '\n' }, ch: c, from: None, in_control: false }
+    }
+    fn walk<'a>(b: &'a BoxFragment, doc: &chrominos_dom::Document, out: &mut Vec<Ch<'a>>, last_baseline: &mut Last, in_control: bool) {
         let block = !matches!(b.kind, BoxKind::InlineBox { .. });
+        let object = !in_control && (b.control.is_some() || b.replaced_content.is_some());
+        let in_control = in_control || b.control.is_some();
         if block {
-            out.push(Ch { folded: '\n', from: None });
+            out.push(sep('\n'));
             *last_baseline = None;
+        }
+        if object {
+            out.push(Ch { folded: OBJECT, ch: OBJECT, from: None, in_control: false });
         }
         for c in &b.children {
             match c {
@@ -95,28 +117,32 @@ fn flatten<'a>(root: &'a BoxFragment) -> Vec<Ch<'a>> {
                         && out.last().is_some_and(|c| c.folded != ' ' && c.folded != '\n')
                         && !t.text.starts_with(char::is_whitespace)
                     {
-                        out.push(Ch { folded: ' ', from: None });
+                        out.push(Ch { in_control, ..sep(' ') });
                     }
                     *last_baseline = Some((t.origin.1, t.origin.0 + t.run.width));
-                    out.extend(t.text.chars().enumerate().map(|(i, c)| Ch { folded: fold(c), from: Some((t, i)) }));
+                    out.extend(t.text.chars().enumerate().map(|(i, c)| Ch { folded: fold(c), ch: c, from: Some((t, i)), in_control }));
                 }
-                Fragment::Box(cb) => walk(cb, out, last_baseline),
+                Fragment::Box(cb) => walk(cb, doc, out, last_baseline, in_control),
                 Fragment::Marker(_) => {}
             }
         }
         if block {
-            out.push(Ch { folded: '\n', from: None });
+            out.push(sep('\n'));
+            let para = b.node.is_some_and(|n| doc.node(n).as_element().is_some_and(|e| e.local_name == "p")) && b.border_box.height > 0.0;
+            if para && !in_control {
+                out.push(sep(PARA));
+            }
             *last_baseline = None;
         }
     }
     let mut out = Vec::new();
-    walk(root, &mut out, &mut None);
+    walk(root, doc, &mut out, &mut None, false);
     out
 }
 
 /// x of character boundary `i` of `t`, relative to its origin: where the
 /// glyphs of the characters from `i` on begin.
-fn char_x(t: &TextFragment, i: usize) -> f32 {
+pub(crate) fn char_x(t: &TextFragment, i: usize) -> f32 {
     let byte = t.text.char_indices().nth(i).map_or(t.text.len(), |(b, _)| b);
     t.run.glyphs.iter().find(|g| g.cluster as usize >= byte).map_or(t.run.width, |g| g.x)
 }
@@ -134,12 +160,12 @@ fn fold_query(q: &str) -> Vec<char> {
 }
 
 /// Every match of `query` in the text under `root`, in layout order.
-fn matches<'a>(root: &'a BoxFragment, query: &str) -> Vec<Match<'a>> {
+fn matches<'a>(root: &'a BoxFragment, doc: &chrominos_dom::Document, query: &str) -> Vec<Match<'a>> {
     let q = fold_query(query);
     if q.is_empty() {
         return Vec::new();
     }
-    let text = flatten(root);
+    let text = flatten(root, doc);
     let mut out = Vec::new();
     let mut i = 0;
     while i + q.len() <= text.len() {
@@ -181,7 +207,7 @@ impl Page {
     /// to the previous, wrapping. The active match is scrolled into view.
     pub fn find(&mut self, query: &str, step: i32) -> PageAction {
         let Some(root) = self.layout.root.as_ref() else { return PageAction::Ignored };
-        let found = matches(root, query);
+        let found = matches(root, &self.document, query);
         let total = found.len();
         let same = self.find.as_ref().is_some_and(|f| f.query == query);
         let top = self.viewport_scroll.1;
@@ -233,7 +259,7 @@ impl Page {
         let mut marks = TextMarks::default();
         let Some(state) = self.find.as_mut() else { return marks };
         let Some(root) = self.layout.root.as_ref() else { return marks };
-        let found = matches(root, &state.query);
+        let found = matches(root, &self.document, &state.query);
         let total = found.len();
         state.active = state.active.min(total.saturating_sub(1));
         state.result = FindResult { active: if total == 0 { 0 } else { state.active + 1 }, total };

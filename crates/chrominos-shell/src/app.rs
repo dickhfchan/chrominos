@@ -135,6 +135,9 @@ struct App {
     /// The primary button went down in the page and is still down: the
     /// page gets the moves and the release wherever the pointer goes.
     page_pressed: bool,
+    /// The last press on the page (when and where) and its click count:
+    /// presses close in time and place count up (a double click).
+    last_press: Option<(std::time::Instant, f32, f32, u8)>,
     /// The pointer is over the page (it was told when it left).
     page_hovered: bool,
     /// The cursor the page last asked for where the pointer is.
@@ -213,6 +216,7 @@ pub fn run(start_urls: Vec<Url>, debugging_port: Option<u16>, open_devtools: boo
         modifiers: ModifiersState::empty(),
         cursor: PhysicalPosition::new(0.0, 0.0),
         page_pressed: false,
+        last_press: None,
         page_hovered: false,
         page_cursor: CursorIcon::Default,
         devtools: None,
@@ -603,6 +607,14 @@ impl App {
             }
             MenuCommand::Print => {
                 self.print();
+                None
+            }
+            MenuCommand::Cut | MenuCommand::Copy => {
+                self.copy(c == MenuCommand::Cut);
+                None
+            }
+            MenuCommand::Paste => {
+                self.paste();
                 None
             }
             MenuCommand::History => Some(self.browser.show_singleton(Url::parse("chrominos://history").expect("valid"))),
@@ -1075,7 +1087,17 @@ impl App {
             // The press reaches the page's scripts now; the release (in
             // `release`) brings the click and its default action.
             self.page_pressed = true;
-            self.to_active_page(move |p, _| p.pointer_down(x, doc_y));
+            // macOS's double-click interval (0.5 s by default), within 4 px.
+            let now = std::time::Instant::now();
+            let clicks = match self.last_press {
+                Some((t, px, py, n)) if now.duration_since(t).as_millis() < 500 && (px - x).abs() < 4.0 && (py - doc_y).abs() < 4.0 => if n >= 3 { 1 } else { n + 1 },
+                _ => 1,
+            };
+            self.last_press = Some((now, x, doc_y, clicks));
+            self.to_active_page(move |p, _| {
+                p.set_click_count(clicks);
+                p.pointer_down(x, doc_y)
+            });
         }
         self.refresh();
     }
@@ -1166,6 +1188,58 @@ impl App {
     /// ⌘S: writes the page as it is now (after its scripts) with the
     /// resources the cache holds, for offline debugging (TESTING §4), to
     /// `$CHROMINOS_SAVE_DIR` or `~/Downloads/chrominos/<host>-<time>/`.
+    /// ⌘C and ⌘X, and Find and edit › Copy and Cut (FR-UI-28): the
+    /// address bar's or the find bar's selection, else the page's (a
+    /// field's selection, which Cut also deletes, or the page's text
+    /// selection). Nothing selected copies nothing, as in Chrome.
+    fn copy(&mut self, cut: bool) {
+        let put = |text: String| {
+            if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                eprintln!("[shell] copying failed: {e}");
+                return false;
+            }
+            true
+        };
+        if self.ui.omnibox.focused {
+            if self.ui.omnibox.select_all && !self.ui.omnibox.text.is_empty() && put(self.ui.omnibox.text.clone()) && cut {
+                self.ui.omnibox.backspace();
+            }
+            self.refresh();
+            return;
+        }
+        if self.find_focused() {
+            return;
+        }
+        let Some(page) = self.browser.active_page() else { return };
+        // The browser waits for the page's thread: what it has selected now.
+        let Some((text, in_field)) = page.call(|p| p.selected_text().map(|t| (t, p.focused_control().is_some()))).flatten() else { return };
+        if put(text) && cut && in_field {
+            self.to_active_page(|p, _| p.edit(EditKey::Delete));
+        }
+    }
+
+    /// ⌘V and Find and edit › Paste: into the address bar, the find bar or
+    /// the page's focused field (replacing its selection).
+    fn paste(&mut self) {
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let line: String = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        if self.find_focused() {
+            if let Some(bar) = &mut self.ui.find {
+                bar.field.insert(line.trim());
+            }
+            self.find_step(0);
+        } else if self.ui.omnibox.focused {
+            self.ui.omnibox.insert(line.trim());
+        } else {
+            // A text field drops the line breaks; a textarea keeps them.
+            self.to_active_page(move |p, _| if p.focused_control().is_some() { p.edit(EditKey::Text(text)) } else { PageAction::Ignored });
+        }
+        self.refresh();
+    }
+
     /// ⌘P: the print preview over the active tab (ADR-0049).
     fn print(&mut self) {
         // The system's paper, looked up here on the main thread.
@@ -1396,44 +1470,21 @@ impl App {
                         self.ui.omnibox.select_all = true;
                         None
                     }
-                    // Copy and cut take the address bar's selection (all
-                    // of its text, the only selection it has).
-                    "c" | "x" if self.ui.omnibox.focused => {
-                        if !event.state.is_pressed() {
-                            return;
-                        }
-                        if self.ui.omnibox.select_all && !self.ui.omnibox.text.is_empty() {
-                            let text = self.ui.omnibox.text.clone();
-                            if let Err(e) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-                                eprintln!("[shell] copying failed: {e}");
-                            } else if c.as_str() == "x" {
-                                self.ui.omnibox.backspace();
-                            }
-                        }
+                    "a" => {
+                        self.to_active_page(|p, _| p.select_all());
                         None
                     }
-                    // Paste goes to the address bar or the focused field.
+                    "c" | "x" => {
+                        if event.state.is_pressed() {
+                            self.copy(c.as_str() == "x");
+                        }
+                        return;
+                    }
                     "v" => {
-                        if !event.state.is_pressed() {
-                            return;
+                        if event.state.is_pressed() {
+                            self.paste();
                         }
-                        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
-                        let line: String = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-                        if line.is_empty() {
-                            return;
-                        }
-                        if self.find_focused() {
-                            if let Some(bar) = &mut self.ui.find {
-                                bar.field.insert(line.trim());
-                            }
-                            self.find_step(0);
-                        } else if self.ui.omnibox.focused {
-                            self.ui.omnibox.insert(line.trim());
-                        } else {
-                            // Into the page's focused field, if it has one.
-                            self.to_active_page(move |p, _| if p.focused_control().is_some() { p.edit(EditKey::Text(line)) } else { PageAction::Ignored });
-                        }
-                        None
+                        return;
                     }
                     _ => None,
                 },
@@ -1546,12 +1597,13 @@ impl App {
             }
             return;
         }
+        let shift = self.modifiers.shift_key();
         self.to_active_page(move |p, ctx| {
             if p.focused_control().is_some() {
                 if blur {
                     return if p.blur() { PageAction::Repaint } else { PageAction::Ignored };
                 }
-                return edit.map_or(PageAction::Ignored, |e| p.edit(e));
+                return edit.map_or(PageAction::Ignored, |e| if shift { p.edit_extending(e) } else { p.edit(e) });
             }
             if let Some(dy) = scroll {
                 ctx.post(PageEvent::ScrollViewport(dy));

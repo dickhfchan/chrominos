@@ -7966,6 +7966,46 @@
   };
   for (const [k, v] of Object.entries(hooks)) Object.defineProperty(g, k, { value: v });
 
+  // ---- WebAssembly (WebAssembly JS API §5, Web API §3) ------------------------
+  // V8 provides WebAssembly (ADR-0055). Its asynchronous compile and
+  // instantiate finish on V8's background threads, which the event loop
+  // cannot wait for, so they are defined over the synchronous Module and
+  // Instance and settle at the next microtask checkpoint. compileStreaming
+  // and instantiateStreaming, which V8 adds only for an embedder that hands
+  // it a Response's bytes, read the prelude's Response. Chrome's messages.
+  if (g.WebAssembly) {
+    const W = g.WebAssembly;
+    const { Module, Instance, CompileError, LinkError, RuntimeError } = W;
+    const renamed = (e, name) => {
+      if ((e instanceof TypeError || e instanceof CompileError || e instanceof LinkError || e instanceof RuntimeError) && typeof e.message === 'string') {
+        e.message = e.message.replace(/^WebAssembly\.(Module|Instance)\(\)/, `WebAssembly.${name}()`);
+      }
+      return e;
+    };
+    const compile = (bytes, name) => new Promise((resolve) => resolve(new Module(bytes))).catch((e) => { throw renamed(e, name); });
+    const instantiate = (module, imports, name) => new Promise((resolve) => resolve(new Instance(module, imports))).catch((e) => { throw renamed(e, name); });
+    const fail = (m) => new TypeError(`Failed to execute 'compile' on 'WebAssembly': ${m}`);
+    const fromResponse = (source) => Promise.resolve(source).then((r) => {
+      if (!(r instanceof Response)) throw fail('An argument must be provided, which must be a Response or Promise<Response> object');
+      if (String(r.headers.get('content-type') || '').trim().toLowerCase() !== 'application/wasm') throw fail("Incorrect response MIME type. Expected 'application/wasm'.");
+      if (!r.ok) throw fail('HTTP status code is not ok');
+      if (r.bodyUsed) throw fail('Cannot compile WebAssembly.Module from an already read Response');
+      return r.arrayBuffer();
+    }).then((bytes) => compile(bytes, 'compileStreaming'));
+    const methods = {
+      compile(bytes) { return compile(bytes, 'compile'); },
+      instantiate(source, imports = undefined) {
+        if (source instanceof Module) return instantiate(source, imports, 'instantiate');
+        return compile(source, 'instantiate').then((module) => instantiate(module, imports, 'instantiate').then((instance) => ({ module, instance })));
+      },
+      compileStreaming(source) { return fromResponse(source); },
+      instantiateStreaming(source, imports = undefined) {
+        return fromResponse(source).then((module) => instantiate(module, imports, 'instantiate').then((instance) => ({ module, instance })));
+      },
+    };
+    for (const k of Object.keys(methods)) Object.defineProperty(W, k, { value: methods[k], writable: true, enumerable: true, configurable: true });
+  }
+
   // ---- Members Chrome has that pages look for (FR-JS-14) ----------------------
   // Found with CHROMINOS_API_LOG on Google's pages and reCAPTCHA; each is
   // checked against Chrome by the platform suite. Values are a desktop

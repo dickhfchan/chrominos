@@ -281,7 +281,11 @@ Web Crypto, `DOMRect`, document collections, interface tags, body bytes,
 `TextDecoder`, `FormData`, and the members `CHROMINOS_API_LOG` showed Google's
 pages looking for: `window.chrome`, `Navigator`, permissions, battery,
 storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
-`tabIndex`, `Screen`, WHATWG Streams, Compression Streams, `DOMStringMap`; 285 cases). Event order across tasks is checked by unit tests whose expected
+`tabIndex`, `Screen`, WHATWG Streams, Compression Streams, `DOMStringMap`; 285 cases) and
+`wasm` (FR-WASM-1, ADR-0055: the namespace, synchronous and promise
+compilation, imports, link errors and traps, settling order, every
+`compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
+QuickJS, which has no WebAssembly). Event order across tasks is checked by unit tests whose expected
 strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 

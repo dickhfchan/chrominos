@@ -6,7 +6,7 @@ headless Chrome (a local page: no network) and writes the results to
 crates/chrominos-js/tests/SUITE/expected.json, which the Rust test
 crates/chrominos-js/tests/SUITE.rs compares Chrominos against. Suites:
 `intl` (FR-JS-12), `canvas` (FR-CANVAS-1), `cssom`, `media` and
-`platform` (FR-JS-14). A case may return a promise; its settled value is
+`platform` (FR-JS-14), `wasm` (FR-WASM-1). A case may return a promise; its settled value is
 recorded (the Rust side then uses `common::check_async`).
 
 Suites that need layout live in crates/chrominos-engine/tests/SUITE

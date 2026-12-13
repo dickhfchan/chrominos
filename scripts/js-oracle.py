@@ -6,7 +6,7 @@ headless Chrome (a local page: no network) and writes the results to
 crates/chrominos-js/tests/SUITE/expected.json, which the Rust test
 crates/chrominos-js/tests/SUITE.rs compares Chrominos against. Suites:
 `intl` (FR-JS-12), `canvas` (FR-CANVAS-1), `cssom`, `media` and
-`platform` (FR-JS-14), `wasm` (FR-WASM-1). A case may return a promise; its settled value is
+`platform` (FR-JS-14), `wasm` (FR-WASM-1), `webgl` (FR-WEBGL-1, with --gpu). A case may return a promise; its settled value is
 recorded (the Rust side then uses `common::check_async`).
 
 Suites that need layout live in crates/chrominos-engine/tests/SUITE
@@ -23,6 +23,7 @@ between releases, so re-record after upgrading Chrome and review the diff.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,7 +67,7 @@ def main():
     dirs = [os.path.join(t, suites[0]) for t in (TESTS, ENGINE_TESTS)] if len(suites) == 1 else []
     dirs = [d for d in dirs if os.path.isfile(os.path.join(d, "cases.js"))]
     if not dirs:
-        sys.exit("usage: js-oracle.py SUITE [--print]   (SUITE: a directory under crates/chrominos-js/tests or crates/chrominos-engine/tests)")
+        sys.exit("usage: js-oracle.py SUITE [--print] [--gpu: with the GPU, for webgl]   (SUITE: a directory under crates/chrominos-js/tests or crates/chrominos-engine/tests)")
     DIR = dirs[0]
     layout = DIR.startswith(ENGINE_TESTS)
     with open(os.path.join(DIR, "cases.js"), encoding="utf-8") as f:
@@ -75,10 +76,14 @@ def main():
     page = os.path.join(tmp, "page.html")
     with open(page, "w", encoding="utf-8") as f:
         f.write(RUNNER % cases_js.replace("</script", "<\\/script"))
-    html = subprocess.run(
-        [find_chrome(), "--headless", "--disable-gpu", "--lang=en-US", "--virtual-time-budget=10000", "--allow-file-access-from-files", f"--user-data-dir={tmp}/profile"]
-        + (["--window-size=800,687", "--hide-scrollbars"] if layout else []) + ["--dump-dom", "file://" + page],
-        capture_output=True, text=True, timeout=120, env={**os.environ, "TZ": "UTC", "LANG": "en_US.UTF-8"}).stdout
+    try:
+        html = subprocess.run(
+            [find_chrome(), "--headless"] + ([] if "--gpu" in sys.argv else ["--disable-gpu"]) + ["--lang=en-US", "--virtual-time-budget=10000", "--allow-file-access-from-files", f"--user-data-dir={tmp}/profile"]
+            + (["--window-size=800,687", "--hide-scrollbars"] if layout else []) + ["--dump-dom", "file://" + page],
+            capture_output=True, text=True, timeout=300, env={**os.environ, "TZ": "UTC", "LANG": "en_US.UTF-8"}).stdout
+    finally:
+        # The scratch profile goes too (Chrome has exited, or was killed at the timeout).
+        shutil.rmtree(tmp, ignore_errors=True)
     start = html.index('<pre id="out">') + len('<pre id="out">')
     text = html[start:html.index("</pre>", start)].replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&nbsp;", "\u00a0").replace("&amp;", "&")
     data = json.loads(text)

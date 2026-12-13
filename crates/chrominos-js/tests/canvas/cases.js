@@ -24,7 +24,8 @@ const CASES = [
   // Interface objects and the context.
   "typeof CanvasRenderingContext2D", "String(C())", "C().canvas.width", "C().canvas.getContext('2d') === C().canvas.getContext('2d')",
   "(() => { const c = document.createElement('canvas'); return c.getContext('2d') === c.getContext('2d'); })()",
-  "document.createElement('canvas').getContext('webgl')", "document.createElement('canvas').getContext('bogus')",
+  // WebGL itself is the webgl suite's (recorded with the GPU).
+  "document.createElement('canvas').getContext('2d') === null", "document.createElement('canvas').getContext('bogus')",
   "(() => { const c = document.createElement('canvas'); c.getContext('2d'); return c.getContext('webgl'); })()",
   "err(() => new CanvasRenderingContext2D())", "err(() => document.createElement('canvas').getContext())",
   "JSON.stringify(C().getContextAttributes())", "JSON.stringify(C(5, 5, { alpha: false }).getContextAttributes())",

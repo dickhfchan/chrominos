@@ -285,7 +285,17 @@ storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
 `wasm` (FR-WASM-1, ADR-0055: the namespace, synchronous and promise
 compilation, imports, link errors and traps, settling order, every
 `compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
-QuickJS, which has no WebAssembly). Event order across tasks is checked by unit tests whose expected
+QuickJS, which has no WebAssembly) and
+`webgl` (FR-WEBGL-1, ADR-0056: contexts and attributes, the interfaces'
+shape and key order, parameters, extensions, errors, shaders and programs,
+drawing, blending, depth, stencil, culling, textures from arrays, images and
+canvases, framebuffers, readPixels, WebGL 2's uniform blocks, MRT, instancing
+and integer textures; 74 cases recorded with `js-oracle.py webgl --gpu`, i.e.
+Chrome with its GPU; pixel cases use flat colours and nearest filtering so
+any GPU agrees; skipped without a GPU). `chrominos-webgl`'s own tests
+(`tests/render.rs`) draw through `Context::call` on the GPU and check pixels,
+errors and parameters; its translator has unit tests that validate the WGSL
+with naga. Event order across tasks is checked by unit tests whose expected
 strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 

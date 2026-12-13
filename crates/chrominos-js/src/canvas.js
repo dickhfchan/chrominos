@@ -775,9 +775,21 @@
     getContext(type, attrs) {
       if (arguments.length === 0) throw new TypeError("Failed to execute 'getContext' on 'HTMLCanvasElement': 1 argument required, but only 0 present.");
       type = String(type);
+      // "experimental-webgl" is the same context mode as "webgl".
+      const mode = type === 'experimental-webgl' ? 'webgl' : type;
       const had = ctxTypes.get(this);
-      if (had && had !== type) return null;
-      if (type !== '2d') return null; // no WebGL, WebGPU or bitmaprenderer
+      if (had && had !== mode) return null;
+      if (mode === 'webgl' || mode === 'webgl2') {
+        let c = contexts.get(this);
+        if (!c) {
+          c = webgl().create(this, mode, attrs);
+          if (!c) return null;
+          contexts.set(this, c);
+          ctxTypes.set(this, mode);
+        }
+        return c;
+      }
+      if (type !== '2d') return null; // no WebGPU (yet) or bitmaprenderer
       let c = contexts.get(this);
       if (!c) {
         const a = attrs || {};
@@ -862,10 +874,42 @@
     Object.defineProperty(g, C.name, { value: ctor, writable: true, configurable: true, enumerable: false });
   }
 
+  // WebGL (webgl.js, FR-WEBGL-1), loaded on first use.
+  let webglApi = null;
+  function webgl() {
+    if (!webglApi) {
+      webglApi = (0, eval)(H('webglSource'))({
+        H, g, domError, nid, canvasSize, sourceOf, bytesToStr, strToBytes, addTimer,
+        // A WebGL canvas's surface exists from the start (the host made it).
+        registerSurface: (c) => surfaces.set(c, canvasSize(c)),
+      });
+      for (const [k, v] of Object.entries(webglApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+    }
+    return webglApi;
+  }
+  if (g.HTMLCanvasElement) {
+    for (const k of ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLObject', 'WebGLBuffer', 'WebGLFramebuffer', 'WebGLProgram', 'WebGLRenderbuffer',
+      'WebGLShader', 'WebGLTexture', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLVertexArrayObject', 'WebGLQuery',
+      'WebGLSampler', 'WebGLSync', 'WebGLTransformFeedback', 'WebGLContextEvent']) {
+      Object.defineProperty(g, k, {
+        configurable: true, enumerable: false,
+        get() { return webgl().globals[k]; },
+        set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },
+      });
+    }
+  }
+
   return {
     // The canvas's width or height attribute was set: a new, blank bitmap
     // and a fresh drawing state (§4.12.5 "set bitmap dimensions").
     resized(canvas) {
+      const mode = ctxTypes.get(canvas);
+      if (mode === 'webgl' || mode === 'webgl2') {
+        if (!contexts.get(canvas)) return;
+        webglApi.resized(canvas);
+        surfaces.set(canvas, canvasSize(canvas));
+        return;
+      }
       const c = contexts.get(canvas);
       if (c) {
         c.__s = freshState(); c.__stack = []; c.__p = new PathData();

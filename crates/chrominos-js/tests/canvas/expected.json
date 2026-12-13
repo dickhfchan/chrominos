@@ -1,12 +1,12 @@
 {
- "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+ "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
  "results": [
   "function",
   "[object CanvasRenderingContext2D]",
   20,
   false,
   true,
-  null,
+  false,
   null,
   null,
   "TypeError",

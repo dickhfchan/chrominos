@@ -1236,6 +1236,16 @@ impl Host {
                 self.dirty = true;
                 HostValue::Undefined
             }
+            // WebGL (FR-WEBGL-1): gl(canvas, op, ...args) on the canvas's context.
+            "gl" => {
+                let r = match self.node(args.first()).map(NodeId::index) {
+                    Some(node) => self.canvas.gl(node, args.get(1..).unwrap_or(&[])),
+                    None => HostValue::Null,
+                };
+                self.dirty |= self.canvas.has_changes();
+                r
+            }
+            "webglSource" => HostValue::String(crate::WEBGL.to_owned()),
             // Canvas 2D (canvas.rs). Most operations take the canvas element
             // first; a few need no canvas.
             "cvColor" | "cvFont" | "cvFontParts" | "cvInPath" | "cvInStroke" | "cvMeasure" => self.canvas.call(op, None, args),

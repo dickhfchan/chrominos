@@ -38,10 +38,17 @@ Promise.all(CASES.map((src) => {
 /// Crypto): runs a live session, at `base`, until every case has settled.
 #[allow(dead_code)] // each test binary uses one of the two
 pub fn check_async(suite: &str, cases: &str, expected: &str, base: &str) {
+    check_async_with(suite, cases, expected, base, &ScriptOptions::default());
+}
+
+/// [`check_async`] with other script options (a longer budget for suites
+/// that wait on the GPU).
+#[allow(dead_code)]
+pub fn check_async_with(suite: &str, cases: &str, expected: &str, base: &str, opts: &ScriptOptions) {
     let page = format!("<!doctype html><pre id=out></pre><script>{}</script><script>{ASYNC_RUNNER}</script>", cases.replace("</script", "<\\/script"));
     let mut doc = chrominos_html::parse_with_scripting(&page, true);
     let base = url::Url::parse(base).unwrap();
-    let (report, session) = start_session(&mut doc, Some(&base), &ScriptOptions::default());
+    let (report, session) = start_session(&mut doc, Some(&base), opts);
     assert!(report.errors.is_empty(), "script errors: {:?}", report.errors);
     let end = Instant::now() + Duration::from_secs(20);
     while pre_text(&doc).trim().is_empty() && Instant::now() < end {

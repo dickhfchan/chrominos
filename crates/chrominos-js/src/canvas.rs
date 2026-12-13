@@ -59,6 +59,9 @@ pub(crate) struct Canvases {
     dirty: HashSet<usize>,
     /// `<img>` elements whose decoded image changed since the last flush.
     dirty_images: HashSet<usize>,
+    /// WebGL contexts by canvas element (FR-WEBGL-1, ADR-0056); their
+    /// drawing buffers are presented into the canvas's surface.
+    gl: HashMap<usize, std::cell::RefCell<chrominos_webgl::Context>>,
 }
 
 /// Drawing state shared by every operation.
@@ -585,12 +588,21 @@ fn parse_color(s: &str) -> Option<[f32; 4]> {
 impl Canvases {
     /// Whether some bitmap changed since the last [`Canvases::flush`].
     pub(crate) fn has_changes(&self) -> bool {
-        !self.dirty.is_empty() || !self.dirty_images.is_empty()
+        !self.dirty.is_empty() || !self.dirty_images.is_empty() || self.gl.values().any(|c| c.borrow().needs_present())
     }
 
     /// Copies the bitmaps script changed into the document, which owns
     /// what the page paints.
     pub(crate) fn flush(&mut self, doc: &mut Document) {
+        // WebGL drawing buffers drawn since the last frame (WebGL §2.2).
+        for (node, gl) in &self.gl {
+            if let Some((w, h, px)) = gl.borrow_mut().present() {
+                if let Some(s) = self.surfaces.get_mut(node) {
+                    s.pixmap = pixmap_from(w, h, px);
+                }
+                self.dirty.insert(*node);
+            }
+        }
         for index in self.dirty.drain() {
             let Some(node) = doc.node_id(index) else { continue };
             match self.surfaces.get(&index).and_then(|s| s.pixmap.as_ref()) {
@@ -640,6 +652,10 @@ impl Canvases {
     fn source(&self, kind: &str, node: usize) -> Option<(Arc<Pixmap>, bool)> {
         match kind {
             "img" => self.images.get(&node).map(|d| (Arc::clone(&d.pixmap), d.tainted)),
+            _ if self.gl.contains_key(&node) => {
+                let (w, h, px) = self.gl.get(&node)?.borrow_mut().snapshot();
+                Some((Arc::new(pixmap_from(w, h, px)?), false))
+            }
             _ => {
                 let s = self.surfaces.get(&node)?;
                 Some((Arc::new(s.pixmap.clone()?), s.tainted))
@@ -1023,6 +1039,13 @@ impl Canvases {
             }
             "cvEncode" => {
                 // cvEncode(canvas, type, quality, dataUrl) → data: URL or binary string
+                // A WebGL canvas encodes its drawing buffer as it is now.
+                if let Some(gl) = self.gl.get(&node) {
+                    let (w, h, px) = gl.borrow_mut().snapshot();
+                    if let Some(s) = self.surfaces.get_mut(&node) {
+                        s.pixmap = pixmap_from(w, h, px);
+                    }
+                }
                 let (mime, bytes) = self.encode(node, &text(a(0)), a(1).and_then(HostValue::as_number));
                 if matches!(a(2), Some(HostValue::Bool(true))) {
                     if bytes.is_empty() {
@@ -1043,6 +1066,81 @@ impl Canvases {
                 HostValue::Undefined
             }
             _ => HostValue::Undefined,
+        }
+    }
+
+    /// A WebGL call on a canvas's context: `args` are the operation and its
+    /// arguments (ADR-0056).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn gl(&mut self, node: usize, args: &[HostValue]) -> HostValue {
+        let op = text(args.first());
+        let a = |i: usize| args.get(i + 1);
+        match op.as_str() {
+            // glNew(webgl2, alpha, depth, stencil, antialias, premultiplied, preserve, w, h)
+            "glNew" => {
+                let b = |i: usize| matches!(a(i), Some(HostValue::Bool(true)));
+                let attrs = chrominos_webgl::Attrs { alpha: b(1), depth: b(2), stencil: b(3), antialias: b(4), premultiplied: b(5), preserve: b(6) };
+                let (w, h) = (f(a(7)).max(0.0) as u32, f(a(8)).max(0.0) as u32);
+                let Some(mut ctx) = chrominos_webgl::Context::new(b(0), attrs, w, h) else { return HostValue::Bool(false) };
+                let (pw, ph, px) = ctx.snapshot();
+                self.surfaces.insert(node, Surface { pixmap: pixmap_from(pw, ph, px), clip: None, saved: Vec::new(), tainted: false });
+                self.dirty.insert(node);
+                self.gl.insert(node, std::cell::RefCell::new(ctx));
+                HostValue::Bool(true)
+            }
+            "glResize" => {
+                let (w, h) = (f(a(0)).max(0.0) as u32, f(a(1)).max(0.0) as u32);
+                if let Some(gl) = self.gl.get(&node) {
+                    let mut gl = gl.borrow_mut();
+                    gl.resize(w, h);
+                    let (pw, ph, px) = gl.snapshot();
+                    if let Some(s) = self.surfaces.get_mut(&node) {
+                        s.pixmap = pixmap_from(pw, ph, px);
+                    }
+                    self.dirty.insert(node);
+                }
+                HostValue::Undefined
+            }
+            "glSize" => match self.gl.get(&node) {
+                Some(gl) => {
+                    let (w, h) = gl.borrow().size();
+                    HostValue::Array(vec![HostValue::Number(f64::from(w)), HostValue::Number(f64::from(h))])
+                }
+                None => HostValue::Null,
+            },
+            "glDrop" => {
+                self.gl.remove(&node);
+                HostValue::Undefined
+            }
+            // texImageDom(target, level, internal, format, type, sub, x, y, z,
+            // kind, node | w, h, bytes): an image, canvas or ImageData source.
+            "texImageDom" => {
+                let n = |i: usize| f(a(i));
+                let kind = text(a(9));
+                let pixels = if kind == "bytes" {
+                    chrominos_webgl::DomPixels { width: n(10) as u32, height: n(11) as u32, rgba: from_latin1(&text(a(12))) }
+                } else {
+                    let Some((pix, tainted)) = self.source(&kind, n(10) as usize) else { return HostValue::Null };
+                    if tainted {
+                        return HostValue::String("tainted".into());
+                    }
+                    chrominos_webgl::DomPixels { width: pix.width(), height: pix.height(), rgba: (*pix).clone().take_demultiplied() }
+                };
+                let Some(gl) = self.gl.get(&node) else { return HostValue::Null };
+                let mut gl = gl.borrow_mut();
+                let (target, level, internal, format, ty) = (n(0) as u32, n(1) as i32, n(2) as u32, n(3) as u32, n(4) as u32);
+                if matches!(a(5), Some(HostValue::Bool(true))) {
+                    gl.tex_sub_image(target, level, n(6) as i32, n(7) as i32, n(8) as i32, 0, 0, 1, format, ty, None, Some(&pixels));
+                } else {
+                    gl.tex_image(target, level, internal, 0, 0, 1, 0, format, ty, None, Some(&pixels));
+                }
+                HostValue::Undefined
+            }
+            _ => {
+                let Some(gl) = self.gl.get(&node) else { return HostValue::Null };
+                let vals: Vec<chrominos_webgl::Value> = args.iter().skip(1).map(to_gl).collect();
+                from_gl(gl.borrow_mut().call(&op, &vals))
+            }
         }
     }
 
@@ -1080,6 +1178,35 @@ impl Canvases {
             out.clear();
         }
         ("image/png", out)
+    }
+}
+
+/// A WebGL drawing buffer (premultiplied RGBA, top row first) as a pixmap.
+fn pixmap_from(w: u32, h: u32, px: Vec<u8>) -> Option<Pixmap> {
+    Pixmap::from_vec(px, IntSize::from_wh(w, h)?)
+}
+
+fn to_gl(v: &HostValue) -> chrominos_webgl::Value {
+    use chrominos_webgl::Value as V;
+    match v {
+        HostValue::Undefined => V::Undefined,
+        HostValue::Null => V::Null,
+        HostValue::Bool(b) => V::Bool(*b),
+        HostValue::Number(n) => V::Num(*n),
+        HostValue::String(s) => V::Str(s.clone()),
+        HostValue::Array(a) => V::Arr(a.iter().map(to_gl).collect()),
+    }
+}
+
+fn from_gl(v: chrominos_webgl::Value) -> HostValue {
+    use chrominos_webgl::Value as V;
+    match v {
+        V::Undefined => HostValue::Undefined,
+        V::Null => HostValue::Null,
+        V::Bool(b) => HostValue::Bool(b),
+        V::Num(n) => HostValue::Number(n),
+        V::Str(s) => HostValue::String(s),
+        V::Arr(a) => HostValue::Array(a.into_iter().map(from_gl).collect()),
     }
 }
 

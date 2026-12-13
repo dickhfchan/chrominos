@@ -33,6 +33,7 @@ chrominos-text = { path = "crates/chrominos-text" }
 chrominos-layout = { path = "crates/chrominos-layout" }
 chrominos-gfx = { path = "crates/chrominos-gfx" }
 chrominos-gpu = { path = "crates/chrominos-gpu" }
+chrominos-webgl = { path = "crates/chrominos-webgl" }
 chrominos-paint = { path = "crates/chrominos-paint" }
 chrominos-net = { path = "crates/chrominos-net" }
 chrominos-media = { path = "crates/chrominos-media" }

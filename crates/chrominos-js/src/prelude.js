@@ -2415,6 +2415,10 @@
     [canvasProto, 'getContext'], [canvasProto, 'toDataURL'], [canvasProto, 'toBlob'], [canvasProto, 'captureStream'], [canvasProto, 'transferControlToOffscreen'],
     [g, 'CanvasRenderingContext2D'], [g, 'CanvasGradient'], [g, 'CanvasPattern'], [g, 'ImageData'], [g, 'Path2D'], [g, 'TextMetrics'],
     [g, 'DOMMatrix'], [g, 'DOMMatrixReadOnly'], [g, 'DOMPoint'], [g, 'DOMPointReadOnly'], [g, 'ImageBitmap'], [g, 'createImageBitmap'],
+    // WebGL (FR-WEBGL-1): canvas.js loads webgl.js when one is used.
+    ...['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLObject', 'WebGLBuffer', 'WebGLFramebuffer', 'WebGLProgram', 'WebGLRenderbuffer',
+      'WebGLShader', 'WebGLTexture', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLVertexArrayObject', 'WebGLQuery',
+      'WebGLSampler', 'WebGLSync', 'WebGLTransformFeedback', 'WebGLContextEvent'].map((k) => [g, k]),
   ];
   for (const [o, k] of lazyCanvas) {
     Object.defineProperty(o, k, {
@@ -7688,7 +7692,7 @@
       'CSSRule', 'CSSStyleRule', 'CSSGroupingRule', 'CSSConditionRule', 'CSSMediaRule', 'CSSSupportsRule', 'CSSImportRule', 'CSSFontFaceRule',
       'CSSPageRule', 'CSSKeyframesRule', 'CSSKeyframeRule', 'CSSRuleList', 'CSSStyleDeclaration', 'MediaList', 'StyleSheet', 'CSSStyleSheet', 'StyleSheetList'];
     for (const k of Object.getOwnPropertyNames(g)) {
-      if (gone.includes(k) || /^(HTML|SVG)\w*Element$/.test(k) || (k.startsWith('on') && handlerNames.includes(k.slice(2)) && k !== 'onerror')) delete g[k];
+      if (gone.includes(k) || /^(HTML|SVG)\w*Element$/.test(k) || /^WebGL/.test(k) || (k.startsWith('on') && handlerNames.includes(k.slice(2)) && k !== 'onerror')) delete g[k];
     }
     for (const k of ['onhashchange', 'onpopstate', 'onpageshow', 'onpagehide', 'onbeforeunload', 'onunload', 'onstorage', 'onafterprint', 'onbeforeprint']) delete g[k];
     function WorkerGlobalScope() { throw new TypeError('Illegal constructor'); }

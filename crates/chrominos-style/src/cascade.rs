@@ -369,7 +369,10 @@ fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData) -> u
     for a in &el.attributes {
         h = fnv(fnv(h, a.name.as_bytes()), a.value.as_bytes());
     }
-    fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node)])
+    // Selectedness script set on an option, apart from `selected` (the
+    // attribute is already in the print).
+    let dirty = doc.option_state(node).map_or(0, |(selected, dirty)| 1 + u8::from(selected) + 2 * u8::from(dirty));
+    fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node), dirty])
 }
 
 /// The fingerprint of what selectors matching *other* elements read on

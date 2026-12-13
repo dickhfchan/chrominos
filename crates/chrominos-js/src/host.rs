@@ -726,6 +726,7 @@ impl Host {
                     if let NodeData::Element(e) = self.doc.data_mut(n) {
                         e.set_attr(&name, &s(2));
                     }
+                    self.selected_attr_changed(n, &name);
                 }
                 HostValue::Undefined
             }
@@ -735,6 +736,7 @@ impl Host {
                     if let NodeData::Element(e) = self.doc.data_mut(n) {
                         e.remove_attr(&name);
                     }
+                    self.selected_attr_changed(n, &name);
                 }
                 HostValue::Undefined
             }
@@ -809,6 +811,32 @@ impl Host {
                 id(clone_node(&mut self.doc, n, deep))
             }),
             "currentScript" => opt(self.current_script),
+            // Option selectedness (HTML §4.10.10, kept on the document so
+            // layout, `:checked` and form submission read it too).
+            "selectedOptions" => self.node(arg(0)).map_or(HostValue::Array(Vec::new()), |s| HostValue::Array(self.doc.selected_options(s).into_iter().map(id).collect())),
+            "optionSelected" => HostValue::Bool(self.node(arg(0)).is_some_and(|o| self.doc.option_selected(o))),
+            "setOptionSelected" => {
+                if let Some(o) = self.node(arg(0)) {
+                    self.doc.set_option_selected(o, arg(1).is_some_and(HostValue::truthy));
+                    self.dirty = true;
+                }
+                HostValue::Undefined
+            }
+            "selectOnly" => {
+                if let Some(s) = self.node(arg(0)) {
+                    let o = self.node(arg(1));
+                    self.doc.select_only(s, o);
+                    self.dirty = true;
+                }
+                HostValue::Undefined
+            }
+            "resetSelect" => {
+                if let Some(s) = self.node(arg(0)) {
+                    self.doc.reset_select(s);
+                    self.dirty = true;
+                }
+                HostValue::Undefined
+            }
             // document.write and friends (HTML §8.4, ADR-0067).
             "parserState" => HostValue::String(
                 match &self.parser {
@@ -1496,6 +1524,14 @@ impl Host {
     fn mark_scripts_started(&mut self, n: NodeId) {
         let scripts: Vec<NodeId> = self.doc.descendants(n).filter(|&d| is_script(&self.doc, d)).collect();
         self.started.extend(scripts);
+    }
+
+    /// An option's `selected` attribute moves its selectedness unless
+    /// script has made it dirty.
+    fn selected_attr_changed(&mut self, n: NodeId, name: &str) {
+        if name == "selected" && self.doc.node(n).as_element().is_some_and(|e| e.local_name == "option") {
+            self.doc.option_attribute_changed(n);
+        }
     }
 
     /// Parses what `document.write` inserted, up to the insertion point

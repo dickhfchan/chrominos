@@ -1,8 +1,6 @@
 // Select options, tables, fieldsets, datalists and image maps (HTML
 // §4.10.7, §4.9, §4.10.15, §4.10.8, §4.8.13; SRS FR-JS-27) for the Chrome
-// oracle (scripts/js-oracle.py formtables). Option selectedness is kept in
-// the `selected` attribute in Chrominos (ADR-0065), so no case reads
-// `defaultSelected` or serialises after script selected an option.
+// oracle (scripts/js-oracle.py formtables).
 
 const tag = (v) => Object.prototype.toString.call(v);
 const own = (o) => Object.getOwnPropertyNames(o).sort().join();
@@ -86,4 +84,14 @@ const CASES = [
   "withTree(SEL, (r) => { const s = r.querySelector('#s'); s.options[3] = new Option('N', 'n'); s.options[6] = new Option('L', 'l'); return [...s.options].map((x) => x.value || '-').join() + ' ' + s.children.length; })",
   "withTree('<select id=s><option id=a>a</option><option id=b>b</option><option id=c>c</option></select>', (r) => { const s = r.querySelector('#s'); s[1] = new Option('Q', 'q'); s[0] = null; return [...s.options].map((x) => x.id || x.value).join(); })",
   "withTree('<select id=s><option id=a>a</option></select>', (r) => { const s = r.querySelector('#s'); return err(() => { s.options[0] = document.createElement('p'); }); })",
+  // ---- Selectedness apart from the `selected` attribute.
+  "withTree(SEL, (r) => { const s = r.querySelector('#s'); r.querySelector('#d').selected = true; return [s.selectedIndex, r.querySelector('#d').defaultSelected, r.querySelector('#d').hasAttribute('selected'), s.outerHTML.includes('selected')].join(); })",
+  "withTree('<select id=s><option id=a>a</option><option id=b selected>b</option></select>', (r) => { const s = r.querySelector('#s'); s.selectedIndex = 0; return [s.value, r.querySelector('#b').defaultSelected, r.querySelector('#b').selected, s.querySelector(':checked').id, s.querySelectorAll('option:checked').length].join(); })",
+  "withTree('<select id=s><option id=a>a</option><option id=b>b</option></select>', (r) => { const s = r.querySelector('#s'); s.selectedIndex = 1; r.querySelector('#a').setAttribute('selected', ''); return [s.selectedIndex, r.querySelector('#a').selected].join(); })",
+  "withTree('<select id=s><option id=a>a</option><option id=b>b</option></select>', (r) => { const s = r.querySelector('#s'); r.querySelector('#b').setAttribute('selected', ''); const a = s.selectedIndex; r.querySelector('#b').removeAttribute('selected'); return a + ',' + s.selectedIndex; })",
+  "withTree('<form id=f><select id=s><option>a</option><option selected>b</option><option>c</option></select></form>', (r) => { const s = r.querySelector('#s'); s.selectedIndex = 2; const a = s.value; r.querySelector('#f').reset(); return a + ',' + s.value; })",
+  "withTree('<select id=s><option id=a>a</option><option id=b>b</option></select>', (r) => { const s = r.querySelector('#s'); r.querySelector('#a').selected = false; return [s.selectedIndex, r.querySelector('#a').selected].join(); })",
+  "withTree('<select id=m multiple><option id=a selected>a</option><option id=b>b</option></select>', (r) => { const s = r.querySelector('#m'); r.querySelector('#a').selected = false; r.querySelector('#b').selected = true; return [ids(s.selectedOptions), r.querySelector('#a').defaultSelected, s.querySelectorAll(':checked').length].join(); })",
+  "(() => { const o = new Option('t', 'v', false, true); return [o.selected, o.defaultSelected, o.outerHTML].join(); })()",
+  "withTree('<form id=f><select name=s id=s><option>a</option><option>b</option></select></form>', (r) => { r.querySelector('#s').selectedIndex = 1; return [...new FormData(r.querySelector('#f'))].join(); })",
 ];

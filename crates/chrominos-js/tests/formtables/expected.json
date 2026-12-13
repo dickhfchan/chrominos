@@ -60,6 +60,15 @@
   "y,1,Two words,w,3,x,4,z,v,u",
   "1,Two words,3,n,-,-,l 6",
   "q,c",
-  "TypeError: Failed to set an indexed property [0] on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'."
+  "TypeError: Failed to set an indexed property [0] on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.",
+  "3,false,false,false",
+  "a,true,false,a,1",
+  "0,true",
+  "1,0",
+  "c,b",
+  "0,true",
+  "b,true,1",
+  "true,false,<option value=\"v\">t</option>",
+  "s,b"
  ]
 }

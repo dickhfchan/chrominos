@@ -2995,6 +2995,22 @@ mod tests {
     }
 
     // FR-FORM-1, FR-FORM-2 (expected values measured in Chrome)
+    /// Script's choice of option, not the `selected` attribute, is what a
+    /// form submits (HTML §4.10.21.4) and what the drop-down shows.
+    #[test]
+    fn a_select_submits_the_option_script_selected() {
+        let html = "<!doctype html><body><form id=f><select id=s name=s><option>a</option><option selected>b</option><option>c</option></select>\
+                    <select name=m multiple><option selected>x</option><option>y</option></select><select name=n><option>p</option></select></form>\
+                    <script>document.getElementById('s').selectedIndex = 2; const m = document.querySelector('[name=m]'); m.options[0].selected = false; m.options[1].selected = true;\
+                    document.querySelector('[name=n]').selectedIndex = -1;</script>";
+        let p = Page::from_html(html, None, Viewport::new(400, 300));
+        let doc = p.document();
+        let id = |want: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(want))).unwrap();
+        let (form, s) = (id("f"), id("s"));
+        assert_eq!(p.entry_list(form, None), [("s".to_owned(), "c".to_owned()), ("m".to_owned(), "y".to_owned())]);
+        assert!(p.document().node(p.document().select_options(s)[1]).as_element().unwrap().attr("selected").is_some(), "the attribute stays");
+    }
+
     #[test]
     fn form_controls_size_like_chrome() {
         let p = page(

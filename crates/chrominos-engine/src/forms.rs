@@ -878,7 +878,7 @@ impl Page {
 
     /// The form data set: `(name, value)` of every successful control in
     /// tree order.
-    fn entry_list(&self, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+    pub(crate) fn entry_list(&self, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for n in self.document.descendants(form) {
             let Some(el) = self.document.node(n).as_element() else { continue };
@@ -912,18 +912,11 @@ impl Page {
                 }
                 "textarea" => out.push((name.to_owned(), self.document.text_content(n).replace("\r\n", "\n").replace('\n', "\r\n"))),
                 _ => {
-                    // A drop-down select: its selected option, else the first.
-                    let options: Vec<NodeId> = self
-                        .document
-                        .descendants(n)
-                        .filter(|&o| self.document.node(o).as_element().is_some_and(|e| e.local_name == "option"))
-                        .collect();
-                    let chosen = options
-                        .iter()
-                        .rev()
-                        .find(|&&o| self.document.node(o).as_element().is_some_and(|e| e.attr("selected").is_some()))
-                        .or(options.first());
-                    if let Some(&o) = chosen {
+                    // A select: each selected option that is not disabled.
+                    for o in self.document.selected_options(n) {
+                        if self.element(o).attr("disabled").is_some() {
+                            continue;
+                        }
                         let oe = self.element(o);
                         let v = oe.attr("value").map_or_else(
                             || self.document.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" "),

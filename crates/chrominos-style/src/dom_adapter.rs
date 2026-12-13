@@ -99,6 +99,17 @@ impl<'a> DomElement<'a> {
 }
 
 impl Element for DomElement<'_> {
+    /// `:checked`: options by their selectedness, which script may have
+    /// set apart from the `selected` attribute.
+    fn is_checked(&self) -> bool {
+        let el = self.data();
+        match el.local_name.as_str() {
+            "option" => self.doc.option_selected(self.id),
+            "input" => el.attr("checked").is_some() && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio")),
+            _ => false,
+        }
+    }
+
     fn is_scope(&self) -> bool {
         match self.scope {
             Some(s) => s == self.id,

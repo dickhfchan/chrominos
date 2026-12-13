@@ -286,12 +286,12 @@ fn option_labels(doc: &Document, select: NodeId) -> Vec<String> {
         .collect()
 }
 
-/// The label shown by a drop-down select: its last option with `selected`,
-/// else the first option.
+/// The label shown by a drop-down select: its selected option's (none,
+/// when script left it with no selection).
 fn selected_label(doc: &Document, select: NodeId, labels: &[String]) -> String {
     let opts = options(doc, select);
-    let i = opts.iter().rposition(|&o| doc.node(o).as_element().is_some_and(|e| e.attr("selected").is_some())).unwrap_or(0);
-    labels.get(i).cloned().unwrap_or_default()
+    let Some(chosen) = doc.selected_options(select).first().copied() else { return String::new() };
+    opts.iter().position(|&o| o == chosen).and_then(|i| labels.get(i)).cloned().unwrap_or_default()
 }
 
 /// The `<option>` elements of a select (direct or inside `<optgroup>`).

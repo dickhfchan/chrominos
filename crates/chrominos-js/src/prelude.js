@@ -12,7 +12,7 @@
   // Changes to anything layout depends on, counted: observers recompute
   // only after one (or now and then, for changes the embedder made).
   let layoutGeneration = 0;
-  const mutatingOps = new Set(['docWrite', 'docWriteResume', 'docOpen', 'docClose', 'insert', 'remove', 'setAttr', 'removeAttr', 'setTextContent', 'setInnerHTML', 'touch', 'attachShadow', 'ceDefined', 'adoptSheets', 'popover', 'scrollSet']);
+  const mutatingOps = new Set(['setOptionSelected', 'selectOnly', 'resetSelect', 'docWrite', 'docWriteResume', 'docOpen', 'docClose', 'insert', 'remove', 'setAttr', 'removeAttr', 'setTextContent', 'setInnerHTML', 'touch', 'attachShadow', 'ceDefined', 'adoptSheets', 'popover', 'scrollSet']);
   const H = (op, ...args) => {
     if (mutatingOps.has(op)) layoutGeneration++;
     const result = hostCall(op, ...args);
@@ -1794,14 +1794,7 @@
     const selectOptions = (el) => qsa(el, 'option');
     // The selected option of a single select: the last with `selected`,
     // else the first that is not disabled (HTML §4.10.7 "selectedness").
-    const selectedOptions = (el) => {
-      const opts = selectOptions(el);
-      const sel = opts.filter((o) => aHas(o, 'selected'));
-      if (aHas(el, 'multiple')) return sel;
-      if (sel.length) return [sel[sel.length - 1]];
-      const first = opts.find((o) => !aHas(o, 'disabled'));
-      return first ? [first] : [];
-    };
+    const selectedOptions = (el) => list(H('selectedOptions', nid(el)));
     const optionValue = (o) => { const v = aGet(o, 'value'); return v === null ? o.textContent.replace(/\s+/g, ' ').trim() : v; };
     // Barred from constraint validation (HTML §4.10.20.2 and the
     // per-element rules): disabled, read-only text controls, hidden,
@@ -2613,7 +2606,12 @@
   Object.assign(g.HTMLFormElement.prototype, {
     submit() { H('submitForm', nid(this), null); },
     requestSubmit(submitter) { submitSteps(this, submitter); },
-    reset() {},
+    // HTML §4.10.21.3 reset: selects go back to their `selected` options.
+    // (Inputs keep their values: they are their attributes here.)
+    reset() {
+      if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return;
+      for (const s of qsa(this, 'select')) H('resetSelect', nid(s));
+    },
   });
   Object.defineProperty(g.HTMLFormElement.prototype, 'elements', {
     get() {
@@ -2701,17 +2699,9 @@
     }
     return out;
   }
-  const noSelection = new WeakSet();
-  const displaySize1 = (sel) => !aHas(sel, 'multiple') && !(parseInt(aGet(sel, 'size') || '', 10) > 1);
-  function selectedIn(sel) {
-    const opts = optionList(sel);
-    const marked = opts.filter((o) => aHas(o, 'selected'));
-    if (aHas(sel, 'multiple')) return marked;
-    if (marked.length) return [marked[marked.length - 1]];
-    if (noSelection.has(sel) || !displaySize1(sel)) return [];
-    const first = opts.find((o) => !aHas(o, 'disabled'));
-    return first ? [first] : [];
-  }
+  // The selected options, as the document keeps them (script's choices,
+  // else the `selected` attributes, else a drop-down's first option).
+  const selectedIn = (sel) => list(H('selectedOptions', nid(sel)));
   const selectOf = (o) => {
     const p = nParent(o);
     if (p && isA(p, 'select')) return p;
@@ -2719,10 +2709,7 @@
     return null;
   };
   // Select `o` alone (or nothing, for null).
-  function selectOnly(sel, o) {
-    for (const x of optionList(sel)) if (x !== o && aHas(x, 'selected')) aRemove(x, 'selected');
-    if (o) { aSet(o, 'selected', ''); noSelection.delete(sel); } else noSelection.add(sel);
-  }
+  const selectOnly = (sel, o) => H('selectOnly', nid(sel), o ? nid(o) : null);
   const collapse = (t) => t.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
   const optionText = (o) => collapse(qsa(o, 'script').reduce((t, sc) => t.replace(sc.textContent, ''), o.textContent));
   const optionValue = (o) => { const v = aGet(o, 'value'); return v === null ? optionText(o) : v; };
@@ -2847,14 +2834,8 @@
       set value(v) { aSet(this, 'value', v); },
       get defaultSelected() { return aHas(this, 'selected'); },
       set defaultSelected(v) { if (v) aSet(this, 'selected', ''); else aRemove(this, 'selected'); },
-      get selected() { const s = selectOf(this); return s ? selectedIn(s).includes(this) : aHas(this, 'selected'); },
-      set selected(v) {
-        const s = selectOf(this);
-        if (v && s && !aHas(s, 'multiple')) selectOnly(s, this);
-        else if (v) { aSet(this, 'selected', ''); if (s) noSelection.delete(s); }
-        else if (aHas(this, 'selected')) aRemove(this, 'selected');
-        else if (s && !aHas(s, 'multiple') && selectedIn(s)[0] === this) noSelection.add(s);
-      },
+      get selected() { return H('optionSelected', nid(this)); },
+      set selected(v) { H('setOptionSelected', nid(this), !!v); },
       get form() { const s = selectOf(this); return s ? s.form : null; },
     };
     for (const k of Object.keys(Object.getOwnPropertyDescriptors(opt))) {
@@ -2867,7 +2848,7 @@
       if (text !== undefined && String(text) !== '') o.appendChild(document.createTextNode(String(text)));
       if (value !== undefined) aSet(o, 'value', String(value));
       if (defaultSelected) aSet(o, 'selected', '');
-      if (selected) aSet(o, 'selected', '');
+      if (selected) H('setOptionSelected', nid(o), true);
       return o;
     };
     Object.defineProperty(Option, 'prototype', { value: O, writable: false });
@@ -6358,7 +6339,7 @@
       }
       if (!name) continue;
       if (el.localName === 'select') {
-        for (const o of qsa(el, 'option')) if (aHas(o, 'selected') && !aHas(o, 'disabled')) out.push([name, aGet(o, 'value') ?? o.textContent]);
+        for (const o of selectedIn(el)) if (!aHas(o, 'disabled')) out.push([name, o.value]);
       } else if (type === 'checkbox' || type === 'radio') out.push([name, aGet(el, 'value') ?? 'on']);
       else if (type === 'file') out.push([name, new File([], '', { type: 'application/octet-stream' })]);
       else out.push([name, String(el.value ?? '')]);

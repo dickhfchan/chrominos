@@ -295,7 +295,8 @@ ignored writes, open/close, and the order of blocking, async and defer
 scripts around DOMContentLoaded; 20 pages), `formtables` (FR-JS-27, ADR-0065: select.options and the select and
 option members, add/remove/length and indexed setters with Chrome's
 errors, tables' sections, rows and cells and their insert/delete members,
-fieldset.elements, datalist.options, map.areas; 60 cases), `collections` (FR-JS-26, ADR-0065: NodeList, HTMLCollection,
+fieldset.elements, datalist.options, map.areas, and option selectedness
+apart from the `selected` attribute; 69 cases), `collections` (FR-JS-26, ADR-0065: NodeList, HTMLCollection,
 HTMLFormControlsCollection and RadioNodeList: the interfaces, which members
 return which, indexed and named properties with their descriptors and
 strict-mode rejections, liveness through adds, removes, id/class/name

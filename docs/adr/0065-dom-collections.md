@@ -85,15 +85,8 @@ ways:
   `select[0] = opt`). So `wrap` hands out select elements as Proxies over
   the element. `nid` looks through them, since `#id` is the only private
   field in the prelude.
-* **Selection state.**
-  * An option's selectedness stays its `selected` attribute, which is what
-    layout (`control.rs`) and form submission read. Chrome keeps a
-    separate "dirty" selectedness. So `defaultSelected` and serialisation
-    differ from Chrome after script selects an option. The suite avoids
-    those cases.
-  * Setting `selectedIndex = -1`, or a `value` no option has, leaves a
-    single select with nothing selected, as in Chrome. This is a per-select
-    mark that the next selection clears.
+* **Selection state** (revised the same day, below): options now have a
+  selectedness of their own, kept on the `Document`.
 * **`add` and the setters follow Chrome, not the spec's wording:**
   * an element `before` must be a child of the select (otherwise
     `NotFoundError`);
@@ -111,3 +104,30 @@ ways:
   `map.areas` are live, cached HTMLCollections.
 * **Tests.** 60 cases recorded from Chrome 159 (`tests/formtables`) match,
   under V8 and QuickJS.
+
+## Addendum (2026-12-13): option selectedness apart from `selected`
+* **The model.** `Document` keeps, for options whose state differs from
+  their attribute's, a (selected, dirty) pair, as Chrome does.
+  * The option script selects becomes dirty. Options it deselects do not.
+  * The `selected` attribute moves an option that is not dirty: the host's
+    `setAttr` and `removeAttr` call `option_attribute_changed`. In a single
+    select, selecting it deselects the rest.
+  * `Document::selected_options` applies the selectedness-setting rule: the
+    last selected option of a single select, else a drop-down's first
+    enabled option, unless script left the select with none.
+  * Deselecting a drop-down's only selected option re-selects the first,
+    as in Chrome.
+  * `form.reset()` fires `reset` and forgets script's choices in its
+    selects.
+* **Readers.** Layout's drop-down label, form submission (all selected
+  options of a multiple select), CSS `:checked`, the prelude's validity
+  and `FormData`, and the script API all read this state. The style
+  fingerprint includes the pair, so restyling follows it.
+* **`defaultSelected`** is the attribute, and serialisation no longer
+  changes when script selects an option.
+* **Tests.** 9 more cases recorded from Chrome (69 in `tests/formtables`),
+  plus `a_select_submits_the_option_script_selected` in the engine.
+* **Not done.** `:has()` is not supported by the selector engine (nor
+  `:lang`, `:dir` or `:nth-of-type`), so the suite checks `:checked`
+  without it. Inputs' `checked` and `value` are still their attributes,
+  and `reset()` does not restore them.

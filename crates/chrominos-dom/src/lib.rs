@@ -201,6 +201,17 @@ pub const SHADOW_ROOT: &str = "#shadow-root";
 /// create (`document.implementation.createHTMLDocument`).
 pub const INERT_DOCUMENT: &str = "#document";
 
+/// A same-origin frame's document held in its parent's tree (see
+/// [`Document::frame_documents`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameDocument {
+    /// The inert document node ([`INERT_DOCUMENT`]) holding the frame's
+    /// doctype and `<html>`.
+    pub root: NodeId,
+    /// The frame document's URL.
+    pub url: String,
+}
+
 /// An HTML document: the arena that owns every node.
 #[derive(Clone)]
 pub struct Document {
@@ -243,6 +254,11 @@ pub struct Document {
     /// page's own image loading (premultiplied RGBA), for the engine to
     /// paint.
     pub images: std::collections::HashMap<NodeId, CanvasPixels>,
+    /// Same-origin frames whose documents the page's scripts reach
+    /// (ADR-0070, FR-FRAME-2), by `<iframe>` element: the frame's document
+    /// is held in this tree as an inert document, and the frame is drawn
+    /// from a copy of it.
+    pub frame_documents: std::collections::HashMap<NodeId, FrameDocument>,
     /// Options whose selectedness differs from their `selected` attribute's
     /// say: (selected, dirty) — dirty ones (HTML §4.10.10) no longer follow
     /// the attribute.
@@ -309,6 +325,7 @@ impl Document {
             open_popovers: std::collections::HashSet::new(),
             adopted_sheets: std::collections::HashMap::new(),
             injected_sheets: Vec::new(),
+            frame_documents: std::collections::HashMap::new(),
             option_selectedness: std::collections::HashMap::new(),
             selects_without_selection: std::collections::HashSet::new(),
         }
@@ -693,6 +710,31 @@ impl Document {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("DOM exceeds 2^32 nodes"));
         self.nodes.push(std::sync::Arc::new(Node::new(data)));
         id
+    }
+
+    /// Copies `node` of `src` and its subtree (template contents too) into
+    /// this document, unattached; the copy's id. A document node becomes a
+    /// fragment.
+    pub fn import_node(&mut self, src: &Document, node: NodeId) -> NodeId {
+        let copy = match &src.node(node).data {
+            NodeData::Element(e) => self.create_foreign_element(&e.local_name, e.attributes.clone()),
+            NodeData::Text(t) => self.create_text(t),
+            NodeData::Comment(t) => self.create_comment(t),
+            NodeData::Doctype { name } => self.create_doctype(name),
+            NodeData::Document => self.create_element(FRAGMENT, Vec::new()),
+        };
+        for c in src.children(node).collect::<Vec<_>>() {
+            let cc = self.import_node(src, c);
+            self.append_child(copy, cc);
+        }
+        if let Some(content) = src.template_content_of(node) {
+            let into = self.template_content(copy);
+            for c in src.children(content).collect::<Vec<_>>() {
+                let cc = self.import_node(src, c);
+                self.append_child(into, cc);
+            }
+        }
+        copy
     }
 
     /// Creates a detached element.

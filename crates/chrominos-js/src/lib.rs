@@ -39,19 +39,19 @@ mod canvas;
 mod compression;
 mod crypto;
 pub mod engine;
+pub mod extension_api;
+pub mod extensions;
 mod host;
 mod layout;
 mod mail;
 mod modules;
 mod net;
-mod websocket;
-mod storage;
-pub mod webui;
-pub mod extensions;
-pub mod extension_api;
 #[cfg(feature = "quickjs")]
 pub mod quickjs;
+mod storage;
 pub mod v8;
+mod websocket;
+pub mod webui;
 
 /// Stack size of the thread scripts run on: the engines' recursion caps
 /// (V8's default, QuickJS's 4 MB) plus room for host calls, the prelude
@@ -61,6 +61,14 @@ const THREAD_STACK: usize = 16 * 1024 * 1024;
 /// The engine scripts run on: V8, or QuickJS with
 /// `CHROMINOS_JS_ENGINE=quickjs` in a build with the `quickjs` feature
 /// (ADR-0030, ADR-0069).
+/// Whether a page's scripts reach the documents of its same-origin frames
+/// (ADR-0070, FR-FRAME-2): with V8, the default engine; QuickJS keeps
+/// every frame isolated, as before.
+#[must_use]
+pub fn same_origin_frames() -> bool {
+    std::env::var_os("CHROMINOS_JS_ENGINE").is_none_or(|v| v != "quickjs")
+}
+
 fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
     if std::env::var_os("CHROMINOS_JS_ENGINE").is_some_and(|v| v == "quickjs") {
         #[cfg(feature = "quickjs")]
@@ -943,7 +951,11 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         }
         r
     }));
-    engine.install_modules(Box::new(modules::PageModules { host: Rc::clone(&host), deadline: engine.deadline_cell(), net_wait: Rc::clone(&net_wait) }));
+    engine.install_modules(Box::new(modules::PageModules {
+        host: Rc::clone(&host),
+        deadline: engine.deadline_cell(),
+        net_wait: Rc::clone(&net_wait),
+    }));
 
     // Parser-blocking scripts see the document as parsed up to themselves
     // (HTML §13.2.6.3 "prepare the script element": the parser pauses
@@ -966,7 +978,17 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     } else {
         ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n))
     };
-    let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new(), last_progress: None };
+    let mut run = Runner {
+        engine,
+        host: Rc::clone(&host),
+        report,
+        opts,
+        live_clock: None,
+        net_wait,
+        load_net_waited: Duration::ZERO,
+        loading: Vec::new(),
+        last_progress: None,
+    };
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
     }
@@ -1461,7 +1483,8 @@ impl Runner {
     /// Runs the content scripts due at `at` in their extensions' isolated
     /// worlds.
     fn inject(&mut self, injections: &[extension_api::Injection], at: extensions::RunAt) {
-        let due: Vec<serde_json::Value> = injections.iter().filter(|i| i.run_at == at).map(|i| serde_json::json!({"ext": i.ext, "js": i.js})).collect();
+        let due: Vec<serde_json::Value> =
+            injections.iter().filter(|i| i.run_at == at).map(|i| serde_json::json!({"ext": i.ext, "js": i.js})).collect();
         if !due.is_empty() {
             self.host.borrow_mut().ext_queue.push_back(serde_json::json!({"t": "inject", "scripts": due}).to_string());
             self.eval_hook("__extMail()");
@@ -1517,7 +1540,11 @@ impl Runner {
             }
             if deferred {
                 let mut h = self.host.borrow_mut();
-                if async_ { h.parser_async.push(n) } else { h.parser_deferred.push(n) }
+                if async_ {
+                    h.parser_async.push(n)
+                } else {
+                    h.parser_deferred.push(n)
+                }
                 continue;
             }
             let mut waited = self.run_parser_blocking(n, prefetched);
@@ -2849,7 +2876,10 @@ document.getElementById('o').textContent = out.join(' | ');
             assert!(r.errors.is_empty(), "{:?}", r.errors);
             assert_eq!(output(&doc), "undefined,,,false", "{web}");
         }
-        let (doc, _) = run_at("<body><script>try { history.replaceState(null, '', 'chrominos://settings/'); } catch (e) {} document.body.append(typeof chrominos)</script>", "https://example.test/");
+        let (doc, _) = run_at(
+            "<body><script>try { history.replaceState(null, '', 'chrominos://settings/'); } catch (e) {} document.body.append(typeof chrominos)</script>",
+            "https://example.test/",
+        );
         assert_eq!(output(&doc), "undefined");
     }
 
@@ -3840,4 +3870,3 @@ out();
         assert_eq!(output(&doc), "RangeError|after");
     }
 }
-

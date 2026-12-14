@@ -34,9 +34,9 @@ use std::time::{Duration, Instant};
 pub use chrominos_gfx::VideoHole;
 /// Keeps compiled scripts on disk between runs (ADR-0029).
 pub use chrominos_js::enable_bytecode_cache;
-pub use chrominos_js::{enable_local_storage, save_local_storage};
 /// `chrominos.send` for the browser's own pages (ADR-0042).
 pub use chrominos_js::webui;
+pub use chrominos_js::{enable_local_storage, save_local_storage};
 /// Extensions: their manifests and the browser's side of `chrome.*`
 /// (ADR-0060).
 pub use chrominos_js::{extension_api, extensions};
@@ -474,7 +474,11 @@ impl Page {
                     }
                 });
             }
-            let ran = if scripting { script::run(&mut document, Some(html), base_url.as_ref(), viewport, shared.handle(), media.clone(), progress) } else { script::Ran::default() };
+            let ran = if scripting {
+                script::run(&mut document, Some(html), base_url.as_ref(), viewport, shared.handle(), media.clone(), progress)
+            } else {
+                script::Ran::default()
+            };
             scripts_done.store(true, std::sync::atomic::Ordering::Release);
             ran
         });
@@ -664,7 +668,14 @@ impl Page {
         self.scroll_offsets = offsets;
         // Animations follow the new styles, and draw where they are now.
         let now = Instant::now();
-        self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h, print: self.printing }, now);
+        self.animations.sync(
+            &self.document,
+            &self.styles,
+            self.layout.root.as_ref(),
+            &self.stylesheets,
+            &MediaEnvironment { width: w, height: h, print: self.printing },
+            now,
+        );
         self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
         self.repaint();
     }
@@ -694,11 +705,24 @@ impl Page {
         self.images.sync_canvases(&self.document);
         let mut marks = self.find_marks();
         self.selection_marks(&mut marks);
-        self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
+        self.display_list = Arc::new(chrominos_paint::paint_document(
+            &self.layout,
+            self.document.body(),
+            &self.images.bitmaps,
+            &self.images.css,
+            &self.scroll_offsets,
+            &marks,
+        ));
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.
-            self.display_list =
-                Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
+            self.display_list = Arc::new(chrominos_paint::paint_document(
+                &self.layout,
+                self.document.body(),
+                &self.images.bitmaps,
+                &self.images.css,
+                &self.scroll_offsets,
+                &marks,
+            ));
             self.paint_caret();
         }
         self.paint_devtools_highlight();
@@ -805,7 +829,16 @@ impl Page {
             spans.block(root);
         }
         let PrintSpans { unbreakable, starts, paragraphs } = spans;
-        let printed = PrintLayout { list: Arc::clone(&self.display_list), width: self.viewport.width, height: self.layout.document_height, unbreakable, starts, paragraphs, title: self.title(), url: self.url.clone() };
+        let printed = PrintLayout {
+            list: Arc::clone(&self.display_list),
+            width: self.viewport.width,
+            height: self.layout.document_height,
+            unbreakable,
+            starts,
+            paragraphs,
+            title: self.title(),
+            url: self.url.clone(),
+        };
         self.printing = false;
         reset(self);
         self.viewport = screen;
@@ -1121,7 +1154,10 @@ impl Page {
                 && let Some(href) = el.attr("href")
             {
                 let url = resolve(doc_base(&self.document, self.url.as_ref()).as_ref(), href)?;
-                let download = el.attr("download").filter(|_| download_allowed(self.url.as_ref(), &url)).map(|n| Some(n.trim().to_owned()).filter(|n| !n.is_empty()));
+                let download = el
+                    .attr("download")
+                    .filter(|_| download_allowed(self.url.as_ref(), &url))
+                    .map(|n| Some(n.trim().to_owned()).filter(|n| !n.is_empty()));
                 return Some((url, download));
             }
             node = self.document.node(n).parent();
@@ -1133,11 +1169,11 @@ impl Page {
 /// Whether a link's `download` attribute is honoured: Chrome ignores it on
 /// a link to another origin (it navigates, and the response decides).
 pub(crate) fn download_allowed(from: Option<&Url>, to: &Url) -> bool {
-    matches!(to.scheme(), "data" | "blob") || from.is_some_and(|f| f.origin() == to.origin() || (f.scheme() == "file" && to.scheme() == "file"))
+    matches!(to.scheme(), "data" | "blob")
+        || from.is_some_and(|f| f.origin() == to.origin() || (f.scheme() == "file" && to.scheme() == "file"))
 }
 
-impl Page {
-}
+impl Page {}
 
 /// Parses a `<meta http-equiv=refresh>` `content` value (HTML §4.2.5.3,
 /// "shared declarative refresh steps"): `(delay in seconds, URL or None
@@ -1770,6 +1806,16 @@ impl Page {
     fn refresh_stylesheets(&mut self) {
         self.stylesheets = gather_stylesheets(&self.document, self.url.as_ref(), &mut self.sheet_memo);
     }
+
+    /// Draws `doc` in place of the page's document: a frame whose document
+    /// its parent's scripts hold and changed (ADR-0070).
+    pub(crate) fn replace_document(&mut self, doc: Document) {
+        self.settle_scripts();
+        self.document = doc;
+        self.focus = None;
+        self.refresh_stylesheets();
+        self.update_rendering();
+    }
 }
 
 /// The author stylesheets of `doc` in document order, parsing each
@@ -2389,7 +2435,13 @@ mod tests {
                 }
             }
             page.update_rendering();
-            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: script::enabled(), undisplayed: false, container_sizes: None };
+            let ctx = StyleContext {
+                author_sheets: &page.stylesheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+                scripting: script::enabled(),
+                undisplayed: false,
+                container_sizes: None,
+            };
             let styles = chrominos_style::compute_styles(&page.document, &ctx);
             let lctx = LayoutContext {
                 fonts: FontContext::global(),
@@ -3086,10 +3138,15 @@ mod tests {
                     document.querySelector('[name=n]').selectedIndex = -1;</script>";
         let p = Page::from_html(html, None, Viewport::new(400, 300));
         let doc = p.document();
-        let id = |want: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(want))).unwrap();
+        let id = |want: &str| {
+            doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(want))).unwrap()
+        };
         let (form, s) = (id("f"), id("s"));
         assert_eq!(p.entry_list(form, None), [("s".to_owned(), "c".to_owned()), ("m".to_owned(), "y".to_owned())]);
-        assert!(p.document().node(p.document().select_options(s)[1]).as_element().unwrap().attr("selected").is_some(), "the attribute stays");
+        assert!(
+            p.document().node(p.document().select_options(s)[1]).as_element().unwrap().attr("selected").is_some(),
+            "the attribute stays"
+        );
     }
 
     #[test]
@@ -3420,7 +3477,8 @@ mod tests {
         assert_eq!(p.click(x, y), PageAction::Navigate(Url::parse("https://site.test/p").unwrap()));
 
         // A script's click() on such a link.
-        let scripted = format!("{html}<div id=go style=height:20px onclick=\"document.getElementById('bare').click()\">e</div><script>0</script>");
+        let scripted =
+            format!("{html}<div id=go style=height:20px onclick=\"document.getElementById('bare').click()\">e</div><script>0</script>");
         let mut p = Page::from_html(&scripted, Some(base), Viewport::new(400, 200));
         let (x, y) = at(&p, "go");
         let action = p.click(x, y);
@@ -4308,14 +4366,25 @@ mod tests {
         let printed = p.print_layout(300, 400);
         assert_eq!((printed.width, printed.title.as_str()), (300, "T"));
         assert!(printed.height >= 400.0, "laid out at the printable height");
-        let colors: Vec<chrominos_gfx::Color> = printed.list.items.iter().filter_map(|i| match i {
-            DisplayItem::Glyphs { color, .. } => Some(*color),
-            _ => None,
-        }).collect();
+        let colors: Vec<chrominos_gfx::Color> = printed
+            .list
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyphs { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
         assert_eq!(colors, [chrominos_gfx::Color { r: 0xab, g: 0xab, b: 0xab, a: 255 }], "white text is darkened");
-        assert!(!printed.list.items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)), "no black background");
+        assert!(
+            !printed.list.items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)),
+            "no black background"
+        );
         assert!(printed.unbreakable.iter().any(|(t, b)| *t >= 0.0 && b > t), "the line is kept whole");
         assert_eq!(p.document_height(), screen_h, "screen layout again");
-        assert!(p.display_list().items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)), "screen background again");
+        assert!(
+            p.display_list().items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)),
+            "screen background again"
+        );
     }
 }

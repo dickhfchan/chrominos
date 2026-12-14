@@ -8,8 +8,9 @@
 //! * The viewport is the content box: `width`/`height` are replaced by its
 //!   size, so `viewBox` and `preserveAspectRatio` map onto it as in a
 //!   browser.
-//! * The cascade's `fill`, `stroke` and `stroke-width` (author CSS,
-//!   presentation attributes, inheritance) are written into each element's
+//! * The cascade's `fill`, `stroke`, `stroke-width`, `opacity` and
+//!   `visibility` (author CSS, presentation attributes, inheritance) are
+//!   written into each element's
 //!   `style`, after its own declarations so they win; `currentcolor` is
 //!   resolved against the element's `color`. Elements without a style
 //!   (`display: none` subtrees) are left out.
@@ -171,6 +172,13 @@ impl Writer<'_> {
                     l => format!("{}", l.resolve(0.0)),
                 }
             );
+        }
+        // The cascade's `opacity` and `visibility` too (Google's Material
+        // select hides one of its two arrow polygons with a class rule,
+        // `opacity: 0`). The outer `<svg>`'s own are painted with its box.
+        if !self.in_defs && viewport.is_none() {
+            let shown = if s.visibility == chrominos_css::properties::Visibility::Visible { "visible" } else { "hidden" };
+            let _ = write!(style, ";opacity:{};visibility:{shown}", s.opacity.clamp(0.0, 1.0));
         }
         let _ = write!(self.out, " style=\"{}\">", escape(style.trim_start_matches(';')));
         let kids: Vec<NodeId> = self.doc.children(n).collect();

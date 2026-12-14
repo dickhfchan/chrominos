@@ -218,6 +218,8 @@ pub enum PropertyId {
     BreakAfter,
     /// `word-spacing` (CSS Text 3 §8.1).
     WordSpacing,
+    /// `text-indent` (inherited).
+    TextIndent,
     /// `letter-spacing` (CSS Text 3 §8.2).
     LetterSpacing,
     /// `content-visibility` (CSS Containment 2 §4): only whether it is
@@ -261,6 +263,7 @@ impl PropertyId {
                 | PropertyId::TextTransform
                 | PropertyId::FontVariantCaps
                 | PropertyId::WordSpacing
+                | PropertyId::TextIndent
                 | PropertyId::Orphans
                 | PropertyId::Widows
                 | PropertyId::LetterSpacing
@@ -1412,6 +1415,7 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "break-before" | "-webkit-column-break-before" => P::BreakBefore,
         "break-after" | "-webkit-column-break-after" => P::BreakAfter,
         "word-spacing" => P::WordSpacing,
+        "text-indent" => P::TextIndent,
         "letter-spacing" => P::LetterSpacing,
         "content" => P::Content,
         "white-space" => P::WhiteSpace,
@@ -2127,6 +2131,9 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             | "region" => false,
             _ => return None,
         }),
+        // A length or percentage of the containing block's width, negative
+        // allowed (the `hanging` and `each-line` keywords are not parsed).
+        P::TextIndent => V::LengthPercentage(parse_length_percentage(p)?),
         // `normal` is zero.
         P::WordSpacing | P::LetterSpacing => {
             if p.keyword("normal") {

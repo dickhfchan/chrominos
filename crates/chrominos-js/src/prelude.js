@@ -98,6 +98,8 @@
   delete g.__newHTMLDDA;
   const newRealm = g.__newRealm;
   delete g.__newRealm;
+  // Whether same-origin frames' documents are reachable (ADR-0070).
+  const frameAccess = H('frameAccess') === true;
   const realmRun = g.__realmRun; // V8 only: a classic script in a realm
   delete g.__realmRun;
   const newNamedProperties = g.__newNamedProperties; // V8 only (ADR-0063)
@@ -449,6 +451,7 @@
     if (ceDefs.size && nRoot(parent, true) instanceof Document) for (const n of inserted) ceConnected(n);
     slotChangeAfter(slotChangeBefore(parent, null));
     startImageLoads(inserted);
+    blankFrameLoads(inserted, parent);
     if (added && added.length) {
       moQueue('childList', parent, { addedNodes: added, previousSibling: sibling(added[0], -1, false), nextSibling: sibling(added[added.length - 1], 1, false) });
     }
@@ -2069,6 +2072,25 @@
       if (n.localName === 'img' && aHas(n, 'src') && !imgStates.has(n)) imageLoad(n);
       for (const el of qsa(n, 'img[src]')) if (!imgStates.has(el)) imageLoad(el);
     }
+  }
+  // HTML §4.8.5 "iframe post-connection steps": a frame inserted into a
+  // document that has a browsing context (this page's, or a frame's whose
+  // document script reaches) with no `src`, or `about:blank`, gets its
+  // blank document at once, and its `load` event fires before the
+  // insertion returns. Frames with a URL load later (the engine fires their
+  // `load`); inert documents' frames load nothing.
+  const liveDocuments = new WeakSet();
+  function blankFrameLoads(nodes, parent) {
+    let frames = null;
+    for (const n of nodes) {
+      if (!n || n.nodeType !== 1) continue;
+      const found = n.localName === 'iframe' ? [n] : qsa(n, 'iframe');
+      if (found.length) (frames || (frames = [])).push(...found);
+    }
+    if (!frames) return;
+    const root = nRoot(parent, true);
+    if (root !== document && !liveDocuments.has(root)) return;
+    for (const f of frames) if (blankFrame(f)) f.dispatchEvent(new Event('load'));
   }
   const imgProto = g.HTMLImageElement.prototype;
   const imgNatural = (el, i) => { const st = imageState(el); return st.status === 'ok' ? (i ? st.h : st.w) : 0; };
@@ -6198,26 +6220,43 @@
   // document is not rendered.
   let platformGlobals = [];
   let nativeToString = null; // set when the prelude ends
-  const blankWindows = new WeakMap();
+  const blankWindows = new WeakMap(); // el → [window, the adopted document's id or null]
   const blankFrame = (el) => !aHas(el, 'srcdoc') && /^(about:blank)?$/i.test((aGet(el, 'src') || '').trim());
-  function blankWindow(el) {
-    let w = blankWindows.get(el);
-    if (w) return w;
+  // A same-origin frame whose document this page's scripts reach
+  // (ADR-0070): [document id, URL] when the engine has put the frame's
+  // document into this tree (V8 only), else null.
+  const adoptedFrame = (el) => (frameAccess ? H('frameDoc', nid(el)) : null);
+  // The window of a blank frame, or of an adopted same-origin frame
+  // (`adopted`: [document id, URL]), whose document is the frame's own.
+  function blankWindow(el, adopted) {
+    const key = adopted ? adopted[0] : null;
+    const known = blankWindows.get(el);
+    if (known && known[1] === key) return known[0];
     // With no realm ready (a script may take only a few at a time), the
     // window is an object with the page's own built-ins.
-    w = (newRealm && newRealm()) || {};
+    const w = (newRealm && newRealm()) || {};
     delete w[Symbol.toStringTag];
-    const doc = document.implementation.createHTMLDocument('');
-    for (const t of doc.querySelectorAll('title')) t.remove();
-    const loc = {
-      protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
-      get href() { return 'about:blank'; },
-      set href(u) { aSet(el, 'src', String(u)); },
-      assign(u) { aSet(el, 'src', String(u)); },
-      replace(u) { aSet(el, 'src', String(u)); },
-      reload() {},
-      toString() { return 'about:blank'; },
-    };
+    let doc, loc, href = 'about:blank';
+    const navigate = (u) => aSet(el, 'src', String(u));
+    if (adopted) {
+      doc = wrap(adopted[0]);
+      href = adopted[1];
+      const u = new URL(href);
+      loc = { ancestorOrigins: [], assign: navigate, replace: navigate, reload() {}, toString: () => href, get href() { return href; }, set href(v) { navigate(v); } };
+      for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) Object.defineProperty(loc, k, { get: () => u[k], set(v) { const n = new URL(href); n[k] = v; navigate(n.href); }, enumerable: true });
+    } else {
+      doc = document.implementation.createHTMLDocument('');
+      for (const t of doc.querySelectorAll('title')) t.remove();
+      loc = {
+        protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
+        get href() { return 'about:blank'; },
+        set href(u) { navigate(u); },
+        assign: navigate,
+        replace: navigate,
+        reload() {},
+        toString() { return 'about:blank'; },
+      };
+    }
     const own = {
       window: w, self: w, frames: w, parent: g, top: g.top, frameElement: el, document: doc, location: loc, length: 0, closed: false, opener: null,
       name: aGet(el, 'name') || '', event: undefined,
@@ -6234,22 +6273,33 @@
     for (const [k, v] of Object.entries(own)) Object.defineProperty(w, k, { value: v, writable: true, configurable: true, enumerable: true });
     Object.setPrototypeOf(w, g.Window.prototype);
     if (nativeToString && w.Function) w.Function.prototype.toString = nativeToString(w.Function.prototype.toString);
-    for (const [k, v] of [['defaultView', w], ['location', loc], ['URL', 'about:blank'], ['documentURI', 'about:blank'], ['readyState', 'complete']]) {
+    for (const [k, v] of [['defaultView', w], ['location', loc], ['URL', href], ['documentURI', href], ['readyState', 'complete']]) {
       Object.defineProperty(doc, k, { get: () => v, set(u) { if (k === 'location') loc.href = u; }, configurable: true });
     }
-    blankWindows.set(el, w);
+    liveDocuments.add(doc);
+    blankWindows.set(el, [w, key]);
     return w;
   }
+  // The frame's window and document as script reaches them: a blank or
+  // adopted same-origin frame's own, else (another origin, or a frame
+  // with scripts of its own) the proxy of ADR-0011, with no document.
   function frameWindow(el) {
     if (!el.isConnected) {
       blankWindows.delete(el); // a frame put back in gets a new window
       return null;
     }
+    const adopted = adoptedFrame(el);
+    if (adopted) return blankWindow(el, adopted);
     return (blankFrame(el) && blankWindow(el)) || remoteWindow('frame', nid(el));
   }
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentWindow', { get() { return frameWindow(this); }, configurable: true });
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentDocument', {
-    get() { return this.isConnected && blankFrame(this) ? (blankWindow(this) || {}).document || null : null; },
+    get() {
+      if (!this.isConnected) return null;
+      const adopted = adoptedFrame(this);
+      if (adopted) return blankWindow(this, adopted).document;
+      return blankFrame(this) ? (blankWindow(this) || {}).document || null : null;
+    },
     configurable: true,
   });
 

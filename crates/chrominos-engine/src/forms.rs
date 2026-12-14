@@ -571,6 +571,7 @@ impl Page {
             self.update_rendering();
             self.sync_frames();
             self.dump_if_framing();
+            self.sync_held_frames();
         } else if self.document.interaction.focus != self.styled_focus {
             // The scripts moved the focus (`:focus`, `:focus-within`).
             use chrominos_css::selectors::state;
@@ -604,7 +605,17 @@ impl Page {
             Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
             Some(Navigation::Download(url, name)) => Some(PageAction::Download { url, name }),
             Some(Navigation::Print) => Some(PageAction::Print),
-            Some(Navigation::SubmitForm(form, submitter)) => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
+            // A form in a frame's document the scripts hold navigates
+            // that frame (its target is the frame's own browsing context).
+            Some(Navigation::SubmitForm(form, submitter)) => match self.held_frame_of(form) {
+                Some(frame) => {
+                    if let Some(PageAction::Navigate(u)) = self.submit(form, submitter) {
+                        self.navigate_frame(frame, u);
+                    }
+                    Some(PageAction::Repaint)
+                }
+                None => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
+            },
             None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
         };
         ScriptResult {
@@ -671,11 +682,16 @@ impl Page {
             let x_of = |i: usize| caret_geometry(inner, &value, i).map(|g| g.0 - sx);
             if let (Some(x0), Some(x1)) = (x_of(lo), x_of(hi)) {
                 let (x0, x1) = (x0.max(clip.x), x1.min(clip.right()));
-                let mark = DisplayItem::FillRect { rect: RectF::new(x0, top, (x1 - x0).max(0.0), bottom - top), color: crate::selection::HIGHLIGHT };
+                let mark = DisplayItem::FillRect {
+                    rect: RectF::new(x0, top, (x1 - x0).max(0.0), bottom - top),
+                    color: crate::selection::HIGHLIGHT,
+                };
                 let list = std::sync::Arc::make_mut(&mut self.display_list);
                 // Before the first glyphs drawn inside the field.
                 let at = list.items.iter().position(|i| match i {
-                    DisplayItem::Glyphs { glyphs, .. } => glyphs.first().is_some_and(|g| g.x >= clip.x - 1.0 && g.x <= clip.right() && g.y >= clip.y && g.y <= clip.bottom()),
+                    DisplayItem::Glyphs { glyphs, .. } => {
+                        glyphs.first().is_some_and(|g| g.x >= clip.x - 1.0 && g.x <= clip.right() && g.y >= clip.y && g.y <= clip.bottom())
+                    }
                     _ => false,
                 });
                 match at {
@@ -685,7 +701,8 @@ impl Page {
             }
             return false;
         }
-        std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
+        std::sync::Arc::make_mut(&mut self.display_list)
+            .push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
         false
     }
 
@@ -868,10 +885,13 @@ impl Page {
             return None;
         }
         let action = submitter.and_then(|s| self.element(s).attr("formaction")).or_else(|| fel.attr("action")).unwrap_or_default();
-        let mut url = if action.trim().is_empty() {
-            self.url.clone()?
-        } else {
-            resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), action.trim())?
+        // A form in a frame's held document resolves against the frame's URL.
+        let frame_url = self.held_frame_of(form).and_then(|f| self.document.frame_documents.get(&f)).and_then(|d| Url::parse(&d.url).ok());
+        let mut url = match (action.trim(), frame_url) {
+            ("", Some(u)) => u,
+            ("", None) => self.url.clone()?,
+            (a, Some(u)) => resolve(Some(&u), a)?,
+            (a, None) => resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), a)?,
         };
         if !matches!(url.scheme(), "http" | "https" | "file") {
             return None;

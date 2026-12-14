@@ -533,6 +533,10 @@ pub struct ComputedStyle {
     pub break_column: (bool, bool),
     /// `word-spacing` in px (inherited).
     pub word_spacing: f32,
+    /// `text-indent` (inherited): how far the first line of a block
+    /// container starts from its line's start edge; percentages are of the
+    /// containing block's width.
+    pub text_indent: LengthPercentage,
     /// `letter-spacing` in px (inherited).
     pub letter_spacing: f32,
     /// `content-visibility: hidden`: the box is laid out as if empty.
@@ -741,6 +745,7 @@ impl ComputedStyle {
             column_span_all: false,
             break_column: (false, false),
             word_spacing: 0.0,
+            text_indent: LengthPercentage::ZERO,
             letter_spacing: 0.0,
             content_hidden: false,
             small_caps: false,
@@ -782,6 +787,7 @@ impl ComputedStyle {
             small_caps: self.small_caps,
             orphans_widows: self.orphans_widows,
             word_spacing: self.word_spacing,
+            text_indent: self.text_indent,
             letter_spacing: self.letter_spacing,
             white_space: self.white_space,
             overflow_wrap: self.overflow_wrap,

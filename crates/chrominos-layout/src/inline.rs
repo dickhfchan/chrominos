@@ -719,13 +719,20 @@ pub(crate) fn layout<'b>(
     // Floats that did not fit on the line where they appeared.
     let mut deferred: Vec<usize> = Vec::new();
 
+    // `text-indent` (CSS Text 3 §8.1): the first line starts this far in
+    // from its start edge (back out when negative), and has that much less
+    // (or more) room.
+    let indent = container.text_indent.resolve(avail);
+    let indented = |(left, room): (f32, f32), first: bool| if first { (left + indent, room - indent) } else { (left, room) };
+
     let n = pieces.len();
     let mut i = 0;
     while i < n {
         for f in std::mem::take(&mut deferred) {
             fp.place(f, y);
         }
-        let (mut line_left, mut line_avail) = fp.opportunity(y, line_height_estimate);
+        let first_line = !has_lines;
+        let (mut line_left, mut line_avail) = indented(fp.opportunity(y, line_height_estimate), first_line);
 
         // --- break one line -------------------------------------------------
         let start = i;
@@ -746,7 +753,7 @@ pub(crate) fn layout<'b>(
                     let used = width + chunk;
                     if used <= 0.0 || used + fp.items[k].width <= line_avail + EPSILON {
                         fp.place(k, y);
-                        (line_left, line_avail) = fp.opportunity(y, line_height_estimate);
+                        (line_left, line_avail) = indented(fp.opportunity(y, line_height_estimate), first_line);
                     } else {
                         deferred.push(k);
                     }
@@ -1047,7 +1054,10 @@ pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox], contain
         }
     };
     let (mut min, mut max) = (0.0f32, 0.0f32);
-    let (mut line, mut chunk) = (0.0f32, 0.0f32);
+    // The first line starts `text-indent` in; a percentage counts as zero
+    // here, as Chrome sizes it (CSS Sizing 3 §5.2.1, cyclic percentages).
+    let indent = container.text_indent.resolve(0.0);
+    let (mut line, mut chunk) = (indent, indent);
     let mut at_line_start = true;
     for p in &b.pieces {
         if matches!(p.kind, PieceKind::ForcedBreak) {

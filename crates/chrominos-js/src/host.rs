@@ -205,7 +205,64 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self {
+            doc,
+            base,
+            viewport,
+            started: HashSet::new(),
+            pending: Vec::new(),
+            current_script: None,
+            parser: None,
+            parser_driven: false,
+            parser_pending: None,
+            parser_deferred: Vec::new(),
+            parser_async: Vec::new(),
+            import_map: crate::modules::ImportMap::default(),
+            ignore_destructive_writes: 0,
+            console: Vec::new(),
+            echo,
+            limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget),
+            net: crate::net::Requests::default(),
+            sockets: crate::websocket::Sockets::default(),
+            navigation: None,
+            focus_request: None,
+            dirty: false,
+            url_change: None,
+            fragment_scroll: false,
+            live: false,
+            framed: false,
+            parent_origin: None,
+            window_name: String::new(),
+            outbox: Vec::new(),
+            ctx: 0,
+            worker: None,
+            workers: Vec::new(),
+            time_zone: None,
+            canvas: crate::canvas::Canvases::default(),
+            layout: None,
+            media: None,
+            laid_out: None,
+            computed: HashMap::new(),
+            svg_made: HashSet::new(),
+            seen: None,
+            scrolls: std::collections::HashMap::new(),
+            invalidated_by: None,
+            inline_ready: Vec::new(),
+            inline_run: 0,
+            transition_starts: Vec::new(),
+            wants_transitions: true,
+            style_stale: false,
+            next_style_check: std::time::Instant::now(),
+            style_checked_at: f64::NEG_INFINITY,
+            free_style_checks: 64,
+            base_cache: None,
+            seen_view: None,
+            devtools_out: Vec::new(),
+            devtools_log: std::collections::VecDeque::new(),
+            devtools_log_on: false,
+            webui,
+            ext_queue: std::collections::VecDeque::new(),
+        }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -850,7 +907,9 @@ impl Host {
             "currentScript" => opt(self.current_script),
             // Option selectedness (HTML §4.10.10, kept on the document so
             // layout, `:checked` and form submission read it too).
-            "selectedOptions" => self.node(arg(0)).map_or(HostValue::Array(Vec::new()), |s| HostValue::Array(self.doc.selected_options(s).into_iter().map(id).collect())),
+            "selectedOptions" => self
+                .node(arg(0))
+                .map_or(HostValue::Array(Vec::new()), |s| HostValue::Array(self.doc.selected_options(s).into_iter().map(id).collect())),
             "optionSelected" => HostValue::Bool(self.node(arg(0)).is_some_and(|o| self.doc.option_selected(o))),
             "setOptionSelected" => {
                 if let Some(o) = self.node(arg(0)) {
@@ -1042,7 +1101,8 @@ impl Host {
                 if let Ok(u) = Url::parse(&s(0)) {
                     // Chrome honours `download` only for the document's
                     // origin, `data:` and `blob:` (else it navigates).
-                    let same = matches!(u.scheme(), "data" | "blob") || from.as_ref().is_some_and(|f| f.origin() == u.origin() || (f.scheme() == "file" && u.scheme() == "file"));
+                    let same = matches!(u.scheme(), "data" | "blob")
+                        || from.as_ref().is_some_and(|f| f.origin() == u.origin() || (f.scheme() == "file" && u.scheme() == "file"));
                     let name = Some(s(1).trim().to_owned()).filter(|n| !n.is_empty());
                     self.navigation = Some(if same { crate::Navigation::Download(u, name) } else { crate::Navigation::Url(u) });
                 }
@@ -1079,6 +1139,14 @@ impl Host {
                 }
                 HostValue::Undefined
             }
+            // frameDoc(iframe): a same-origin frame's document held in this
+            // tree (ADR-0070), as [document, URL], or null.
+            "frameDoc" => match self.node(arg(0)).and_then(|n| self.doc.frame_documents.get(&n)) {
+                Some(f) => HostValue::Array(vec![id(f.root), HostValue::String(f.url.clone())]),
+                None => HostValue::Null,
+            },
+            // Whether same-origin frames are reachable (V8 only, ADR-0070).
+            "frameAccess" => HostValue::Bool(crate::same_origin_frames()),
             "url" => HostValue::String(self.base.as_ref().map_or_else(|| "about:blank".to_owned(), ToString::to_string)),
             "ua" => HostValue::String(chrominos_net::USER_AGENT.to_owned()),
             "viewport" => HostValue::Array(vec![HostValue::Number(self.viewport.0), HostValue::Number(self.viewport.1)]),
@@ -1273,7 +1341,16 @@ impl Host {
                 let Ok(url) = Url::parse(&s(0)) else { return HostValue::Null };
                 let source = arg(1).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
                 let ctx = crate::mail::new_context();
-                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), arg(3).is_some_and(HostValue::truthy), self.echo, self.limits));
+                self.workers.push(crate::worker::WorkerHandle::spawn(
+                    self.ctx,
+                    ctx,
+                    url,
+                    source,
+                    s(2),
+                    arg(3).is_some_and(HostValue::truthy),
+                    self.echo,
+                    self.limits,
+                ));
                 HostValue::Number(ctx as f64)
             }
             "workerPost" => {
@@ -1724,25 +1801,7 @@ fn parse_selectors(src: &str) -> Option<Vec<Selector>> {
 
 /// Copies `node` (and its subtree) from `src` into `dst`, detached.
 fn import(src: &Document, node: NodeId, dst: &mut Document) -> NodeId {
-    let copy = match &src.node(node).data {
-        NodeData::Element(e) => dst.create_foreign_element(&e.local_name, e.attributes.clone()),
-        NodeData::Text(t) => dst.create_text(t),
-        NodeData::Comment(t) => dst.create_comment(t),
-        NodeData::Doctype { name } => dst.create_doctype(name),
-        NodeData::Document => dst.create_element(FRAGMENT, Vec::new()),
-    };
-    for c in src.children(node).collect::<Vec<_>>() {
-        let cc = import(src, c, dst);
-        dst.append_child(copy, cc);
-    }
-    if let Some(content) = src.template_content_of(node) {
-        let into = dst.template_content(copy);
-        for c in src.children(content).collect::<Vec<_>>() {
-            let cc = import(src, c, dst);
-            dst.append_child(into, cc);
-        }
-    }
-    copy
+    dst.import_node(src, node)
 }
 
 fn clone_node(doc: &mut Document, node: NodeId, deep: bool) -> NodeId {
@@ -1782,7 +1841,17 @@ pub(crate) fn serialize(doc: &Document, n: NodeId, out: &mut String) {
         NodeData::Element(e) => {
             let _ = write!(out, "<{}", e.local_name);
             for a in &e.attributes {
-                let _ = write!(out, " {}=\"{}\"", a.name, a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;").replace('<', "&lt;").replace('>', "&gt;"));
+                let _ = write!(
+                    out,
+                    " {}=\"{}\"",
+                    a.name,
+                    a.value
+                        .replace('&', "&amp;")
+                        .replace('"', "&quot;")
+                        .replace('\u{a0}', "&nbsp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                );
             }
             out.push('>');
             if chrominos_html::VOID_ELEMENTS.contains(&e.local_name.as_str()) {

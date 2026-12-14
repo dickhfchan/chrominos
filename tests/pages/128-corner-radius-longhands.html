@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.5">
+<title>Corner radius longhands, physical and logical (Facebook's buttons)</title>
+<style>
+  body { margin: 16px; background: #f0f2f5; font: 16px sans-serif; }
+  .bar { display: flex; gap: 8px; align-items: center; }
+  /* Facebook's atomic CSS: one class per logical corner. */
+  .round { width: 40px; height: 40px; background: #e4e6eb; position: relative;
+           border-start-start-radius: 50%; border-start-end-radius: 50%;
+           border-end-start-radius: 50%; border-end-end-radius: 50%; }
+  .badge { position: absolute; top: -6px; right: -10px; height: 19px; min-width: 30px; background: #e41e3f;
+           border-start-start-radius: 9999px; border-start-end-radius: 9999px;
+           border-end-start-radius: 9999px; border-end-end-radius: 9999px; }
+  .card { margin-top: 24px; width: 220px; height: 140px; overflow: hidden; background: #1877f2;
+          border: 1px solid #ccd0d5;
+          border-top-left-radius: 20px; border-top-right-radius: 8px 30px;
+          border-bottom-right-radius: 40px; border-bottom-left-radius: 0; }
+  .card div { height: 70px; background: #42b72a; }
+  .mixed { margin-top: 16px; width: 200px; height: 60px; background: #f7b928;
+           border-radius: 4px; border-end-end-radius: 30px; border-start-end-radius: 12px; }
+</style>
+</head>
+<body>
+<div class="bar"><div class="round"></div><div class="round"></div><div class="round"><div class="badge"></div></div></div>
+<div class="card"><div></div></div>
+<div class="mixed"></div>
+</body>
+</html>

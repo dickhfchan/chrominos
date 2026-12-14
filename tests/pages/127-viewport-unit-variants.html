@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.5">
+<title>Small, large and dynamic viewport units; Facebook's rail height</title>
+<style>
+  html, body { margin: 0; }
+  :root { --header-height: 56px; }
+  header { height: var(--header-height); background: #1877f2; }
+  /* Facebook's layout: the later dvh declaration wins, and the rails take
+     their height through min-height: inherit, beating max-height: 0. */
+  .page { display: flex; flex-direction: column;
+          min-height: calc(100vh - var(--header-height));
+          min-height: calc(100dvh - var(--header-height)); }
+  .row { display: flex; min-height: inherit; }
+  .rail { position: sticky; top: var(--header-height); flex: 0 1 200px;
+          max-height: 0; min-height: inherit; overflow: hidden; background: #e4e6eb; }
+  .rail p { margin: 8px; height: 30px; background: #42b72a; }
+  .feed { flex: 1; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 6px; padding: 6px; }
+  .feed div { background: #f02849; }
+</style>
+</head>
+<body>
+<header></header>
+<div class="page"><div class="row">
+  <div class="rail"><p></p><p></p><p></p></div>
+  <div class="feed">
+    <div style="width: 10svw; height: 10lvh"></div>
+    <div style="width: 10dvmin; height: 5DVH"></div>
+    <div style="width: 8lvmax; height: 8svmin"></div>
+    <div style="width: 10vi; height: 10vb"></div>
+    <div style="width: calc(5dvw + 5svw); height: 40px"></div>
+  </div>
+  <div class="rail"><p></p></div>
+</div></div>
+</body>
+</html>

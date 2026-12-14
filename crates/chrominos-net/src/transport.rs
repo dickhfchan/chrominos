@@ -132,6 +132,7 @@ pub(crate) fn open(method: &str, url: &Url, headers: &[(String, String)], body: 
         let value = reqwest::header::HeaderValue::from_bytes(v.as_bytes()).map_err(|e| err(&e))?;
         map.append(name, value);
     }
+    let method_name = method.as_str().to_owned();
     let mut request = client().request(method, url.as_str()).headers(map);
     if let Some(b) = body {
         request = request.body(b.to_vec());
@@ -140,7 +141,9 @@ pub(crate) fn open(method: &str, url: &Url, headers: &[(String, String)], body: 
         let resp = request.send().await.map_err(|e| describe(&e))?;
         let status = resp.status().as_u16();
         if net_log() {
-            eprintln!("[net] {:?} {}", resp.version(), resp.url().host_str().unwrap_or(""));
+            // The path only: queries can carry session tokens.
+            let u = resp.url();
+            eprintln!("[net] {:?} {method_name} {status} {}{}", resp.version(), u.host_str().unwrap_or(""), u.path());
         }
         let headers =
             resp.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();

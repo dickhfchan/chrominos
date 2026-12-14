@@ -60,7 +60,7 @@ skrifa = "0.50"
 serde_json = "1"
 softbuffer = "0.4"
 tiny-skia = "0.12"
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.50", default-features = false, features = ["raster-images"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
 unicode-linebreak = "0.1"

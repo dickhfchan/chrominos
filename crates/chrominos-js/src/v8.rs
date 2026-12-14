@@ -27,6 +27,12 @@ static PLATFORM: std::sync::OnceLock<v8::SharedRef<v8::Platform>> = std::sync::O
 fn initialize() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
+        // V8's own flags (`--expose-gc`, `--trace-gc`, …): a debugging aid
+        // (`CHROMINOS_V8_FLAGS`) and for tests (`crate::set_v8_flags`).
+        let flags = crate::V8_FLAGS.get().cloned().or_else(|| std::env::var("CHROMINOS_V8_FLAGS").ok());
+        if let Some(flags) = flags {
+            v8::V8::set_flags_from_string(&flags);
+        }
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform.clone());
         let _ = PLATFORM.set(platform);

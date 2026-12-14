@@ -64,6 +64,9 @@ pub(crate) struct Host {
     /// Whether the load drives `parser` (it runs the external scripts the
     /// parser stops at); otherwise `document.write` runs them itself.
     pub(crate) parser_driven: bool,
+    /// A MutationObserver has observed something: the parser's insertions
+    /// are then reported as `childList` records (`__parserAdded`).
+    pub(crate) mo_watch: bool,
     /// An external script `document.write` added, which blocks the
     /// parser until the load runs it (HTML's "pending parsing-blocking
     /// script").
@@ -214,6 +217,7 @@ impl Host {
             current_script: None,
             parser: None,
             parser_driven: false,
+            mo_watch: false,
             parser_pending: None,
             parser_deferred: Vec::new(),
             parser_async: Vec::new(),
@@ -496,6 +500,55 @@ impl Host {
         });
         let name = if op.ends_with("Attr") { args.get(1).map(|v| format!(" {}", v.as_str())).unwrap_or_default() } else { String::new() };
         format!("{op}{name}{el}")
+    }
+
+    /// IndexedDB's store operations (crate::idb): `args` are the origin,
+    /// the database, then the op's own. Ranges are four arguments: lower,
+    /// upper (`null` for unbounded), lowerOpen, upperOpen.
+    fn idb_op(&self, op: &str, args: &[HostValue]) -> HostValue {
+        let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
+        let opt = |i: usize| args.get(i).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
+        let flag = |i: usize| args.get(i).is_some_and(HostValue::truthy);
+        let page = self.worker.as_ref().map_or(self.ctx, |w| w.owner);
+        let ns = crate::idb::namespace(&s(0), page);
+        let (db, t) = (s(1), s(2));
+        let flat = |rows: Vec<(String, String)>| HostValue::Array(rows.into_iter().flat_map(|(k, v)| [HostValue::String(k), HostValue::String(v)]).collect());
+        let (lo, hi) = (opt(3), opt(4));
+        let range = crate::idb::Range { lower: lo.as_deref(), upper: hi.as_deref(), lower_open: flag(5), upper_open: flag(6) };
+        match op {
+            "idbDatabases" => flat(crate::idb::databases(&ns)),
+            "idbMeta" => crate::idb::meta(&ns, &db).map_or(HostValue::Null, HostValue::String),
+            "idbSetMeta" => {
+                crate::idb::set_meta(&ns, &db, &s(2));
+                HostValue::Undefined
+            }
+            "idbDeleteDatabase" => {
+                crate::idb::delete_database(&ns, &db);
+                HostValue::Undefined
+            }
+            "idbDropTable" => {
+                crate::idb::drop_table(&ns, &db, &t);
+                HostValue::Undefined
+            }
+            "idbRenameTable" => {
+                crate::idb::rename_table(&ns, &db, &t, &s(3));
+                HostValue::Undefined
+            }
+            "idbPut" => {
+                crate::idb::put(&ns, &db, &t, &s(3), &s(4));
+                HostValue::Undefined
+            }
+            "idbGet" => crate::idb::get(&ns, &db, &t, &s(3)).map_or(HostValue::Null, HostValue::String),
+            "idbDelete" => flat(crate::idb::delete(&ns, &db, &t, &range)),
+            "idbScan" => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let limit = args.get(8).and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as usize;
+                flat(crate::idb::scan(&ns, &db, &t, &range, flag(7), limit))
+            }
+            #[allow(clippy::cast_precision_loss)]
+            "idbCount" => HostValue::Number(crate::idb::count(&ns, &db, &t, &range) as f64),
+            _ => HostValue::Undefined,
+        }
     }
 
     fn node(&self, v: Option<&HostValue>) -> Option<NodeId> {
@@ -1145,8 +1198,44 @@ impl Host {
                 Some(f) => HostValue::Array(vec![id(f.root), HostValue::String(f.url.clone())]),
                 None => HostValue::Null,
             },
+            // wrapperStates(ids, sets…): for the prelude's wrapper sweep, a
+            // bit mask per node: 1 if connected (a shadow tree through its
+            // host), and bit k+1 if a proper ancestor is in `sets[k]`.
+            "wrapperStates" => {
+                let list = |v: Option<&HostValue>| match v {
+                    Some(HostValue::Array(a)) => a.iter().map(|v| self.node(Some(v))).collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                let sets: Vec<std::collections::HashSet<NodeId>> =
+                    (1..args.len().min(9)).map(|k| list(args.get(k)).into_iter().flatten().collect()).collect();
+                let root = self.doc.root();
+                let states = list(arg(0))
+                    .into_iter()
+                    .map(|n| {
+                        let Some(mut n) = n else { return HostValue::Number(0.0) };
+                        let mut mask = 0u32;
+                        while let Some(p) = self.doc.node(n).parent().or_else(|| self.doc.shadow_host(n)) {
+                            for (k, set) in sets.iter().enumerate() {
+                                if set.contains(&p) {
+                                    mask |= 2 << k;
+                                }
+                            }
+                            n = p;
+                        }
+                        if n == root {
+                            mask |= 1;
+                        }
+                        HostValue::Number(f64::from(mask))
+                    })
+                    .collect();
+                HostValue::Array(states)
+            }
             // Whether same-origin frames are reachable (V8 only, ADR-0070).
             "frameAccess" => HostValue::Bool(crate::same_origin_frames()),
+            "moWatch" => {
+                self.mo_watch = true;
+                HostValue::Undefined
+            }
             "url" => HostValue::String(self.base.as_ref().map_or_else(|| "about:blank".to_owned(), ToString::to_string)),
             "ua" => HostValue::String(chrominos_net::USER_AGENT.to_owned()),
             "viewport" => HostValue::Array(vec![HostValue::Number(self.viewport.0), HostValue::Number(self.viewport.1)]),
@@ -1310,6 +1399,9 @@ impl Host {
                 ])
             }
             "parentOrigin" => self.parent_origin.clone().map_or(HostValue::Null, HostValue::String),
+            // ---- IndexedDB's backing store (see crate::idb) ----
+            // Each op's first two arguments: the origin and the database.
+            op if op.starts_with("idb") => self.idb_op(op, args),
             // ---- localStorage kept between runs (see crate::storage) ----
             "storageLoad" => crate::storage::load(&s(0)).map_or(HostValue::Null, HostValue::String),
             "storageSet" => {

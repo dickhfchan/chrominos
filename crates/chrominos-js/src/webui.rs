@@ -42,7 +42,7 @@ pub fn builtin(name: &str, args: &Value) -> Value {
         "browsingData.count" => {
             let since = since(args);
             let mut sites = chrominos_net::cookies::sites_since(since);
-            for origin in crate::storage::origins_since(since) {
+            for origin in crate::storage::origins_since(since).into_iter().chain(crate::idb::origins_since(since)) {
                 if let Some(host) = url::Url::parse(&origin).ok().and_then(|u| u.host_str().map(chrominos_net::cookies::site_of)) {
                     sites.push(host);
                 }
@@ -57,6 +57,7 @@ pub fn builtin(name: &str, args: &Value) -> Value {
             if args["cookies"].as_bool() == Some(true) {
                 chrominos_net::cookies::delete_since(since);
                 crate::storage::delete_since(since);
+                crate::idb::delete_since(since);
             }
             if args["cache"].as_bool() == Some(true) {
                 chrominos_net::delete_cache_since(since);

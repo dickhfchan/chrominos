@@ -124,9 +124,52 @@
   const CE = Symbol('customElement');
   const CE_ALREADY = Symbol('alreadyConstructed');
   let shadowSlots = false; // set once a shadow root exists
+  // A node's wrapper, and what script stored on it, lives as long as
+  // script can reach the node (as in Chrome, whose DOM nodes are
+  // collected). The host's nodes are never freed, so the cache decides.
+  // Connected nodes' wrappers are held. A detached tree is let go from
+  // the top: its topmost wrapped node becomes a WeakRef while the rest
+  // stay held; at the next sweep, a top still alive is held by script
+  // (and so its subtree stays), and a top gone takes its subtree's
+  // wrappers to WeakRefs at once (each then lives only if held itself).
+  // Without this, every node a React page ever discarded stayed alive
+  // with the fibers it carries.
+  const SWEEP_EVERY = 20000;
+  let wrappedSinceSweep = 0, sweepQueued = false;
+  function sweepWrappers() {
+    sweepQueued = false;
+    wrappedSinceSweep = 0;
+    const ids = [], held = [], dead = [];
+    for (const [id, e] of cache) {
+      ids.push(id);
+      if (e instanceof WeakRef) (e.deref() === undefined ? dead : held).push(id);
+    }
+    const states = H('wrapperStates', ids, held, dead, ids);
+    if (!Array.isArray(states)) return;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i], m = states[i], e = cache.get(id);
+      const weak = e instanceof WeakRef, w = weak ? e.deref() : e;
+      if (w === undefined) {
+        cache.delete(id);
+        // The node is gone for script: so are the registrations on it.
+        const regs = moByNode.get(id);
+        if (regs) { moCount -= regs.length; moByNode.delete(id); }
+        continue;
+      }
+      if (m & 3) { if (weak) cache.set(id, w); continue; } // connected, or under a held node
+      if (weak) continue;
+      // Detached and held only here: let go if it is the top of its tree,
+      // or its top was not held and has gone.
+      if (!(m & 8) || (m & 4)) cache.set(id, new WeakRef(w));
+    }
+  }
+  function cached(id) {
+    const e = cache.get(id);
+    return e instanceof WeakRef ? e.deref() : e;
+  }
   function wrap(id) {
     if (id === null || id === undefined) return null;
-    let w = cache.get(id);
+    let w = cached(id);
     if (w) return w;
     const t = H('type', id);
     if (t === 1) { const name = H('name', id); w = new (elementClasses[name] || HTMLElement)(id); if (name === 'select') w = selectProxy(w); }
@@ -136,8 +179,15 @@
     else if (t === 9) w = new HTMLDocument(id);
     else if (t === 10) w = new DocumentType(id);
     else w = new Node(id);
-    cache.set(id, w);
+    remember(id, w);
     return w;
+  }
+  function remember(id, w) {
+    cache.set(id, w);
+    if (++wrappedSinceSweep >= SWEEP_EVERY && !sweepQueued && typeof WeakRef === 'function') {
+      sweepQueued = true;
+      Promise.resolve().then(sweepWrappers);
+    }
   }
   const list = (ids) => {
     const a = (ids || []).map(wrap);
@@ -342,7 +392,24 @@
   // Every DOM change made through this prelude queues a record for the
   // observers registered on the node or (with `subtree`) an ancestor; the
   // records are delivered in a microtask. Free when nothing observes.
-  const moRegs = []; // { mo, node, o }
+  // Observers are kept alive by what they observe, and hold what they
+  // observe only weakly, as in Chrome (a node's registered observer list
+  // owns its registrations): a discarded node takes its registrations
+  // with it, and an observer nobody holds once its nodes are gone is
+  // collected with the closure it calls.
+  const mkWeak = typeof WeakRef === 'function' ? (v) => new WeakRef(v) : (v) => ({ deref: () => v });
+  const observedBy = new WeakMap(); // node -> Set of observers
+  function holdObserver(node, ob) {
+    let set = observedBy.get(node);
+    if (!set) observedBy.set(node, (set = new Set()));
+    set.add(ob);
+  }
+  function releaseObserver(node, ob) {
+    const set = node && observedBy.get(node);
+    if (set) set.delete(ob);
+  }
+  const moByNode = new Map(); // node id -> [{ mo: WeakRef, node: WeakRef, o }]
+  let moCount = 0;
   const moPending = new Set();
   let moScheduled = false;
   class MutationRecord {
@@ -362,14 +429,18 @@
   function moQueue(type, target, f) {
     const hit = new Map(); // observer -> wants the old value
     for (let n = target, self = true; n; n = n.parentNode, self = false) {
-      for (const r of moRegs) {
-        if (nid(r.node) !== nid(n) || (!self && !r.o.subtree)) continue;
+      const regs = moByNode.get(nid(n));
+      if (!regs) continue;
+      for (const r of regs) {
+        if (!self && !r.o.subtree) continue;
+        const mo = r.mo.deref();
+        if (!mo) continue;
         const o = r.o;
         if (type === 'childList' && !o.childList) continue;
         if (type === 'characterData' && !o.characterData) continue;
         if (type === 'attributes' && (!o.attributes || (o.attributeFilter && !o.attributeFilter.includes(f.attributeName)))) continue;
         const old = type === 'attributes' ? !!o.attributeOldValue : type === 'characterData' ? !!o.characterDataOldValue : false;
-        hit.set(r.mo, hit.get(r.mo) || old);
+        hit.set(mo, hit.get(mo) || old);
       }
     }
     for (const [mo, old] of hit) {
@@ -396,7 +467,7 @@
     moQueue('childList', parent, { removedNodes: [child], previousSibling: child.previousSibling, nextSibling: child.nextSibling });
   // Records a replacement of `node`'s children done by `change()`.
   function moReplaceChildren(node, change) {
-    if (!moRegs.length) return change();
+    if (!moCount) return change();
     const removed = list(H('children', nid(node)));
     const r = change();
     const added = list(H('children', nid(node)));
@@ -408,6 +479,8 @@
       if (typeof cb !== 'function') throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'.");
       this.__cb = cb;
       this.__records = [];
+      this.__weak = mkWeak(this);
+      this.__nodes = new Set(); // ids of the nodes observed
     }
     observe(node, options) {
       idOf(node);
@@ -418,11 +491,30 @@
         throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
       }
       if (o.attributeFilter) o.attributeFilter = [...o.attributeFilter].map((a) => String(a).toLowerCase());
-      const r = moRegs.find((x) => x.mo === this && nid(x.node) === nid(node));
-      if (r) r.o = o; else moRegs.push({ mo: this, node, o });
+      const id = nid(node);
+      let regs = moByNode.get(id);
+      if (!regs) moByNode.set(id, (regs = []));
+      const r = regs.find((x) => x.mo === this.__weak);
+      if (r) { r.o = o; return; }
+      regs.push({ mo: this.__weak, node: mkWeak(node), o });
+      if (!moCount) H('moWatch');
+      moCount++;
+      this.__nodes.add(id);
+      holdObserver(node, this);
     }
     disconnect() {
-      for (let i = moRegs.length - 1; i >= 0; i--) if (moRegs[i].mo === this) moRegs.splice(i, 1);
+      for (const id of this.__nodes) {
+        const regs = moByNode.get(id);
+        if (!regs) continue;
+        for (let i = regs.length - 1; i >= 0; i--) {
+          if (regs[i].mo !== this.__weak) continue;
+          releaseObserver(regs[i].node.deref(), this);
+          regs.splice(i, 1);
+          moCount--;
+        }
+        if (!regs.length) moByNode.delete(id);
+      }
+      this.__nodes.clear();
       this.__records = [];
     }
     takeRecords() {
@@ -436,7 +528,7 @@
     let added = null;
     idOf(child);
     const isFrag = nType(child) === 11;
-    if (moRegs.length) {
+    if (moCount) {
       added = isFrag ? nKids(child) : [child];
       const old = isFrag ? null : nParent(child);
       if (old) moRemoval(old, child);
@@ -856,6 +948,9 @@
       : t.nodeType === 1 && aHas(t, 'on' + type);
     registerHandler(t, type, fromMarkup);
   }
+  // Whether a listener or handler threw during the last dispatch
+  // (IndexedDB aborts the transaction then, §5.7).
+  let dispatchThrew = false;
   const ET = {
     addEventListener(type, fn, opts) {
       if (!fn) return;
@@ -895,7 +990,7 @@
       const parentOf = (n) => {
         if (n === g) return null;
         if (n === document) return g;
-        if (!isNode(n)) return null;
+        if (!isNode(n)) return typeof n.__eventParent === 'function' ? n.__eventParent() : null;
         const t = nType(n);
         if (t === 11 && shadowSlots) {
           const h = hostOf(n);
@@ -934,7 +1029,7 @@
             try {
               if (typeof x.fn === 'function') x.fn.call(t, ev);
               else if (x.fn && typeof x.fn.handleEvent === 'function') x.fn.handleEvent(ev);
-            } catch (e) { reportError(e); }
+            } catch (e) { dispatchThrew = true; reportError(e); }
             s.passive = false;
             if (s.stopNow) return;
           }
@@ -950,7 +1045,7 @@
           if (t === g && s.type === 'error' && ev instanceof ErrorEvent) {
             if (h.call(t, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) === true) ev.preventDefault();
           } else if (h.call(t, ev) === false && s.type !== 'error') ev.preventDefault();
-        } catch (e) { reportError(e); }
+        } catch (e) { dispatchThrew = true; reportError(e); }
       };
       try {
         // A host whose retargeted target is itself is "at target".
@@ -1066,16 +1161,16 @@
     get nodeValue() { return this.nodeType === 3 || this.nodeType === 8 ? H('textContent', nid(this)) : null; }
     set nodeValue(v) {
       if (this.nodeType !== 3 && this.nodeType !== 8) return;
-      const old = moRegs.length ? H('textContent', nid(this)) : null;
+      const old = moCount ? H('textContent', nid(this)) : null;
       H('setTextContent', nid(this), String(v));
-      if (moRegs.length) moQueue('characterData', this, { oldValue: old });
+      if (moCount) moQueue('characterData', this, { oldValue: old });
     }
     hasChildNodes() { return H('firstChild', nid(this)) !== null; }
     appendChild(c) { return insert(this, c, null); }
     insertBefore(c, ref) { return insert(this, c, ref || null); }
     removeChild(c) {
       if (!c || typeof nid(c) !== 'number' || nParent(c) !== this) throw domError('NotFoundError', 'The node to be removed is not a child of this node.');
-      if (moRegs.length) moRemoval(this, c);
+      if (moCount) moRemoval(this, c);
       const gone = ceDefs.size && this.isConnected ? ceWalk(c) : null;
       const slotHost = slotChangeBefore(this, c);
       H('remove', nid(c));
@@ -1293,10 +1388,10 @@
   const aHas = (el, n) => aGet(el, n) !== null;
   function aSet(el, n, v) {
     const ce = ceObserves(el, n);
-    const old = moRegs.length || ce ? aGet(el, n) : null;
+    const old = moCount || ce ? aGet(el, n) : null;
     H('setAttr', idOf(el), String(n), String(v));
     if (ce) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, String(v), null]);
-    if (moRegs.length) moQueue('attributes', el, { attributeName: String(n).toLowerCase(), oldValue: old });
+    if (moCount) moQueue('attributes', el, { attributeName: String(n).toLowerCase(), oldValue: old });
     if (/^(href|rel)$/i.test(n)) startLinkLoad(el);
     mediaAttr(el, n);
     handlerAttr(el, n, true);
@@ -1304,7 +1399,7 @@
   function aRemove(el, n) {
     const ce = ceObserves(el, n);
     const held = attrCache.get(el)?.has(String(n).toLowerCase());
-    const old = moRegs.length || ce || held ? aGet(el, n) : null;
+    const old = moCount || ce || held ? aGet(el, n) : null;
     H('removeAttr', idOf(el), String(n));
     if (held && old !== null) attrDetach(el, String(n).toLowerCase(), old);
     if (ce && old !== null) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, null, null]);
@@ -1629,7 +1724,7 @@
       }
       const made = H('create', def.localName);
       super(made);
-      cache.set(made, this);
+      remember(made, this);
       this[CE] = { state: 'custom', def };
       if (def.isName) this.__is = def.isName;
     }
@@ -5252,10 +5347,12 @@
     if (r === null || !sameOrigin(r)) throw domError('SecurityError', `Failed to execute '${method}' on 'History': A history state object with URL '${u}' cannot be created in a document with origin '${location.origin}'.`);
     return r;
   };
-  const history = {
+  let scrollRestoration = 'auto';
+  const historyMembers = {
     get length() { return historyEntries.length; },
     get state() { return historyEntries[historyIndex].state; },
-    scrollRestoration: 'auto',
+    get scrollRestoration() { return scrollRestoration; },
+    set scrollRestoration(v) { v = String(v); if (v === 'auto' || v === 'manual') scrollRestoration = v; },
     pushState(state, title, u) {
       const r = stateUrl(u, 'pushState');
       historyEntries.splice(historyIndex + 1);
@@ -5292,6 +5389,16 @@
       }, 0, [], false);
     },
   };
+  // History (HTML §7.4.2): an interface whose members, as Web IDL places
+  // them, are enumerable on the prototype (sites instrument
+  // `History.prototype.pushState`); `history` has none of its own.
+  function History() { throw new TypeError('Illegal constructor'); }
+  for (const k of ['length', 'scrollRestoration', 'state', 'back', 'forward', 'go', 'pushState', 'replaceState']) {
+    const d = Object.getOwnPropertyDescriptor(historyMembers, k);
+    Object.defineProperty(History.prototype, k, { ...d, enumerable: true, configurable: true });
+  }
+  Object.defineProperty(History.prototype, Symbol.toStringTag, { value: 'History', configurable: true });
+  const history = Object.create(History.prototype);
   const [vw, vh] = H('viewport');
   const ua = H('ua');
   // High Resolution Time and Navigation Timing (L1 `timing`/`navigation`
@@ -7009,7 +7116,14 @@
     for (const n of names) {
       Object.defineProperty(C.prototype, 'on' + n, {
         get() { return stateOf(this).handlers[n] || null; },
-        set(f) { stateOf(this).handlers[n] = typeof f === 'function' || (typeof f === 'object' && f !== null) ? f : null; },
+        // HTML §8.1.8.1: a handler takes its place among the listeners
+        // when it is set, and leaves it when cleared.
+        set(f) {
+          const h = typeof f === 'function' || (typeof f === 'object' && f !== null) ? f : null;
+          stateOf(this).handlers[n] = h;
+          if (h) registerHandler(this, n, false);
+          else if (this.__l && this.__l[n]) this.__l[n] = this.__l[n].filter((x) => !x.handler);
+        },
         enumerable: true, configurable: true,
       });
     }
@@ -8112,7 +8226,10 @@
       if (layoutGeneration !== observedGeneration || vnow - observedAt >= 250) {
         observedGeneration = layoutGeneration;
         observedAt = vnow;
-        for (const o of [...sizeObservers]) o.__check();
+        for (const w of [...sizeObservers]) {
+          const o = w.deref();
+          if (o) o.__check(); else sizeObservers.delete(w);
+        }
       }
       scheduleObservers();
     }, 16, [], false);
@@ -8134,26 +8251,55 @@
       this.devicePixelContentBoxSize = Object.freeze([new ResizeObserverSize(w * g.devicePixelRatio, h * g.devicePixelRatio)]);
     }
   }
+  // Size and intersection observers' targets, held weakly (see
+  // `holdObserver`): `liveTargets` yields [target, record] and drops the
+  // targets that are gone.
+  function observeTarget(ob, target) {
+    const id = nid(target);
+    if (!ob.__targets.has(id)) {
+      ob.__targets.set(id, { ref: mkWeak(target), last: null });
+      holdObserver(target, ob);
+    }
+    sizeObservers.add(ob.__weak);
+    scheduleObservers(true);
+  }
+  function unobserveTarget(ob, target) {
+    if (ob.__targets.delete(nid(target))) releaseObserver(target, ob);
+    if (!ob.__targets.size) sizeObservers.delete(ob.__weak);
+  }
+  function disconnectTargets(ob) {
+    for (const rec of ob.__targets.values()) releaseObserver(rec.ref.deref(), ob);
+    ob.__targets.clear();
+    sizeObservers.delete(ob.__weak);
+  }
+  function liveTargets(ob) {
+    const out = [];
+    for (const [id, rec] of ob.__targets) {
+      const t = rec.ref.deref();
+      if (t) out.push([t, rec]); else ob.__targets.delete(id);
+    }
+    if (!ob.__targets.size) sizeObservers.delete(ob.__weak);
+    return out;
+  }
   class ResizeObserver {
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'ResizeObserverCallback'.");
       this.__cb = callback;
-      this.__targets = new Map();
+      this.__targets = new Map(); // target id -> { ref: WeakRef, last }
+      this.__weak = mkWeak(this);
     }
     observe(target) {
       if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
-      if (!this.__targets.has(target)) this.__targets.set(target, null);
-      sizeObservers.add(this);
-      scheduleObservers(true);
+      observeTarget(this, target);
     }
-    unobserve(target) { this.__targets.delete(target); if (!this.__targets.size) sizeObservers.delete(this); }
-    disconnect() { this.__targets.clear(); sizeObservers.delete(this); }
+    unobserve(target) { unobserveTarget(this, target); }
+    disconnect() { disconnectTargets(this); }
     __check() {
       const entries = [];
-      for (const [t, last] of this.__targets) {
+      for (const [t, rec] of liveTargets(this)) {
         const e = new ResizeObserverEntry(t);
         const key = e.contentRect.width + 'x' + e.contentRect.height;
-        if (key !== last) { this.__targets.set(t, key); entries.push(e); }
+        if (key !== rec.last) { rec.last = key; entries.push(e); }
       }
       if (entries.length) this.__cb.call(this, entries, this);
     }
@@ -8161,30 +8307,47 @@
   class IntersectionObserverEntry {
     constructor(init) { Object.assign(this, init); }
   }
+  // IntersectionObserver §2.2 "parse a root margin": one to four lengths
+  // in px or %, expanded as CSS `margin` is (top, right, bottom, left).
+  function parseRootMargin(text, what) {
+    const parts = String(text).trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) parts.push('0px');
+    const vals = parts.length <= 4 ? parts.map((p) => /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)$/i.exec(p)) : [null];
+    if (vals.some((v) => !v)) throw domError('SyntaxError', `Failed to construct 'IntersectionObserver': ${what} must be specified in pixels or percent.`);
+    const m = vals.map((v) => ({ n: Number(v[1]), pct: v[2] === '%' }));
+    const [t, r = t, b = t, l = r] = m;
+    return [t, r, b, l];
+  }
+  const marginText = (m) => m.map((v) => v.n + (v.pct ? '%' : 'px')).join(' ');
   class IntersectionObserver {
     constructor(callback, options = {}) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'IntersectionObserverCallback'.");
       this.__cb = callback;
-      this.__targets = new Map();
+      this.__targets = new Map(); // target id -> { ref: WeakRef, last }
+      this.__weak = mkWeak(this);
       this.root = options.root || null;
-      this.rootMargin = options.rootMargin || '0px 0px 0px 0px';
+      this.__margin = parseRootMargin(options.rootMargin === undefined ? '0px' : options.rootMargin, 'rootMargin');
+      this.rootMargin = marginText(this.__margin);
       const t = options.threshold === undefined ? [0] : [].concat(options.threshold);
       this.thresholds = Object.freeze(t.map(Number).sort((a, b) => a - b));
     }
     observe(target) {
       if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
-      if (!this.__targets.has(target)) this.__targets.set(target, null);
-      sizeObservers.add(this);
-      scheduleObservers(true);
+      observeTarget(this, target);
     }
-    unobserve(target) { this.__targets.delete(target); if (!this.__targets.size) sizeObservers.delete(this); }
-    disconnect() { this.__targets.clear(); sizeObservers.delete(this); }
+    unobserve(target) { unobserveTarget(this, target); }
+    disconnect() { disconnectTargets(this); }
     takeRecords() { return []; }
     __check() {
       // A Document root (or none) means that document's viewport (IntersectionObserver §2.2).
-      const root = this.root && this.root.nodeType === 1 ? this.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, g.innerWidth, g.innerHeight);
+      const box = this.root && this.root.nodeType === 1 ? this.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, g.innerWidth, g.innerHeight);
+      // The root intersection rectangle grows (or shrinks) by the margin;
+      // percentages are of the root's width (left, right) or height.
+      const [mt, mr, mb, ml] = this.__margin.map((v, i) => (v.pct ? (v.n / 100) * (i % 2 ? box.width : box.height) : v.n));
+      const root = new DOMRectReadOnly(box.left - ml, box.top - mt, Math.max(0, box.width + ml + mr), Math.max(0, box.height + mt + mb));
       const entries = [];
-      for (const [t, last] of this.__targets) {
+      for (const [t, rec] of liveTargets(this)) {
+        const last = rec.last;
         const b = t.getBoundingClientRect();
         const x0 = Math.max(b.left, root.left), y0 = Math.max(b.top, root.top);
         const x1 = Math.min(b.right, root.right), y1 = Math.min(b.bottom, root.bottom);
@@ -8195,14 +8358,17 @@
         // The index of the highest threshold crossed, as the spec tracks it.
         let idx = isIntersecting ? this.thresholds.filter((th) => ratio >= th).length : -1;
         if (idx === last) continue;
-        this.__targets.set(t, idx);
+        rec.last = idx;
         entries.push(new IntersectionObserverEntry({
           time: g.performance.now(), target: t, rootBounds: root, boundingClientRect: b,
           intersectionRect: isIntersecting ? new DOMRectReadOnly(x0, y0, x1 - x0, y1 - y0) : new DOMRectReadOnly(0, 0, 0, 0),
           isIntersecting, intersectionRatio: ratio,
         }));
       }
-      if (entries.length) this.__cb.call(this, entries, this);
+      if (entries.length) {
+        H('msgTrace', `io ${this.rootMargin} → ${entries.map((e) => (e.isIntersecting ? 'in' : 'out') + '@' + Math.round(e.boundingClientRect.top)).join(' ')}`);
+        this.__cb.call(this, entries, this);
+      }
     }
   }
 
@@ -8221,11 +8387,1114 @@
       Object.defineProperties(this, { media: { value: String((init && init.media) || ''), enumerable: true }, matches: { value: !!(init && init.matches), enumerable: true } });
     }
   }
+  // ---- IndexedDB (IndexedDB 3; ADR-0071, FR-JS-30) -------------------------
+  // The records live in the host's store (crate::idb), per origin, shared
+  // by the origin's pages and workers. Keys are encoded so that the order
+  // of the encoded strings is IndexedDB's key order (§2.3 "compare two
+  // keys"): a type tag ('1' number < '2' date < '3' string < '4' binary <
+  // '5' array), then the payload: a number as the 16 hex digits of its
+  // order-preserving IEEE bits, a string's UTF-16 code units and a binary's
+  // bytes in hex, an array's encoded members, the last three closed by '!'
+  // (below every tag and digit, so a prefix sorts first). Encodings are
+  // prefix-free, so an index entry is the index key's encoding followed by
+  // the primary key's. Values are structured-serialized (HTML §2.7).
+  // Transactions run here: requests execute in order, one per task, with
+  // the transaction active while their events are dispatched and until the
+  // next task; writes keep an undo log for abort.
+  const idbOrigin = () => { try { return String(g.location.origin); } catch (e) { return 'null'; } };
+  const IDBH = (op, db, ...a) => H(op, idbOrigin(), db, ...a);
+  const idbF64 = new DataView(new ArrayBuffer(8));
+  const idbHex8 = (n) => (n >>> 0).toString(16).padStart(8, '0');
+  function idbEncNum(x) {
+    idbF64.setFloat64(0, x === 0 ? 0 : x);
+    let hi = idbF64.getUint32(0), lo = idbF64.getUint32(4);
+    if (hi & 0x80000000) { hi = ~hi >>> 0; lo = ~lo >>> 0; } else hi = (hi | 0x80000000) >>> 0;
+    return idbHex8(hi) + idbHex8(lo);
+  }
+  function idbDecNum(s) {
+    let hi = parseInt(s.slice(0, 8), 16), lo = parseInt(s.slice(8, 16), 16);
+    if (hi & 0x80000000) hi = (hi & 0x7fffffff) >>> 0; else { hi = ~hi >>> 0; lo = ~lo >>> 0; }
+    idbF64.setUint32(0, hi);
+    idbF64.setUint32(4, lo);
+    return idbF64.getFloat64(0);
+  }
+  // §7.1 "convert a value to a key": the encoding, or null when invalid.
+  function idbEnc(v, seen) {
+    if (typeof v === 'number') return Number.isNaN(v) ? null : '1' + idbEncNum(v);
+    if (typeof v === 'string') {
+      let s = '3';
+      for (let i = 0; i < v.length; i++) s += v.charCodeAt(i).toString(16).padStart(4, '0');
+      return s + '!';
+    }
+    if (v instanceof Date) {
+      const t = v.getTime();
+      return Number.isNaN(t) ? null : '2' + idbEncNum(t);
+    }
+    if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+      const b = v instanceof ArrayBuffer ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      let s = '4';
+      for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
+      return s + '!';
+    }
+    if (Array.isArray(v)) {
+      seen = seen || new Set();
+      if (seen.has(v)) return null;
+      seen.add(v);
+      let s = '5';
+      const n = v.length;
+      for (let i = 0; i < n; i++) {
+        if (!Object.prototype.hasOwnProperty.call(v, i)) return null;
+        const e = idbEnc(v[i], seen);
+        if (e === null) return null;
+        s += e;
+      }
+      seen.delete(v);
+      return s + '!';
+    }
+    return null;
+  }
+  // The key encoded at `i` of `s`, and where it ends.
+  function idbDec(s, i = 0) {
+    const t = s[i++];
+    if (t === '1' || t === '2') { const n = idbDecNum(s.slice(i, i + 16)); return [t === '1' ? n : new Date(n), i + 16]; }
+    if (t === '3') {
+      const units = [];
+      while (s[i] !== '!') { units.push(parseInt(s.slice(i, i + 4), 16)); i += 4; }
+      let out = '';
+      for (let k = 0; k < units.length; k += 4096) out += String.fromCharCode.apply(null, units.slice(k, k + 4096));
+      return [out, i + 1];
+    }
+    if (t === '4') {
+      const bytes = [];
+      while (s[i] !== '!') { bytes.push(parseInt(s.slice(i, i + 2), 16)); i += 2; }
+      return [new Uint8Array(bytes).buffer, i + 1];
+    }
+    const a = [];
+    while (s[i] !== '!') { const [v, n] = idbDec(s, i); a.push(v); i = n; }
+    return [a, i + 1];
+  }
+  const idbKey = (s) => idbDec(s)[0];
+  // An index entry's index key and primary key encodings.
+  const idbSplit = (s) => { const n = idbDec(s)[1]; return [s.slice(0, n), s.slice(n)]; };
+  const idbVal = (v) => JSON.stringify(ser(v, new Map(), []));
+  const idbUnval = (s) => deser(JSON.parse(s), []);
+  // Web IDL: a call missing required arguments throws TypeError.
+  function idbArgc(n, need, what, iface) {
+    if (n < need) throw new TypeError(`Failed to execute '${what}' on '${iface}': ${need} argument${need > 1 ? 's' : ''} required, but only ${n} present.`);
+  }
+  const idbErr = (name, what, iface, msg) => new DOMException(`Failed to execute '${what}' on '${iface}': ${msg}`, name);
+  function idbKeyOrThrow(v, what, iface) {
+    const e = idbEnc(v);
+    if (e === null) throw idbErr('DataError', what, iface, 'The parameter is not a valid key.');
+    return e;
+  }
+
+  // §3.3 key paths.
+  const idbIdent = /^[$A-Z_a-zª-￿][$\wª-￿]*$/;
+  const idbValidPath = (p) => (typeof p === 'string' ? p === '' || p.split('.').every((id) => idbIdent.test(id))
+    : Array.isArray(p) && p.length > 0 && p.every((x) => typeof x === 'string' && idbValidPath(x)));
+  const idbPathOf = (p) => (Array.isArray(p) ? p.map(String) : p === null || p === undefined ? p : String(p));
+  const IDB_FAIL = Symbol('fail');
+  // §3.3.4 "evaluate a key path on a value".
+  function idbEval(v, path) {
+    if (Array.isArray(path)) {
+      const out = [];
+      for (const p of path) { const k = idbEval(v, p); if (k === IDB_FAIL) return IDB_FAIL; out.push(k); }
+      return out;
+    }
+    if (path === '') return v;
+    for (const id of path.split('.')) {
+      if (typeof v === 'string' && id === 'length') v = v.length;
+      else if (Array.isArray(v) && id === 'length') v = v.length;
+      else if (typeof Blob !== 'undefined' && v instanceof Blob && (id === 'size' || id === 'type')) v = v[id];
+      else if (typeof File !== 'undefined' && v instanceof File && (id === 'name' || id === 'lastModified')) v = v[id];
+      else if (v !== null && typeof v === 'object' && Object.prototype.hasOwnProperty.call(v, id)) v = v[id];
+      else return IDB_FAIL;
+      if (v === undefined) return IDB_FAIL;
+    }
+    return v;
+  }
+  function idbCanInject(v, path) {
+    const ids = path.split('.');
+    ids.pop();
+    for (const id of ids) {
+      if (v === null || typeof v !== 'object') return false;
+      if (!Object.prototype.hasOwnProperty.call(v, id)) return true;
+      v = v[id];
+    }
+    return v !== null && typeof v === 'object';
+  }
+  function idbInject(v, path, key) {
+    const ids = path.split('.');
+    const last = ids.pop();
+    for (const id of ids) {
+      if (!Object.prototype.hasOwnProperty.call(v, id)) v[id] = {};
+      v = v[id];
+    }
+    v[last] = key;
+  }
+  // An index's keys for a record value (§2.8): the encodings, deduplicated.
+  function idbIndexKeys(idx, value) {
+    const k = idbEval(value, idx.keyPath);
+    if (k === IDB_FAIL) return [];
+    if (idx.multiEntry && Array.isArray(k)) {
+      const out = new Set();
+      for (const x of k) { const e = idbEnc(x); if (e !== null) out.add(e); }
+      return [...out];
+    }
+    const e = idbEnc(k);
+    return e === null ? [] : [e];
+  }
+
+  // DOMStringList (HTML §2.6.4): sorted names, array-like and iterable.
+  class DOMStringList {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get length() { return this.__a.length; }
+    item(i) { i >>>= 0; return i < this.__a.length ? this.__a[i] : null; }
+    contains(s) { return this.__a.includes(String(s)); }
+  }
+  DOMStringList.prototype[Symbol.iterator] = Array.prototype.values;
+  idl(DOMStringList);
+  function idbNames(names) {
+    const l = Object.create(DOMStringList.prototype);
+    const a = [...names].sort();
+    Object.defineProperty(l, '__a', { value: a });
+    a.forEach((n, i) => Object.defineProperty(l, i, { value: n, enumerable: true }));
+    return l;
+  }
+
+  // IDBKeyRange (§4.7): encoded bounds kept beside the keys.
+  class IDBKeyRange {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get lower() { return this.__lo === null ? undefined : idbKey(this.__lo); }
+    get upper() { return this.__hi === null ? undefined : idbKey(this.__hi); }
+    get lowerOpen() { return this.__loOpen; }
+    get upperOpen() { return this.__hiOpen; }
+    includes(key) {
+      idbArgc(arguments.length, 1, 'includes', 'IDBKeyRange');
+      const k = idbKeyOrThrow(key, 'includes', 'IDBKeyRange');
+      return idbInRange(this, k);
+    }
+    static only(v) { idbArgc(arguments.length, 1, 'only', 'IDBKeyRange'); const k = idbKeyOrThrow(v, 'only', 'IDBKeyRange'); return idbRange(k, k, false, false); }
+    static lowerBound(v, open = false) { idbArgc(arguments.length, 1, 'lowerBound', 'IDBKeyRange'); return idbRange(idbKeyOrThrow(v, 'lowerBound', 'IDBKeyRange'), null, !!open, true); }
+    static upperBound(v, open = false) { idbArgc(arguments.length, 1, 'upperBound', 'IDBKeyRange'); return idbRange(null, idbKeyOrThrow(v, 'upperBound', 'IDBKeyRange'), true, !!open); }
+    static bound(lo, hi, loOpen = false, hiOpen = false) {
+      idbArgc(arguments.length, 2, 'bound', 'IDBKeyRange');
+      const a = idbKeyOrThrow(lo, 'bound', 'IDBKeyRange'), b = idbKeyOrThrow(hi, 'bound', 'IDBKeyRange');
+      if (a > b || (a === b && (loOpen || hiOpen))) throw idbErr('DataError', 'bound', 'IDBKeyRange', 'The lower key is greater than the upper key.');
+      return idbRange(a, b, !!loOpen, !!hiOpen);
+    }
+  }
+  function idbRange(lo, hi, loOpen, hiOpen) {
+    const r = Object.create(IDBKeyRange.prototype);
+    Object.defineProperties(r, { __lo: { value: lo }, __hi: { value: hi }, __loOpen: { value: lo === null ? true : loOpen }, __hiOpen: { value: hi === null ? true : hiOpen } });
+    return r;
+  }
+  const IDB_ALL = idbRange(null, null, true, true);
+  function idbInRange(r, k) {
+    if (r.__lo !== null && (k < r.__lo || (r.__loOpen && k === r.__lo))) return false;
+    if (r.__hi !== null && (k > r.__hi || (r.__hiOpen && k === r.__hi))) return false;
+    return true;
+  }
+  // §4.7 "convert a value to a key range"; `null` allowed when `nullOk`.
+  function idbQuery(q, what, iface, nullOk = true) {
+    if (q instanceof IDBKeyRange) return q;
+    if ((q === undefined || q === null) && nullOk) return IDB_ALL;
+    const k = idbEnc(q);
+    if (k === null) throw idbErr('DataError', what, iface, 'The parameter is not a valid key.');
+    return idbRange(k, k, false, false);
+  }
+  // The host's range arguments for a record range, or for an index's
+  // entries whose index key is in `r`.
+  const idbArgs = (r) => [r.__lo, r.__hi, r.__lo !== null && r.__loOpen, r.__hi !== null && r.__hiOpen];
+  function idbIndexArgs(r) {
+    const lo = r.__lo === null ? null : r.__loOpen ? r.__lo + '~' : r.__lo;
+    const hi = r.__hi === null ? null : r.__hiOpen ? r.__hi : r.__hi + '~';
+    return [lo, hi, false, r.__hi !== null];
+  }
+  const idbPairs = (flat) => { const out = []; for (let i = 0; i + 1 < flat.length; i += 2) out.push([flat[i], flat[i + 1]]); return out; };
+
+  // Event plumbing: request → transaction → connection (§5.6 "get the
+  // parent"), `on…` attributes kept per object.
+  const idbHandlerState = new WeakMap();
+  const idbHandlers = (o) => { let s = idbHandlerState.get(o); if (!s) idbHandlerState.set(o, (s = { handlers: {} })); return s; };
+  class IDBVersionChangeEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      Object.defineProperties(this, { __old: { value: Number(init.oldVersion) || 0 }, __new: { value: init.newVersion === undefined || init.newVersion === null ? null : Number(init.newVersion) } });
+    }
+    get oldVersion() { return this.__old; }
+    get newVersion() { return this.__new; }
+  }
+  idl(IDBVersionChangeEvent);
+  // Dispatches; whether a listener threw (§5.7: that aborts the
+  // transaction).
+  function idbFire(target, ev) {
+    const before = dispatchThrew;
+    dispatchThrew = false;
+    target.dispatchEvent(ev);
+    const threw = dispatchThrew;
+    dispatchThrew = before || threw;
+    return threw;
+  }
+  // A task for the transaction machinery, unclamped by timer nesting.
+  function idbTask(fn) {
+    const id = addTimer(fn, 0, [], false);
+    const t = timers.get(id);
+    if (t) t.nest = 0;
+  }
+
+  // Each database's metadata, as this context last read or wrote it.
+  const idbMetas = new Map();
+  function idbMeta(name, fresh) {
+    if (!fresh && idbMetas.has(name)) return idbMetas.get(name);
+    const raw = IDBH('idbMeta', name);
+    const m = raw === null || raw === undefined ? null : JSON.parse(raw);
+    idbMetas.set(name, m);
+    return m;
+  }
+  function idbSaveMeta(name, m) {
+    idbMetas.set(name, m);
+    IDBH('idbSetMeta', name, JSON.stringify(m));
+  }
+  const idbStoreTable = (s) => 's\u0001' + s;
+  const idbIndexTable = (s, i) => 'i\u0001' + s + '\u0001' + i;
+  const idbConnections = new Map(); // database name -> Set of open IDBDatabase
+  const idbState = new WeakMap();
+  const idbS = (o) => { const s = idbState.get(o); if (!s) throw new TypeError('Illegal invocation'); return s; };
+  const idbMake = (C, st) => { const o = Object.create(C.prototype); idbState.set(o, st); return o; };
+
+  class IDBRequest extends EventTarget {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get result() {
+      const s = idbS(this);
+      if (!s.done) throw new DOMException("Failed to read the 'result' property from 'IDBRequest': The request has not finished.", 'InvalidStateError');
+      return s.result;
+    }
+    get error() {
+      const s = idbS(this);
+      if (!s.done) throw new DOMException("Failed to read the 'error' property from 'IDBRequest': The request has not finished.", 'InvalidStateError');
+      return s.error;
+    }
+    get source() { return idbS(this).source; }
+    get transaction() { return idbS(this).transaction; }
+    get readyState() { return idbS(this).done ? 'done' : 'pending'; }
+    __eventParent() { return idbS(this).transaction; }
+  }
+  class IDBOpenDBRequest extends IDBRequest {}
+  handlerAttributes(IDBRequest, ['success', 'error'], idbHandlers);
+  handlerAttributes(IDBOpenDBRequest, ['blocked', 'upgradeneeded'], idbHandlers);
+  const idbRequest = (source, tx, C = IDBRequest) => idbMake(C, { source, transaction: tx, done: false, result: undefined, error: null });
+
+  // ---- transactions ----
+  const idbTxQueue = []; // this context's transactions, oldest first
+  const idbOverlaps = (a, b) => a.scope.some((n) => b.scope.includes(n));
+  function idbCanStart(t) {
+    for (const o of idbTxQueue) {
+      if (o === t) return true;
+      if (o.finished) continue;
+      if (o.mode === 'versionchange' || t.mode === 'versionchange') { if (o.db === t.db || o.dbName === t.dbName) return false; continue; }
+      if ((o.mode !== 'readonly' || t.mode !== 'readonly') && o.dbName === t.dbName && idbOverlaps(o, t)) return false;
+    }
+    return true;
+  }
+  function idbPump() {
+    for (const t of idbTxQueue) {
+      if (!t.started && !t.finished && idbCanStart(t)) {
+        t.started = true;
+        idbTask(() => idbStep(t));
+      }
+    }
+  }
+  // One step of a transaction, in its own task: the previous callbacks'
+  // activity ends; the next request executes and its event is fired, or
+  // with none left the transaction commits.
+  function idbStep(t) {
+    if (t.finished) return;
+    t.active = false;
+    if (t.aborting) return;
+    const next = t.requests.shift();
+    if (!next) {
+      if (t.pendingSteps) return;
+      idbCommit(t);
+      return;
+    }
+    const [req, run] = next;
+    const rs = idbS(req);
+    let ok = true, result, error = null;
+    try { result = run(); } catch (e) { ok = false; error = e; }
+    rs.done = true;
+    if (ok) { rs.result = result; rs.error = null; } else { rs.result = undefined; rs.error = error; }
+    // The next step is queued before the event, so tasks its listeners
+    // queue run after it (and see the transaction inactive).
+    t.pendingSteps++;
+    idbTask(() => { t.pendingSteps--; idbStep(t); });
+    t.active = true;
+    if (ok) {
+      const threw = idbFire(req, new Event('success'));
+      if (threw && !t.finished) idbAbort(t, new DOMException('Uncaught exception in event handler.', 'AbortError'));
+    } else {
+      const ev = new Event('error', { bubbles: true, cancelable: true });
+      const threw = idbFire(req, ev);
+      if (!t.finished && (threw || !ev.defaultPrevented)) idbAbort(t, threw ? new DOMException('Uncaught exception in event handler.', 'AbortError') : error);
+    }
+  }
+  function idbFinish(t) {
+    t.finished = true;
+    t.active = false;
+    const i = idbTxQueue.indexOf(t);
+    if (i >= 0) idbTxQueue.splice(i, 1);
+    const c = idbS(t.db);
+    c.transactions.delete(t.tx);
+    idbMaybeClose(t.db);
+    idbPump();
+  }
+  function idbCommit(t) {
+    idbFinish(t);
+    idbFire(t.tx, new Event('complete'));
+    if (t.onDone) t.onDone(true);
+  }
+  // §5.8 "abort a transaction".
+  function idbAbort(t, error) {
+    if (t.finished) return;
+    for (let i = t.undo.length - 1; i >= 0; i--) t.undo[i]();
+    t.undo = [];
+    if (t.metaBefore !== undefined) {
+      if (t.metaBefore === null) { IDBH('idbDeleteDatabase', t.dbName); idbMetas.set(t.dbName, null); } else idbSaveMeta(t.dbName, JSON.parse(t.metaBefore));
+    }
+    t.error = error || null;
+    t.aborting = true;
+    const pending = t.requests.splice(0);
+    idbFinish(t);
+    for (const [req] of pending) {
+      idbTask(() => {
+        const rs = idbS(req);
+        rs.done = true;
+        rs.result = undefined;
+        rs.error = new DOMException('The transaction was aborted, so the request cannot be fulfilled.', 'AbortError');
+        idbFire(req, new Event('error', { bubbles: true, cancelable: true }));
+      });
+    }
+    idbTask(() => {
+      idbFire(t.tx, new Event('abort', { bubbles: true }));
+      if (t.onDone) t.onDone(false);
+    });
+  }
+  // Queues a request on the transaction (§5.6 "asynchronously execute a
+  // request"); `run` performs it when its turn comes.
+  function idbQueue(t, req, run) {
+    t.requests.push([req, run]);
+    if (t.started && !t.pendingSteps && t.requests.length === 1 && !t.finished) {
+      t.pendingSteps++;
+      idbTask(() => { t.pendingSteps--; idbStep(t); });
+    }
+    return req;
+  }
+  // Store writes through the undo log.
+  function idbPut(t, table, k, v) {
+    const before = IDBH('idbGet', t.dbName, table, k);
+    t.undo.push(() => (before === null || before === undefined ? IDBH('idbDelete', t.dbName, table, k, k, false, false) : IDBH('idbPut', t.dbName, table, k, before)));
+    IDBH('idbPut', t.dbName, table, k, v);
+  }
+  function idbDel(t, table, lo, hi, loOpen, hiOpen) {
+    const gone = idbPairs(IDBH('idbDelete', t.dbName, table, lo, hi, loOpen, hiOpen));
+    if (gone.length) t.undo.push(() => { for (const [k, v] of gone) IDBH('idbPut', t.dbName, table, k, v); });
+    return gone;
+  }
+
+  class IDBTransaction extends EventTarget {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get objectStoreNames() { const t = idbS(this); return idbNames(t.mode === 'versionchange' ? Object.keys(idbMeta(t.dbName).stores) : t.scope); }
+    get mode() { return idbS(this).mode; }
+    get durability() { return idbS(this).durability; }
+    get db() { return idbS(this).db; }
+    get error() { return idbS(this).error; }
+    objectStore(name) {
+      idbArgc(arguments.length, 1, 'objectStore', 'IDBTransaction');
+      const t = idbS(this);
+      if (t.finished) throw idbErr('InvalidStateError', 'objectStore', 'IDBTransaction', 'The transaction has finished.');
+      name = String(name);
+      const m = idbMeta(t.dbName);
+      if (!t.scope.includes(name) && t.mode !== 'versionchange') throw idbErr('NotFoundError', 'objectStore', 'IDBTransaction', 'The specified object store was not found.');
+      if (!m || !m.stores[name]) throw idbErr('NotFoundError', 'objectStore', 'IDBTransaction', 'The specified object store was not found.');
+      let s = t.stores.get(name);
+      if (!s) t.stores.set(name, (s = idbMake(IDBObjectStore, { t, name, indexes: new Map(), deleted: false })));
+      return s;
+    }
+    commit() {
+      const t = idbS(this);
+      if (t.finished) throw idbErr('InvalidStateError', 'commit', 'IDBTransaction', 'The transaction has finished.');
+      if (!t.active) throw idbErr('InvalidStateError', 'commit', 'IDBTransaction', 'The transaction is not active.');
+      t.commitRequested = true;
+    }
+    abort() {
+      const t = idbS(this);
+      if (t.finished) throw idbErr('InvalidStateError', 'abort', 'IDBTransaction', 'The transaction has finished.');
+      idbAbort(t, null);
+    }
+    __eventParent() { return idbS(this).db; }
+  }
+  handlerAttributes(IDBTransaction, ['abort', 'complete', 'error'], idbHandlers);
+  function idbNewTx(db, scope, mode, durability) {
+    const c = idbS(db);
+    const t = { db, dbName: c.name, scope, mode, durability, requests: [], active: true, started: false, finished: false, aborting: false,
+      pendingSteps: 0, undo: [], stores: new Map(), error: null, metaBefore: undefined, onDone: null };
+    if (mode !== 'readonly') {
+      const m = idbMeta(c.name);
+      t.metaBefore = m === null ? null : JSON.stringify(m);
+    }
+    t.tx = idbMake(IDBTransaction, t);
+    c.transactions.add(t.tx);
+    idbTxQueue.push(t);
+    idbPump();
+    return t;
+  }
+  function idbCheckActive(t, what, iface) {
+    if (t.commitRequested && !t.finished) throw idbErr('InvalidStateError', what, iface, 'The transaction is finished.');
+    if (t.finished || !t.active) throw idbErr('TransactionInactiveError', what, iface, 'The transaction is not active.');
+  }
+
+  // ---- object stores ----
+  function idbStoreMeta(s, what, iface = 'IDBObjectStore') {
+    const m = idbMeta(s.t.dbName);
+    const sm = m && m.stores[s.name];
+    if (s.deleted || !sm) throw idbErr('InvalidStateError', what, iface, 'The object store has been deleted.');
+    return sm;
+  }
+  function idbWritable(s, what, iface = 'IDBObjectStore') {
+    idbStoreMeta(s, what, iface);
+    idbCheckActive(s.t, what, iface);
+    if (s.t.mode === 'readonly') throw idbErr('ReadOnlyError', what, iface, 'The transaction is read-only.');
+  }
+  // Removes a record and its index entries.
+  function idbRemoveRecord(t, storeName, sm, k, v) {
+    for (const [iname, idx] of Object.entries(sm.indexes)) {
+      for (const ik of idbIndexKeys(idx, idbUnval(v))) {
+        const e = ik + k;
+        idbDel(t, idbIndexTable(storeName, iname), e, e, false, false);
+      }
+    }
+  }
+  // §5.4 "store a record into an object store".
+  function idbStore(t, storeName, value, keyEnc, noOverwrite) {
+    const m = idbMeta(t.dbName);
+    const sm = m.stores[storeName];
+    let key = keyEnc;
+    if (key === null) {
+      if (sm.current > 9007199254740992) throw new DOMException('Unable to generate a key.', 'ConstraintError');
+      const n = sm.current;
+      sm.current = n + 1;
+      idbSaveMeta(t.dbName, m);
+      key = idbEnc(n);
+      if (sm.keyPath !== null) idbInject(value, sm.keyPath, n);
+    } else if (sm.autoIncrement && key[0] === '1') {
+      const n = idbKey(key);
+      if (n >= sm.current) { sm.current = Math.min(Math.floor(n) + 1, 9007199254740993); idbSaveMeta(t.dbName, m); }
+    }
+    const table = idbStoreTable(storeName);
+    const old = IDBH('idbGet', t.dbName, table, key);
+    if (old !== null && old !== undefined && noOverwrite) throw new DOMException('Key already exists in the object store.', 'ConstraintError');
+    const entries = [];
+    for (const [iname, idx] of Object.entries(sm.indexes)) {
+      for (const ik of idbIndexKeys(idx, value)) {
+        if (idx.unique) {
+          const hit = idbPairs(IDBH('idbScan', t.dbName, idbIndexTable(storeName, iname), ik, ik + '~', false, true, false, 1));
+          if (hit.length && idbSplit(hit[0][0])[1] !== key) throw new DOMException(`Unable to add key to index '${iname}': at least one key does not satisfy the uniqueness requirements.`, 'ConstraintError');
+        }
+        entries.push([iname, ik]);
+      }
+    }
+    if (old !== null && old !== undefined) idbRemoveRecord(t, storeName, sm, key, old);
+    idbPut(t, table, key, idbVal(value));
+    for (const [iname, ik] of entries) idbPut(t, idbIndexTable(storeName, iname), ik + key, '');
+    return idbKey(key);
+  }
+  function idbAddOrPut(s, value, key, noOverwrite) {
+    const what = noOverwrite ? 'add' : 'put';
+    const sm = idbStoreMeta(s, what);
+    idbCheckActive(s.t, what, 'IDBObjectStore');
+    if (s.t.mode === 'readonly') throw idbErr('ReadOnlyError', what, 'IDBObjectStore', 'The transaction is read-only.');
+    if (sm.keyPath !== null && key !== undefined) throw idbErr('DataError', what, 'IDBObjectStore', 'The object store uses in-line keys and the key parameter was provided.');
+    if (sm.keyPath === null && !sm.autoIncrement && key === undefined) throw idbErr('DataError', what, 'IDBObjectStore', 'The object store uses out-of-line keys and has no key generator and the key parameter was not provided.');
+    let enc = null;
+    if (key !== undefined) enc = idbKeyOrThrow(key, what, 'IDBObjectStore');
+    let clone;
+    try { clone = idbUnval(idbVal(value)); } catch (e) {
+      throw idbErr('DataCloneError', what, 'IDBObjectStore', 'The object could not be cloned.');
+    }
+    if (sm.keyPath !== null) {
+      const k = idbEval(clone, sm.keyPath);
+      if (k === IDB_FAIL) {
+        if (!sm.autoIncrement) throw idbErr('DataError', what, 'IDBObjectStore', "Evaluating the object store's key path did not yield a value.");
+        if (!idbCanInject(clone, sm.keyPath)) throw idbErr('DataError', what, 'IDBObjectStore', "A generated key could not be inserted into the value.");
+      } else {
+        enc = idbEnc(k);
+        if (enc === null) throw idbErr('DataError', what, 'IDBObjectStore', "Evaluating the object store's key path yielded a value that is not a valid key.");
+      }
+    }
+    const t = s.t, name = s.name;
+    return idbQueue(t, idbRequest(s, t.tx), () => idbStore(t, name, clone, enc, noOverwrite));
+  }
+  // Reads `count` records of a store or index range (0: all).
+  function idbRead(s, range, count, index) {
+    const t = s.t;
+    if (!index) return idbPairs(IDBH('idbScan', t.dbName, idbStoreTable(s.name), ...idbArgs(range), false, count));
+    const entries = idbPairs(IDBH('idbScan', t.dbName, idbIndexTable(s.name, index), ...idbIndexArgs(range), false, count));
+    return entries.map(([e]) => {
+      const [ik, pk] = idbSplit(e);
+      return [pk, IDBH('idbGet', t.dbName, idbStoreTable(s.name), pk), ik];
+    });
+  }
+  function idbCount(a) {
+    const n = Number(a);
+    if (a === undefined) return 0;
+    if (!Number.isFinite(n) || n < 0 || n > 4294967295) throw new TypeError(`Value is outside the 'unsigned long' value range.`);
+    return Math.floor(n);
+  }
+
+  class IDBObjectStore {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get name() { return idbS(this).name; }
+    set name(v) {
+      const s = idbS(this);
+      v = String(v);
+      idbStoreMeta(s, 'name');
+      if (s.t.mode !== 'versionchange') throw new DOMException("Failed to set the 'name' property on 'IDBObjectStore': The database is not running a version change transaction.", 'InvalidStateError');
+      idbCheckActive(s.t, 'name', 'IDBObjectStore');
+      if (v === s.name) return;
+      const m = idbMeta(s.t.dbName);
+      if (m.stores[v]) throw new DOMException("Failed to set the 'name' property on 'IDBObjectStore': An object store with the specified name already exists.", 'ConstraintError');
+      const old = s.name;
+      m.stores[v] = m.stores[old];
+      delete m.stores[old];
+      IDBH('idbRenameTable', s.t.dbName, idbStoreTable(old), idbStoreTable(v));
+      for (const iname of Object.keys(m.stores[v].indexes)) IDBH('idbRenameTable', s.t.dbName, idbIndexTable(old, iname), idbIndexTable(v, iname));
+      idbSaveMeta(s.t.dbName, m);
+      const t = s.t, db = t.dbName;
+      t.undo.push(() => {
+        IDBH('idbRenameTable', db, idbStoreTable(v), idbStoreTable(old));
+        for (const iname of Object.keys((idbMeta(db) && idbMeta(db).stores[v] || { indexes: {} }).indexes)) IDBH('idbRenameTable', db, idbIndexTable(v, iname), idbIndexTable(old, iname));
+      });
+      t.stores.delete(old);
+      t.stores.set(v, this);
+      s.name = v;
+    }
+    get keyPath() { const s = idbS(this); const sm = idbStoreMeta(s, 'keyPath'); if (!('kp' in s)) s.kp = Array.isArray(sm.keyPath) ? [...sm.keyPath] : sm.keyPath; return s.kp; }
+    get indexNames() { const s = idbS(this); return idbNames(Object.keys(idbStoreMeta(s, 'indexNames').indexes)); }
+    get transaction() { return idbS(this).t.tx; }
+    get autoIncrement() { return idbStoreMeta(idbS(this), 'autoIncrement').autoIncrement; }
+    put(value, key) { idbArgc(arguments.length, 1, 'put', 'IDBObjectStore'); return idbAddOrPut(idbS(this), value, key, false); }
+    add(value, key) { idbArgc(arguments.length, 1, 'add', 'IDBObjectStore'); return idbAddOrPut(idbS(this), value, key, true); }
+    delete(query) {
+      const s = idbS(this);
+      idbWritable(s, 'delete'); idbArgc(arguments.length, 1, 'delete', 'IDBObjectStore');
+      const r = idbQuery(query, 'delete', 'IDBObjectStore', false);
+      const t = s.t, name = s.name;
+      return idbQueue(t, idbRequest(this, t.tx), () => {
+        const sm = idbMeta(t.dbName).stores[name];
+        for (const [k, v] of idbPairs(IDBH('idbScan', t.dbName, idbStoreTable(name), ...idbArgs(r), false, 0))) idbRemoveRecord(t, name, sm, k, v);
+        idbDel(t, idbStoreTable(name), ...idbArgs(r));
+        return undefined;
+      });
+    }
+    clear() {
+      const s = idbS(this);
+      idbWritable(s, 'clear');
+      const t = s.t, name = s.name;
+      return idbQueue(t, idbRequest(this, t.tx), () => {
+        const sm = idbMeta(t.dbName).stores[name];
+        idbDel(t, idbStoreTable(name), null, null, false, false);
+        for (const iname of Object.keys(sm.indexes)) idbDel(t, idbIndexTable(name, iname), null, null, false, false);
+        return undefined;
+      });
+    }
+    get(query) { idbArgc(arguments.length, 1, 'get', 'IDBObjectStore'); return idbGetLike(this, 'get', query, false); }
+    getKey(query) { idbArgc(arguments.length, 1, 'getKey', 'IDBObjectStore'); return idbGetLike(this, 'getKey', query, true); }
+    getAll(query, count) { return idbGetAllLike(this, 'getAll', query, count, false, null); }
+    getAllKeys(query, count) { return idbGetAllLike(this, 'getAllKeys', query, count, true, null); }
+    count(query) { return idbCountLike(this, query, null); }
+    openCursor(query, direction = 'next') { return idbOpenCursor(this, 'openCursor', query, direction, false, null); }
+    openKeyCursor(query, direction = 'next') { return idbOpenCursor(this, 'openKeyCursor', query, direction, true, null); }
+    index(name) {
+      idbArgc(arguments.length, 1, 'index', 'IDBObjectStore');
+      const s = idbS(this);
+      const sm = idbStoreMeta(s, 'index');
+      if (s.t.finished) throw idbErr('InvalidStateError', 'index', 'IDBObjectStore', 'The transaction has finished.');
+      name = String(name);
+      if (!sm.indexes[name]) throw idbErr('NotFoundError', 'index', 'IDBObjectStore', 'The specified index was not found.');
+      let i = s.indexes.get(name);
+      if (!i) s.indexes.set(name, (i = idbMake(IDBIndex, { store: this, s, name, deleted: false })));
+      return i;
+    }
+    createIndex(name, keyPath, options = {}) {
+      idbArgc(arguments.length, 2, 'createIndex', 'IDBObjectStore');
+      const s = idbS(this);
+      name = String(name);
+      keyPath = idbPathOf(keyPath);
+      if (s.t.mode !== 'versionchange') throw idbErr('InvalidStateError', 'createIndex', 'IDBObjectStore', 'The database is not running a version change transaction.');
+      const sm = idbStoreMeta(s, 'createIndex');
+      idbCheckActive(s.t, 'createIndex', 'IDBObjectStore');
+      if (sm.indexes[name]) throw idbErr('ConstraintError', 'createIndex', 'IDBObjectStore', `An index with the specified name already exists.`);
+      if (!idbValidPath(keyPath)) throw idbErr('SyntaxError', 'createIndex', 'IDBObjectStore', 'The keyPath argument contains an invalid key path.');
+      const unique = !!(options && options.unique), multiEntry = !!(options && options.multiEntry);
+      if (multiEntry && Array.isArray(keyPath)) throw idbErr('InvalidAccessError', 'createIndex', 'IDBObjectStore', 'The keyPath argument was an array and the multiEntry option is true.');
+      const m = idbMeta(s.t.dbName);
+      const idx = { keyPath, unique, multiEntry };
+      sm.indexes[name] = idx;
+      idbSaveMeta(s.t.dbName, m);
+      // The index over the records already stored (§5.4); a duplicate in a
+      // unique index aborts the upgrade with ConstraintError.
+      const t = s.t, table = idbIndexTable(s.name, name);
+      let clash = false;
+      for (const [k, v] of idbPairs(IDBH('idbScan', t.dbName, idbStoreTable(s.name), null, null, false, false, false, 0))) {
+        for (const ik of idbIndexKeys(idx, idbUnval(v))) {
+          if (unique && idbPairs(IDBH('idbScan', t.dbName, table, ik, ik + '~', false, true, false, 1)).length) clash = true;
+          idbPut(t, table, ik + k, '');
+        }
+      }
+      t.undo.push(() => IDBH('idbDropTable', t.dbName, table));
+      if (clash) idbTask(() => idbAbort(t, new DOMException('Unable to add key to index: at least one key does not satisfy the uniqueness requirements.', 'ConstraintError')));
+      return this.index(name);
+    }
+    deleteIndex(name) {
+      idbArgc(arguments.length, 1, 'deleteIndex', 'IDBObjectStore');
+      const s = idbS(this);
+      name = String(name);
+      if (s.t.mode !== 'versionchange') throw idbErr('InvalidStateError', 'deleteIndex', 'IDBObjectStore', 'The database is not running a version change transaction.');
+      const sm = idbStoreMeta(s, 'deleteIndex');
+      idbCheckActive(s.t, 'deleteIndex', 'IDBObjectStore');
+      if (!sm.indexes[name]) throw idbErr('NotFoundError', 'deleteIndex', 'IDBObjectStore', 'The specified index was not found.');
+      const m = idbMeta(s.t.dbName);
+      delete sm.indexes[name];
+      idbSaveMeta(s.t.dbName, m);
+      idbDel(s.t, idbIndexTable(s.name, name), null, null, false, false);
+      const i = s.indexes.get(name);
+      if (i) { idbS(i).deleted = true; s.indexes.delete(name); }
+    }
+  }
+  function idbSourceCheck(src, what) {
+    const iface = src instanceof IDBIndex ? 'IDBIndex' : 'IDBObjectStore';
+    if (src instanceof IDBIndex) {
+      const i = idbS(src);
+      const sm = idbStoreMeta(i.s, what, iface);
+      if (i.deleted || !sm.indexes[i.name]) throw idbErr('InvalidStateError', what, iface, 'The index or its object store has been deleted.');
+      idbCheckActive(i.s.t, what, iface);
+      return { s: i.s, index: i.name, iface };
+    }
+    const s = idbS(src);
+    idbStoreMeta(s, what, iface);
+    idbCheckActive(s.t, what, iface);
+    return { s, index: null, iface };
+  }
+  function idbGetLike(src, what, query, keyOnly) {
+    const { s, index, iface } = idbSourceCheck(src, what);
+    const r = idbQuery(query, what, iface, false);
+    return idbQueue(s.t, idbRequest(src, s.t.tx), () => {
+      const hit = idbRead(s, r, 1, index)[0];
+      if (!hit) return undefined;
+      return keyOnly ? idbKey(hit[0]) : idbUnval(hit[1]);
+    });
+  }
+  function idbGetAllLike(src, what, query, count, keyOnly) {
+    const { s, index, iface } = idbSourceCheck(src, what);
+    const r = idbQuery(query, what, iface, true);
+    const n = idbCount(count);
+    return idbQueue(s.t, idbRequest(src, s.t.tx), () => idbRead(s, r, n, index).map(([k, v]) => (keyOnly ? idbKey(k) : idbUnval(v))));
+  }
+  function idbCountLike(src, query) {
+    const { s, index, iface } = idbSourceCheck(src, 'count');
+    const r = idbQuery(query, 'count', iface, true);
+    return idbQueue(s.t, idbRequest(src, s.t.tx), () => (index
+      ? IDBH('idbCount', s.t.dbName, idbIndexTable(s.name, index), ...idbIndexArgs(r))
+      : IDBH('idbCount', s.t.dbName, idbStoreTable(s.name), ...idbArgs(r))));
+  }
+
+  class IDBIndex {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get name() { return idbS(this).name; }
+    get objectStore() { return idbS(this).store; }
+    get keyPath() { const i = idbS(this); const m = idbStoreMeta(i.s, 'keyPath', 'IDBIndex').indexes[i.name]; if (!('kp' in i)) i.kp = Array.isArray(m.keyPath) ? [...m.keyPath] : m.keyPath; return i.kp; }
+    get multiEntry() { const i = idbS(this); return idbStoreMeta(i.s, 'multiEntry', 'IDBIndex').indexes[i.name].multiEntry; }
+    get unique() { const i = idbS(this); return idbStoreMeta(i.s, 'unique', 'IDBIndex').indexes[i.name].unique; }
+    get(query) { idbArgc(arguments.length, 1, 'get', 'IDBIndex'); return idbGetLike(this, 'get', query, false); }
+    getKey(query) { idbArgc(arguments.length, 1, 'getKey', 'IDBIndex'); return idbGetLike(this, 'getKey', query, true); }
+    getAll(query, count) { return idbGetAllLike(this, 'getAll', query, count, false); }
+    getAllKeys(query, count) { return idbGetAllLike(this, 'getAllKeys', query, count, true); }
+    count(query) { return idbCountLike(this, query); }
+    openCursor(query, direction = 'next') { return idbOpenCursor(this, 'openCursor', query, direction, false); }
+    openKeyCursor(query, direction = 'next') { return idbOpenCursor(this, 'openKeyCursor', query, direction, true); }
+  }
+
+  // ---- cursors (§4.8, §5.6.12 "iterate a cursor") ----
+  const IDB_DIRECTIONS = ['next', 'nextunique', 'prev', 'prevunique'];
+  class IDBCursor {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get source() { return idbS(this).source; }
+    get direction() { return idbS(this).direction; }
+    get key() { const c = idbS(this); return c.key; }
+    get primaryKey() { const c = idbS(this); return c.primaryKey; }
+    get request() { return idbS(this).req; }
+    advance(count) {
+      idbArgc(arguments.length, 1, 'advance', 'IDBCursor');
+      const n = Number(count);
+      if (!Number.isFinite(n) || n < 0 || n > 4294967295) throw new TypeError("Failed to execute 'advance' on 'IDBCursor': Value is outside the 'unsigned long' value range.");
+      if (Math.floor(n) === 0) throw new TypeError("Failed to execute 'advance' on 'IDBCursor': A count argument with value 0 (zero) was supplied, must be greater than 0.");
+      idbCursorGo(this, 'advance', Math.floor(n), null, null);
+    }
+    continue(key) {
+      const c = idbS(this);
+      let target = null;
+      if (key !== undefined) {
+        target = idbKeyOrThrow(key, 'continue', 'IDBCursor');
+        const fwd = c.direction.startsWith('next');
+        if (c.gotValue && c.keyEnc !== null && (fwd ? target <= c.keyEnc : target >= c.keyEnc)) {
+          throw idbErr('DataError', 'continue', 'IDBCursor', 'The parameter is less than or equal to this cursor\'s position.');
+        }
+      }
+      idbCursorGo(this, 'continue', 1, target, null);
+    }
+    continuePrimaryKey(key, primaryKey) {
+      idbArgc(arguments.length, 2, 'continuePrimaryKey', 'IDBCursor');
+      const c = idbS(this);
+      if (!c.index) throw idbErr('InvalidAccessError', 'continuePrimaryKey', 'IDBCursor', "The cursor's source is not an index.");
+      if (c.direction.endsWith('unique')) throw idbErr('InvalidAccessError', 'continuePrimaryKey', 'IDBCursor', "The cursor's direction is not 'next' or 'prev'.");
+      const k = idbKeyOrThrow(key, 'continuePrimaryKey', 'IDBCursor'), p = idbKeyOrThrow(primaryKey, 'continuePrimaryKey', 'IDBCursor');
+      idbCursorGo(this, 'continuePrimaryKey', 1, k, p);
+    }
+    update(value) {
+      idbArgc(arguments.length, 1, 'update', 'IDBCursor');
+      const c = idbS(this);
+      const s = c.s;
+      idbStoreMeta(s, 'update', 'IDBCursor');
+      idbCheckActive(s.t, 'update', 'IDBCursor');
+      if (s.t.mode === 'readonly') throw idbErr('ReadOnlyError', 'update', 'IDBCursor', 'The record may not be updated inside a read-only transaction.');
+      if (!c.gotValue || c.keyOnly) throw idbErr('InvalidStateError', 'update', 'IDBCursor', c.keyOnly ? 'The cursor is a key cursor.' : 'The cursor is being iterated or has iterated past its end.');
+      let clone;
+      try { clone = idbUnval(idbVal(value)); } catch (e) { throw idbErr('DataCloneError', 'update', 'IDBCursor', 'The object could not be cloned.'); }
+      const sm = idbMeta(s.t.dbName).stores[s.name];
+      if (sm.keyPath !== null) {
+        const k = idbEval(clone, sm.keyPath);
+        if (k === IDB_FAIL || idbEnc(k) !== c.pkEnc) throw idbErr('DataError', 'update', 'IDBCursor', "The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key.");
+      }
+      const t = s.t, name = s.name, pk = c.pkEnc;
+      return idbQueue(t, idbRequest(this, t.tx), () => idbStore(t, name, clone, pk, false));
+    }
+    delete() {
+      const c = idbS(this);
+      const s = c.s;
+      idbStoreMeta(s, 'delete', 'IDBCursor');
+      idbCheckActive(s.t, 'delete', 'IDBCursor');
+      if (s.t.mode === 'readonly') throw idbErr('ReadOnlyError', 'delete', 'IDBCursor', 'The record may not be deleted inside a read-only transaction.');
+      if (!c.gotValue || c.keyOnly) throw idbErr('InvalidStateError', 'delete', 'IDBCursor', c.keyOnly ? 'The cursor is a key cursor.' : 'The cursor is being iterated or has iterated past its end.');
+      const t = s.t, name = s.name, pk = c.pkEnc;
+      return idbQueue(t, idbRequest(this, t.tx), () => {
+        const sm = idbMeta(t.dbName).stores[name];
+        const v = IDBH('idbGet', t.dbName, idbStoreTable(name), pk);
+        if (v !== null && v !== undefined) idbRemoveRecord(t, name, sm, pk, v);
+        idbDel(t, idbStoreTable(name), pk, pk, false, false);
+        return undefined;
+      });
+    }
+  }
+  class IDBCursorWithValue extends IDBCursor {
+    get value() { return idbS(this).value; }
+  }
+  // Bound helpers over encoded strings: the tighter of two lower or upper
+  // bounds ({ k, open }; k null is unbounded).
+  const idbMaxLo = (a, b) => (a.k === null ? b : b.k === null ? a : a.k > b.k ? a : b.k > a.k ? b : { k: a.k, open: a.open || b.open });
+  const idbMinHi = (a, b) => (a.k === null ? b : b.k === null ? a : a.k < b.k ? a : b.k < a.k ? b : { k: a.k, open: a.open || b.open });
+  // The next record or index entry in the cursor's direction from its
+  // position (or from `targetLo`/`targetHi`), within its range.
+  function idbCursorFind(c, from) {
+    const t = c.s.t;
+    const table = c.index ? idbIndexTable(c.s.name, c.index) : idbStoreTable(c.s.name);
+    const [rlo, rhi, rloOpen, rhiOpen] = c.index ? idbIndexArgs(c.range) : idbArgs(c.range);
+    let lo = { k: rlo, open: rloOpen }, hi = { k: rhi, open: rhiOpen };
+    const fwd = c.direction.startsWith('next');
+    if (from) { if (fwd) lo = idbMaxLo(lo, from); else hi = idbMinHi(hi, from); }
+    const hit = idbPairs(IDBH('idbScan', t.dbName, table, lo.k, hi.k, lo.k !== null && lo.open, hi.k !== null && hi.open, !fwd, 1))[0];
+    if (!hit || c.direction !== 'prevunique' || !c.index) return hit || null;
+    // prevunique: the first entry (lowest primary key) of that index key.
+    const ik = idbSplit(hit[0])[0];
+    return idbPairs(IDBH('idbScan', t.dbName, table, ik, ik + '~', false, true, false, 1))[0] || null;
+  }
+  function idbCursorSet(c, hit) {
+    if (!hit) {
+      c.gotValue = false;
+      c.keyEnc = c.pkEnc = c.pos = null;
+      c.key = c.primaryKey = c.value = undefined;
+      return null;
+    }
+    const [e] = hit;
+    c.pos = e;
+    if (c.index) {
+      const [ik, pk] = idbSplit(e);
+      c.keyEnc = ik;
+      c.pkEnc = pk;
+      if (!c.keyOnly) {
+        const v = IDBH('idbGet', c.s.t.dbName, idbStoreTable(c.s.name), pk);
+        c.value = v === null || v === undefined ? undefined : idbUnval(v);
+      }
+    } else {
+      c.keyEnc = c.pkEnc = e;
+      if (!c.keyOnly) c.value = idbUnval(hit[1]);
+    }
+    c.key = idbKey(c.keyEnc);
+    c.primaryKey = idbKey(c.pkEnc);
+    c.gotValue = true;
+    return c.cursor;
+  }
+  // One step from the current position, in the cursor's direction.
+  function idbCursorStep(c, target, targetPk) {
+    const fwd = c.direction.startsWith('next');
+    const unique = c.direction.endsWith('unique');
+    let from = null;
+    if (target !== null && c.index) {
+      if (targetPk !== null) from = fwd ? { k: target + targetPk, open: false } : { k: target + targetPk, open: false };
+      else from = fwd ? { k: target, open: false } : { k: target + '~', open: true };
+    } else if (target !== null) {
+      from = { k: target, open: false };
+    } else if (c.pos !== null) {
+      if (c.index && unique) from = fwd ? { k: c.keyEnc + '~', open: false } : { k: c.keyEnc, open: true };
+      else from = { k: c.pos, open: true };
+    }
+    return idbCursorFind(c, from);
+  }
+  function idbOpenCursor(src, what, query, direction, keyOnly) {
+    const { s, index, iface } = idbSourceCheck(src, what);
+    const r = idbQuery(query, what, iface, true);
+    direction = String(direction);
+    if (!IDB_DIRECTIONS.includes(direction)) throw new TypeError(`Failed to execute '${what}' on '${iface}': The provided value '${direction}' is not a valid enum value of type IDBCursorDirection.`);
+    const c = { s, index, source: src, direction, range: r, keyOnly, pos: null, keyEnc: null, pkEnc: null, key: undefined, primaryKey: undefined, value: undefined, gotValue: false };
+    c.cursor = idbMake(keyOnly ? IDBCursor : IDBCursorWithValue, c);
+    c.req = idbRequest(src, s.t.tx);
+    return idbQueue(s.t, c.req, () => idbCursorSet(c, idbCursorStep(c, null, null)));
+  }
+  function idbCursorGo(cursor, what, count, target, targetPk) {
+    const c = idbS(cursor);
+    const s = c.s;
+    idbStoreMeta(s, what, 'IDBCursor');
+    idbCheckActive(s.t, what, 'IDBCursor');
+    if (!c.gotValue) throw idbErr('InvalidStateError', what, 'IDBCursor', 'The cursor is being iterated or has iterated past its end.');
+    c.gotValue = false;
+    const rs = idbS(c.req);
+    rs.done = false;
+    idbQueue(s.t, c.req, () => {
+      let hit = null;
+      for (let i = 0; i < count; i++) {
+        hit = idbCursorStep(c, i === 0 ? target : null, i === 0 ? targetPk : null);
+        if (!hit) break;
+        idbCursorSet(c, hit);
+      }
+      return idbCursorSet(c, hit);
+    });
+  }
+
+  // ---- connections ----
+  class IDBDatabase extends EventTarget {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get name() { return idbS(this).name; }
+    get version() { return idbS(this).version; }
+    get objectStoreNames() {
+      const c = idbS(this);
+      const m = idbMeta(c.name);
+      return idbNames(m ? Object.keys(m.stores) : []);
+    }
+    close() {
+      const c = idbS(this);
+      c.closePending = true;
+      idbMaybeClose(this);
+    }
+    transaction(names, mode = 'readonly', options = {}) {
+      idbArgc(arguments.length, 1, 'transaction', 'IDBDatabase');
+      const c = idbS(this);
+      mode = String(mode);
+      if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError(`Failed to execute 'transaction' on 'IDBDatabase': The provided value '${mode}' is not a valid enum value of type IDBTransactionMode.`);
+      if (c.upgrade && !c.upgrade.finished) throw idbErr('InvalidStateError', 'transaction', 'IDBDatabase', 'A version change transaction is running.');
+      if (c.closePending) throw idbErr('InvalidStateError', 'transaction', 'IDBDatabase', 'The database connection is closing.');
+      const list = typeof names === 'string' ? [names] : [...names].map(String);
+      const scope = [...new Set(list)].sort();
+      const m = idbMeta(c.name);
+      for (const n of scope) if (!m || !m.stores[n]) throw idbErr('NotFoundError', 'transaction', 'IDBDatabase', 'One of the specified object stores was not found.');
+      if (!scope.length) throw idbErr('InvalidAccessError', 'transaction', 'IDBDatabase', 'The transaction scope may not be empty.');
+      const durability = options && ['default', 'strict', 'relaxed'].includes(options.durability) ? options.durability : 'default';
+      return idbNewTx(this, scope, mode, durability).tx;
+    }
+    createObjectStore(name, options = {}) {
+      idbArgc(arguments.length, 1, 'createObjectStore', 'IDBDatabase');
+      const c = idbS(this);
+      name = String(name);
+      const t = c.upgrade;
+      if (!t || t.finished) throw idbErr('InvalidStateError', 'createObjectStore', 'IDBDatabase', 'The database is not running a version change transaction.');
+      idbCheckActive(t, 'createObjectStore', 'IDBDatabase');
+      const keyPath = options && options.keyPath !== undefined ? idbPathOf(options.keyPath) : null;
+      const autoIncrement = !!(options && options.autoIncrement);
+      if (keyPath !== null && !idbValidPath(keyPath)) throw idbErr('SyntaxError', 'createObjectStore', 'IDBDatabase', 'The keyPath option is not a valid key path.');
+      const m = idbMeta(c.name);
+      if (m.stores[name]) throw idbErr('ConstraintError', 'createObjectStore', 'IDBDatabase', 'An object store with the specified name already exists.');
+      if (autoIncrement && (keyPath === '' || Array.isArray(keyPath))) throw idbErr('InvalidAccessError', 'createObjectStore', 'IDBDatabase', 'The autoIncrement option was set but the keyPath option was empty or an array.');
+      m.stores[name] = { keyPath, autoIncrement, current: 1, indexes: {} };
+      idbSaveMeta(c.name, m);
+      const db = c.name;
+      t.undo.push(() => IDBH('idbDropTable', db, idbStoreTable(name)));
+      return t.tx.objectStore(name);
+    }
+    deleteObjectStore(name) {
+      idbArgc(arguments.length, 1, 'deleteObjectStore', 'IDBDatabase');
+      const c = idbS(this);
+      name = String(name);
+      const t = c.upgrade;
+      if (!t || t.finished) throw idbErr('InvalidStateError', 'deleteObjectStore', 'IDBDatabase', 'The database is not running a version change transaction.');
+      idbCheckActive(t, 'deleteObjectStore', 'IDBDatabase');
+      const m = idbMeta(c.name);
+      const sm = m.stores[name];
+      if (!sm) throw idbErr('NotFoundError', 'deleteObjectStore', 'IDBDatabase', 'The specified object store was not found.');
+      idbDel(t, idbStoreTable(name), null, null, false, false);
+      for (const iname of Object.keys(sm.indexes)) idbDel(t, idbIndexTable(name, iname), null, null, false, false);
+      delete m.stores[name];
+      idbSaveMeta(c.name, m);
+      const s = t.stores.get(name);
+      if (s) { idbS(s).deleted = true; t.stores.delete(name); }
+    }
+  }
+  handlerAttributes(IDBDatabase, ['abort', 'close', 'error', 'versionchange'], idbHandlers);
+  function idbMaybeClose(db) {
+    const c = idbS(db);
+    if (!c.closePending || c.closed || c.transactions.size) return;
+    c.closed = true;
+    const set = idbConnections.get(c.name);
+    if (set) set.delete(db);
+    for (const f of idbWaiters.splice(0)) f();
+  }
+  const idbWaiters = [];
+  // Fires versionchange at this context's other open connections, then
+  // waits until they have closed, firing blocked at `req` if any is left.
+  function idbAwaitOthers(name, except, oldVersion, newVersion, req, then) {
+    const others = [...(idbConnections.get(name) || [])].filter((d) => d !== except && !idbS(d).closePending);
+    for (const d of others) {
+      if (!idbS(d).closePending) idbFire(d, new IDBVersionChangeEvent('versionchange', { oldVersion, newVersion }));
+    }
+    const open = () => [...(idbConnections.get(name) || [])].some((d) => d !== except && !idbS(d).closed);
+    if (!open()) { then(); return; }
+    idbFire(req, new IDBVersionChangeEvent('blocked', { oldVersion, newVersion }));
+    const wait = () => { if (open()) idbWaiters.push(() => idbTask(wait)); else then(); };
+    wait();
+  }
+  function idbOpenFinish(req, ok, result, error) {
+    const rs = idbS(req);
+    rs.done = true;
+    rs.transaction = null;
+    rs.result = ok ? result : undefined;
+    rs.error = ok ? null : error;
+    idbFire(req, ok ? new Event('success') : new Event('error', { bubbles: true, cancelable: true }));
+  }
+
+  class IDBFactory {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    open(name, version) {
+      idbArgc(arguments.length, 1, 'open', 'IDBFactory');
+      name = String(name);
+      if (version !== undefined) {
+        const v = Number(version);
+        if (!Number.isFinite(v) || v < 1 || v > 9007199254740991) throw new TypeError(`Failed to execute 'open' on 'IDBFactory': Value is outside the 'unsigned long long' value range.`);
+        version = Math.floor(v);
+      }
+      if (idbOrigin() === 'null') throw idbErr('SecurityError', 'open', 'IDBFactory', 'access to the Indexed Database API is denied in this context.');
+      const req = idbRequest(null, null, IDBOpenDBRequest);
+      idbTask(() => {
+        const m = idbMeta(name, true);
+        const oldVersion = m ? m.version : 0;
+        const want = version === undefined ? (m ? m.version : 1) : version;
+        if (want < oldVersion) {
+          idbOpenFinish(req, false, undefined, new DOMException(`The requested version (${want}) is less than the existing version (${oldVersion}).`, 'VersionError'));
+          return;
+        }
+        const db = idbMake(IDBDatabase, { name, version: oldVersion, closePending: false, closed: false, transactions: new Set(), upgrade: null });
+        if (!idbConnections.has(name)) idbConnections.set(name, new Set());
+        idbConnections.get(name).add(db);
+        if (want === oldVersion) { idbS(db).version = want; idbOpenFinish(req, true, db, null); return; }
+        idbAwaitOthers(name, db, oldVersion, want, req, () => {
+          // §5.7 "run an upgrade transaction".
+          const c = idbS(db);
+          const before = idbMeta(name, true);
+          const nm = before ? JSON.parse(JSON.stringify(before)) : { version: 0, stores: {} };
+          nm.version = want;
+          const t = idbNewTx(db, [], 'versionchange', 'default');
+          t.metaBefore = before === null ? null : JSON.stringify(before);
+          idbSaveMeta(name, nm);
+          c.version = want;
+          c.upgrade = t;
+          t.started = true;
+          const rs = idbS(req);
+          rs.done = true;
+          rs.result = db;
+          rs.transaction = t.tx;
+          t.onDone = (committed) => {
+            c.upgrade = null;
+            if (committed) {
+              if (c.closePending) idbOpenFinish(req, false, undefined, new DOMException('The connection was closed.', 'AbortError'));
+              else idbOpenFinish(req, true, db, null);
+            } else {
+              c.version = oldVersion;
+              c.closePending = true;
+              idbMaybeClose(db);
+              idbOpenFinish(req, false, undefined, new DOMException('Version change transaction was aborted in upgradeneeded event handler.', 'AbortError'));
+            }
+          };
+          t.active = true;
+          const threw = idbFire(req, new IDBVersionChangeEvent('upgradeneeded', { oldVersion, newVersion: want }));
+          if (threw && !t.finished) idbAbort(t, new DOMException('Uncaught exception in event handler.', 'AbortError'));
+          else if (!t.finished) { t.pendingSteps++; idbTask(() => { t.pendingSteps--; idbStep(t); }); }
+        });
+      });
+      return req;
+    }
+    deleteDatabase(name) {
+      idbArgc(arguments.length, 1, 'deleteDatabase', 'IDBFactory');
+      name = String(name);
+      if (idbOrigin() === 'null') throw idbErr('SecurityError', 'deleteDatabase', 'IDBFactory', 'access to the Indexed Database API is denied in this context.');
+      const req = idbRequest(null, null, IDBOpenDBRequest);
+      idbTask(() => {
+        const m = idbMeta(name, true);
+        const oldVersion = m ? m.version : 0;
+        idbAwaitOthers(name, null, oldVersion, null, req, () => {
+          if (m) IDBH('idbDeleteDatabase', name);
+          idbMetas.set(name, null);
+          const rs = idbS(req);
+          rs.done = true;
+          rs.result = undefined;
+          idbFire(req, new IDBVersionChangeEvent('success', { oldVersion, newVersion: null }));
+        });
+      });
+      return req;
+    }
+    databases() {
+      if (idbOrigin() === 'null') return Promise.reject(idbErr('SecurityError', 'databases', 'IDBFactory', 'access to the Indexed Database API is denied in this context.'));
+      const flat = IDBH('idbDatabases', '');
+      const out = [];
+      for (let i = 0; i + 1 < flat.length; i += 2) {
+        let v = 0;
+        try { v = JSON.parse(flat[i + 1]).version; } catch (e) { /* unreadable metadata */ }
+        out.push({ name: flat[i], version: v });
+      }
+      return Promise.resolve(out);
+    }
+    cmp(a, b) {
+      if (!(this instanceof IDBFactory)) throw new TypeError('Illegal invocation');
+      idbArgc(arguments.length, 2, 'cmp', 'IDBFactory');
+      const x = idbKeyOrThrow(a, 'cmp', 'IDBFactory'), y = idbKeyOrThrow(b, 'cmp', 'IDBFactory');
+      return x < y ? -1 : x > y ? 1 : 0;
+    }
+  }
+  for (const C of [IDBRequest, IDBOpenDBRequest, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBDatabase, IDBFactory, IDBKeyRange]) idl(C);
+  const indexedDB = Object.create(IDBFactory.prototype);
+
   const props = {
     crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, NodeList, RadioNodeList, HTMLCollection, HTMLFormControlsCollection, WebSocket, CloseEvent, EventSource, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
     window: g, self: g, top: framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
     MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,
+    indexedDB, IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
     customElements, CustomElementRegistry, HTMLUnknownElement, HTMLAllCollection, CDATASection, ProcessingInstruction,
     AnimationEvent, TransitionEvent, PageTransitionEvent, HashChangeEvent, PopStateEvent, StorageEvent, SubmitEvent, FormDataEvent, ToggleEvent,
     BeforeUnloadEvent, CompositionEvent, SecurityPolicyViolationEvent, GamepadEvent, DeviceOrientationEvent, DataTransfer, ClipboardEvent,
@@ -8642,6 +9911,7 @@
     Object.defineProperty(Location.prototype, Symbol.toStringTag, { value: 'Location', configurable: true });
     Object.setPrototypeOf(location, Location.prototype);
     Object.defineProperty(g, 'Location', { value: Location, writable: true, configurable: true, enumerable: false });
+    Object.defineProperty(g, 'History', { value: History, writable: true, configurable: true, enumerable: false });
   }
 
   // A dedicated worker's global scope (HTML §10.2.1.3): the window's
@@ -8895,6 +10165,17 @@
     },
     // The user followed a link to a fragment of this document.
     __fragment(u) { fragmentNavigate(u); },
+    // The HTML parser inserted these nodes ([parent, child] id pairs, in
+    // order): each insertion is a `childList` record, as in Chrome (DOM
+    // §4.2.3 "insert" runs for parser insertions too).
+    __parserAdded(flat) {
+      if (!moCount) return;
+      for (let i = 0; i + 1 < flat.length; i += 2) {
+        const parent = wrap(flat[i]), child = wrap(flat[i + 1]);
+        if (!parent || !child) continue;
+        moQueue('childList', parent, { addedNodes: [child], previousSibling: sibling(child, -1, false), nextSibling: sibling(child, 1, false) });
+      }
+    },
     // HTML §8.1.7.3 "update the rendering": the resize steps (`resize` at
     // the window when its size changed), then the scroll steps (CSSOM
     // View §13.1: `scroll` at the document, bubbling to the window, when
@@ -8903,7 +10184,10 @@
     __viewportSteps(resized, scrolled, elements) {
       if (isWorker) return;
       if (resized) g.dispatchEvent(new Event('resize'));
-      if (scrolled) document.dispatchEvent(new Event('scroll', { bubbles: true }));
+      if (scrolled) {
+        H('msgTrace', `scroll y=${Math.round(g.scrollY)} of ${document.documentElement.scrollHeight}`);
+        document.dispatchEvent(new Event('scroll', { bubbles: true }));
+      }
       for (const id of elements) {
         const el = wrap(id);
         if (el && el.isConnected) el.dispatchEvent(new Event('scroll'));

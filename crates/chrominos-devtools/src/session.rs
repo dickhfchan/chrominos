@@ -400,6 +400,14 @@ impl Session {
                 self.backend.navigate(&self.target, &url);
                 self.send(reply(&id, json!({"frameId": "main", "loaderId": "main"})));
             }
+            // The viewport as shown (scrolled), PNG (`format` other than
+            // png and `clip` are not offered).
+            "Page.captureScreenshot" => self.on_page(id, |p| {
+                let (_, y) = p.viewport_scroll();
+                let canvas = p.render_viewport(y).map_err(|e| e.to_string())?;
+                let png = canvas.encode_png().map_err(|e| e.to_string())?;
+                Ok(json!({"data": ws::base64(&png)}))
+            }),
             "Page.printToPDF" => {
                 let backend = Arc::clone(&self.backend);
                 self.on_page(id, move |p| backend.print_to_pdf(p, &params).map(|pdf| json!({"data": ws::base64(&pdf)})));

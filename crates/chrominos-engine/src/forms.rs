@@ -437,7 +437,7 @@ impl Page {
         if self.script_task.is_some() {
             let Some(action) = self.take_task(false) else {
                 // Still running: frames, media and images go on meanwhile.
-                let mut frames = self.poll_frames() | self.poll_media() | self.tick_animations();
+                let mut frames = self.poll_frames() | self.poll_media() | self.tick_animations() | self.take_svg_images();
                 if self.images.take_css() {
                     self.repaint();
                     frames = true;
@@ -456,6 +456,10 @@ impl Page {
         }
         // CSS animations' next frame.
         if self.tick_animations() {
+            frames_changed = true;
+        }
+        // Inline SVGs' `<image>` files that finished loading.
+        if self.take_svg_images() {
             frames_changed = true;
         }
         // CSS images that finished loading.

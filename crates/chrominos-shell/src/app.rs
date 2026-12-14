@@ -25,6 +25,28 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 /// Events posted to the UI thread.
+/// Whether a tab's loading spinner is turning: the spinner thread sends
+/// [`UserEvent::SpinnerTick`] 20 times a second while it is.
+static SPINNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the spinner thread (once): it ticks while [`SPINNING`] and
+/// checks back every half second otherwise.
+fn start_spinner(proxy: &EventLoopProxy<UserEvent>) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let proxy = proxy.clone();
+    STARTED.call_once(move || {
+        let _ = std::thread::Builder::new().name("tab-spinner".into()).spawn(move || {
+            loop {
+                let spinning = SPINNING.load(std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(if spinning { 50 } else { 250 }));
+                if spinning && proxy.send_event(UserEvent::SpinnerTick).is_err() {
+                    return;
+                }
+            }
+        });
+    });
+}
+
 pub enum UserEvent {
     /// A navigation finished.
     Loaded {
@@ -45,6 +67,8 @@ pub enum UserEvent {
     ChooseDownloadDir,
     /// A second passed with the Task manager open: sample it again.
     TaskManagerTick,
+    /// A frame of the tabs' loading spinner: repaint while a tab loads.
+    SpinnerTick,
     /// Tab `tab`'s print preview ended (ADR-0049).
     Print {
         /// The tab printed.
@@ -469,6 +493,10 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        // Keep the tab spinners turning while anything loads.
+        if self.browser.tabs.iter().any(|t| t.loading) && !SPINNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            start_spinner(&self.proxy);
+        }
         let (w, h) = self.css_size();
         let scale = self.scale();
         let Some(state) = &mut self.state else { return };
@@ -2463,8 +2491,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let attrs = Window::default_attributes()
             .with_title("Chrominos")
+            .with_window_icon(crate::icon::window_icon())
             .with_inner_size(LogicalSize::new(1200.0, 860.0))
             .with_min_inner_size(LogicalSize::new(400.0, 300.0));
+        #[cfg(target_os = "macos")]
+        crate::icon::set_dock_icon();
         // Like Chrome on macOS: no separate title bar; the tab strip extends
         // under the (transparent) title bar, beside the traffic lights.
         #[cfg(target_os = "macos")]
@@ -2549,6 +2580,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Print { tab, outcome } => self.end_print(tab, outcome),
             UserEvent::TaskManagerTick => self.sample_tasks(),
+            UserEvent::SpinnerTick => {
+                let loading = self.browser.tabs.iter().any(|t| t.loading);
+                SPINNING.store(loading, std::sync::atomic::Ordering::Relaxed);
+                if loading && let Some(s) = &self.state {
+                    s.window.request_redraw();
+                }
+            }
             UserEvent::Extensions => self.refresh(),
             UserEvent::LoadUnpacked => {
                 let start = std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("/"), std::path::PathBuf::from);

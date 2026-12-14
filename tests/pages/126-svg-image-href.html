@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.5">
+<title>Inline SVG: image elements load their files (href and xlink:href)</title>
+<style>
+  body { margin: 10px; font: 14px sans-serif; }
+  svg { margin-right: 10px; vertical-align: top; }
+</style>
+</head>
+<body>
+<p>Facebook's avatars: an image masked into a circle, sliced to fill.</p>
+<svg width="60" height="60" viewBox="0 0 60 60" role="img">
+  <mask id="circle"><circle cx="30" cy="30" r="30" fill="white"></circle></mask>
+  <g mask="url(#circle)">
+    <image x="0" y="0" width="100%" height="100%" preserveAspectRatio="xMidYMid slice" xlink:href="assets/quad-80x60.png" style="height: 60px; width: 60px;"></image>
+    <circle cx="30" cy="30" r="30" fill="none" stroke="rgba(0,0,0,.1)" stroke-width="2"></circle>
+  </g>
+</svg>
+<svg width="80" height="60"><image href="assets/quad-80x60.png" width="80" height="60"></image></svg>
+<svg width="40" height="40"><image href="assets/solid-40x40.png" x="5" y="5" width="30" height="30"></image></svg>
+</body>
+</html>

@@ -2395,6 +2395,27 @@ impl Bitmap {
         self.pixmap.data()
     }
 
+    /// The pixels as straight (not premultiplied) RGBA rows, top to bottom.
+    #[must_use]
+    pub fn to_rgba(&self) -> Vec<u8> {
+        self.pixmap
+            .pixels()
+            .iter()
+            .flat_map(|p| {
+                let c = p.demultiply();
+                [c.red(), c.green(), c.blue(), c.alpha()]
+            })
+            .collect()
+    }
+
+    /// Encodes as PNG bytes.
+    ///
+    /// # Errors
+    /// Fails on encoding errors.
+    pub fn png(&self) -> Result<Vec<u8>, GfxError> {
+        self.pixmap.encode_png().map_err(|e| GfxError::Png(e.to_string()))
+    }
+
     /// Natural width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {

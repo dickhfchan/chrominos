@@ -48,6 +48,7 @@ mod modules;
 mod net;
 #[cfg(feature = "quickjs")]
 pub mod quickjs;
+mod idb;
 mod storage;
 pub mod v8;
 mod websocket;
@@ -61,6 +62,16 @@ const THREAD_STACK: usize = 16 * 1024 * 1024;
 /// The engine scripts run on: V8, or QuickJS with
 /// `CHROMINOS_JS_ENGINE=quickjs` in a build with the `quickjs` feature
 /// (ADR-0030, ADR-0069).
+/// V8 flags to start V8 with (`--expose-gc` for tests), if set before
+/// the first script runs.
+pub(crate) static V8_FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Passes `flags` to V8 when it starts (before the first script of the
+/// process; later calls do nothing). For tests: `--expose-gc`.
+pub fn set_v8_flags(flags: &str) {
+    let _ = V8_FLAGS.set(flags.to_owned());
+}
+
 /// Whether a page's scripts reach the documents of its same-origin frames
 /// (ADR-0070, FR-FRAME-2): with V8, the default engine; QuickJS keeps
 /// every frame isolated, as before.
@@ -86,6 +97,7 @@ pub use bytecode::enable_bytecode_cache;
 #[cfg(not(feature = "quickjs"))]
 pub fn enable_bytecode_cache(_dir: Option<&std::path::Path>) {}
 pub use storage::{enable_local_storage, save_local_storage};
+pub use idb::{enable_indexed_db, save_indexed_db};
 /// `localStorage` by time, for Delete browsing data.
 pub mod local_storage {
     pub use crate::storage::{delete_since, origins_since};
@@ -249,6 +261,11 @@ pub struct ScriptReport {
     pub event_time: Duration,
     /// The slowest scripts to evaluate, slowest first (at most 5).
     pub slowest: Vec<(String, Duration)>,
+    /// How long the load held virtual time for responses in flight (at
+    /// most [`LOAD_NETWORK_WAIT`]).
+    pub network_hold: Duration,
+    /// How long host calls waited for the network (synchronous requests).
+    pub network_wait: Duration,
 }
 
 impl ScriptReport {
@@ -258,13 +275,15 @@ impl ScriptReport {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let slow: Vec<String> = self.slowest.iter().take(3).map(|(n, d)| format!("{} {:.0} ms", short_name(n), ms(*d))).collect();
         format!(
-            "{} scripts, {} timers, {} errors; fetch {:.0} ms, eval {:.0} ms, events+timers {:.0} ms; layouts for script {} ({:.0} ms); slowest: {}",
+            "{} scripts, {} timers, {} errors; fetch {:.0} ms, eval {:.0} ms, events+timers {:.0} ms, network hold {:.0} ms, network wait {:.0} ms; layouts for script {} ({:.0} ms); slowest: {}",
             self.scripts_run,
             self.timers_run,
             self.errors.len(),
             ms(self.fetch_time),
             ms(self.eval_time),
             ms(self.event_time),
+            ms(self.network_hold),
+            ms(self.network_wait),
             host::SCRIPT_LAYOUTS.load(std::sync::atomic::Ordering::Relaxed),
             Duration::from_micros(host::SCRIPT_LAYOUT_MICROS.load(std::sync::atomic::Ordering::Relaxed)).as_secs_f64() * 1000.0,
             slow.join(", ")
@@ -398,9 +417,13 @@ fn script_source(doc: &Document, n: NodeId, base: Option<&Url>) -> Option<Result
     })
 }
 
+/// A script's text. A response whose status is not ok fails, as a network
+/// error does (HTML §8.1.4.2 "fetch a classic script": the script gets
+/// `error` and does not run). Non-HTTP schemes have no status (0).
 pub(crate) fn fetch(url: &Url) -> Result<String, String> {
     match chrominos_net::fetch(url) {
-        Ok(r) => Ok(r.text()),
+        Ok(r) if r.status == 0 || (200..300).contains(&r.status) => Ok(r.text()),
+        Ok(r) => Err(format!("the server responded with a status of {}", r.status)),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -1061,6 +1084,8 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     }
     let doc = std::mem::take(&mut host.borrow_mut().doc);
     let mut report = std::mem::take(&mut run.report);
+    report.network_hold = run.load_net_waited;
+    report.network_wait = run.net_wait.get();
     report.console = std::mem::take(&mut host.borrow_mut().console);
     {
         let mut h = host.borrow_mut();
@@ -1516,14 +1541,17 @@ impl Runner {
     fn parse_document(&mut self, prefetched: &mut Prefetched) {
         self.host.borrow_mut().parser_driven = true;
         loop {
-            let pause = {
+            let (pause, mark) = {
                 let mut h = self.host.borrow_mut();
                 let h = &mut *h;
-                match h.parser.as_mut() {
+                let mark = h.doc.len();
+                let pause = match h.parser.as_mut() {
                     Some(p) => p.pump(&mut h.doc, false),
                     None => chrominos_html::Pause::End,
-                }
+                };
+                (pause, mark)
             };
+            self.report_parser_insertions(mark);
             let chrominos_html::Pause::Script(n) = pause else { break };
             self.host.borrow_mut().started.insert(n);
             let (classic, deferred, async_) = {
@@ -1572,6 +1600,35 @@ impl Runner {
             self.drain_pending();
             self.progress();
         }
+    }
+
+    /// Reports the nodes the parser created from arena index `mark` on to
+    /// the MutationObservers, then performs a microtask checkpoint, as the
+    /// parser does before it runs a script (HTML §13.2.6.4.4 "an end tag
+    /// whose tag name is script"): Facebook's bootstrap watches `<html>`
+    /// this way to hear of each async script's `load`.
+    fn report_parser_insertions(&mut self, mark: usize) {
+        let flat = {
+            let h = self.host.borrow();
+            if !h.mo_watch {
+                return;
+            }
+            let mut flat = Vec::new();
+            for i in mark..h.doc.len() {
+                let Some(n) = h.doc.node_id(i) else { continue };
+                let Some(parent) = h.doc.node(n).parent() else { continue };
+                if h.doc.is_connected(n) {
+                    flat.push((parent.index(), i));
+                }
+            }
+            flat
+        };
+        if flat.is_empty() {
+            return;
+        }
+        let list = flat.iter().map(|(p, c)| format!("{p},{c}")).collect::<Vec<_>>().join(",");
+        self.eval_hook(&format!("__parserAdded([{list}])"));
+        self.jobs();
     }
 
     /// Runs a script the parser stopped at, with the insertion point just

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Chrominos: four colour tiles in a ring. Original artwork. -->
+  <defs>
+    <radialGradient id="disc" cx="50%" cy="38%" r="65%">
+      <stop offset="0" stop-color="#2b3160"/><stop offset="1" stop-color="#151935"/>
+    </radialGradient>
+  </defs>
+  <circle cx="256" cy="256" r="244" fill="url(#disc)"/>
+  <g fill="none" stroke-width="118" stroke-linecap="butt">
+    <path d="M299.6 104.1A158 158 0 0 1 413.6 267.0" stroke="#ff6b5b"/>
+    <path d="M407.9 299.6A158 158 0 0 1 245.0 413.6" stroke="#ffb423"/>
+    <path d="M212.4 407.9A158 158 0 0 1 98.4 245.0" stroke="#17c3a2"/>
+    <path d="M104.1 212.4A158 158 0 0 1 267.0 98.4" stroke="#5d6bff"/>
+  </g>
+</svg>

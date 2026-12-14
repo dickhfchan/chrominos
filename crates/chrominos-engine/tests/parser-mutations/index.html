@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><title></title>
+<script>
+  // Facebook's bootstrap, reduced: a MutationObserver on <html> hears of
+  // each element the parser inserts and listens for its scripts' load.
+  window.log = []; window.seen = [];
+  new MutationObserver((records) => {
+    for (const r of records) for (const n of r.addedNodes) {
+      if (n.nodeType !== 1) continue;
+      log.push(n.tagName + (n.id ? '#' + n.id : '') + '<' + r.target.tagName);
+      if (n.tagName === 'SCRIPT' && n.dataset.h) { n.addEventListener('load', () => seen.push(n.dataset.h)); n.addEventListener('error', () => seen.push(n.dataset.h + '!')); }
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+</script>
+<script async src="a.js" data-h="A"></script>
+<script async src="b.js" data-h="B"></script>
+<script async src="missing.js" data-h="M"></script>
+<meta id="m">
+<script>log.push('inline1');</script>
+</head>
+<body><div id="d"><p id="p"></p></div>
+<script>log.push('inline2');</script>
+<span id="s"></span>
+<script>window.addEventListener('load', () => setTimeout(() => { document.title = log.join(',') + ' | ' + seen.sort().join('') + ' ' + [...(window.ran || '')].sort().join(''); }, 50));</script>
+</body></html>

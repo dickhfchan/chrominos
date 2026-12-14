@@ -603,7 +603,10 @@ impl BrowserUi {
             }
             push_text(dl, fonts, font, "Help", m.panel.x + 20.5, cy, 60.0, t.accent);
             icons::chevron_right(dl, RectF::new(m.panel.x + 62.5 - 10.0, cy - 10.0, 20.0, 20.0), t.accent);
-            let c = disabled(t.accent);
+            if hovered(C::Settings) {
+                dl.push(DisplayItem::FillRoundedRect { rect: settings, radius: 8.0, color: HOVER });
+            }
+            let c = t.accent;
             icons::gear(dl, RectF::new(m.panel.x + 237.0 - 10.0, cy - 10.0, 20.0, 20.0), c);
             let w = fonts.shape("Settings", font).width;
             push_text(dl, fonts, font, "Settings", settings.x + settings.w - 1.0 - w, cy, 80.0, c);

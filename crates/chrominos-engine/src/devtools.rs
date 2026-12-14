@@ -18,7 +18,13 @@ const HIGHLIGHT: [Color; 4] =
 impl Page {
     /// Attaches a DevTools client (`Some`) or detaches it (`None`): what
     /// the page sends for the protocol goes to `sink`.
+    ///
+    /// The page's thread then makes its requests in the page's network
+    /// context, so DevTools' Network panel sees those too (ADR-0072).
     pub fn set_devtools(&mut self, sink: Option<Sender<String>>) {
+        if sink.is_some() && self.net_context.is_some() {
+            chrominos_net::observe::set_context(self.net_context);
+        }
         self.devtools = sink;
     }
 

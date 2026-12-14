@@ -439,14 +439,14 @@ fn fetch_all(doc: &Document, scripts: &[NodeId], base: Option<&Url>) -> Vec<Sour
             .map(|&n| match script_source(doc, n, base) {
                 _ if matches!(script_kind(doc, n), ScriptKind::Module | ScriptKind::ImportMap) => scope.spawn(|| Source::Module),
                 Some(Err(())) => scope.spawn(|| Source::BadSrc),
-                Some(Ok(url)) => scope.spawn(move || {
+                Some(Ok(url)) => scope.spawn(chrominos_net::observe::carry(move || {
                     let t = Instant::now();
                     let r = fetch(&url);
                     if t.elapsed() > SLOW_FETCH {
                         eprintln!("[js] slow script fetch: {url} took {} ms", t.elapsed().as_millis());
                     }
                     Source::External(url.clone(), r)
-                }),
+                })),
                 None => {
                     let text = doc.text_content(n);
                     scope.spawn(move || Source::Inline(text))
@@ -492,7 +492,9 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
     let (d, base, opts) = (std::mem::take(doc), base.cloned(), opts.clone());
     let ctx = opts.worker.as_ref().map_or_else(mail::new_context, |w| w.context);
     extension_api::register(ctx, base.as_ref(), opts.framed, opts.worker.is_some());
-    let spawned = std::thread::Builder::new().name("chrominos-js".into()).stack_size(THREAD_STACK).spawn(move || {
+    // The page's network context goes with it (DevTools, ADR-0072).
+    let thread = std::thread::Builder::new().name("chrominos-js".into()).stack_size(THREAD_STACK);
+    let spawned = thread.spawn(chrominos_net::observe::carry(move || {
         let (doc, report, runner) = boot(d, base, opts, ctx);
         let live = runner.is_some();
         if init_tx.send((doc, report, live)).is_err() {
@@ -506,7 +508,7 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
                 };
             }
         }
-    });
+    }));
     if spawned.is_err() {
         mail::end_context(ctx);
         return (ScriptReport::default(), None);
@@ -1011,6 +1013,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         load_net_waited: Duration::ZERO,
         loading: Vec::new(),
         last_progress: None,
+        parsing: true,
     };
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
@@ -1025,6 +1028,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         run.inject(&injections, extensions::RunAt::DocumentStart);
         for (n, source) in blocking {
             parsing.parse_through(&mut run.host.borrow_mut().doc, Some(n));
+            run.parsing = parsing.holds_elements(&run.host.borrow().doc);
             if run.out_of_time() {
                 continue;
             }
@@ -1040,6 +1044,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
             run.progress();
         }
         parsing.parse_through(&mut run.host.borrow_mut().doc, None);
+        run.parsing = false;
         if !incremental {
             run.eval_hook("__fire('interactive')");
         }
@@ -1154,6 +1159,12 @@ impl ParserView {
         Self { pending }
     }
 
+    /// Whether elements are still held back: the parser has more of the
+    /// document to add than whitespace.
+    fn holds_elements(&self, doc: &Document) -> bool {
+        self.pending.iter().any(|&(n, _)| doc.node(n).as_element().is_some())
+    }
+
     /// Appends held-back nodes up to and including `node` (all of them for
     /// `None`) to their parents, as the parser inserts them: at the end of
     /// the parent, wherever a script has moved it.
@@ -1196,6 +1207,9 @@ struct Runner {
     loading: Vec<(NodeId, std::thread::JoinHandle<Source>)>,
     /// When [`ScriptOptions::progress`] was last called.
     last_progress: Option<Instant>,
+    /// Whether the document is still being parsed: no progress snapshot
+    /// then (see [`Runner::progress`]).
+    parsing: bool,
 }
 
 /// The longest a page load holds virtual time for responses in flight;
@@ -1437,11 +1451,20 @@ impl Runner {
     }
 
     /// Hands the document built so far to [`ScriptOptions::progress`],
-    /// during the load only and at most every [`PROGRESS_EVERY`]. Called
-    /// between tasks, never inside one.
+    /// during the load only and at most every [`PROGRESS_EVERY`], once the
+    /// parser is done. Called between tasks, never inside one.
+    ///
+    /// The window shows the whole document parsed without scripts first;
+    /// a snapshot from mid-parse (the parser waiting at a script in the
+    /// head) would take that away and show a blank page until the load
+    /// finished.
     fn progress(&mut self) {
         let Some(Progress(f)) = self.opts.progress.clone() else { return };
-        if self.live_clock.is_some() || self.last_progress.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+        if self.live_clock.is_some()
+            || self.parsing
+            || self.host.borrow().parser.as_ref().is_some_and(chrominos_html::IncrementalParser::has_start_tags_left)
+            || self.last_progress.is_some_and(|t| t.elapsed() < PROGRESS_EVERY)
+        {
             return;
         }
         let snapshot = {
@@ -1866,7 +1889,8 @@ impl Runner {
                         Some(Err(())) => self.execute(n, Source::BadSrc),
                         Some(Ok(url)) => {
                             let u = url.clone();
-                            self.loading.push((n, std::thread::spawn(move || Source::External(url, fetch(&u)))));
+                            let load = chrominos_net::observe::carry(move || Source::External(url, fetch(&u)));
+                            self.loading.push((n, std::thread::spawn(load)));
                         }
                         None => {
                             let text = self.host.borrow().doc.text_content(n);
@@ -2817,6 +2841,62 @@ document.getElementById('o').textContent = out.join(' | ');
             doc.text_content(by_id(&doc, "o")),
             "[object HTMLDocument] T <p class=\"a\">x<script>window.ran=1</script><noscript><b>n</b></noscript></p> 1 false undefined HTML 1 | true function <body></body> | TypeError: Failed to execute 'parseFromString' on 'DOMParser': The provided value 'text/plain' is not a valid enum value of type SupportedType. | TypeError: Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only 1 present."
         );
+    }
+
+    /// No snapshot comes from mid-parse: the window shows the whole
+    /// document parsed without scripts first, and a snapshot taken while
+    /// the parser waited at a script in the head blanked it (liliputing.com
+    /// and google.com went blank, then came back, in a second tab).
+    #[test]
+    fn the_load_reports_no_half_parsed_document() {
+        for incremental in [false, true] {
+            half_parsed_case(incremental);
+        }
+    }
+
+    fn half_parsed_case(incremental: bool) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { continue };
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let body = "window.n = (window.n || 0) + 1; \
+                    if (window.n == 2) document.body.append(Object.assign(document.createElement('p'), { id: 'late' }));";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let html = format!(
+            "<head><script src='http://{addr}/head.js'></script><script>window.h = 1</script></head>\
+             <body><p id='content'>x</p><script>document.body.append(Object.assign(document.createElement('script'), \
+             {{ src: 'http://{addr}/late.js' }}));</script>"
+        );
+        let mut doc = chrominos_html::parse_with_scripting(&html, true);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let has =
+            |d: &Document, id: &str| d.descendants(d.root()).any(|n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id)));
+        let opts = ScriptOptions {
+            progress: Some(Progress(std::sync::Arc::new(move |d: Document| log.lock().unwrap().push((has(&d, "content"), has(&d, "late")))))),
+            source: incremental.then(|| std::sync::Arc::from(html.as_str())),
+            ..ScriptOptions::default()
+        };
+        let r = run_scripts(&mut doc, Some(&Url::parse(&format!("http://{addr}/")).unwrap()), &opts);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(has(&doc, "late"), "both scripts ran");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|(content, _)| *content), "a snapshot without the body (incremental {incremental}): {seen:?}");
+        assert!(seen.contains(&(true, false)), "the parsed document, while the late script loads (incremental {incremental}): {seen:?}");
     }
 
     /// While a load waits for a script another script inserted, the

@@ -228,6 +228,9 @@ pub struct Page {
     /// Where DevTools protocol messages for the attached client go
     /// (ADR-0041).
     devtools: Option<std::sync::mpsc::Sender<String>>,
+    /// The network context the page was loaded in (its tab's), for
+    /// DevTools' Network panel (ADR-0072).
+    net_context: Option<u64>,
     /// The element DevTools highlights (Overlay.highlightNode), drawn over
     /// the page.
     devtools_highlight: Option<NodeId>,
@@ -446,7 +449,7 @@ impl Page {
                 let _ = snapshots.send(document.clone());
                 let (base, memo, done) = (base_url.clone(), &memo, &scripts_done);
                 let mut first_paint = first_paint;
-                scope.spawn(move || {
+                scope.spawn(chrominos_net::observe::carry(move || {
                     let decoded = InterimImages::default();
                     let mut first = true;
                     loop {
@@ -472,7 +475,7 @@ impl Page {
                         first_paint(preview);
                         first = false;
                     }
-                });
+                }));
             }
             let ran = if scripting {
                 script::run(&mut document, Some(html), base_url.as_ref(), viewport, shared.handle(), media.clone(), progress)
@@ -490,11 +493,11 @@ impl Page {
         // at once. Web fonts need the stylesheets, so they load while
         // images do.
         let (stylesheets, web_fonts, images) = std::thread::scope(|scope| {
-            let images = scope.spawn(|| {
+            let images = scope.spawn(chrominos_net::observe::carry(|| {
                 let mut images = load_images(&document, base_url.as_ref(), &shared.decoded());
                 images.posters = media::load_posters(&document, base_url.as_ref());
                 images
-            });
+            }));
             let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
             let web_fonts = fonts::load_web_fonts(&sheets, &env, &document);
             (sheets, web_fonts, images.join().unwrap_or_default())
@@ -554,6 +557,7 @@ impl Page {
             styles: StyleMap::default(),
             animations: animations::Animations::default(),
             devtools: None,
+            net_context: chrominos_net::observe::context(),
             devtools_highlight: None,
             find: None,
             devtools_inspect: false,
@@ -1924,7 +1928,7 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> 
         let handles: Vec<_> = sources
             .iter()
             .map(|src| {
-                scope.spawn(move || {
+                scope.spawn(chrominos_net::observe::carry(move || {
                     let mut sheets = Vec::new();
                     match src {
                         Source::Inline(text) => push_with_imports(&mut sheets, Stylesheet::parse(text), base, 0),
@@ -1939,7 +1943,7 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> 
                         }
                     }
                     sheets
-                })
+                }))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
@@ -2170,10 +2174,10 @@ impl Images {
                     None => Url::parse(&key).ok(),
                 };
                 let inbox = Arc::clone(&self.css_inbox);
-                std::thread::spawn(move || {
+                std::thread::spawn(chrominos_net::observe::carry(move || {
                     let img = url.as_ref().and_then(load_css_image);
                     inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, img));
-                })
+                }))
             })
             .collect();
         if wait {
@@ -2258,10 +2262,10 @@ impl Images {
                 }
                 known.insert(key.clone(), None);
                 let inbox = Arc::clone(inbox);
-                std::thread::spawn(move || {
+                std::thread::spawn(chrominos_net::observe::carry(move || {
                     let data = load_svg_image(&url);
                     inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, data));
-                });
+                }));
                 None
             };
             let src = svg::serialize(doc, styles, node, w as f32, h as f32, &mut image);
@@ -2414,7 +2418,8 @@ fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option
     unique.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     unique.dedup();
     let decoded: HashMap<&str, Decoded> = std::thread::scope(|scope| {
-        let handles: Vec<_> = unique.iter().map(|u| scope.spawn(move || get(u).map(|b| (u.as_str(), b)))).collect();
+        let handles: Vec<_> =
+            unique.iter().map(|u| scope.spawn(chrominos_net::observe::carry(move || get(u).map(|b| (u.as_str(), b))))).collect();
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     });
     let mut images = Images::default();

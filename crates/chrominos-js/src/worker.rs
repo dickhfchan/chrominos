@@ -61,7 +61,7 @@ impl WorkerHandle {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(owner: u64, ctx: u64, url: Url, source: Option<String>, name: String, module: bool, echo_console: bool, limits: (Duration, Duration)) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("chrominos-worker".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("chrominos-worker".into()).spawn(chrominos_net::observe::carry(move || {
             let mut doc = chrominos_html::parse("");
             let opts = ScriptOptions {
                 // A worker has no load to fast-forward: its timers follow
@@ -79,7 +79,7 @@ impl WorkerHandle {
             let (report, session) = crate::start_session(&mut doc, Some(&url), &opts);
             report_load_failure(owner, ctx, &url, &report);
             let _ = tx.send((doc, session));
-        });
+        }));
         let state = if spawned.is_ok() { State::Booting(rx) } else { State::Ended };
         Self { ctx, state, doc: Document::default(), due: None, running: None }
     }

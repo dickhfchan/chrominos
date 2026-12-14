@@ -12,6 +12,7 @@ use crate::fonts;
 use chrominos_css::{CssRule, Stylesheet, media::MediaEnvironment};
 use chrominos_dom::Document;
 use chrominos_net::Priority;
+use chrominos_net::observe::{Kind, with_kind};
 use url::Url;
 
 /// Starts background fetches for `doc`'s subresources.
@@ -28,22 +29,29 @@ pub(crate) fn scan(doc: &Document, base: Option<&Url>, env: MediaEnvironment) {
         match el.local_name.as_str() {
             "link" if rel_has("stylesheet") => {
                 if let Some(url) = el.attr("href").and_then(resolve) {
-                    preload_stylesheet(url, env, 0);
+                    with_kind(Kind::Stylesheet, || preload_stylesheet(url, env, 0));
                 }
             }
             "link" if rel_has("preload") => {
                 if let Some(url) = el.attr("href").and_then(resolve) {
-                    let priority = match el.attr("as") {
-                        Some("style") => Priority::Highest,
-                        Some("image") => Priority::Low,
-                        _ => Priority::Medium,
+                    let (priority, kind) = match el.attr("as") {
+                        Some("style") => (Priority::Highest, Some(Kind::Stylesheet)),
+                        Some("image") => (Priority::Low, Some(Kind::Image)),
+                        Some("script") => (Priority::Medium, Some(Kind::Script)),
+                        Some("font") => (Priority::Medium, Some(Kind::Font)),
+                        Some("fetch") => (Priority::Medium, Some(Kind::Fetch)),
+                        _ => (Priority::Medium, None),
                     };
-                    chrominos_net::preload(&url, priority);
+                    match kind {
+                        Some(kind) => with_kind(kind, || chrominos_net::preload(&url, priority)),
+                        None => chrominos_net::preload(&url, priority),
+                    }
                 }
             }
             tag @ ("img" | "script") => {
                 if let Some(url) = el.attr("src").filter(|s| !s.trim().is_empty()).and_then(resolve) {
-                    chrominos_net::preload(&url, if tag == "img" { Priority::Low } else { Priority::Medium });
+                    let (priority, kind) = if tag == "img" { (Priority::Low, Kind::Image) } else { (Priority::Medium, Kind::Script) };
+                    with_kind(kind, || chrominos_net::preload(&url, priority));
                 }
             }
             "style" => {
@@ -69,7 +77,7 @@ fn preload_stylesheet(url: Url, env: MediaEnvironment, depth: u8) {
 fn preload_sheet_dependencies(sheet: &Stylesheet, base: Option<&Url>, env: MediaEnvironment, depth: u8) {
     for font in fonts::font_urls(sheet, &env) {
         if let Ok(url) = Url::parse(&font) {
-            chrominos_net::preload(&url, Priority::Medium);
+            with_kind(Kind::Font, || chrominos_net::preload(&url, Priority::Medium));
         }
     }
     // The same import depth limit as the real loader (`push_with_imports`).
@@ -78,7 +86,7 @@ fn preload_sheet_dependencies(sheet: &Stylesheet, base: Option<&Url>, env: Media
             if let CssRule::Import { url, .. } = rule
                 && let Some(u) = base.map_or_else(|| Url::parse(url).ok(), |b| b.join(url).ok())
             {
-                preload_stylesheet(u, env, depth + 1);
+                with_kind(Kind::Stylesheet, || preload_stylesheet(u, env, depth + 1));
             }
         }
     }

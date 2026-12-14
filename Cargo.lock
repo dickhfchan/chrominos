@@ -550,6 +550,7 @@ dependencies = [
  "chrominos-engine",
  "chrominos-html",
  "chrominos-layout",
+ "chrominos-net",
  "ring",
  "serde_json",
  "url",

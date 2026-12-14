@@ -147,7 +147,11 @@ pub(crate) fn load_posters(doc: &Document, base: Option<&Url>) -> std::collectio
     std::thread::scope(|scope| {
         let handles: Vec<_> = requests
             .iter()
-            .map(|(n, u)| scope.spawn(move || Some((*n, Arc::new(Bitmap::decode(&chrominos_net::fetch(u).ok()?.body).ok()?)))))
+            .map(|(n, u)| {
+                scope.spawn(chrominos_net::observe::carry(move || {
+                    Some((*n, Arc::new(Bitmap::decode(&chrominos_net::fetch(u).ok()?.body).ok()?)))
+                }))
+            })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     })

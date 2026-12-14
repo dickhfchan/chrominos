@@ -68,6 +68,14 @@ impl IncrementalParser {
         self.finished
     }
 
+    /// Whether a start tag is left in the input: the parser still has
+    /// elements to add (end tags, text and comments after the last one
+    /// add nothing that shows).
+    #[must_use]
+    pub fn has_start_tags_left(&self) -> bool {
+        !self.finished && self.src.as_bytes().get(self.tokenizer.pos..).is_some_and(|rest| rest.windows(2).any(|w| w[0] == b'<' && w[1].is_ascii_alphabetic()))
+    }
+
     /// Whether `document.write` has somewhere to put text (HTML §8.4.3:
     /// the insertion point is defined).
     #[must_use]
@@ -200,6 +208,19 @@ mod tests {
         let mut s = String::new();
         walk(doc, doc.root(), &mut s);
         s
+    }
+
+    #[test]
+    fn knows_whether_elements_are_left_to_parse() {
+        let mut p = IncrementalParser::new("<head><script>1</script></head><body><p>x</p><script>2</script>\n</body></html>\n", true);
+        let mut doc = Document::new();
+        assert!(p.has_start_tags_left());
+        assert!(matches!(p.pump(&mut doc, false), Pause::Script(_)));
+        assert!(p.has_start_tags_left(), "the body is still to come");
+        assert!(matches!(p.pump(&mut doc, false), Pause::Script(_)));
+        assert!(!p.has_start_tags_left(), "only end tags and whitespace remain");
+        assert_eq!(p.pump(&mut doc, false), Pause::End);
+        assert!(!p.has_start_tags_left());
     }
 
     #[test]

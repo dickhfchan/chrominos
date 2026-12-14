@@ -12,6 +12,7 @@ mod disk;
 pub mod download;
 pub mod encoding;
 mod limiter;
+pub mod observe;
 mod replay;
 mod transport;
 pub mod websocket;
@@ -243,12 +244,26 @@ pub fn set_extension_resolver(resolve: ExtensionResolver) {
 /// A `chrome-extension:` resource: the file, as Chrome serves it from an
 /// unpacked extension's folder.
 fn fetch_extension(url: &Url) -> Result<Resource, NetError> {
-    let path = EXTENSION_RESOLVER.get().and_then(|r| r(url)).ok_or_else(|| NetError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+    let path =
+        EXTENSION_RESOLVER.get().and_then(|r| r(url)).ok_or_else(|| NetError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
     let body = std::fs::read(&path).map_err(NetError::Io)?;
     Ok(Resource { url: url.clone(), mime_type: mime_from_path(url.path()).to_owned(), body, status: 200, charset: None })
 }
 
 fn fetch_inner(url: &Url, body: Option<&str>, nav: Option<&NavigationContext>) -> Result<Resource, NetError> {
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let tracker = observe::start(url, method, &[], body.map(str::as_bytes), nav.map(|n| n.frame), None);
+    if matches!(url.scheme(), "http" | "https") {
+        return fetch_http(url, body, nav, tracker.as_ref());
+    }
+    let r = fetch_scheme(url, body, nav);
+    if let Some(t) = &tracker {
+        t.outcome(&r, observe::Source::Local);
+    }
+    r
+}
+
+fn fetch_scheme(url: &Url, body: Option<&str>, nav: Option<&NavigationContext>) -> Result<Resource, NetError> {
     match url.scheme() {
         "chrome-extension" => fetch_extension(url),
         "file" => {
@@ -258,7 +273,7 @@ fn fetch_inner(url: &Url, body: Option<&str>, nav: Option<&NavigationContext>) -
         }
         "data" => fetch_data_url(url),
         "about" => Ok(Resource { url: url.clone(), mime_type: "text/html".into(), body: Vec::new(), status: 200, charset: None }),
-        "http" | "https" => fetch_http(url, body, nav),
+        "http" | "https" => fetch_http(url, body, nav, None),
         other => Err(NetError::UnsupportedScheme(other.to_owned())),
     }
 }
@@ -279,11 +294,11 @@ pub fn preload_then(url: &Url, priority: Priority, then: impl FnOnce(&Resource) 
         return;
     }
     let url = url.clone();
-    std::thread::spawn(move || {
+    std::thread::spawn(observe::carry(move || {
         if let Ok(res) = preload_wait(&url, priority) {
             then(&res);
         }
-    });
+    }));
 }
 
 /// [`preload`] on the calling thread, returning the response: for a
@@ -295,7 +310,11 @@ pub fn preload_wait(url: &Url, priority: Priority) -> Result<Resource, NetError>
         return fetch(url);
     }
     let t = std::time::Instant::now();
-    let (r, source) = cache::get(url.as_str(), true, || retry_idempotent(true, || fetch_http_once(url, None, priority, None)));
+    let tracker = observe::start(url, "GET", &[], None, None, None);
+    let (r, source) = observe::sending(tracker.as_ref(), || {
+        cache::get(url.as_str(), true, || retry_idempotent(true, || fetch_http_once(url, None, priority, None)))
+    });
+    report_cached(tracker.as_ref(), &r, &source);
     match source {
         cache::Source::Network => log_request("GET(preload)", url, t, r.as_ref().map(|r| r.body.len())),
         cache::Source::Disk => log_request("GET(preload,disk)", url, t, r.as_ref().map(|r| r.body.len())),
@@ -323,15 +342,27 @@ pub const USER_AGENT: &str =
 /// Chrome's `Accept` header for navigations and subresources.
 const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
 
-fn fetch_http(url: &Url, post: Option<&str>, nav: Option<&NavigationContext>) -> Result<Resource, NetError> {
+fn fetch_http(
+    url: &Url,
+    post: Option<&str>,
+    nav: Option<&NavigationContext>,
+    tracker: Option<&observe::Tracker>,
+) -> Result<Resource, NetError> {
     // Only GET is retried: a POST may have had effects.
     let t = std::time::Instant::now();
     if post.is_some() {
-        let r = retry_idempotent(false, || fetch_http_once(url, post, Priority::High, nav)).map(|(res, _)| res);
+        let r =
+            observe::sending(tracker, || retry_idempotent(false, || fetch_http_once(url, post, Priority::High, nav)).map(|(res, _)| res));
+        if let Some(tr) = tracker {
+            tr.outcome(&r, observe::Source::Network);
+        }
         log_request("POST", url, t, r.as_ref().map(|r| r.body.len()));
         return r;
     }
-    let (r, source) = cache::get(url.as_str(), false, || retry_idempotent(true, || fetch_http_once(url, None, Priority::High, nav)));
+    let (r, source) = observe::sending(tracker, || {
+        cache::get(url.as_str(), false, || retry_idempotent(true, || fetch_http_once(url, None, Priority::High, nav)))
+    });
+    report_cached(tracker, &r, &source);
     let method = match source {
         cache::Source::Network => "GET",
         cache::Source::Cache => "GET(cache)",
@@ -340,6 +371,19 @@ fn fetch_http(url: &Url, post: Option<&str>, nav: Option<&NavigationContext>) ->
     };
     log_request(method, url, t, r.as_ref().map(|r| r.body.len()));
     r
+}
+
+/// Reports a GET through the cache to DevTools (ADR-0072): a response a
+/// preload already listed is not listed again, nor one that joined a load
+/// in flight (which lists it).
+fn report_cached(tracker: Option<&observe::Tracker>, r: &Result<Resource, NetError>, source: &cache::Source) {
+    let Some(t) = tracker else { return };
+    match source {
+        cache::Source::Network => t.outcome(r, observe::Source::Network),
+        cache::Source::Disk => t.outcome(r, observe::Source::Disk),
+        cache::Source::Cache if !t.already_listed() => t.outcome(r, observe::Source::Memory),
+        cache::Source::Cache | cache::Source::Shared => {}
+    }
 }
 
 /// With `CHROMINOS_NET_LOG=1`, prints each HTTP request to stderr as
@@ -429,7 +473,12 @@ pub(crate) fn open_navigation(url: &Url, nav: &NavigationContext) -> Result<(Url
     Ok((final_url, open, permit))
 }
 
-fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Option<&NavigationContext>) -> Result<(Resource, Duration), NetError> {
+fn fetch_http_once(
+    url: &Url,
+    post: Option<&str>,
+    priority: Priority,
+    nav: Option<&NavigationContext>,
+) -> Result<(Resource, Duration), NetError> {
     let permit = limiter::acquire(&host_key(url), priority);
     let headers_for = |at: &Url| document_headers(at, nav);
     let body = post.map(|b| {
@@ -492,7 +541,9 @@ fn open_following(
         if credentials && let Some(c) = cookies::header_for(&url) {
             headers.push(("cookie".to_owned(), c));
         }
+        observe::hop_sent(&method, &url, &headers);
         let resp = transport::open(&method, &url, &headers, body.as_ref().map(|(b, _)| b.as_slice()))?;
+        observe::hop_received(&url, resp.status, &resp.headers, resp.protocol, resp.remote);
         if credentials {
             store_cookies(&url, &resp.headers);
         }
@@ -612,6 +663,8 @@ pub struct StreamingResponse {
     started: std::time::Instant,
     received: usize,
     recorded: Option<Vec<u8>>,
+    /// Reported to DevTools (ADR-0072).
+    observed: Option<observe::Live>,
 }
 
 enum StreamBody {
@@ -640,6 +693,9 @@ impl StreamingResponse {
         };
         match &next {
             Ok(Some(c)) => {
+                if let Some(o) = &self.observed {
+                    o.0.data(c);
+                }
                 if self.received == 0 && matches!(self.body, StreamBody::Live { .. }) {
                     log_request(&format!("{}(xhr, first bytes)", self.method), &self.request_url, self.started, Ok(c.len()));
                 }
@@ -650,6 +706,9 @@ impl StreamingResponse {
             }
             Ok(None) if !matches!(self.body, StreamBody::Done) => {
                 self.body = StreamBody::Done;
+                if let Some(o) = &self.observed {
+                    o.0.finish();
+                }
                 log_request(&format!("{}(xhr)", self.method), &self.request_url, self.started, Ok(self.received));
                 if let Some(body) = self.recorded.take() {
                     let rec = replay::Recorded { url: self.url.clone(), status: self.status, headers: self.headers.clone(), body };
@@ -659,6 +718,9 @@ impl StreamingResponse {
             Ok(None) => {}
             Err(e) => {
                 log_request(&format!("{}(xhr)", self.method), &self.request_url, self.started, Err(e));
+                if let Some(o) = &self.observed {
+                    o.0.fail(e, false);
+                }
                 self.body = StreamBody::Done;
             }
         }
@@ -672,6 +734,24 @@ impl StreamingResponse {
 /// # Errors
 /// As [`request`], for failures before the headers.
 pub fn request_streaming(req: &Request) -> Result<StreamingResponse, NetError> {
+    let tracker = observe::start(&req.url, &req.method, &req.headers, req.body.as_deref(), None, Some(observe::Kind::Fetch));
+    let r = observe::sending(tracker.as_ref(), || open_streaming(req));
+    match (&tracker, r) {
+        (None, r) => r,
+        (Some(t), Err(e)) => {
+            t.fail(&e, false);
+            Err(e)
+        }
+        (Some(t), Ok(mut s)) => {
+            let source = if matches!(s.body, StreamBody::Live { .. }) { observe::Source::Network } else { observe::Source::Local };
+            t.respond(&s.url, s.status, &s.headers, source);
+            s.observed = Some(observe::Live(t.clone()));
+            Ok(s)
+        }
+    }
+}
+
+fn open_streaming(req: &Request) -> Result<StreamingResponse, NetError> {
     let started = std::time::Instant::now();
     let reason = |s: u16| reqwest::StatusCode::from_u16(s).ok().and_then(|c| c.canonical_reason()).unwrap_or("").to_owned();
     let whole = |url: Url, status: u16, headers: Vec<(String, String)>, body: Vec<u8>| StreamingResponse {
@@ -686,6 +766,7 @@ pub fn request_streaming(req: &Request) -> Result<StreamingResponse, NetError> {
         started,
         received: 0,
         recorded: None,
+        observed: None,
     };
     match req.url.scheme() {
         "chrome-extension" => {
@@ -737,6 +818,7 @@ pub fn request_streaming(req: &Request) -> Result<StreamingResponse, NetError> {
         started,
         received: 0,
         recorded: replay::recording().then(Vec::new),
+        observed: None,
     })
 }
 

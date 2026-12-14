@@ -12,10 +12,12 @@
 //! Domains are served where their data lives: Runtime, Log and the console
 //! by an agent in the page's script context (`chrominos-js`'s prelude); DOM,
 //! CSS, Overlay and Page here, on the page's thread, through a [`Backend`]
-//! the browser supplies.
+//! the browser supplies; Network from `chrominos-net`'s observers for the
+//! tab's network context (ADR-0072).
 
 pub mod client;
 mod dom;
+mod network;
 mod session;
 pub mod ws;
 
@@ -52,6 +54,13 @@ pub trait Backend: Send + Sync + 'static {
     fn navigate(&self, target: &str, url: &str);
     /// Reloads the tab (Page.reload).
     fn reload(&self, target: &str);
+    /// The network context the tab's requests are made in
+    /// ([`chrominos_net::observe`]), for the Network domain; `None` when
+    /// they cannot be observed. By default the target id read as a
+    /// hexadecimal tab id, as the browser writes target ids.
+    fn network_context(&self, target: &str) -> Option<u64> {
+        u64::from_str_radix(target, 16).ok()
+    }
     /// Page.printToPDF: `page` (on its thread) printed with Chrome's
     /// parameters, as PDF bytes.
     ///

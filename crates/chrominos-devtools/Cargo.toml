@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 chrominos-engine.workspace = true
 chrominos-dom.workspace = true
+chrominos-net.workspace = true
 serde_json.workspace = true
 ring.workspace = true
 url.workspace = true

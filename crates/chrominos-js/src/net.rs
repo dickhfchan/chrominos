@@ -158,7 +158,8 @@ impl Requests {
     /// A text body is sent as UTF-8; a binary one is a string of chars
     /// U+0000–U+00FF, one per byte (ArrayBuffer, typed array and Blob
     /// bodies). `credentials` is `"omit"`, `"same-origin"` (the default)
-    /// or `"include"`.
+    /// or `"include"`; a seventh, `"xhr"`, says an `XMLHttpRequest` made
+    /// it (DevTools lists it as XHR, ADR-0072).
     pub(crate) fn start(&mut self, base: Option<&Url>, args: &[HostValue]) -> HostValue {
         let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
         let Ok(url) = Url::parse(&s(1)) else { return HostValue::Null };
@@ -209,7 +210,13 @@ impl Requests {
         let req = chrominos_net::Request { method, url: url.clone(), headers, body, credentials };
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let (f, c) = (Arc::clone(&flow), Arc::clone(&cancel));
-        let thread = std::thread::spawn(move || stream(&req, &f, &c));
+        let kind = if args.get(6).is_some_and(|v| v.as_str() == "xhr") {
+            chrominos_net::observe::Kind::Xhr
+        } else {
+            chrominos_net::observe::Kind::Fetch
+        };
+        let thread =
+            std::thread::spawn(chrominos_net::observe::carry(move || chrominos_net::observe::with_kind(kind, || stream(&req, &f, &c))));
         HostValue::Number(f64::from(self.add(Entry {
             url,
             flow,
@@ -237,7 +244,7 @@ impl Requests {
         let u = url.clone();
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let f = Arc::clone(&flow);
-        let thread = std::thread::spawn(move || {
+        let thread = std::thread::spawn(chrominos_net::observe::carry(move || {
             let r = chrominos_net::preload_wait(&u, chrominos_net::Priority::High);
             let mut f = lock(&f);
             match r {
@@ -257,7 +264,7 @@ impl Requests {
                     f.end = Some(Err(e.to_string()));
                 }
             }
-        });
+        }));
         HostValue::Number(f64::from(self.add(Entry {
             url,
             flow,

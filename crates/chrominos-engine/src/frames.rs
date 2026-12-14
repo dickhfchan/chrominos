@@ -607,13 +607,13 @@ fn spawn_load(
 ) -> JoinHandle<Option<Page>> {
     std::thread::Builder::new()
         .name("frame-load".into())
-        .spawn(move || {
+        .spawn(chrominos_net::observe::carry(move || {
             crate::script::FRAMED.with(|f| *f.borrow_mut() = Some(name));
             crate::script::FRAME_PARENT.with(|f| *f.borrow_mut() = parent.map(|u| u.origin().ascii_serialization()));
             let mut page = Page::load_navigation(&url, None, &nav, size, |_| {}).ok()?;
             page.frame_depth = depth;
             page.sync_frames();
             Some(page)
-        })
+        }))
         .expect("spawn frame loader")
 }

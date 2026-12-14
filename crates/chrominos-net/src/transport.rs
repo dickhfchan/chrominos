@@ -93,6 +93,10 @@ fn client() -> &'static reqwest::Client {
 pub(crate) struct Open {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// `h2` or `http/1.1`, as DevTools names them.
+    pub protocol: &'static str,
+    /// The server's address.
+    pub remote: Option<std::net::SocketAddr>,
     resp: reqwest::Response,
 }
 
@@ -147,7 +151,14 @@ pub(crate) fn open(method: &str, url: &Url, headers: &[(String, String)], body: 
         }
         let headers =
             resp.headers().iter().map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
-        Ok(Open { status, headers, resp })
+        let protocol = match resp.version() {
+            reqwest::Version::HTTP_2 => "h2",
+            reqwest::Version::HTTP_3 => "h3",
+            reqwest::Version::HTTP_10 => "http/1.0",
+            _ => "http/1.1",
+        };
+        let remote = resp.remote_addr();
+        Ok(Open { status, headers, protocol, remote, resp })
     })
 }
 

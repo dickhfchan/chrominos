@@ -5048,7 +5048,7 @@
       const req = this.__req;
       const b = req.method === 'GET' || req.method === 'HEAD' ? null : bodyText(body, req.headers);
       // withCredentials: cookies on cross-origin requests too (XHR §3.5.4).
-      this.__id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(b), this.withCredentials ? 'include' : 'same-origin');
+      this.__id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(b), this.withCredentials ? 'include' : 'same-origin', 'xhr');
       const gen = this.__gen;
       if (!req.async) { this.__deliver(gen); return; }
       this.__event('loadstart');
@@ -5331,7 +5331,10 @@
     get origin() { return this.protocol === 'file:' ? 'file://' : part('origin', 'null'); },
     assign(v) { navigate(v); },
     replace(v) { navigate(v); },
-    reload() { H('navigate', href); },
+    reload() {
+      if (H('fullStacks')) H('log', 'info', `reload ${href} from ${new Error().stack.replace(/\s+/g, ' ')}`);
+      H('navigate', href);
+    },
     toString() { return href; },
   };
   // Session history of this document (HTML §7.4.3–7.4.4). Traversal to

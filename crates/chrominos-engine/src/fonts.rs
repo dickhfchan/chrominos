@@ -141,12 +141,12 @@ pub(crate) fn load_web_fonts(sheets: &[std::sync::Arc<Stylesheet>], env: &MediaE
         let handles: Vec<_> = rules
             .iter()
             .map(|rule| {
-                scope.spawn(move || {
+                scope.spawn(chrominos_net::observe::carry(move || {
                     rule.sources.iter().find_map(|src| match src {
                         FontFaceSource::Url { url, format } if worth_fetching(url, format.as_deref()) => load_url(url),
                         _ => None, // `local()` is not supported yet
                     })
-                })
+                }))
             })
             .collect();
         handles.into_iter().map(|h| h.join().ok().flatten()).collect()

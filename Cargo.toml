@@ -33,20 +33,25 @@ chrominos-text = { path = "crates/chrominos-text" }
 chrominos-layout = { path = "crates/chrominos-layout" }
 chrominos-gfx = { path = "crates/chrominos-gfx" }
 chrominos-gpu = { path = "crates/chrominos-gpu" }
+chrominos-webgl = { path = "crates/chrominos-webgl" }
+chrominos-webgpu = { path = "crates/chrominos-webgpu" }
 chrominos-paint = { path = "crates/chrominos-paint" }
 chrominos-net = { path = "crates/chrominos-net" }
 chrominos-media = { path = "crates/chrominos-media" }
 chrominos-js = { path = "crates/chrominos-js" }
 chrominos-engine = { path = "crates/chrominos-engine" }
 chrominos-ui = { path = "crates/chrominos-ui" }
+chrominos-devtools = { path = "crates/chrominos-devtools" }
 
 # Third-party crates
 clap = { version = "4.6", features = ["derive"] }
 fontdb = "0.24"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 miniz_oxide = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 httpdate = "1"
-rquickjs = "0.15"
+rquickjs = { version = "0.15", features = ["loader"] }
 # Chrome's JavaScript engine (ADR-0030); a prebuilt static library is
 # downloaded at build time.
 v8 = "158"

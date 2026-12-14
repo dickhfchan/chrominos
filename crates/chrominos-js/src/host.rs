@@ -58,8 +58,41 @@ pub(crate) struct Host {
     pub pending: Vec<NodeId>,
     /// The script being run (`document.currentScript`).
     pub current_script: Option<NodeId>,
+    /// The document's parser while it parses incrementally (ADR-0067):
+    /// the load's own, or a script-created one after `document.open`.
+    pub(crate) parser: Option<chrominos_html::IncrementalParser>,
+    /// Whether the load drives `parser` (it runs the external scripts the
+    /// parser stops at); otherwise `document.write` runs them itself.
+    pub(crate) parser_driven: bool,
+    /// An external script `document.write` added, which blocks the
+    /// parser until the load runs it (HTML's "pending parsing-blocking
+    /// script").
+    pub(crate) parser_pending: Option<NodeId>,
+    /// `defer` and `async` external scripts the parser has reached.
+    pub(crate) parser_deferred: Vec<NodeId>,
+    pub(crate) parser_async: Vec<NodeId>,
+    /// The document's import map (ADR-0068).
+    pub(crate) import_map: crate::modules::ImportMap,
+    /// HTML's ignore-destructive-writes counter: while an external script
+    /// runs, `document.write` without an insertion point does nothing.
+    pub(crate) ignore_destructive_writes: u32,
     /// Console messages and uncaught errors, in order.
     pub console: Vec<String>,
+    /// DevTools protocol messages (replies and events) for the embedder
+    /// (ADR-0041), handed over with each task's outcome.
+    pub(crate) devtools_out: Vec<String>,
+    /// Log entries (Log.entryAdded) kept until DevTools enables the Log
+    /// domain, as Chrome keeps them (the last 1000).
+    devtools_log: std::collections::VecDeque<String>,
+    /// Whether DevTools has the Log domain enabled.
+    devtools_log_on: bool,
+    /// The document is one of the browser's own pages (loaded from a
+    /// `chrominos:` URL): it gets `chrominos.send` (ADR-0042).
+    webui: bool,
+    /// Extension mail and content scripts waiting for the prelude to take
+    /// them (`__extMail()`, `__extInject()` take no arguments, so a page
+    /// calling them cannot pass its own).
+    pub(crate) ext_queue: std::collections::VecDeque<String>,
     /// Print console output to stderr as it happens.
     pub echo: bool,
     /// The script and page time limits of this context, which the workers
@@ -91,6 +124,7 @@ pub(crate) struct Host {
     pub(crate) inline_run: usize,
     /// In-flight `fetch()` / `XMLHttpRequest` requests.
     net: crate::net::Requests,
+    sockets: crate::websocket::Sockets,
     /// The latest navigation script asked for (performed by the embedder).
     pub navigation: Option<crate::Navigation>,
     /// Focus moved by script (`el.focus()`, `el.blur()` gives `Some(None)`).
@@ -170,51 +204,8 @@ impl Host {
     }
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
-        Self {
-            doc,
-            base,
-            viewport,
-            started: HashSet::new(),
-            pending: Vec::new(),
-            current_script: None,
-            console: Vec::new(),
-            echo,
-            limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget),
-            net: crate::net::Requests::default(),
-            navigation: None,
-            focus_request: None,
-            dirty: false,
-            url_change: None,
-            fragment_scroll: false,
-            live: false,
-            framed: false,
-            parent_origin: None,
-            window_name: String::new(),
-            outbox: Vec::new(),
-            ctx: 0,
-            worker: None,
-            workers: Vec::new(),
-            time_zone: None,
-            canvas: crate::canvas::Canvases::default(),
-            layout: None,
-            media: None,
-            laid_out: None,
-            computed: HashMap::new(),
-            svg_made: HashSet::new(),
-            seen: None,
-            scrolls: std::collections::HashMap::new(),
-            invalidated_by: None,
-            inline_ready: Vec::new(),
-            inline_run: 0,
-            transition_starts: Vec::new(),
-            wants_transitions: true,
-            style_stale: false,
-            next_style_check: std::time::Instant::now(),
-            style_checked_at: f64::NEG_INFINITY,
-            free_style_checks: 64,
-            base_cache: None,
-            seen_view: None,
-        }
+        let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -379,6 +370,27 @@ impl Host {
         self.net.busy() && self.net.worth_waiting(hold)
     }
 
+    /// A Log.entryAdded for DevTools: sent if the Log domain is on, else
+    /// kept for when it is.
+    pub(crate) fn log_entry(&mut self, level: &str, text: &str) {
+        let level = match level {
+            "warn" => "warning",
+            "error" => "error",
+            "debug" => "verbose",
+            _ => "info",
+        };
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+        let m = serde_json::json!({"method": "Log.entryAdded", "params": {"entry": {"source": "javascript", "level": level, "text": text, "timestamp": ms}}}).to_string();
+        if self.devtools_log_on {
+            self.devtools_out.push(m);
+        } else {
+            if self.devtools_log.len() >= 1000 {
+                self.devtools_log.pop_front();
+            }
+            self.devtools_log.push_back(m);
+        }
+    }
+
     pub(crate) fn log(&mut self, line: String) {
         if self.echo {
             // With the messaging trace on, say which context logged it.
@@ -498,6 +510,32 @@ impl Host {
             "byId" => {
                 let want = s(0);
                 opt(self.doc.descendants(self.doc.root()).find(|&n| self.doc.node(n).as_element().and_then(|e| e.id()) == Some(&want)))
+            }
+            // Window's named properties (HTML §7.2.2.3): the document's
+            // elements with this id, and embed, form, img and object
+            // elements with this name, in tree order; then the iframes
+            // whose name it is (their windows win). One walk, as a lookup
+            // that misses runs for every global name not found elsewhere.
+            "named" => {
+                let want = s(0);
+                if want.is_empty() {
+                    return HostValue::Null;
+                }
+                let (mut found, mut frames) = (Vec::new(), Vec::new());
+                for n in self.doc.descendants(self.doc.root()) {
+                    let Some(e) = self.doc.node(n).as_element() else { continue };
+                    let name = e.attr("name") == Some(want.as_str());
+                    if name && e.local_name == "iframe" {
+                        frames.push(n);
+                    }
+                    if e.id() == Some(want.as_str()) || (name && matches!(e.local_name.as_str(), "embed" | "form" | "img" | "object")) {
+                        found.push(n);
+                    }
+                }
+                if found.is_empty() && frames.is_empty() {
+                    return HostValue::Null;
+                }
+                HostValue::Array(vec![ids(found), ids(frames)])
             }
             "qsa" => {
                 let (Some(scope), Some(sels)) = (self.node(arg(0)), parse_selectors(&s(1))) else { return HostValue::Null };
@@ -725,6 +763,7 @@ impl Host {
                     if let NodeData::Element(e) = self.doc.data_mut(n) {
                         e.set_attr(&name, &s(2));
                     }
+                    self.selected_attr_changed(n, &name);
                 }
                 HostValue::Undefined
             }
@@ -734,6 +773,7 @@ impl Host {
                     if let NodeData::Element(e) = self.doc.data_mut(n) {
                         e.remove_attr(&name);
                     }
+                    self.selected_attr_changed(n, &name);
                 }
                 HostValue::Undefined
             }
@@ -808,6 +848,83 @@ impl Host {
                 id(clone_node(&mut self.doc, n, deep))
             }),
             "currentScript" => opt(self.current_script),
+            // Option selectedness (HTML §4.10.10, kept on the document so
+            // layout, `:checked` and form submission read it too).
+            "selectedOptions" => self.node(arg(0)).map_or(HostValue::Array(Vec::new()), |s| HostValue::Array(self.doc.selected_options(s).into_iter().map(id).collect())),
+            "optionSelected" => HostValue::Bool(self.node(arg(0)).is_some_and(|o| self.doc.option_selected(o))),
+            "setOptionSelected" => {
+                if let Some(o) = self.node(arg(0)) {
+                    self.doc.set_option_selected(o, arg(1).is_some_and(HostValue::truthy));
+                    self.dirty = true;
+                }
+                HostValue::Undefined
+            }
+            "selectOnly" => {
+                if let Some(s) = self.node(arg(0)) {
+                    let o = self.node(arg(1));
+                    self.doc.select_only(s, o);
+                    self.dirty = true;
+                }
+                HostValue::Undefined
+            }
+            "resetSelect" => {
+                if let Some(s) = self.node(arg(0)) {
+                    self.doc.reset_select(s);
+                    self.dirty = true;
+                }
+                HostValue::Undefined
+            }
+            // document.write and friends (HTML §8.4, ADR-0067).
+            "parserState" => HostValue::String(
+                match &self.parser {
+                    Some(p) if p.has_insertion_point() => "insert",
+                    _ if self.ignore_destructive_writes > 0 => "ignore",
+                    Some(p) if !p.is_finished() => "ignore",
+                    None if !self.live => "legacy",
+                    _ => "open",
+                }
+                .to_owned(),
+            ),
+            "docWrite" => {
+                let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+                if !p.write(&s(0)) || self.parser_pending.is_some() {
+                    return HostValue::Null;
+                }
+                self.pump_written()
+            }
+            "docWriteResume" => {
+                let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+                p.pop_insertion_point();
+                if self.parser_pending.is_some() {
+                    return HostValue::Null;
+                }
+                self.pump_written()
+            }
+            "docOpen" => {
+                if self.parser.as_ref().is_some_and(|p| !p.is_finished()) {
+                    return HostValue::Bool(false);
+                }
+                // HTML §8.4.1 "document open steps": the document's
+                // children go, and a script-created parser takes input.
+                let root = self.doc.root();
+                let kids: Vec<NodeId> = self.doc.children(root).collect();
+                for k in kids {
+                    self.doc.detach(k);
+                }
+                self.parser = Some(chrominos_html::IncrementalParser::open(true));
+                self.parser_driven = false;
+                self.parser_pending = None;
+                HostValue::Bool(true)
+            }
+            "docClose" => {
+                let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+                if p.is_finished() || self.parser_driven {
+                    return HostValue::Null;
+                }
+                p.close();
+                self.pump_written()
+            }
+            "parserFinished" => HostValue::Bool(self.parser.as_ref().is_none_or(chrominos_html::IncrementalParser::is_finished)),
             // Inline scripts an insertion made ready, for the prelude to
             // run before the inserting call returns.
             "inlineReady" => HostValue::Bool(!self.inline_ready.is_empty()),
@@ -842,12 +959,92 @@ impl Host {
             "log" => {
                 let level = s(0);
                 let msg = s(1);
+                // Messages that are not the page's console calls (those
+                // reach DevTools with their values) are Log entries.
+                if !matches!(args.get(2), Some(HostValue::Bool(true))) {
+                    self.log_entry(&level, &msg);
+                }
                 self.log(format!("console.{level}: {msg}"));
+                HostValue::Undefined
+            }
+            // `chrominos.send` for the browser's own pages, top-level only.
+            "webui" => {
+                let allowed = self.webui && !self.framed;
+                if args.is_empty() {
+                    return HostValue::Bool(allowed);
+                }
+                if !allowed {
+                    return HostValue::Undefined;
+                }
+                let input = serde_json::from_str(&s(1)).unwrap_or_default();
+                HostValue::String(crate::webui::call(&s(0), &input).to_string())
+            }
+            // `chrome.*` for extensions (ADR-0060): the API's script, an
+            // injected stylesheet, or a call answered in `extension_api`.
+            "ext" => match s(0).as_str() {
+                "api" => HostValue::String(crate::extension_api::SOURCE.to_owned()),
+                "take" => self.ext_queue.pop_front().map_or(HostValue::Null, HostValue::String),
+                "sheet" => {
+                    let css = s(1);
+                    if matches!(arg(2), Some(HostValue::Bool(true))) {
+                        if let Some(i) = self.doc.injected_sheets.iter().position(|t| *t == css) {
+                            self.doc.injected_sheets.remove(i);
+                        }
+                    } else {
+                        self.doc.injected_sheets.push(css);
+                    }
+                    self.dirty = true;
+                    self.laid_out = None;
+                    self.style_stale = true;
+                    HostValue::Undefined
+                }
+                "world" => {
+                    crate::extension_api::add_world(self.ctx, &s(1));
+                    HostValue::Undefined
+                }
+                name => {
+                    let input = serde_json::from_str(&s(1)).unwrap_or_default();
+                    match crate::extension_api::call(self.ctx, name, &input) {
+                        serde_json::Value::Null => HostValue::Null,
+                        v => HostValue::String(v.to_string()),
+                    }
+                }
+            },
+            "devtools" => {
+                self.devtools_out.push(s(0));
+                HostValue::Undefined
+            }
+            "devtoolsLog" => {
+                self.devtools_log_on = matches!(args.first(), Some(HostValue::Bool(true)));
+                if self.devtools_log_on {
+                    self.devtools_out.extend(self.devtools_log.drain(..));
+                } else if matches!(args.first(), Some(HostValue::String(c)) if c == "clear") {
+                    self.devtools_log.clear();
+                }
+                HostValue::Undefined
+            }
+            "print" => {
+                // Chrome opens print preview after the task; a later
+                // navigation in the same task wins.
+                if self.navigation.is_none() {
+                    self.navigation = Some(crate::Navigation::Print);
+                }
                 HostValue::Undefined
             }
             "navigate" => {
                 if let Ok(u) = Url::parse(&s(0)) {
                     self.navigation = Some(crate::Navigation::Url(u));
+                }
+                HostValue::Undefined
+            }
+            "download" => {
+                let from = self.base.clone();
+                if let Ok(u) = Url::parse(&s(0)) {
+                    // Chrome honours `download` only for the document's
+                    // origin, `data:` and `blob:` (else it navigates).
+                    let same = matches!(u.scheme(), "data" | "blob") || from.as_ref().is_some_and(|f| f.origin() == u.origin() || (f.scheme() == "file" && u.scheme() == "file"));
+                    let name = Some(s(1).trim().to_owned()).filter(|n| !n.is_empty());
+                    self.navigation = Some(if same { crate::Navigation::Download(u, name) } else { crate::Navigation::Url(u) });
                 }
                 HostValue::Undefined
             }
@@ -892,7 +1089,7 @@ impl Host {
             "mediaMatches" => {
                 let tokens = chrominos_css::tokenizer::tokenize(&s(0));
                 #[allow(clippy::cast_possible_truncation)]
-                let env = chrominos_css::MediaEnvironment { width: self.viewport.0 as f32, height: self.viewport.1 as f32 };
+                let env = chrominos_css::MediaEnvironment { width: self.viewport.0 as f32, height: self.viewport.1 as f32, print: false };
                 HostValue::Bool(chrominos_css::MediaQueryList::parse(&tokens).matches(&env))
             }
             "resolve" => {
@@ -910,6 +1107,10 @@ impl Host {
             "netHead" => self.net.head(self.base.as_ref(), args),
             "netRead" => self.net.read(args),
             "netAbort" => self.net.abort(args),
+            "wsOpen" => self.sockets.open(self.base.as_ref(), args),
+            "wsSend" => self.sockets.send(args),
+            "wsClose" => self.sockets.close(args),
+            "wsPoll" => self.sockets.poll(args),
             "framed" => HostValue::Bool(self.framed),
             op if op.starts_with("crypto") => crate::crypto::call(op, args),
             "compress" | "decompress" => crate::compression::call(op, args),
@@ -1059,7 +1260,8 @@ impl Host {
             // ---- workers and transferred ports (see crate::mail) ----
             "isWorker" => HostValue::Bool(self.worker.is_some()),
             "workerName" => HostValue::String(self.worker.as_ref().map(|w| w.name.clone()).unwrap_or_default()),
-            // workerStart(url, source|null, name): the new worker's id.
+            "workerModule" => HostValue::Bool(self.worker.as_ref().is_some_and(|w| w.module)),
+            // workerStart(url, source|null, name, module): the new worker's id.
             "workerStart" => {
                 crate::mail::trace(|| {
                     format!(
@@ -1071,7 +1273,7 @@ impl Host {
                 let Ok(url) = Url::parse(&s(0)) else { return HostValue::Null };
                 let source = arg(1).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
                 let ctx = crate::mail::new_context();
-                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), self.echo, self.limits));
+                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), arg(3).is_some_and(HostValue::truthy), self.echo, self.limits));
                 HostValue::Number(ctx as f64)
             }
             "workerPost" => {
@@ -1294,6 +1496,35 @@ impl Host {
                 self.dirty = true;
                 HostValue::Undefined
             }
+            // WebGL (FR-WEBGL-1): gl(canvas, op, ...args) on the canvas's context.
+            "gl" => {
+                let r = match self.node(args.first()).map(NodeId::index) {
+                    Some(node) => self.canvas.gl(node, args.get(1..).unwrap_or(&[])),
+                    None => HostValue::Null,
+                };
+                self.dirty |= self.canvas.has_changes();
+                r
+            }
+            "webglSource" => HostValue::String(crate::WEBGL.to_owned()),
+            "gpu" => {
+                // args: op, then its arguments; the canvas operations name a
+                // canvas node first, copyExternal its source's second.
+                let op = args.first().map(|v| v.as_str().into_owned()).unwrap_or_default();
+                let node = match op.as_str() {
+                    "configure" | "unconfigure" | "currentTexture" | "present" => self.node(args.get(1)).map(NodeId::index),
+                    _ => None,
+                };
+                let mut a = args.to_vec();
+                if op == "copyExternal"
+                    && let Some(n) = self.node(args.get(2)).map(NodeId::index)
+                {
+                    a[2] = HostValue::Number(n as f64);
+                }
+                let r = self.canvas.gpu(node, &a);
+                self.dirty |= self.canvas.has_changes();
+                r
+            }
+            "webgpuSource" => HostValue::String(crate::WEBGPU.to_owned()),
             // Canvas 2D (canvas.rs). Most operations take the canvas element
             // first; a few need no canvas.
             "cvColor" | "cvFont" | "cvFontParts" | "cvInPath" | "cvInStroke" | "cvMeasure" => self.canvas.call(op, None, args),
@@ -1395,6 +1626,64 @@ impl Host {
         self.started.extend(scripts);
     }
 
+    /// An option's `selected` attribute moves its selectedness unless
+    /// script has made it dirty.
+    fn selected_attr_changed(&mut self, n: NodeId, name: &str) {
+        if name == "selected" && self.doc.node(n).as_element().is_some_and(|e| e.local_name == "option") {
+            self.doc.option_attribute_changed(n);
+        }
+    }
+
+    /// Parses what `document.write` inserted, up to the insertion point
+    /// (to the end, once a script-created parser is closed). Stops at an
+    /// inline script, returning `[id, text]` for the prelude to run before
+    /// `write` returns (with the insertion point after it, until
+    /// `docWriteResume`); at an external one, which blocks the parser until
+    /// the load runs it, or runs now (fetched) in a script-created parser.
+    fn pump_written(&mut self) -> HostValue {
+        loop {
+            let Some(p) = self.parser.as_mut() else { return HostValue::Null };
+            let bounded = p.insertion_point().is_some();
+            let chrominos_html::Pause::Script(n) = p.pump(&mut self.doc, bounded) else { return HostValue::Null };
+            self.started.insert(n);
+            if !crate::is_classic_script(&self.doc, n) {
+                // A written module script runs after parsing, as a parsed
+                // one does (ADR-0068).
+                if self.parser_driven && crate::script_kind(&self.doc, n) == crate::ScriptKind::Module {
+                    let async_ = self.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
+                    if async_ { self.parser_async.push(n) } else { self.parser_deferred.push(n) }
+                }
+                continue;
+            }
+            let src = crate::script_source(&self.doc, n, self.base.as_ref());
+            let text = match src {
+                None => self.doc.text_content(n),
+                Some(Err(())) => continue,
+                Some(Ok(url)) => {
+                    if self.parser_driven {
+                        if crate::is_deferred(&self.doc, n) {
+                            let async_ = self.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
+                            if async_ { self.parser_async.push(n) } else { self.parser_deferred.push(n) }
+                        } else {
+                            self.parser_pending = Some(n);
+                            return HostValue::Null;
+                        }
+                        continue;
+                    }
+                    match crate::fetch(&url) {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if let Some(p) = self.parser.as_mut() {
+                p.push_insertion_point();
+            }
+            #[allow(clippy::cast_precision_loss)]
+            return HostValue::Array(vec![HostValue::Number(n.index() as f64), HostValue::String(text)]);
+        }
+    }
+
     /// Queues connected, not-yet-started scripts in `n`'s subtree (HTML
     /// "prepare the script element" on insertion).
     fn queue_scripts(&mut self, n: NodeId) {
@@ -1483,7 +1772,7 @@ fn clone_node(doc: &mut Document, node: NodeId, deep: bool) -> NodeId {
 }
 
 /// HTML fragment serialization (HTML §13.3), simplified: no namespaces.
-fn serialize(doc: &Document, n: NodeId, out: &mut String) {
+pub(crate) fn serialize(doc: &Document, n: NodeId, out: &mut String) {
     match &doc.node(n).data {
         NodeData::Element(e) if e.local_name == FRAGMENT => {
             for c in doc.children(n).collect::<Vec<_>>() {
@@ -1493,7 +1782,7 @@ fn serialize(doc: &Document, n: NodeId, out: &mut String) {
         NodeData::Element(e) => {
             let _ = write!(out, "<{}", e.local_name);
             for a in &e.attributes {
-                let _ = write!(out, " {}=\"{}\"", a.name, a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;"));
+                let _ = write!(out, " {}=\"{}\"", a.name, a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;").replace('<', "&lt;").replace('>', "&gt;"));
             }
             out.push('>');
             if chrominos_html::VOID_ELEMENTS.contains(&e.local_name.as_str()) {

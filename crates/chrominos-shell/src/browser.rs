@@ -13,6 +13,20 @@ use chrominos_ui::{BrowserUi, TabModel};
 /// The built-in new-tab page.
 pub const NEW_TAB_URL: &str = "chrominos://newtab/";
 
+/// chrominos://settings: Settings, with Delete browsing data (ADR-0042).
+const SETTINGS_HTML: &str = include_str!("webui/settings.html");
+const PRINT_HTML: &str = include_str!("webui/print.html");
+/// `chrominos://downloads` (ADR-0043).
+const DOWNLOADS_HTML: &str = include_str!("webui/downloads.html");
+/// `chrominos://history` (ADR-0044).
+const HISTORY_HTML: &str = include_str!("webui/history.html");
+const HELP_HTML: &str = include_str!("webui/help.html");
+const WHATS_NEW_HTML: &str = include_str!("webui/whats_new.html");
+const FEEDBACK_HTML: &str = include_str!("webui/feedback.html");
+/// `chrominos://bookmarks` (ADR-0046).
+const BOOKMARKS_HTML: &str = include_str!("webui/bookmarks.html");
+const EXTENSIONS_HTML: &str = include_str!("webui/extensions.html");
+
 const NEW_TAB_HTML: &str = r#"<!DOCTYPE html>
 <html><head><title>New Tab</title>
 <style>
@@ -45,18 +59,67 @@ pub struct LoadRequest {
     pub context: chrominos_engine::NavigationContext,
 }
 
+/// Why a load gave no page.
+#[derive(Debug)]
+pub enum Failure {
+    /// It failed: the error page says why.
+    Error(String),
+    /// Its response is a download, for the download manager
+    /// (`chrominos_net::download::take`, ADR-0043).
+    Download(u64),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Error(e) => f.write_str(e),
+            Self::Download(_) => f.write_str("the response is a download"),
+        }
+    }
+}
+
 /// Executes a load request (blocking). Run on a background thread.
-pub fn execute(req: &LoadRequest) -> Result<Page, String> {
+///
+/// # Errors
+/// As [`execute_progressive`].
+pub fn execute(req: &LoadRequest) -> Result<Page, Failure> {
     execute_progressive(req, |_| {})
 }
 
 /// [`execute`], handing an early preview (the page before its scripts,
 /// images and web fonts finish) to `first_paint` while it loads.
-pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Send) -> Result<Page, String> {
+///
+/// # Errors
+/// A failed load, or a response that is a download.
+pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Send) -> Result<Page, Failure> {
     if req.url.scheme() == "chrominos" {
-        return Ok(Page::from_html(NEW_TAB_HTML, Some(req.url.clone()), req.viewport));
+        return Ok(internal_page(&req.url, req.viewport));
     }
-    Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| e.to_string())
+    Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| match e {
+        chrominos_engine::EngineError::Net(chrominos_net::NetError::Download(id)) => Failure::Download(id),
+        e => Failure::Error(e.to_string()),
+    })
+}
+
+/// One of the browser's own pages (`chrominos://`, Chrome's WebUI,
+/// ADR-0042).
+#[must_use]
+pub fn internal_page(url: &Url, viewport: Viewport) -> Page {
+    let html = match url.host_str() {
+        Some("settings") => SETTINGS_HTML,
+        Some("downloads") => DOWNLOADS_HTML,
+        Some("history") => HISTORY_HTML,
+        Some("help") => HELP_HTML,
+        Some("whats-new") => WHATS_NEW_HTML,
+        Some("feedback") => FEEDBACK_HTML,
+        Some("bookmarks") => BOOKMARKS_HTML,
+        Some("extensions") => EXTENSIONS_HTML,
+        Some("newtab") => NEW_TAB_HTML,
+        // Only as the print preview of a tab (`Browser::print`).
+        Some("print") => return error_page(url, "ERR_INVALID_URL", viewport),
+        _ => return error_page(url, "ERR_INVALID_URL", viewport),
+    };
+    Page::from_html(html, Some(url.clone()), viewport)
 }
 
 /// An error page for a failed navigation.
@@ -98,6 +161,9 @@ pub struct Tab {
     pub favicon: Option<std::sync::Arc<chrominos_gfx::Bitmap>>,
     /// The navigation whose page `favicon` belongs to.
     favicon_nav: u64,
+    /// While the print preview shows in the tab's place (ADR-0049): the
+    /// document's page, held aside, and where it was scrolled.
+    pub printing: Option<(PageHost, f32)>,
 }
 
 impl Tab {
@@ -112,7 +178,7 @@ impl Tab {
     /// the address bar follows the page.
     pub fn sync_url_from_page(&mut self) {
         let Some(u) = self.page.as_ref().and_then(|h| h.view().url.clone()) else { return };
-        if self.loading {
+        if self.loading || self.printing.is_some() {
             return; // the page is a preview or about to be replaced
         }
         if let Some(cur) = self.history.get_mut(self.index)
@@ -125,7 +191,10 @@ impl Tab {
     /// The title shown in the tab strip.
     #[must_use]
     pub fn title(&self) -> String {
-        let t = self.page.as_ref().map(|h| h.view().title.clone()).unwrap_or_default();
+        // While printing, the document's (the preview is not a page of
+        // the tab's own, as in Chrome).
+        let page = self.printing.as_ref().map(|(h, _)| h).or(self.page.as_ref());
+        let t = page.map(|h| h.view().title.clone()).unwrap_or_default();
         if !t.is_empty() {
             return t;
         }
@@ -157,6 +226,9 @@ pub struct Browser {
     /// Page zoom: CSS px are drawn this many window px (Chrome's zoom
     /// levels, `zoom::ZOOM_LEVELS`).
     pub zoom: f32,
+    /// The default page zoom (Settings › Appearance, ADR-0048): where ⌘0
+    /// goes.
+    pub default_zoom: f32,
     next_id: u64,
     /// Where pages' threads send their events.
     sink: Sink,
@@ -169,7 +241,7 @@ impl Browser {
     /// Creates a browser with no tabs; call [`Browser::new_tab`].
     #[must_use]
     pub fn new(viewport: Viewport) -> Self {
-        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink() }
+        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, default_zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink() }
     }
 
     /// Sends pages' events (from their threads) to `sink`, for pages
@@ -207,19 +279,7 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab {
-            id,
-            page: None,
-            history: Vec::new(),
-            index: 0,
-            scroll_y: 0.0,
-            loading: false,
-            pending_nav: 0,
-            pending_url: None,
-            previewing: false,
-            favicon: None,
-            favicon_nav: 0,
-        });
+        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, pending_url: None, previewing: false, favicon: None, favicon_nav: 0, printing: None });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
     }
@@ -228,6 +288,9 @@ impl Browser {
     pub fn close_tab(&mut self, i: usize) -> bool {
         if i >= self.tabs.len() {
             return true;
+        }
+        if self.tabs[i].printing.is_some() {
+            crate::print::end();
         }
         self.tabs.remove(i);
         if self.tabs.is_empty() {
@@ -240,6 +303,9 @@ impl Browser {
     }
 
     fn request(&mut self, url: Url) -> LoadRequest {
+        // Navigating ends a print preview (Chrome closes it).
+        let active = self.tabs[self.active].id;
+        self.end_print(active);
         let nav_id = self.alloc_id();
         let viewport = self.viewport;
         let tab = &mut self.tabs[self.active];
@@ -384,6 +450,46 @@ impl Browser {
         Some(self.request(url))
     }
 
+    /// Opens the print preview over the active tab (⌘P, ADR-0049): the
+    /// tab's page is held aside and `chrominos://print` shows in its place.
+    /// `begin` gets a handle to the document's page before the preview
+    /// loads (its script asks for the pages at once). Returns `false`
+    /// when there is nothing to print (no page yet, a load under way, or
+    /// already printing).
+    pub fn print(&mut self, begin: impl FnOnce(crate::renderer::PageHandle)) -> bool {
+        let viewport = self.viewport;
+        let sink = self.sink.clone();
+        let tab = &mut self.tabs[self.active];
+        if tab.printing.is_some() || tab.loading {
+            return false;
+        }
+        let Some(doc) = tab.page.take() else { return false };
+        begin(doc.handle());
+        let url = Url::parse("chrominos://print/").expect("valid");
+        let preview = Page::from_html(PRINT_HTML, Some(url), viewport);
+        tab.page = Some(PageHost::new(preview, sink));
+        tab.printing = Some((doc, tab.scroll_y));
+        tab.scroll_y = 0.0;
+        true
+    }
+
+    /// Closes tab `tab_id`'s print preview: its page comes back as it was.
+    /// Returns whether it was printing.
+    pub fn end_print(&mut self, tab_id: u64) -> bool {
+        let viewport = self.viewport;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return false };
+        let Some((doc, scroll)) = tab.printing.take() else { return false };
+        crate::print::end();
+        // The document may have been laid out for a window size since.
+        doc.send(move |p, _| {
+            p.set_viewport(viewport);
+            PageAction::Ignored
+        });
+        tab.page = Some(doc);
+        tab.scroll_y = scroll;
+        true
+    }
+
     /// Shows an early preview of navigation `nav_id` while it keeps
     /// loading (Chrome's first paint). Returns whether it was applied.
     pub fn preview(&mut self, tab_id: u64, nav_id: u64, mut page: Page) -> bool {
@@ -406,6 +512,25 @@ impl Browser {
         }
         tab.page = Some(PageHost::new(page, self.sink.clone()));
         tab.previewing = true;
+        true
+    }
+
+    /// Navigation `nav_id` turned out to be a download: the tab stays on
+    /// the page it shows and its history as it was, as in Chrome (a
+    /// download commits no navigation). Returns whether it was the tab's
+    /// current navigation.
+    pub fn abandon(&mut self, tab_id: u64, nav_id: u64, url: &Url) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return false };
+        if tab.pending_nav != nav_id {
+            return false;
+        }
+        tab.loading = false;
+        tab.pending_url = None;
+        let shown = tab.page.as_ref().and_then(|h| h.view().url.clone());
+        if tab.index > 0 && tab.history.get(tab.index) == Some(url) && shown.as_ref() != Some(url) {
+            tab.history.truncate(tab.index);
+            tab.index -= 1;
+        }
         true
     }
 
@@ -448,10 +573,25 @@ impl Browser {
         true
     }
 
+    /// Task manager › End process on a tab (ADR-0052): its page (and the
+    /// page's thread) ends, and Chrome's "Aw, Snap!" page takes its place
+    /// at the same URL; Reload loads it again.
+    pub fn end_tab_page(&mut self, tab_id: u64) {
+        let viewport = self.viewport;
+        let sink = self.sink.clone();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
+        let title = tab.title();
+        let page = crate::task_manager::ended_page(tab.url(), &title, viewport);
+        tab.printing = None;
+        tab.loading = false;
+        tab.scroll_y = 0.0;
+        tab.page = Some(PageHost::new(page, sink));
+    }
+
     /// The next zoom level in or out (`steps` = 1 or -1), or 100%.
     pub fn step_zoom(&mut self, steps: i32) {
         self.zoom = if steps == 0 {
-            1.0
+            self.default_zoom
         } else {
             let i = ZOOM_LEVELS.iter().position(|&z| (z - self.zoom).abs() < 0.01).unwrap_or(7);
             #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
@@ -481,6 +621,28 @@ impl Browser {
     }
 
     /// Activates tab `i`.
+    /// Shows a page of Settings (`chrominos://settings/<page>`) as Chrome's
+    /// `ShowSingletonTabOverwritingNTP` does: in the Settings tab if one is
+    /// open, else in the active tab if it shows the New Tab page, else in a
+    /// new tab.
+    pub fn show_settings(&mut self, url: Url) -> LoadRequest {
+        self.show_singleton(url)
+    }
+
+    /// Shows the browser page `url` in the tab that already shows that
+    /// page (same host), else as [`Browser::show_settings`] describes.
+    pub fn show_singleton(&mut self, url: Url) -> LoadRequest {
+        let settings = self.tabs.iter().position(|t| t.url().is_some_and(|u| u.scheme() == "chrominos" && u.host_str() == url.host_str()));
+        if let Some(i) = settings {
+            self.select(i);
+            return self.navigate(url);
+        }
+        if self.active_tab().url().is_none_or(|u| u.as_str() == NEW_TAB_URL) {
+            return self.navigate(url);
+        }
+        self.new_tab(url)
+    }
+
     pub fn select(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.active = i;
@@ -631,6 +793,25 @@ mod tests {
         assert!(!b.active_tab().can_go_forward());
     }
 
+    // FR-UI-21: a navigation that is a download commits nothing.
+    #[test]
+    fn downloads_leave_the_tab_as_it_was() {
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let r = b.new_tab(url("https://a.test/"));
+        load_now(&mut b, &r);
+        let d = b.navigate(url("https://a.test/file.zip"));
+        assert!(b.active_tab().loading);
+        assert!(b.abandon(d.tab_id, d.nav_id, &d.url));
+        let tab = b.active_tab();
+        assert!(!tab.loading);
+        assert_eq!(tab.url().map(Url::as_str), Some("https://a.test/"));
+        assert!(!tab.can_go_back(), "no history entry for the download");
+        // A superseded navigation is not the tab's to abandon.
+        let first = b.navigate(url("https://a.test/x.zip"));
+        let _second = b.navigate(url("https://a.test/next"));
+        assert!(!b.abandon(first.tab_id, first.nav_id, &first.url));
+    }
+
     #[test]
     fn stale_results_are_dropped() {
         let mut b = Browser::new(Viewport::new(800, 600));
@@ -663,6 +844,20 @@ mod tests {
         let page = Page::from_html("<title>G</title>", Some(url("https://www.google.com/")), r.viewport);
         assert!(b.complete(r.tab_id, r.nav_id, Ok(page), &r.url));
         assert_eq!(b.active_tab().url().map(Url::as_str), Some("https://www.google.com/"));
+    }
+
+    /// Report an issue: Send opens a new GitHub issue with the report in
+    /// its title and body (the URL, no system information unchecked).
+    #[test]
+    fn feedback_send_opens_a_prefilled_issue() {
+        let mut p = internal_page(&url("chrominos://feedback?url=https%3A%2F%2Fa.test%2Fx"), Viewport::new(800, 600));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        p.set_devtools(Some(tx));
+        let js = "document.getElementById('desc').value = 'It broke\\nbadly'; document.getElementById('sys').checked = false; \
+                  document.getElementById('desc').dispatchEvent(new Event('input')); document.getElementById('send').click()";
+        let action = p.devtools_message(serde_json::json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": js}}).to_string());
+        let chrominos_engine::PageAction::Navigate(to) = action else { panic!("{action:?}") };
+        assert_eq!(to.as_str(), "https://github.com/dickhfchan/chrominos/issues/new?title=It%20broke&body=It%20broke%0Abadly%0A%0AURL%3A%20https%3A%2F%2Fa.test%2Fx");
     }
 
     #[test]

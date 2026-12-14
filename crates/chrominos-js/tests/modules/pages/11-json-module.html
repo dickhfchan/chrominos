@@ -1,0 +1,3 @@
+<!doctype html><html data-log="" data-untyped=""><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); } const rel = (u) => String(u).replace(location.href.replace(/[^/]*$/, ""), "./");</script></head><body><script type=module>import data from './_data.json' with { type: 'json' }; log('json ' + JSON.stringify(data));
+import('./_data.json', { with: { type: 'json' } }).then((m) => log('dyn json ' + m.default.s));
+import('./_data.json').catch((e) => document.documentElement.setAttribute('data-untyped', 'json without type: ' + e.name));</script></body></html>

@@ -464,7 +464,7 @@ fn end_reached(state: f64) -> bool {
 }
 
 /// The document's origin, serialised (`null` for opaque origins).
-fn page_origin(base: Option<&Url>) -> String {
+pub(crate) fn page_origin(base: Option<&Url>) -> String {
     base.map_or_else(|| "null".to_owned(), |b| b.origin().ascii_serialization())
 }
 

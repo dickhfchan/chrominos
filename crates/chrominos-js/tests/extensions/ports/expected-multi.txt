@@ -1,0 +1,3 @@
+msg="ep:hi"
+multi=fired:early:undefined
+echo2="both"|"ep:\"both\""

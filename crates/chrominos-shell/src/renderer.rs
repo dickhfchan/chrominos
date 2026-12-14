@@ -76,6 +76,8 @@ pub struct PageView {
     pub meta_refresh: Option<(f32, Url)>,
     /// Where a wheel turn may scroll an element.
     pub scroll_regions: Vec<ScrollRegion>,
+    /// Find in page, while open: the active match and the count.
+    pub find: Option<chrominos_engine::FindResult>,
 }
 
 impl PageView {
@@ -91,6 +93,7 @@ impl PageView {
             favicon_url: page.favicon_url(),
             meta_refresh: page.meta_refresh(),
             scroll_regions: page.scroll_regions(),
+            find: page.find_result(),
         }
     }
 
@@ -142,6 +145,14 @@ impl Ctx {
 static HOSTS: Mutex<Vec<(u64, mpsc::Sender<Msg>)>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Runs `job` on the thread of the page with host id `host`, as
+/// [`PageHost::send`] does; false when there is no such page (DevTools,
+/// ADR-0041, reaches pages from threads of its own).
+pub fn run_on(host: u64, job: impl FnOnce(&mut Page, &Ctx) -> PageAction + Send + 'static) -> bool {
+    let hosts = HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    hosts.iter().find(|(id, _)| *id == host).is_some_and(|(_, tx)| tx.send(Msg::Job(Box::new(job))).is_ok())
+}
+
 /// Wakes every page thread: mail arrived for some page's or frame's
 /// scripts (the engine's script waker).
 pub fn wake_all() {
@@ -158,6 +169,13 @@ pub struct PageHost {
 }
 
 impl PageHost {
+    /// The name of the page's thread (`page-N`), as the Task manager
+    /// finds it.
+    #[must_use]
+    pub fn thread_name(&self) -> String {
+        format!("page-{}", self.id)
+    }
+
     /// Moves `page` to a thread of its own; its events go to `sink`.
     #[must_use]
     pub fn new(page: Page, sink: Sink) -> Self {
@@ -204,6 +222,13 @@ impl PageHost {
         rx.recv().ok()
     }
 
+    /// A handle that runs jobs on the page's thread from other threads
+    /// (the print preview's page asks the document it prints, ADR-0049).
+    #[must_use]
+    pub fn handle(&self) -> PageHandle {
+        PageHandle { tx: self.tx.clone() }
+    }
+
     /// Waits until the page has done what was sent before.
     #[cfg(test)]
     pub fn sync(&self) {
@@ -216,6 +241,27 @@ impl PageHost {
         let (tx, rx) = mpsc::channel();
         let _ = self.tx.send(Msg::Give(tx));
         drop(self);
+        rx.recv().ok()
+    }
+}
+
+/// [`PageHost::handle`]: jobs for a page's thread, from any thread. The
+/// page lives while its host does; after that, calls return `None`.
+#[derive(Clone)]
+pub struct PageHandle {
+    tx: mpsc::Sender<Msg>,
+}
+
+impl PageHandle {
+    /// Runs `f` on the page's thread and waits for its result.
+    pub fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Page) -> R + Send + 'static) -> Option<R> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Msg::Job(Box::new(move |p, _| {
+                let _ = tx.send(f(p));
+                PageAction::Ignored
+            })))
+            .ok()?;
         rx.recv().ok()
     }
 }

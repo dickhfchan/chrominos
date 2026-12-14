@@ -159,7 +159,8 @@ impl Page {
                 match page.poll_scripts() {
                     PageAction::Repaint => changed = true,
                     PageAction::Navigate(u) => navigations.push((node, u)),
-                    PageAction::Post { .. } | PageAction::Ignored => {}
+                    // A frame's `print()` prints the frame in Chrome; not here.
+                    PageAction::Post { .. } | PageAction::Download { .. } | PageAction::Print | PageAction::Ignored => {}
                 }
             }
         }

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chrominos Help</title>
+<style>
+  /* chrominos://help: Help › Help center (ADR-0053). Chrome opens its
+     online help centre; Chrominos keeps its help in the browser. */
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/20px system-ui, sans-serif; color: #1f1f1f; background: #fff; }
+  header { height: 64px; display: flex; align-items: center; padding: 0 24px; border-bottom: 1px solid #e3e3e3; }
+  header h1 { margin: 0; font-size: 22px; font-weight: 400; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 24px 64px; }
+  h2 { font-size: 16px; font-weight: 500; margin: 32px 0 8px; }
+  p { margin: 0 0 8px; color: #474747; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 6px 0; border-bottom: 1px solid #f1f3f4; vertical-align: top; }
+  td:first-child { width: 220px; color: #474747; }
+  kbd { font: 13px system-ui, sans-serif; background: #f1f3f4; border-radius: 4px; padding: 1px 6px; }
+  a { color: #0b57d0; }
+</style>
+</head>
+<body>
+<header><h1>Chrominos Help</h1></header>
+<main>
+  <p>Chrominos is a browser that behaves like Chrome. This page covers what it does today.</p>
+
+  <h2>Get around</h2>
+  <table>
+    <tr><td>Address bar</td><td><kbd>⌘L</kbd> to type a web address or a search</td></tr>
+    <tr><td>New tab, close tab</td><td><kbd>⌘T</kbd>, <kbd>⌘W</kbd></td></tr>
+    <tr><td>New window</td><td><kbd>⌘N</kbd>; Incognito: <kbd>⇧⌘N</kbd></td></tr>
+    <tr><td>Back, forward, reload</td><td><kbd>⌘[</kbd>, <kbd>⌘]</kbd>, <kbd>⌘R</kbd></td></tr>
+    <tr><td>Zoom</td><td><kbd>⌘+</kbd>, <kbd>⌘−</kbd>, <kbd>⌘0</kbd></td></tr>
+  </table>
+
+  <h2>Work with a page</h2>
+  <table>
+    <tr><td>Find in page</td><td><kbd>⌘F</kbd>, then <kbd>⌘G</kbd> / <kbd>⇧⌘G</kbd> for the next and previous match</td></tr>
+    <tr><td>Select and copy</td><td>Drag over text, double-click a word, triple-click a paragraph, <kbd>⌘A</kbd> for everything; <kbd>⌘C</kbd>, <kbd>⌘X</kbd>, <kbd>⌘V</kbd></td></tr>
+    <tr><td>Print or save as PDF</td><td><kbd>⌘P</kbd></td></tr>
+    <tr><td>Save the page</td><td><kbd>⌘S</kbd></td></tr>
+    <tr><td>Developer tools</td><td><kbd>⌥⌘I</kbd></td></tr>
+  </table>
+
+  <h2>Bookmarks and history</h2>
+  <table>
+    <tr><td>Bookmark this tab</td><td><kbd>⌘D</kbd>; all tabs: <kbd>⇧⌘D</kbd></td></tr>
+    <tr><td>Bookmarks bar</td><td><kbd>⇧⌘B</kbd></td></tr>
+    <tr><td>Bookmark manager</td><td><kbd>⌥⌘B</kbd> or <a href="chrominos://bookmarks">chrominos://bookmarks</a></td></tr>
+    <tr><td>History</td><td><kbd>⌘Y</kbd> or <a href="chrominos://history">chrominos://history</a></td></tr>
+    <tr><td>Downloads</td><td><kbd>⌥⌘L</kbd> or <a href="chrominos://downloads">chrominos://downloads</a></td></tr>
+  </table>
+
+  <h2>Settings and privacy</h2>
+  <p>Open <a href="chrominos://settings">Settings</a> with <kbd>⌘,</kbd>: the search engine, what opens at startup, the download folder, page zoom and the bookmarks bar. Delete browsing data from <a href="chrominos://settings/clearBrowserData">Settings › Privacy</a>. Incognito windows keep nothing on disk.</p>
+
+  <h2>Something not working?</h2>
+  <p>Use <b>Help › Report an issue…</b> (<kbd>⌥⇧I</kbd>) to describe it. The menu's <b>More tools › Task manager</b> shows what each tab is using.</p>
+</main>
+</body>
+</html>

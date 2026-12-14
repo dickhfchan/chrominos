@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Extensions</title>
+<style>
+  /* chrominos://extensions (Chrome's chrome://extensions, ADR-0062).
+     Sizes and colours measured from Chrome at 1200×800. */
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px system-ui, sans-serif; color: #1f1f1f; background: #fff; }
+  svg { display: block; }
+  header { height: 56px; display: flex; align-items: center; }
+  .logo { width: 24px; height: 24px; margin: 0 22px 0 21px; flex: none; }
+  header h1 { width: 194px; margin: 0; font-size: 22px; font-weight: 400; white-space: nowrap; flex: none; }
+  .search { flex: 0 1 700px; height: 44px; border-radius: 22px; background: #e9eef6; display: flex; align-items: center; color: #474747; }
+  .search svg { width: 18px; height: 18px; margin: 0 6px 0 16px; fill: #474747; }
+  .search input { flex: 1; border: 0; background: transparent; font: 13px system-ui, sans-serif; color: #1f1f1f; outline: none; }
+  .spacer { flex: 1; }
+  .dev { display: flex; align-items: center; gap: 14px; margin-right: 12px; white-space: nowrap; }
+  .toggle { width: 26px; height: 16px; border-radius: 8px; border: 2px solid #747775; background: #fff; position: relative; cursor: pointer; flex: none; padding: 0; }
+  .toggle::after { content: ""; position: absolute; width: 8px; height: 8px; border-radius: 4px; background: #747775; left: 2px; top: 2px; }
+  .toggle.on { background: #0b57d0; border-color: #0b57d0; }
+  .toggle.on::after { width: 10px; height: 10px; border-radius: 5px; background: #fff; left: 12px; top: 1px; }
+  .devbar { height: 57px; display: flex; align-items: center; gap: 20px; padding-left: 24px; border-bottom: 1px solid #c7c7c7; }
+  .devbar.hidden { display: none; }
+  .nodev { border-bottom: 1px solid #c7c7c7; }
+  .pill { font: 500 13px system-ui, sans-serif; height: 36px; border-radius: 18px; padding: 0 16px; border: 1px solid #a8c7fa; background: #fff; color: #0b57d0; cursor: pointer; white-space: nowrap; }
+  .pill:hover { background: #f2f6fc; }
+  .pill:disabled { color: #8e918f; border-color: #e3e3e3; cursor: default; background: #fff; }
+  .page { display: flex; }
+  nav { width: 256px; flex: none; padding-top: 8px; }
+  nav .item { height: 40px; display: flex; align-items: center; padding-left: 24px; font-size: 14px; border-radius: 0 20px 20px 0; margin-right: 2px; }
+  nav .item svg { width: 20px; height: 20px; margin-right: 20px; fill: #474747; }
+  nav .item.selected { background: #e1e9f7; color: #0b57d0; font-weight: 500; }
+  nav .item.selected svg { fill: #0b57d0; }
+  nav hr { border: 0; border-top: 1px solid #e3e3e3; margin: 9px 0; }
+  nav .note { padding: 8px 24px; font-size: 14px; line-height: 19px; color: #1f1f1f; }
+  main { flex: 1; padding: 64px 0 40px 66px; }
+  .heading { width: 812px; max-width: calc(100% - 20px); display: flex; align-items: center; height: 40px; margin-bottom: 6px; }
+  .heading h2 { margin: 0; font-size: 16px; font-weight: 400; flex: 1; }
+  .heading .pinnew { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .cards { display: flex; flex-wrap: wrap; gap: 12px; }
+  .card { width: 400px; border-radius: 8px; background: #fff; border: 1px solid #e3e3e3; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 3px 1px rgba(0, 0, 0, 0.15); display: flex; flex-direction: column; min-height: 208px; }
+  .card .top { display: flex; padding: 18px 20px 0 26px; flex: 1; }
+  .card .icon { width: 36px; height: 36px; margin-right: 56px; flex: none; position: relative; }
+  .card .icon img, .card .icon .tile { width: 36px; height: 36px; border-radius: 2px; }
+  .card .icon .tile { background: #6b6b6b; color: #fff; font-size: 16px; display: flex; align-items: center; justify-content: center; }
+  .card .icon .unpacked { position: absolute; right: -10px; bottom: -10px; width: 22px; height: 22px; border-radius: 11px; background: #f4511e; border: 2px solid #fff; }
+  .card .icon .unpacked::after { content: ""; position: absolute; left: 4px; top: 6px; width: 10px; height: 6px; border: 1.5px solid #fff; border-radius: 2px; }
+  .card.off .icon { filter: grayscale(1); opacity: 0.6; }
+  .card .text { flex: 1; min-width: 0; }
+  .card .name { font-size: 13px; color: #1f1f1f; line-height: 20px; }
+  .card .name .version { color: #444746; margin-left: 6px; }
+  .card .desc { color: #444746; line-height: 20px; margin-top: 4px; min-height: 40px; overflow: hidden; }
+  .card .meta { margin-top: 20px; line-height: 21px; color: #1f1f1f; }
+  .card .meta a { color: #0b57d0; text-decoration: underline; cursor: pointer; }
+  .card .meta .inactive { color: #444746; }
+  .card .bottom { display: flex; align-items: center; gap: 8px; padding: 12px 20px 7px 8px; }
+  .card .reload { width: 32px; height: 32px; border: 0; border-radius: 16px; background: transparent; padding: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+  .card .reload:hover { background: rgba(31, 31, 31, 0.06); }
+  .card .reload svg { width: 18px; height: 18px; fill: #474747; }
+  .card .errors { border-color: #f2b8b5; color: #b3261e; }
+  .empty { color: #444746; font-size: 13px; margin-top: 12px; }
+  .scrim { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.32); display: flex; align-items: center; justify-content: center; }
+  .dialog { width: 512px; background: #fff; border-radius: 28px; padding: 24px; box-shadow: 0 4px 8px 3px rgba(0, 0, 0, 0.15), 0 1px 3px rgba(0, 0, 0, 0.3); }
+  .dialog h3 { margin: 0 0 16px; font-size: 22px; font-weight: 400; }
+  .dialog p { margin: 0 0 8px; line-height: 20px; color: #444746; overflow-wrap: anywhere; }
+  .dialog pre { white-space: pre-wrap; font: 12px ui-monospace, monospace; background: #f8fafd; padding: 8px; border-radius: 8px; max-height: 240px; overflow: auto; }
+  .dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+  .dialog .primary { background: #0b57d0; color: #fff; border-color: #0b57d0; }
+</style>
+</head>
+<body>
+<header>
+  <svg class="logo" viewBox="0 0 48 48"><circle cx="24" cy="24" r="22" fill="#db4437"/><path d="M43.05 13A22 22 0 0 1 24 46l9.53-16.5A11 11 0 0 0 33.53 18.5z" fill="#fcc934"/><path d="M24 46A22 22 0 0 1 5.96 13.03l9.52 16.47A11 11 0 0 0 33.53 29.5z" fill="#1e8e3e"/><circle cx="24" cy="24" r="10" fill="#fff"/><circle cx="24" cy="24" r="8" fill="#1a73e8"/></svg>
+  <h1>Extensions</h1>
+  <label class="search"><svg viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14"/></svg><input id="search" placeholder="Search extensions" aria-label="Search extensions"></label>
+  <div class="spacer"></div>
+  <div class="dev">Developer mode <button class="toggle" id="dev" aria-label="Developer mode"></button></div>
+</header>
+<div class="devbar hidden" id="devbar">
+  <button class="pill" id="load">Load unpacked</button>
+  <button class="pill" disabled>Pack extension</button>
+  <button class="pill" id="update">Update</button>
+</div>
+<div class="page">
+  <nav>
+    <div class="item selected"><svg viewBox="0 0 24 24"><path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v3.8h1.5a2.7 2.7 0 0 1 0 5.4H2V20a2 2 0 0 0 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5"/></svg>My extensions</div>
+    <div class="item"><svg viewBox="0 0 24 24"><path d="M20 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2m-9 3h2v2h-2zm0 3h2v2h-2zM8 8h2v2H8zm0 3h2v2H8zm-1 2H5v-2h2zm0-3H5V8h2zm9 7H8v-2h8zm0-4h-2v-2h2zm0-3h-2V8h2zm3 3h-2v-2h2zm0-3h-2V8h2z"/></svg>Keyboard shortcuts</div>
+    <hr>
+    <div class="note">Extensions load from folders on this computer: turn on Developer mode, then Load unpacked. Chrominos has no Web Store.</div>
+  </nav>
+  <main>
+    <div class="heading"><h2>All Extensions</h2><div class="pinnew">Pin new extensions to Toolbar <button class="toggle" id="pinnew" aria-label="Pin new extensions to Toolbar"></button></div></div>
+    <div class="cards" id="cards"></div>
+  </main>
+</div>
+<div id="dialog"></div>
+
+<script>
+(() => {
+  const send = (name, args) => (globalThis.chrominos ? chrominos.send(name, args) : null);
+  const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  const reloadIcon = '<svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg>';
+  let state = null;
+  let shown = '';
+  let dismissed = new Set();
+
+  function card(e, dev) {
+    const icon = e.icon ? `<img src="${esc(e.icon)}" alt="">` : `<div class="tile">${esc((e.name.match(/[\p{L}\p{N}]/u) || [''])[0].toUpperCase())}</div>`;
+    const worker = e.worker ? (e.worker.running ? 'Inspect views <a>service worker</a>' : 'Inspect views <span class="inactive">service worker (Inactive)</span>') : '';
+    const meta = dev ? `<div class="meta">ID: ${esc(e.id)}${worker ? '<br>' + worker : ''}</div>` : '';
+    const errors = dev && e.errors.length ? `<button class="pill errors" data-act="errors">Errors</button>` : '';
+    return `<div class="card${e.enabled ? '' : ' off'}" data-id="${esc(e.id)}">
+      <div class="top"><div class="icon">${icon}${dev ? '<div class="unpacked" title="Unpacked extension"></div>' : ''}</div>
+        <div class="text"><div class="name">${esc(e.name)}<span class="version">${esc(e.version)}</span></div>
+        <div class="desc">${esc(e.description)}</div>${meta}</div></div>
+      <div class="bottom"><button class="pill" data-act="details">Details</button><button class="pill" data-act="remove">Remove</button>${errors}
+        <span class="spacer"></span>${dev ? `<button class="reload" data-act="reload" title="Reload">${reloadIcon}</button>` : ''}
+        <button class="toggle${e.enabled ? ' on' : ''}" data-act="toggle" aria-label="On"></button></div></div>`;
+  }
+
+  function render() {
+    state = send('extensions.get') || state || { devMode: false, items: [], failed: [] };
+    const q = document.getElementById('search').value.trim().toLowerCase();
+    const items = state.items.filter((e) => !q || e.name.toLowerCase().includes(q));
+    const html = items.map((e) => card(e, state.devMode)).join('') || `<div class="empty">${q ? 'No search results found' : 'Find extensions and themes in a folder: Developer mode, then Load unpacked.'}</div>`;
+    const key = JSON.stringify([html, state.devMode, state.pinNew]);
+    if (key !== shown) {
+      shown = key;
+      document.getElementById('cards').innerHTML = html;
+      document.getElementById('dev').className = 'toggle' + (state.devMode ? ' on' : '');
+      document.getElementById('pinnew').className = 'toggle' + (state.pinNew ? ' on' : '');
+      document.getElementById('devbar').className = 'devbar' + (state.devMode ? '' : ' hidden');
+      document.querySelector('.page').className = 'page' + (state.devMode ? '' : ' nodev');
+    }
+    // Chrome's "Failed to load extension" dialog, once for each failure.
+    const failed = state.failed.find((f) => !dismissed.has(f.path + f.error));
+    const d = document.getElementById('dialog');
+    if (failed && !d.firstChild) {
+      d.innerHTML = `<div class="scrim"><div class="dialog"><h3>Failed to load extension</h3><p>File<br>${esc(failed.path)}</p><p>Error<br>${esc(failed.error)}</p><p>Could not load manifest.</p>
+        <div class="buttons"><button class="pill" id="cancel">Cancel</button><button class="pill primary" id="retry">Retry</button></div></div></div>`;
+      document.getElementById('cancel').onclick = () => { dismissed.add(failed.path + failed.error); send('extensions.dismiss', { path: failed.path }); d.innerHTML = ''; };
+      document.getElementById('retry').onclick = () => { dismissed.add(failed.path + failed.error); d.innerHTML = ''; state = send('extensions.retry', { path: failed.path }) || state; render(); };
+    }
+  }
+
+  function confirmRemove(e) {
+    const d = document.getElementById('dialog');
+    d.innerHTML = `<div class="scrim"><div class="dialog"><h3>Remove “${esc(e.name)}”?</h3>
+      <div class="buttons"><button class="pill" id="cancel">Cancel</button><button class="pill primary" id="ok">Remove</button></div></div></div>`;
+    document.getElementById('cancel').onclick = () => { d.innerHTML = ''; };
+    document.getElementById('ok').onclick = () => { d.innerHTML = ''; state = send('extensions.remove', { id: e.id }) || state; render(); };
+  }
+
+  function showErrors(e) {
+    const d = document.getElementById('dialog');
+    d.innerHTML = `<div class="scrim"><div class="dialog"><h3>Errors</h3><pre>${esc(e.errors.join('\n'))}</pre>
+      <div class="buttons"><button class="pill" id="clear">Clear all</button><button class="pill primary" id="close">Close</button></div></div></div>`;
+    document.getElementById('clear').onclick = () => { d.innerHTML = ''; state = send('extensions.clearErrors', { id: e.id }) || state; render(); };
+    document.getElementById('close').onclick = () => { d.innerHTML = ''; };
+  }
+
+  document.getElementById('cards').addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-act]');
+    const c = ev.target.closest('.card');
+    if (!b || !c) return;
+    const e = state.items.find((x) => x.id === c.dataset.id);
+    if (!e) return;
+    switch (b.dataset.act) {
+      case 'toggle': state = send('extensions.setEnabled', { id: e.id, value: !e.enabled }) || state; break;
+      case 'reload': state = send('extensions.reload', { id: e.id }) || state; break;
+      case 'remove': confirmRemove(e); return;
+      case 'errors': showErrors(e); return;
+      case 'details': if (e.options) location.href = e.options; return;
+    }
+    render();
+  });
+  document.getElementById('dev').onclick = () => { state = send('extensions.setDevMode', { value: !state.devMode }) || state; render(); };
+  document.getElementById('pinnew').onclick = () => { state = send('extensions.setPinNew', { value: !state.pinNew }) || state; render(); };
+  document.getElementById('load').onclick = () => send('extensions.loadUnpacked');
+  document.getElementById('update').onclick = () => { for (const e of state.items) send('extensions.reload', { id: e.id }); render(); };
+  document.getElementById('search').addEventListener('input', render);
+  render();
+  setInterval(render, 1000);
+})();
+</script>
+</body>
+</html>

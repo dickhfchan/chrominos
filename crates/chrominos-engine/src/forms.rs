@@ -64,6 +64,16 @@ pub enum PageAction {
         /// The encoded form data set.
         body: String,
     },
+    /// A link with a `download` attribute was followed (HTML §4.6.5):
+    /// download `url`, named `name` if the attribute gave one.
+    Download {
+        /// The link's URL.
+        url: Url,
+        /// The `download` attribute's value, if not empty.
+        name: Option<String>,
+    },
+    /// `window.print()`: show the print preview (ADR-0049).
+    Print,
 }
 
 /// The focused text control and its caret (a character index).
@@ -98,7 +108,7 @@ impl Page {
     pub fn click(&mut self, x: f32, y: f32) -> PageAction {
         self.settle_scripts();
         let down = self.pointer_down(x, y);
-        if let PageAction::Navigate(_) | PageAction::Post { .. } = down {
+        if let PageAction::Navigate(_) | PageAction::Post { .. } | PageAction::Download { .. } = down {
             return down;
         }
         self.pointer_up(x, y)
@@ -115,8 +125,11 @@ impl Page {
             self.interact(|i| i.focus = to);
         }
         let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
-            if let Some(url) = self.link_at(x, y) {
-                return PageAction::Navigate(url);
+            if let Some((url, download)) = self.link_target_at(x, y) {
+                return match download {
+                    Some(name) => PageAction::Download { url, name },
+                    None => PageAction::Navigate(url),
+                };
             }
             if had_focus {
                 self.repaint();
@@ -174,6 +187,28 @@ impl Page {
         had
     }
 
+    /// Whether `node` is in an enabled text field or textarea.
+    pub(crate) fn is_text_control_node(&self, node: NodeId) -> bool {
+        self.control_ancestor(node).is_some_and(|(n, ty)| matches!(ty, ControlType::Text | ControlType::TextArea) && !self.is_disabled(n))
+    }
+
+    /// [`Page::edit`] with Shift held: arrows, Home and End move the caret
+    /// and extend the field's selection from where it was.
+    pub fn edit_extending(&mut self, key: EditKey) -> PageAction {
+        if let Some(f) = self.focus
+            && matches!(key, EditKey::Left | EditKey::Right | EditKey::Home | EditKey::End)
+        {
+            if self.field_anchor.is_none_or(|(n, _)| n != f.node) {
+                self.field_anchor = Some((f.node, f.caret));
+            }
+            self.extending = true;
+            let action = self.edit(key);
+            self.extending = false;
+            return action;
+        }
+        self.edit(key)
+    }
+
     /// Whether document position `(x, y)` is over an enabled text control
     /// (for the I-beam pointer).
     #[must_use]
@@ -216,6 +251,40 @@ impl Page {
         let mut value: Vec<char> = self.control_value(node).chars().collect();
         let mut caret = caret.min(value.len());
         let before = value.clone();
+        // A selection in the field (FR-UI-28): typing and deleting replace
+        // it; an arrow without Shift collapses it to its edge.
+        let selected = self.field_selection().map(|(lo, hi)| (lo.min(value.len()), hi.min(value.len())));
+        if !self.extending {
+            self.field_anchor = None;
+        }
+        if let Some((lo, hi)) = selected
+            && !self.extending
+        {
+            match &key {
+                EditKey::Text(_) | EditKey::Backspace | EditKey::Delete | EditKey::Enter if !matches!(key, EditKey::Enter) || textarea => {
+                    value.drain(lo..hi);
+                    caret = lo;
+                    if matches!(key, EditKey::Backspace | EditKey::Delete) {
+                        return self.finish_edit(node, caret, &before, value, key);
+                    }
+                }
+                EditKey::Left | EditKey::Home => {
+                    if matches!(key, EditKey::Left) {
+                        self.focus = Some(Focus { node, caret: lo });
+                        self.repaint();
+                        return PageAction::Repaint;
+                    }
+                }
+                EditKey::Right | EditKey::End => {
+                    if matches!(key, EditKey::Right) {
+                        self.focus = Some(Focus { node, caret: hi });
+                        self.repaint();
+                        return PageAction::Repaint;
+                    }
+                }
+                _ => {}
+            }
+        }
         match &key {
             EditKey::Text(t) => {
                 let t: Vec<char> = t.chars().filter(|c| textarea || (*c != '\n' && *c != '\r')).collect();
@@ -248,6 +317,12 @@ impl Page {
             }
             EditKey::Backspace | EditKey::Delete => {}
         }
+        self.finish_edit(node, caret, &before, value, key)
+    }
+
+    /// Ends an edit: the caret, and if the value changed, the new value
+    /// and its `input` event.
+    fn finish_edit(&mut self, node: NodeId, caret: usize, before: &[char], value: Vec<char>, key: EditKey) -> PageAction {
         self.focus = Some(Focus { node, caret });
         if value == before {
             self.repaint();
@@ -476,6 +551,11 @@ impl Page {
     }
 
     fn apply_script_outcome(&mut self, outcome: chrominos_js::InputOutcome) -> ScriptResult {
+        if let Some(tx) = &self.devtools {
+            for m in &outcome.devtools {
+                let _ = tx.send(m.clone());
+            }
+        }
         self.script_wake = outcome.wake_in.map(|d| std::time::Instant::now() + d);
         let mut scrolled = !outcome.scrolls.is_empty();
         self.outbox.extend(outcome.messages.iter().cloned());
@@ -522,6 +602,8 @@ impl Page {
         }
         let action = match outcome.navigation {
             Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
+            Some(Navigation::Download(url, name)) => Some(PageAction::Download { url, name }),
+            Some(Navigation::Print) => Some(PageAction::Print),
             Some(Navigation::SubmitForm(form, submitter)) => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
             None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
         };
@@ -583,8 +665,27 @@ impl Page {
             return false;
         }
         let (top, bottom) = (top.max(clip.y), bottom.min(clip.bottom()));
-        std::sync::Arc::make_mut(&mut self.display_list)
-            .push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
+        // A selection in the field (FR-UI-28): highlighted under its text,
+        // and no caret, as Chrome draws it.
+        if let Some((lo, hi)) = self.field_selection() {
+            let x_of = |i: usize| caret_geometry(inner, &value, i).map(|g| g.0 - sx);
+            if let (Some(x0), Some(x1)) = (x_of(lo), x_of(hi)) {
+                let (x0, x1) = (x0.max(clip.x), x1.min(clip.right()));
+                let mark = DisplayItem::FillRect { rect: RectF::new(x0, top, (x1 - x0).max(0.0), bottom - top), color: crate::selection::HIGHLIGHT };
+                let list = std::sync::Arc::make_mut(&mut self.display_list);
+                // Before the first glyphs drawn inside the field.
+                let at = list.items.iter().position(|i| match i {
+                    DisplayItem::Glyphs { glyphs, .. } => glyphs.first().is_some_and(|g| g.x >= clip.x - 1.0 && g.x <= clip.right() && g.y >= clip.y && g.y <= clip.bottom()),
+                    _ => false,
+                });
+                match at {
+                    Some(at) => list.items.insert(at, mark),
+                    None => list.push(mark),
+                }
+            }
+            return false;
+        }
+        std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
         false
     }
 
@@ -648,7 +749,7 @@ impl Page {
     }
 
     /// The current value of a text field or textarea.
-    fn control_value(&self, node: NodeId) -> String {
+    pub(crate) fn control_value(&self, node: NodeId) -> String {
         let el = self.element(node);
         if el.local_name == "textarea" { self.document.text_content(node) } else { el.attr("value").unwrap_or_default().to_owned() }
     }
@@ -791,7 +892,7 @@ impl Page {
 
     /// The form data set: `(name, value)` of every successful control in
     /// tree order.
-    fn entry_list(&self, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+    pub(crate) fn entry_list(&self, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for n in self.document.descendants(form) {
             let Some(el) = self.document.node(n).as_element() else { continue };
@@ -825,18 +926,11 @@ impl Page {
                 }
                 "textarea" => out.push((name.to_owned(), self.document.text_content(n).replace("\r\n", "\n").replace('\n', "\r\n"))),
                 _ => {
-                    // A drop-down select: its selected option, else the first.
-                    let options: Vec<NodeId> = self
-                        .document
-                        .descendants(n)
-                        .filter(|&o| self.document.node(o).as_element().is_some_and(|e| e.local_name == "option"))
-                        .collect();
-                    let chosen = options
-                        .iter()
-                        .rev()
-                        .find(|&&o| self.document.node(o).as_element().is_some_and(|e| e.attr("selected").is_some()))
-                        .or(options.first());
-                    if let Some(&o) = chosen {
+                    // A select: each selected option that is not disabled.
+                    for o in self.document.selected_options(n) {
+                        if self.element(o).attr("disabled").is_some() {
+                            continue;
+                        }
                         let oe = self.element(o);
                         let v = oe.attr("value").map_or_else(
                             || self.document.text_content(o).split_ascii_whitespace().collect::<Vec<_>>().join(" "),

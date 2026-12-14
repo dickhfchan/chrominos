@@ -28,7 +28,7 @@ pub struct Retained {
     page: DisplayList,
     ui: DisplayList,
     /// Size, device scale, zoom and scroll offset the frame was drawn at.
-    key: [f32; 5],
+    key: [f32; 6],
     /// The device pixels (`[x0, y0, x1, y1)`) the last `compose` drew
     /// again; `None` after a whole frame.
     damage: Option<Vec<[u32; 4]>>,
@@ -128,6 +128,8 @@ pub struct Commit {
     pub scale: f32,
     pub zoom: f32,
     pub scroll_y: f32,
+    /// Where the page starts (under the bookmarks bar while shown).
+    pub top: f32,
     /// The frames the page's videos show now: id, time, frame.
     pub videos: Vec<(usize, i64, std::sync::Arc<chrominos_engine::VideoFrame>)>,
 }
@@ -147,6 +149,7 @@ impl Commit {
             scale,
             zoom: browser.zoom,
             scroll_y: tab.map_or(0.0, |t| t.scroll_y),
+            top: ui.content_top(),
             videos: view.map(|v| v.videos.clone()).unwrap_or_default(),
         }
     }
@@ -159,7 +162,7 @@ pub struct GpuKept {
     page: std::sync::Arc<DisplayList>,
     ui: DisplayList,
     /// Size, device scale, zoom and scroll offset it was drawn at.
-    key: [f32; 5],
+    key: [f32; 6],
     /// Videos left as holes for layers.
     videos: Vec<usize>,
     /// Whether the page was drawn in tiles (the rasteriser's tiles are
@@ -186,12 +189,12 @@ pub struct GpuFrame {
 /// `video_holes`, playing videos are left transparent.
 #[cfg(target_os = "macos")]
 pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, c: &Commit, video_holes: bool) -> GpuFrame {
-    let top = BrowserUi::top_height();
+    let top = c.top;
     let fonts = FontContext::global();
     let (width, height, scale, zoom) = (c.width, c.height, c.scale, c.zoom);
     let px_per_css = scale * zoom;
     let scroll_y = (c.scroll_y * px_per_css).round() / px_per_css;
-    let key = [width, height, scale, zoom, scroll_y];
+    let key = [width, height, scale, zoom, top, scroll_y];
     let ui_list = &c.ui;
     let page_list = c.page.clone().unwrap_or_default();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -218,7 +221,7 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
         // What changed on the page, from its origin: the tiles there are
         // drawn again (all of them after a frame drawn otherwise, or at
         // another size, scale or zoom).
-        let same = kept.as_ref().filter(|k| k.tiled && k.key[..4] == key[..4]);
+        let same = kept.as_ref().filter(|k| k.tiled && k.key[..5] == key[..5]);
         let still: Vec<usize> = match same {
             Some(k) if video_holes => k.videos.iter().copied().filter(playing).collect(),
             _ => Vec::new(),
@@ -228,7 +231,7 @@ pub fn draw_gpu(gpu: &mut chrominos_gpu::GpuRaster, kept: &mut Option<GpuKept>, 
         let ui_same =
             same.and_then(|k| chrominos_gfx::damage(&k.ui, ui_list, 0.0, 0.0, 0.0, (width, height))).is_some_and(|d| d.is_empty());
         // Nothing changed or moved: nothing to draw.
-        let idle = ui_same && invalid.as_ref().is_some_and(Vec::is_empty) && same.is_some_and(|k| k.key[4] == scroll_y);
+        let idle = ui_same && invalid.as_ref().is_some_and(Vec::is_empty) && same.is_some_and(|k| k.key[5] == scroll_y);
         if !idle {
             let tiled = chrominos_gpu::TiledPage {
                 list: &page_list,
@@ -469,16 +472,8 @@ impl Retained {
     ///
     /// # Errors
     /// Fails for a zero-sized window.
-    pub fn compose(
-        kept: &mut Option<Retained>,
-        browser: &Browser,
-        ui: &BrowserUi,
-        width: f32,
-        height: f32,
-        scale: f32,
-        video_holes: bool,
-    ) -> Result<(), GfxError> {
-        let top = BrowserUi::top_height();
+    pub fn compose(kept: &mut Option<Retained>, browser: &Browser, ui: &BrowserUi, width: f32, height: f32, scale: f32, video_holes: bool) -> Result<(), GfxError> {
+        let top = ui.content_top();
         let fonts = FontContext::global();
         let tab = browser.tabs.get(browser.active);
         let view = tab.and_then(|t| t.page.as_ref()).map(crate::renderer::PageHost::view);
@@ -488,7 +483,7 @@ impl Retained {
         // rows.
         let px_per_css = scale * browser.zoom;
         let scroll_y = tab.map_or(0.0, |t| (t.scroll_y * px_per_css).round() / px_per_css);
-        let key = [width, height, scale, browser.zoom, scroll_y];
+        let key = [width, height, scale, browser.zoom, top, scroll_y];
         let ui_list = ui.paint(width, fonts);
         let empty = DisplayList::default();
         let page_list = page.map_or(&empty, |v| &*v.list);
@@ -498,7 +493,7 @@ impl Retained {
         // below the chrome) and the chrome's.
         // A scroll alone (same size, scale and zoom) moves what is drawn:
         // by `shift` device rows.
-        let scrolled = kept.as_ref().filter(|k| k.key[..4] == key[..4] && k.key[4] != scroll_y).map(|k| k.key[4]);
+        let scrolled = kept.as_ref().filter(|k| k.key[..5] == key[..5] && k.key[5] != scroll_y).map(|k| k.key[5]);
         #[allow(clippy::cast_possible_truncation)]
         let shift = scrolled.map_or(0, |old| ((scroll_y - old) * px_per_css).round() as i32);
         let page_area = RectF::new(0.0, top, width, height - top);
@@ -508,13 +503,12 @@ impl Retained {
             (Some(k), Some(v)) if video_holes => k.holes.iter().map(|h| h.id).filter(|id| v.videos.iter().any(|f| f.0 == *id)).collect(),
             _ => Vec::new(),
         };
-        let damage = kept.as_ref().filter(|k| k.key[..4] == key[..4]).and_then(|k| {
+        let damage = kept.as_ref().filter(|k| k.key[..5] == key[..5]).and_then(|k| {
             let view = (width / zoom, height / zoom);
-            let mut rects: Vec<RectF> =
-                chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, top / zoom, k.key[4], scroll_y, view, &still)?
-                    .into_iter()
-                    .map(|r| RectF::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom).intersect(&page_area))
-                    .collect();
+            let mut rects: Vec<RectF> = chrominos_gfx::damage_scrolled(&k.page, page_list, 0.0, top / zoom, k.key[5], scroll_y, view, &still)?
+                .into_iter()
+                .map(|r| RectF::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom).intersect(&page_area))
+                .collect();
             // The band the scroll uncovered, and a few rows more: what was
             // drawn against the old view's edge is anti-aliased against
             // that clip, and is drawn again.

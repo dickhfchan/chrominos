@@ -18,17 +18,45 @@ impl BrowserUi {
         let mut dl = DisplayList::default();
         dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, width, m::TAB_STRIP_HEIGHT), color: t.frame });
         dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, m::TAB_STRIP_HEIGHT, width, m::TOOLBAR_HEIGHT), color: t.toolbar });
-        dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, Self::top_height() - 1.0, width, 1.0), color: t.toolbar_separator });
+        if self.bookmark_bar.is_none() {
+            dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, Self::top_height() - 1.0, width, 1.0), color: t.toolbar_separator });
+        }
+        self.paint_bookmark_bar(&mut dl, width, &t, fonts);
         self.paint_tab_strip(&mut dl, &l, &t, fonts);
         self.paint_toolbar(&mut dl, &l, &t);
+        if let Some(e) = &l.extensions {
+            self.paint_extensions(&mut dl, e, &t, fonts);
+        }
         self.paint_omnibox(&mut dl, &l, &t, fonts);
+        if let Some(pane) = &self.devtools {
+            // Chrome's docked DevTools: a 1 px divider, then the front-end.
+            let r = pane.rect(width, self.content_top());
+            dl.push(DisplayItem::FillRect { rect: RectF::new(r.x, r.y, 1.0, r.h), color: t.toolbar_separator });
+            let c = pane.content(width, self.content_top());
+            dl.push(DisplayItem::FillRect { rect: c, color: Color::WHITE });
+            if let Some((frame, fw, fh)) = &pane.frame {
+                let (fw, fh) = (*fw, *fh);
+                dl.push(DisplayItem::PushClip(c));
+                dl.push(DisplayItem::Image { rect: RectF::new(c.x, c.y, fw, fh), bitmap: std::sync::Arc::clone(frame) });
+                dl.push(DisplayItem::PopClip);
+            }
+        }
+        self.paint_find(&mut dl, width, &t, fonts);
+        self.paint_bookmark_bar_menu(&mut dl, width, &t, fonts);
+        self.paint_bookmark_bubble(&mut dl, l.bookmark, &t, fonts);
+        self.paint_qr_bubble(&mut dl, l.bookmark, &t, fonts);
+        self.paint_extension_popup(&mut dl, width);
+        self.paint_extensions_menu(&mut dl, width, &t, fonts);
         if self.menu_open {
             self.paint_menu(&mut dl, &l, &t, fonts);
         }
+        // Modal: over everything (the window clips the scrim).
+        self.paint_bookmark_all(&mut dl, width, 16384.0, &t, fonts);
+        self.paint_prompt(&mut dl, width, 16384.0, &t, fonts);
         dl
     }
 
-    fn hover_circle(&self, dl: &mut DisplayList, action: UiAction, r: RectF, t: &Theme) {
+    pub(crate) fn hover_circle(&self, dl: &mut DisplayList, action: UiAction, r: RectF, t: &Theme) {
         if self.hovered == Some(action) {
             dl.push(DisplayItem::FillCircle { cx: r.x + r.w / 2.0, cy: r.y + r.h / 2.0, r: r.w / 2.0, color: t.button_hover });
         }
@@ -79,6 +107,10 @@ impl BrowserUi {
     }
 
     fn paint_toolbar(&self, dl: &mut DisplayList, l: &UiLayout, t: &Theme) {
+        if let (Some(r), Some(progress)) = (l.downloads, self.downloads) {
+            self.hover_circle(dl, UiAction::Downloads, r, t);
+            icons::download_progress(dl, r, t.icon, t.toolbar_separator, t.accent, progress);
+        }
         for (r, action, enabled) in [
             (l.back, UiAction::Back, self.can_go_back),
             (l.forward, UiAction::Forward, self.can_go_forward),
@@ -146,7 +178,11 @@ impl BrowserUi {
         push_text(dl, fonts, url_font, &shown.text, tx, cy, text_end - tx, t.text);
         if !shown.text.is_empty() {
             self.hover_circle(dl, UiAction::Bookmark, l.bookmark, t);
-            icons::star(dl, l.bookmark, t.icon);
+            if self.bookmarked {
+                icons::star_filled(dl, l.bookmark, t.accent);
+            } else {
+                icons::star(dl, l.bookmark, t.icon);
+            }
         }
     }
 }
@@ -168,7 +204,11 @@ fn paint_active_tab_shape(dl: &mut DisplayList, r: RectF, t: &Theme) {
 }
 
 pub(crate) fn ui_font(fonts: &FontContext, size: f32) -> Font {
-    Font { face: fonts.select(&[FamilyName::SystemUi, FamilyName::SansSerif], 400, false), size }
+    ui_font_weight(fonts, size, 400)
+}
+
+pub(crate) fn ui_font_weight(fonts: &FontContext, size: f32, weight: u16) -> Font {
+    Font { face: fonts.select(&[FamilyName::SystemUi, FamilyName::SansSerif], weight, false), size }
 }
 
 /// Shapes and appends single-line text vertically centred on `cy`, elided
@@ -194,7 +234,8 @@ pub(crate) fn push_text(
         let mut chars: Vec<char> = text.chars().collect();
         while !chars.is_empty() {
             chars.pop();
-            let candidate: String = chars.iter().collect::<String>() + "…";
+            // Chrome's eliding drops the spaces before the ellipsis.
+            let candidate: String = chars.iter().collect::<String>().trim_end().to_owned() + "…";
             run = fonts.shape(&candidate, font);
             if run.width <= max_w {
                 break;

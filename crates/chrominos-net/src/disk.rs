@@ -125,6 +125,40 @@ pub(crate) fn store(url: &str, res: &Resource, fresh: Duration) {
 
 /// Deletes the least recently written entries until `dir` holds at most
 /// three quarters of `max` bytes, if it holds more than `max`.
+/// Every file under `dir` (its subdirectories too: compiled scripts are
+/// kept in one), with when it was last written and its size.
+fn files_under(dir: &Path, out: &mut Vec<(SystemTime, u64, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.filter_map(Result::ok) {
+        let Ok(m) = e.metadata() else { continue };
+        if m.is_dir() {
+            files_under(&e.path(), out);
+        } else if m.is_file() {
+            out.push((m.modified().unwrap_or(UNIX_EPOCH), m.len(), e.path()));
+        }
+    }
+}
+
+/// Bytes the cache's directory holds that were written at or after
+/// `since` (Delete browsing data's counter).
+#[must_use]
+pub fn size_since(since: SystemTime) -> u64 {
+    let Some(dir) = dir() else { return 0 };
+    let mut files = Vec::new();
+    files_under(dir, &mut files);
+    files.iter().filter(|f| f.0 >= since).map(|f| f.1).sum()
+}
+
+/// Deletes what the cache's directory holds written at or after `since`.
+pub fn delete_since(since: SystemTime) {
+    let Some(dir) = dir() else { return };
+    let mut files = Vec::new();
+    files_under(dir, &mut files);
+    for (_, _, path) in files.into_iter().filter(|f| f.0 >= since) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn trim(dir: &Path, max: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = entries

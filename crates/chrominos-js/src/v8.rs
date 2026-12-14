@@ -6,7 +6,8 @@
 //! scope of the promise rejection callback ([`on_rejection`]) and marking
 //! `document.all`'s object undetectable ([`new_html_dda`]).
 
-use crate::engine::{HostFn, HostValue, ScriptEngine, ScriptError};
+use crate::engine::{HostFn, HostValue, ModuleFailure, ModuleHost, ScriptEngine, ScriptError};
+use std::collections::HashMap;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,10 +20,16 @@ const MAX_REALMS: usize = 64;
 /// backend's words, which callers look for).
 const INTERRUPTED: &str = "InternalError: interrupted: script deadline passed";
 
+/// The platform V8 runs its background and foreground tasks on, kept so
+/// `run_jobs` can run the foreground tasks posted to an isolate.
+static PLATFORM: std::sync::OnceLock<v8::SharedRef<v8::Platform>> = std::sync::OnceLock::new();
+
 fn initialize() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
+        let platform = v8::new_default_platform(0, false).make_shared();
+        v8::V8::initialize_platform(platform.clone());
+        let _ = PLATFORM.set(platform);
         v8::V8::initialize();
     });
 }
@@ -59,7 +66,41 @@ struct Shared {
     /// Promises rejected with no handler yet (HTML §8.1.7.3), with what
     /// to report if none is added by the end of the microtask checkpoint.
     rejections: RefCell<Vec<(v8::Global<v8::Promise>, String)>>,
+    /// Module scripts (ADR-0068): the module map, and what fetches them.
+    modules: RefCell<ModuleMap>,
+    module_host: RefCell<Option<Box<dyn ModuleHost>>>,
+    /// Why the module graph being linked could not be fetched.
+    fetch_failed: RefCell<Option<String>>,
+    /// `import()` calls not started yet: they start in `run_imports`, as
+    /// the tasks their fetches would be.
+    imports: RefCell<Vec<DynamicImport>>,
 }
+
+/// HTML §8.1.5 "module map": modules by URL (`json:` before the URL of a
+/// JSON module), and each module's URL by its identity hash, inline ones
+/// included, for its imports' base URL and `import.meta`.
+#[derive(Default)]
+struct ModuleMap {
+    by_key: HashMap<String, v8::Global<v8::Module>>,
+    urls: HashMap<i32, Vec<(v8::Global<v8::Module>, String)>>,
+}
+
+/// An `import()` waiting to start, its specifier resolved.
+struct DynamicImport {
+    resolver: v8::Global<v8::PromiseResolver>,
+    url: String,
+    json: bool,
+}
+
+/// Why a module could not be had: its fetch failed (nothing thrown), or
+/// an exception is pending (a syntax error).
+enum LoadError {
+    Fetch(String),
+    Thrown,
+}
+
+/// The most rounds of `import()` one microtask checkpoint starts.
+const IMPORT_ROUNDS: usize = 256;
 
 /// A V8 isolate and context for one document.
 pub struct V8 {
@@ -82,18 +123,19 @@ impl V8 {
         // microtask checkpoints (HTML §8.1.7.3).
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_promise_reject_callback(on_rejection);
-        let watch = Arc::new(Watch {
-            base: Instant::now(),
-            deadline: AtomicU64::new(u64::MAX),
-            running: Mutex::new(false),
-            stop: AtomicBool::new(false),
-        });
+        isolate.set_host_import_module_dynamically_callback(import_dynamically);
+        isolate.set_host_initialize_import_meta_object_callback(init_import_meta);
+        let watch = Arc::new(Watch { base: Instant::now(), deadline: AtomicU64::new(u64::MAX), running: Mutex::new(false), stop: AtomicBool::new(false) });
         let shared = Rc::new(Shared {
             host: RefCell::new(None),
             deadline: Rc::new(Cell::new(Instant::now())),
             watch: Arc::clone(&watch),
             realms: RefCell::default(),
             rejections: RefCell::default(),
+            modules: RefCell::default(),
+            module_host: RefCell::new(None),
+            fetch_failed: RefCell::new(None),
+            imports: RefCell::default(),
         });
         isolate.set_slot(Rc::clone(&shared));
         let context = {
@@ -160,6 +202,9 @@ impl Drop for V8 {
         // Handles go before the isolate they belong to.
         self.shared.realms.borrow_mut().clear();
         self.shared.rejections.borrow_mut().clear();
+        *self.shared.modules.borrow_mut() = ModuleMap::default();
+        self.shared.imports.borrow_mut().clear();
+        *self.shared.module_host.borrow_mut() = None;
         *self.shared.host.borrow_mut() = None;
     }
 }
@@ -169,14 +214,8 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [
-                ("__host", v8::Function::new(scope, host_call)),
-                ("__newRealm", v8::Function::new(scope, new_realm)),
-                ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)),
-            ] {
-                let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else {
-                    return Err(ScriptError("out of memory".into()));
-                };
+            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
+                let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
                 global.set(scope, key.into(), function.into());
             }
             Ok(())
@@ -200,11 +239,96 @@ impl ScriptEngine for V8 {
         })
     }
 
+    fn eval_keep(&mut self, source: &str, name: &str, deadline: Instant, slot: &str) -> Result<bool, ScriptError> {
+        self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            let (Some(code), Some(resource), Some(key)) = (v8::String::new(tc, source), v8::String::new(tc, name), v8::String::new(tc, slot)) else {
+                return Err(ScriptError("RangeError: script too large".into()));
+            };
+            let origin = v8::ScriptOrigin::new(tc, resource.into(), 0, 0, false, 0, None, false, false, false, None);
+            let (value, threw) = match v8::Script::compile(tc, code, Some(&origin)).and_then(|script| script.run(tc)) {
+                Some(value) => (value, false),
+                None if tc.has_terminated() => return Err(caught(tc)),
+                None => match tc.exception() {
+                    Some(e) => (e, true),
+                    None => return Err(caught(tc)),
+                },
+            };
+            tc.reset();
+            let global = tc.get_current_context().global(tc);
+            global.set(tc, key.into(), value);
+            Ok(threw)
+        })
+    }
+
     fn deadline_cell(&self) -> Rc<Cell<Instant>> {
         Rc::clone(&self.shared.deadline)
     }
 
+    fn install_modules(&mut self, host: Box<dyn ModuleHost>) {
+        *self.shared.module_host.borrow_mut() = Some(host);
+    }
+
+    fn eval_module(&mut self, source: Option<&str>, url: &str, deadline: Instant, slot: &str) -> Result<(), ModuleFailure> {
+        let shared = Rc::clone(&self.shared);
+        let ran = self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            *shared.fetch_failed.borrow_mut() = None;
+            let module = match source {
+                Some(text) => compile_module(tc, &shared, url, text),
+                None => match load_module(tc, &shared, url, false) {
+                    Ok(m) => Some(m),
+                    Err(LoadError::Fetch(message)) => return Ok(Err(message)),
+                    Err(LoadError::Thrown) => None,
+                },
+            };
+            let promise = match module {
+                Some(m) if m.get_status() == v8::ModuleStatus::Errored => {
+                    let e = m.get_exception();
+                    tc.throw_exception(e);
+                    None
+                }
+                Some(m) => m.instantiate_module(tc, resolve_module).filter(|ok| *ok).and_then(|_| m.evaluate(tc)),
+                None => None,
+            };
+            if let Some(message) = shared.fetch_failed.borrow_mut().take() {
+                tc.reset();
+                return Ok(Err(message));
+            }
+            let promise = match promise {
+                Some(p) => p,
+                None if tc.has_terminated() => return Err(caught(tc)),
+                None => {
+                    let e = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                    tc.reset();
+                    let Some(r) = v8::PromiseResolver::new(tc) else { return Err(ScriptError("out of memory".into())) };
+                    r.reject(tc, e);
+                    r.get_promise(tc).into()
+                }
+            };
+            let Some(key) = v8::String::new(tc, slot) else { return Err(ScriptError("out of memory".into())) };
+            let global = tc.get_current_context().global(tc);
+            global.set(tc, key.into(), promise);
+            Ok(Ok(()))
+        });
+        match ran {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(ModuleFailure::Fetch(message)),
+            Err(e) => Err(ModuleFailure::Fatal(e)),
+        }
+    }
+
     fn run_jobs(&mut self, deadline: Instant) -> Vec<ScriptError> {
+        // Foreground tasks V8 posted (finishing WebAssembly compiles and
+        // instantiations, tier-up, GC): a page's tasks, run before its
+        // microtask checkpoint.
+        if let Some(platform) = PLATFORM.get() {
+            for _ in 0..64 {
+                if !v8::Platform::pump_message_loop(platform, &self.isolate, false) {
+                    break;
+                }
+            }
+        }
         let shared = Rc::clone(&self.shared);
         let mut errors = Vec::new();
         let ran = self.run(deadline, |scope| {
@@ -220,6 +344,57 @@ impl ScriptEngine for V8 {
         }
         // Rejections nobody handled by the end of the microtask checkpoint
         // (Chrome's console: "Uncaught (in promise)").
+        for (_, msg) in shared.rejections.borrow_mut().drain(..) {
+            errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
+        }
+        errors
+    }
+
+    fn run_imports(&mut self, deadline: Instant) -> Vec<ScriptError> {
+        if self.shared.imports.borrow().is_empty() {
+            return Vec::new();
+        }
+        let shared = Rc::clone(&self.shared);
+        let mut errors = Vec::new();
+        let ran = self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            for _ in 0..IMPORT_ROUNDS {
+                let imports = std::mem::take(&mut *shared.imports.borrow_mut());
+                if imports.is_empty() {
+                    break;
+                }
+                for import in imports {
+                    let resolver = v8::Local::new(tc, &import.resolver);
+                    match start_import(tc, &shared, &import) {
+                        Ok(namespace) => {
+                            resolver.resolve(tc, namespace);
+                        }
+                        Err(Some(message)) => {
+                            let e = type_error(tc, &message);
+                            resolver.reject(tc, e);
+                        }
+                        Err(None) if tc.has_terminated() => break,
+                        Err(None) => {
+                            let e = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                            tc.reset();
+                            resolver.reject(tc, e);
+                        }
+                    }
+                }
+                tc.perform_microtask_checkpoint();
+                if tc.has_terminated() {
+                    break;
+                }
+                if tc.has_caught() {
+                    errors.push(caught(tc));
+                    tc.reset();
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = ran {
+            errors.push(e);
+        }
         for (_, msg) in shared.rejections.borrow_mut().drain(..) {
             errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
         }
@@ -269,6 +444,24 @@ fn new_realm(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArgume
     rv.set(realm.global(scope).into());
 }
 
+/// `__realmRun(global, source, name)`: runs `source` as a classic script
+/// in the realm whose global object is `global` (one `__newRealm` made),
+/// so its top-level `let`, `const` and `class` declarations stay for the
+/// realm's later scripts, as across `<script>` elements: an extension's
+/// isolated world runs its content scripts this way (ADR-0061). Returns
+/// the completion value; an exception propagates to the caller.
+fn realm_run(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let (Some(realm), Some(code), Some(name)) = (realm, args.get(1).to_string(scope), args.get(2).to_string(scope)) else { return };
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, false, None);
+    if let Some(value) = v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)) {
+        rv.set(value);
+    }
+}
+
 /// `__newHTMLDDA(prototype, call)`: an object with the [[IsHTMLDDA]]
 /// internal slot (ECMA-262 Annex B.3.6), which `document.all` has in
 /// browsers: `typeof` says "undefined", it converts to `false` and
@@ -301,6 +494,155 @@ fn new_html_dda(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgu
     rv.set(object.into());
 }
 
+/// `__newNamedProperties(prototype, lookup)`: Window's named properties
+/// object (Web IDL §3.7.4, ADR-0063), made as Blink makes it, with a V8
+/// named-property interceptor: `lookup(name)` gives the visible named
+/// property or `undefined`. A JS Proxy there would answer every store
+/// through the chain, so V8 would never see an unresolvable reference and
+/// a strict-mode assignment to an undeclared name would define it instead
+/// of throwing a `ReferenceError`; an interceptor that declines lets the
+/// lookup go on and fail as it should.
+///
+/// The object's prototype is immutable and it has no own properties of
+/// its own but `Symbol.toStringTag` (Chrome's `[object WindowProperties]`).
+fn new_named_properties(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let (Ok(prototype), Ok(lookup)) = (v8::Local::<v8::Object>::try_from(args.get(0)), v8::Local::<v8::Function>::try_from(args.get(1))) else { return };
+    let class = v8::FunctionTemplate::new_without_callback(scope);
+    let template = class.instance_template(scope);
+    template.set_named_property_handler(
+        v8::NamedPropertyHandlerConfiguration::new()
+            .getter(named_get)
+            .query(named_query)
+            .descriptor(named_descriptor)
+            .deleter(named_delete)
+            .definer(named_define)
+            .data(lookup.into())
+            .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
+    );
+    template.set_indexed_property_handler(
+        v8::IndexedPropertyHandlerConfiguration::new()
+            .getter(indexed_get)
+            .query(indexed_query)
+            .descriptor(indexed_descriptor)
+            .deleter(indexed_delete)
+            .definer(indexed_define)
+            .data(lookup.into()),
+    );
+    template.set_immutable_proto();
+    let (Some(tag), Some(name)) = (v8::String::new(scope, "WindowProperties"), v8::String::new(scope, "prototype")) else { return };
+    let key = v8::Symbol::get_to_string_tag(scope);
+    template.set_with_attr(key.into(), tag.into(), v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM);
+    // The prototype comes from the constructor's `prototype` when the
+    // first instance is made: an immutable one cannot be set afterwards.
+    let Some(constructor) = class.get_function(scope) else { return };
+    constructor.set(scope, name.into(), prototype.into());
+    let Some(object) = template.new_instance(scope) else { return };
+    rv.set(object.into());
+}
+
+/// `lookup(key)` of a named properties object: the visible named
+/// property, if any.
+fn named_lookup<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>) -> Option<v8::Local<'s, v8::Value>> {
+    let lookup = v8::Local::<v8::Function>::try_from(args.data()).ok()?;
+    let receiver = v8::undefined(scope).into();
+    lookup.call(scope, receiver, &[key]).filter(|v| !v.is_undefined())
+}
+
+/// An index as the property name `lookup` takes (child windows by index).
+fn index_key<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32) -> v8::Local<'s, v8::Value> {
+    v8::String::new(scope, &index.to_string()).map_or_else(|| v8::undefined(scope).into(), Into::into)
+}
+
+fn lookup_get<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    match named_lookup(scope, key, args) {
+        Some(value) => {
+            rv.set(value);
+            v8::Intercepted::kYes
+        }
+        None => v8::Intercepted::kNo,
+    }
+}
+
+/// Named properties are writable, configurable and not enumerable.
+fn lookup_query<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
+    if named_lookup(scope, key, args).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    rv.set_int32(2); // DontEnum
+    v8::Intercepted::kYes
+}
+
+fn lookup_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let Some(value) = named_lookup(scope, key, args) else { return v8::Intercepted::kNo };
+    let descriptor = v8::Object::new(scope);
+    let t: v8::Local<'_, v8::Value> = v8::Boolean::new(scope, true).into();
+    let f: v8::Local<'_, v8::Value> = v8::Boolean::new(scope, false).into();
+    for (k, v) in [("value", value), ("writable", t), ("enumerable", f), ("configurable", t)] {
+        let Some(k) = v8::String::new(scope, k) else { return v8::Intercepted::kNo };
+        descriptor.set(scope, k.into(), v);
+    }
+    rv.set(descriptor.into());
+    v8::Intercepted::kYes
+}
+
+/// A visible named property cannot be deleted (Web IDL §3.7.4.4).
+fn lookup_delete<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    if named_lookup(scope, key, args).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    rv.set_bool(false);
+    v8::Intercepted::kYes
+}
+
+/// Nothing can be defined on the object (Web IDL §3.7.4.3).
+fn refuse_define<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    if args.should_throw_on_error() {
+        let name = key.to_rust_string_lossy(scope);
+        let Some(message) = v8::String::new(scope, &format!("Cannot define property {name}, object is not extensible")) else { return v8::Intercepted::kYes };
+        let error = v8::Exception::type_error(scope, message);
+        scope.throw_exception(error);
+        return v8::Intercepted::kYes;
+    }
+    rv.set_bool(false);
+    v8::Intercepted::kYes
+}
+
+fn named_get<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    lookup_get(scope, key.into(), &args, rv)
+}
+fn named_query<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
+    lookup_query(scope, key.into(), &args, rv)
+}
+fn named_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    lookup_descriptor(scope, key.into(), &args, rv)
+}
+fn named_delete<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    lookup_delete(scope, key.into(), &args, rv)
+}
+fn named_define<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, _desc: &v8::PropertyDescriptor, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    refuse_define(scope, key.into(), &args, rv)
+}
+fn indexed_get<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_get(scope, key, &args, rv)
+}
+fn indexed_query<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_query(scope, key, &args, rv)
+}
+fn indexed_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_descriptor(scope, key, &args, rv)
+}
+fn indexed_delete<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    lookup_delete(scope, key, &args, rv)
+}
+fn indexed_define<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, _desc: &v8::PropertyDescriptor, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    let key = index_key(scope, index);
+    refuse_define(scope, key, &args, rv)
+}
+
 /// A call of `document.all(key)`: the function given to `__newHTMLDDA`.
 fn html_dda_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
     let Ok(call) = v8::Local::<v8::Function>::try_from(args.data()) else { return };
@@ -330,6 +672,220 @@ extern "C" fn on_rejection(message: v8::PromiseRejectMessage<'_>) {
             shared.rejections.borrow_mut().retain(|(p, _)| *p != promise);
         }
         _ => {}
+    }
+}
+
+/// A `TypeError` with `message`.
+fn type_error<'s>(scope: &v8::PinScope<'s, '_>, message: &str) -> v8::Local<'s, v8::Value> {
+    let m = v8::String::new(scope, message).unwrap_or_else(|| v8::String::empty(scope));
+    v8::Exception::type_error(scope, m)
+}
+
+/// Whether import attributes (`stride` entries each: key, value and, for
+/// static imports, a source offset) say `type: 'json'`.
+fn json_type(scope: &v8::PinScope<'_, '_>, attributes: v8::Local<'_, v8::FixedArray>, stride: usize) -> bool {
+    let text = |i: usize| {
+        let data = attributes.get(scope, i)?;
+        let value = v8::Local::<v8::Value>::try_from(data).ok()?;
+        Some(value.to_rust_string_lossy(scope))
+    };
+    (0..attributes.length() / stride).any(|i| text(i * stride).as_deref() == Some("type") && text(i * stride + 1).as_deref() == Some("json"))
+}
+
+/// The URL of a module this engine compiled.
+fn module_url(shared: &Shared, module: v8::Local<'_, v8::Module>) -> Option<String> {
+    let map = shared.modules.borrow();
+    map.urls.get(&module.get_identity_hash().get())?.iter().find(|(m, _)| *m == module).map(|(_, url)| url.clone())
+}
+
+/// Compiles a module script with `url` as its URL, remembering the URL
+/// (not putting it in the module map: inline module scripts are not).
+fn compile_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, text: &str) -> Option<v8::Local<'s, v8::Module>> {
+    let code = v8::String::new(scope, text)?;
+    let resource = v8::String::new(scope, url)?;
+    let origin = v8::ScriptOrigin::new(scope, resource.into(), 0, 0, false, 0, None, false, false, true, None);
+    let mut source = v8::script_compiler::Source::new(code, Some(&origin));
+    let module = v8::script_compiler::compile_module(scope, &mut source)?;
+    let hash = module.get_identity_hash().get();
+    shared.modules.borrow_mut().urls.entry(hash).or_default().push((v8::Global::new(scope, module), url.to_owned()));
+    Some(module)
+}
+
+/// The module at `url` from the module map, else fetched and compiled
+/// into it. A JSON module becomes a module whose default export is the
+/// parsed value.
+fn load_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, json: bool) -> Result<v8::Local<'s, v8::Module>, LoadError> {
+    let key = if json { format!("json:{url}") } else { url.to_owned() };
+    if let Some(m) = shared.modules.borrow().by_key.get(&key) {
+        return Ok(v8::Local::new(scope, m));
+    }
+    // Waiting for the network is not script time.
+    shared.watch.deadline.store(u64::MAX, Ordering::Relaxed);
+    let fetched = shared.module_host.borrow_mut().as_mut().map_or_else(|| Err(format!("Failed to load module script {url}")), |h| h.fetch(url, json));
+    shared.watch.set(shared.deadline.get());
+    let text = fetched.map_err(LoadError::Fetch)?;
+    let text = if json {
+        if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+            let m = v8::String::new(scope, &format!("Failed to parse JSON module {url}: {e}")).unwrap_or_else(|| v8::String::empty(scope));
+            let e = v8::Exception::syntax_error(scope, m);
+            scope.throw_exception(e);
+            return Err(LoadError::Thrown);
+        }
+        format!("export default JSON.parse({});", serde_json::Value::String(text))
+    } else {
+        text
+    };
+    let module = compile_module(scope, shared, url, &text).ok_or(LoadError::Thrown)?;
+    shared.modules.borrow_mut().by_key.insert(key, v8::Global::new(scope, module));
+    Ok(module)
+}
+
+/// V8 asks for the module an `import` names while linking a graph.
+fn resolve_module<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+    referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // SAFETY: V8 calls this on its thread while linking, in `context`.
+    #[allow(unsafe_code)]
+    {
+        v8::callback_scope!(unsafe scope, context);
+        let shared = scope.get_slot::<Rc<Shared>>().cloned()?;
+        let specifier = specifier.to_rust_string_lossy(scope);
+        let json = json_type(scope, attributes, 3);
+        let referrer = module_url(&shared, referrer).unwrap_or_default();
+        let resolved = shared.module_host.borrow_mut().as_mut().map(|h| h.resolve(&referrer, &specifier));
+        let url = match resolved {
+            Some(Ok(url)) => url,
+            Some(Err(message)) => {
+                let e = type_error(scope, &message);
+                scope.throw_exception(e);
+                return None;
+            }
+            None => return None,
+        };
+        match load_module(scope, &shared, &url, json) {
+            Ok(m) => Some(m),
+            Err(LoadError::Fetch(message)) => {
+                *shared.fetch_failed.borrow_mut() = Some(message);
+                let e = type_error(scope, &format!("Failed to fetch dynamically imported module: {url}"));
+                scope.throw_exception(e);
+                None
+            }
+            Err(LoadError::Thrown) => None,
+        }
+    }
+}
+
+/// `import(specifier)`: a promise rejected at once if the specifier
+/// resolves to nothing, else settled once the module graph is fetched and
+/// evaluated ([`start_import`], from `run_imports`).
+fn import_dynamically<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _options: v8::Local<'s, v8::Data>,
+    resource: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let shared = scope.get_slot::<Rc<Shared>>().cloned()?;
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise = resolver.get_promise(scope);
+    let (referrer, specifier) = (resource.to_rust_string_lossy(scope), specifier.to_rust_string_lossy(scope));
+    let resolved = shared.module_host.borrow_mut().as_mut().map(|h| h.resolve(&referrer, &specifier));
+    match resolved {
+        Some(Ok(url)) => {
+            let json = json_type(scope, attributes, 2);
+            shared.imports.borrow_mut().push(DynamicImport { resolver: v8::Global::new(scope, resolver), url, json });
+        }
+        _ => {
+            let e = type_error(scope, &format!("Failed to resolve module specifier '{specifier}'"));
+            resolver.reject(scope, e);
+        }
+    }
+    Some(promise)
+}
+
+/// HTML §8.1.5.5 "HostLoadImportedModule" for `import()`: fetches, links
+/// and evaluates the graph, giving a promise of the module's namespace.
+/// `Err(Some)` is a `TypeError` to reject with; `Err(None)`, an exception
+/// pending in `scope`.
+fn start_import<'s>(scope: &mut v8::PinScope<'s, '_>, shared: &Shared, import: &DynamicImport) -> Result<v8::Local<'s, v8::Value>, Option<String>> {
+    let url = &import.url;
+    let fetch_error = || Some(format!("Failed to fetch dynamically imported module: {url}"));
+    let module = match load_module(scope, shared, url, import.json) {
+        Ok(m) => m,
+        Err(LoadError::Fetch(_)) => return Err(fetch_error()),
+        Err(LoadError::Thrown) => return Err(None),
+    };
+    if module.get_status() == v8::ModuleStatus::Errored {
+        let e = module.get_exception();
+        scope.throw_exception(e);
+        return Err(None);
+    }
+    *shared.fetch_failed.borrow_mut() = None;
+    let linked = module.instantiate_module(scope, resolve_module) == Some(true);
+    if shared.fetch_failed.borrow_mut().take().is_some() {
+        return Err(fetch_error());
+    }
+    if !linked {
+        return Err(None);
+    }
+    let evaluated = module.evaluate(scope).ok_or(None)?;
+    let evaluated = v8::Local::<v8::Promise>::try_from(evaluated).map_err(|_| None)?;
+    let namespace = module.get_module_namespace();
+    // A graph already evaluated gives its namespace without waiting.
+    if evaluated.state() == v8::PromiseState::Fulfilled {
+        return Ok(namespace);
+    }
+    let give = v8::Function::builder(return_data).data(namespace).build(scope).ok_or(None)?;
+    evaluated.then(scope, give).map(Into::into).ok_or(None)
+}
+
+/// A function returning its data (the module namespace `import()` gives).
+fn return_data(_scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    rv.set(args.data());
+}
+
+/// HTML §8.1.5.5 "HostGetImportMetaProperties": `import.meta.url` and
+/// `import.meta.resolve`.
+#[allow(unsafe_code)]
+extern "C" fn init_import_meta(context: v8::Local<'_, v8::Context>, module: v8::Local<'_, v8::Module>, meta: v8::Local<'_, v8::Object>) {
+    // SAFETY: V8 calls this on its thread, in `context`, while it runs
+    // the module's code.
+    v8::callback_scope!(unsafe scope, context);
+    v8::scope!(let scope, scope);
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let Some(url) = module_url(&shared, module) else { return };
+    let (Some(url_key), Some(resolve_key), Some(url)) = (v8::String::new(scope, "url"), v8::String::new(scope, "resolve"), v8::String::new(scope, &url)) else { return };
+    meta.create_data_property(scope, url_key.into(), url.into());
+    if let Some(resolve) = v8::Function::builder(meta_resolve).data(url.into()).length(1).build(scope) {
+        let name = v8::String::new(scope, "resolve");
+        if let Some(name) = name {
+            resolve.set_name(name);
+        }
+        meta.create_data_property(scope, resolve_key.into(), resolve.into());
+    }
+}
+
+/// `import.meta.resolve(specifier)`: the URL the module would import.
+fn meta_resolve(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let base = args.data().to_rust_string_lossy(scope);
+    let Some(specifier) = args.get(0).to_string(scope) else { return };
+    let specifier = specifier.to_rust_string_lossy(scope);
+    let resolved = shared.module_host.borrow_mut().as_mut().map(|h| h.resolve(&base, &specifier));
+    match resolved {
+        Some(Ok(url)) => {
+            if let Some(s) = v8::String::new(scope, &url) {
+                rv.set(s.into());
+            }
+        }
+        Some(Err(message)) => {
+            let e = type_error(scope, &message);
+            scope.throw_exception(e);
+        }
+        None => {}
     }
 }
 

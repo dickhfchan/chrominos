@@ -407,7 +407,10 @@ fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData) -> u
     for a in &el.attributes {
         h = fnv(fnv(h, a.name.as_bytes()), a.value.as_bytes());
     }
-    fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node)])
+    // Selectedness script set on an option, apart from `selected` (the
+    // attribute is already in the print).
+    let dirty = doc.option_state(node).map_or(0, |(selected, dirty)| 1 + u8::from(selected) + 2 * u8::from(dirty));
+    fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node), dirty])
 }
 
 /// The fingerprint of what selectors matching *other* elements read on
@@ -517,9 +520,11 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     }
     let ua_rules = rules.len();
     // The document's author sheets, then sheets it adopted.
-    let adopted_doc: Vec<Arc<Stylesheet>> =
-        doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
-    let doc_sheets: Vec<&Stylesheet> = ctx.author_sheets.iter().chain(adopted_doc.iter()).map(|s| &**s).collect();
+    let adopted_doc: Vec<Arc<Stylesheet>> = doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
+    // Extensions' injected sheets come first: the page's rules win at
+    // equal specificity, as in Chrome.
+    let injected: Vec<Arc<Stylesheet>> = doc.injected_sheets.iter().map(|t| parsed_sheet(t)).collect();
+    let doc_sheets: Vec<&Stylesheet> = injected.iter().chain(ctx.author_sheets.iter()).chain(adopted_doc.iter()).map(|s| &**s).collect();
     push_author_rules(&mut rules, &doc_sheets, &media);
     // What every style of the pass depends on: with the same key as the
     // last pass, the rules are the same and so is their index.
@@ -534,7 +539,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             popovers ^= fnv(1, &n.index().to_le_bytes());
         }
         CacheKey {
-            sheets: ctx.author_sheets.iter().chain(adopted_doc.iter()).cloned().collect(),
+            sheets: injected.iter().chain(ctx.author_sheets.iter()).chain(adopted_doc.iter()).cloned().collect(),
             viewport: env,
             flags: [ctx.scripting, ctx.undisplayed, doc.quirks_mode],
             popovers,
@@ -2631,15 +2636,23 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext {
-            author_sheets: &sheets,
-            viewport: MediaEnvironment { width: 800.0, height: 600.0 },
-            scripting: false,
-            undisplayed: false,
-            container_sizes: None,
-        };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
+    }
+
+    /// Extensions' injected sheets cascade before the page's: the page
+    /// wins at equal specificity, `!important` wins over it (Chrome, with
+    /// a content script's `css`).
+    #[test]
+    fn injected_sheets_come_before_the_pages() {
+        let mut doc = chrominos_html_for_tests::parse("<html><body><p id=\"t\">T</p><p id=\"u\">U</p></body></html>");
+        doc.injected_sheets.push("#t { color: rgb(255, 0, 0) } #u { color: rgb(255, 0, 0) !important }".into());
+        let sheets = [Arc::new(Stylesheet::parse("#t { color: rgb(0, 0, 255) } #u { color: rgb(0, 0, 255) }"))];
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let map = compute_styles(&doc, &ctx);
+        assert_eq!(by_id(&doc, &map, "t").color, chrominos_css::values::Rgba { r: 0, g: 0, b: 255, a: 255 });
+        assert_eq!(by_id(&doc, &map, "u").color, chrominos_css::values::Rgba { r: 255, g: 0, b: 0, a: 255 });
     }
 
     fn by_id<'a>(doc: &Document, map: &'a StyleMap, id: &str) -> &'a ComputedStyle {
@@ -2929,13 +2942,7 @@ mod tests {
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
         let sheets = [Arc::new(Stylesheet::parse("noscript { display: block !important }"))];
         for (scripting, shown) in [(false, true), (true, false)] {
-            let ctx = StyleContext {
-                author_sheets: &sheets,
-                viewport: MediaEnvironment { width: 800.0, height: 600.0 },
-                scripting,
-                undisplayed: false,
-                container_sizes: None,
-            };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting, undisplayed: false, container_sizes: None };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
         }
     }
@@ -2950,13 +2957,7 @@ mod tests {
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
         ))];
-        let ctx = StyleContext {
-            author_sheets: &sheets,
-            viewport: MediaEnvironment { width: 800.0, height: 600.0 },
-            scripting: false,
-            undisplayed: false,
-            container_sizes: None,
-        };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");
@@ -2972,13 +2973,7 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse(&format!("<html><body>{html}</body></html>"));
         doc.quirks_mode = quirks;
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext {
-            author_sheets: &sheets,
-            viewport: MediaEnvironment { width: 800.0, height: 600.0 },
-            scripting: false,
-            undisplayed: false,
-            container_sizes: None,
-        };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -3261,13 +3256,7 @@ mod tests {
                         None => doc.append_text(n, "t"),
                     },
                 }
-                let ctx = StyleContext {
-                    author_sheets: &sheets,
-                    viewport: MediaEnvironment { width: 800.0, height: 600.0 },
-                    scripting: false,
-                    undisplayed,
-                    container_sizes: Some(&sizes),
-                };
+                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
                 let full = compute_styles(&doc, &ctx);
                 let cached = compute_styles_cached(&doc, &ctx, &mut cache);
                 if let Some(d) = difference(&doc, &full, &cached) {
@@ -3277,13 +3266,7 @@ mod tests {
                 computed += cache.computed;
             }
             // Nothing changed: nothing is computed.
-            let ctx = StyleContext {
-                author_sheets: &sheets,
-                viewport: MediaEnvironment { width: 800.0, height: 600.0 },
-                scripting: false,
-                undisplayed,
-                container_sizes: Some(&sizes),
-            };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
             let again = compute_styles_cached(&doc, &ctx, &mut cache);
             assert!(difference(&doc, &compute_styles(&doc, &ctx), &again).is_none());
             assert_eq!(cache.computed, 0, "seed {seed}");
@@ -3379,7 +3362,7 @@ mod tests {
                 }
                 let ctx = StyleContext {
                     author_sheets: &sheets,
-                    viewport: MediaEnvironment { width: 800.0, height: 600.0 },
+                    viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
                     scripting: false,
                     undisplayed: seed % 2 == 0,
                     container_sizes: None,

@@ -9,13 +9,30 @@
 mod cache;
 pub mod cookies;
 mod disk;
+pub mod download;
 pub mod encoding;
 mod limiter;
 mod replay;
 mod transport;
+pub mod websocket;
 
 pub use cookies::{enable_cookie_store, save_if_changed as save_cookies};
 pub use disk::enable_disk_cache;
+
+/// Bytes of cached files written at or after `since`, on disk and, for
+/// all time, in memory (Delete browsing data's "Cached images and
+/// files").
+#[must_use]
+pub fn cache_size_since(since: std::time::SystemTime) -> u64 {
+    let memory = if since == std::time::UNIX_EPOCH { cache::memory_bytes() as u64 } else { 0 };
+    disk::size_since(since) + memory
+}
+
+/// Deletes cached files written at or after `since`, and the memory cache.
+pub fn delete_cache_since(since: std::time::SystemTime) {
+    cache::clear_memory();
+    disk::delete_since(since);
+}
 pub use limiter::Priority;
 
 use std::fmt;
@@ -61,6 +78,9 @@ pub enum NetError {
     Http(String),
     /// A malformed `data:` URL.
     BadDataUrl,
+    /// The navigation's response is a download, handed over as
+    /// [`download::take`]`(id)` (ADR-0043).
+    Download(u64),
 }
 
 impl fmt::Display for NetError {
@@ -71,6 +91,7 @@ impl fmt::Display for NetError {
             NetError::Io(e) => write!(f, "file error: {e}"),
             NetError::Http(e) => write!(f, "network error: {e}"),
             NetError::BadDataUrl => f.write_str("malformed data: URL"),
+            NetError::Download(_) => f.write_str("the response is a download"),
         }
     }
 }
@@ -88,6 +109,8 @@ pub(crate) fn mime_from_path(path: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "webp" => "image/webp",
         "txt" | "md" | "rs" | "toml" => "text/plain",
         _ => "application/octet-stream",
     }
@@ -205,8 +228,29 @@ const CLIENT_HINTS: [(&str, &str); 3] = [
     ("sec-ch-ua-platform", "\"macOS\""),
 ];
 
+/// Maps a `chrome-extension://<id>/<path>` URL to the file it names in
+/// the extension's folder (ADR-0060), `None` for an unknown extension or a
+/// path outside the folder.
+pub type ExtensionResolver = fn(&Url) -> Option<std::path::PathBuf>;
+
+static EXTENSION_RESOLVER: std::sync::OnceLock<ExtensionResolver> = std::sync::OnceLock::new();
+
+/// Serves `chrome-extension:` URLs through `resolve`. The first call wins.
+pub fn set_extension_resolver(resolve: ExtensionResolver) {
+    let _ = EXTENSION_RESOLVER.set(resolve);
+}
+
+/// A `chrome-extension:` resource: the file, as Chrome serves it from an
+/// unpacked extension's folder.
+fn fetch_extension(url: &Url) -> Result<Resource, NetError> {
+    let path = EXTENSION_RESOLVER.get().and_then(|r| r(url)).ok_or_else(|| NetError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+    let body = std::fs::read(&path).map_err(NetError::Io)?;
+    Ok(Resource { url: url.clone(), mime_type: mime_from_path(url.path()).to_owned(), body, status: 200, charset: None })
+}
+
 fn fetch_inner(url: &Url, body: Option<&str>, nav: Option<&NavigationContext>) -> Result<Resource, NetError> {
     match url.scheme() {
+        "chrome-extension" => fetch_extension(url),
         "file" => {
             let path = url.to_file_path().map_err(|()| NetError::InvalidUrl(url.to_string()))?;
             let body = std::fs::read(&path).map_err(NetError::Io)?;
@@ -354,16 +398,10 @@ fn dropped_connection(e: &NetError) -> bool {
 }
 
 /// One network fetch: the resource and its HTTP freshness lifetime.
-fn fetch_http_once(
-    url: &Url,
-    post: Option<&str>,
-    priority: Priority,
-    nav: Option<&NavigationContext>,
-) -> Result<(Resource, Duration), NetError> {
-    let _permit = limiter::acquire(&host_key(url), priority);
-    // The headers of each request in the redirect chain: `sec-fetch-site`
-    // and `referer` depend on the URL being requested.
-    let headers_for = |at: &Url| {
+/// The headers of one request of a document's redirect chain:
+/// `sec-fetch-site` and `referer` depend on the URL being requested.
+fn document_headers(at: &Url, nav: Option<&NavigationContext>) -> Vec<(String, String)> {
+    {
         let mut headers: Vec<(String, String)> = CLIENT_HINTS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         headers.push(("accept".into(), ACCEPT.to_owned()));
         headers.push(("accept-language".into(), "en-US,en;q=0.9".to_owned()));
@@ -380,7 +418,20 @@ fn fetch_http_once(
             }
         }
         headers
-    };
+    }
+}
+
+/// A navigation's GET, returned at its response's headers with the body
+/// still to read, and the connection slot it holds (a download's start).
+pub(crate) fn open_navigation(url: &Url, nav: &NavigationContext) -> Result<(Url, transport::Open, limiter::Permit), NetError> {
+    let permit = limiter::acquire(&host_key(url), Priority::High);
+    let (final_url, open) = open_following("GET", url, None, &|at: &Url| document_headers(at, Some(nav)), true)?;
+    Ok((final_url, open, permit))
+}
+
+fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Option<&NavigationContext>) -> Result<(Resource, Duration), NetError> {
+    let permit = limiter::acquire(&host_key(url), priority);
+    let headers_for = |at: &Url| document_headers(at, nav);
     let body = post.map(|b| {
         let mut h = vec![("content-type".to_owned(), "application/x-www-form-urlencoded".to_owned())];
         if let Some(nav) = nav
@@ -394,7 +445,11 @@ fn fetch_http_once(
     if replay::offline() {
         return replay::replay(method, url, post.map(str::as_bytes)).map(|r| (r.into_resource(url), Duration::ZERO));
     }
-    let (final_url, resp) = send_following(method, url, body, &headers_for, true)?;
+    let (final_url, open) = open_following(method, url, body, &headers_for, true)?;
+    // A top-level navigation's response may be a download, decided at its
+    // headers (ADR-0043).
+    let (open, _permit) = if nav.is_some_and(|n| !n.frame) { download::divert(final_url.clone(), open, permit)? } else { (open, permit) };
+    let resp = open.read_all()?;
     let content_type = resp.header("content-type");
     let charset = content_type.and_then(encoding::charset_param);
     let mime_type = content_type
@@ -419,20 +474,7 @@ type RequestBody = (Vec<u8>, Vec<(String, String)>);
 /// answer) goes with the request it redirects to. A 301 or 302 to a POST,
 /// or a 303 to anything but GET or HEAD, continues as a GET without the
 /// body; 307 and 308 keep method and body. Returns the last URL and its
-/// response.
-fn send_following(
-    method: &str,
-    url: &Url,
-    body: Option<RequestBody>,
-    headers_for: &dyn Fn(&Url) -> Vec<(String, String)>,
-    credentials: bool,
-) -> Result<(Url, transport::Raw), NetError> {
-    let (url, open) = open_following(method, url, body, headers_for, credentials)?;
-    Ok((url, open.read_all()?))
-}
-
-/// [`send_following`], returning when the last response's headers are
-/// here, with its body still to read.
+/// response, at its headers, with the body still to read.
 fn open_following(
     method: &str,
     url: &Url,
@@ -646,6 +688,12 @@ pub fn request_streaming(req: &Request) -> Result<StreamingResponse, NetError> {
         recorded: None,
     };
     match req.url.scheme() {
+        "chrome-extension" => {
+            let r = fetch_extension(&req.url)?;
+            let mut s = whole(r.url, 200, vec![("content-type".into(), r.mime_type)], r.body);
+            s.status_text = "OK".into();
+            return Ok(s);
+        }
         "data" => {
             let r = fetch_data_url(&req.url)?;
             let mut s = whole(r.url, 200, vec![("content-type".into(), r.mime_type)], r.body);
@@ -727,7 +775,7 @@ fn open_request(req: &Request) -> Result<(Url, transport::Open, limiter::Permit)
     Ok((url, open, permit))
 }
 
-fn fetch_data_url(url: &Url) -> Result<Resource, NetError> {
+pub(crate) fn fetch_data_url(url: &Url) -> Result<Resource, NetError> {
     let s = url.as_str().strip_prefix("data:").ok_or(NetError::BadDataUrl)?;
     let (meta, payload) = s.split_once(',').ok_or(NetError::BadDataUrl)?;
     let is_base64 = meta.ends_with(";base64");
@@ -758,7 +806,10 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+/// Decodes standard base64 (RFC 4648 §4), ignoring whitespace; `None` for
+/// anything else.
+#[must_use]
+pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         Some(u32::from(match c {
             b'A'..=b'Z' => c - b'A',

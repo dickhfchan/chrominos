@@ -1,0 +1,59 @@
+keys=sender,onMessage,onDisconnect,name,disconnect,postMessage proto=constructor
+name="echo" sender=undefined events=functionfunctionfunction
+echo={"a":1}:true|"two":true|[1,null]:true
+own-disconnect-fires=false
+post-after-disconnect!Error:Attempting to use a disconnected port object
+disconnect-twice=ok
+unnamed=""
+hangup=fired:true:undefined
+post-after-remote!Error:Attempting to use a disconnected port object
+sender=disconnect,name,onDisconnect,onMessage,postMessage,sender documentId,documentLifecycle,frameId,id,origin,tab,url object 0 …/p.html file:// active string 32 true true
+undef=got null
+nul=got null
+nan=got null
+inf=got null
+date=got "1970-01-01T00:00:00.000Z"
+objundef=got {"b":1}
+arrundef=got [null]
+re=got {}
+map=got {}
+str=got "str"
+zero=got 0
+fls=got false
+tj=got "tj"
+nested=got {"a":[1,{"b":"c"}]}
+fn!Error:Could not serialize message.
+sym!Error:Could not serialize message.
+cyc!Error:Could not serialize message.
+none!TypeError:Insufficient number of arguments.
+bg-saw=disc:true:undefined
+args [123]!TypeError:Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): No matching signature.
+args [{"name":5}]!TypeError:Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): Error at parameter 'connectInfo': Error at property 'name': Invalid type: expected string, found integer.
+args [{"name":1.5}]!TypeError:Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): Error at parameter 'connectInfo': Error at property 'name': Invalid type: expected string, found number.
+args [{"name":true}]!TypeError:Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): Error at parameter 'connectInfo': Error at property 'name': Invalid type: expected string, found boolean.
+args ["notanid"]!TypeError:Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): Invalid extension id: 'notanid'
+args [{"nme":"x"}]!TypeError:Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): Error at parameter 'connectInfo': Unexpected property: 'nme'.
+args [null]=""
+args [null,{"name":"u"}]="u"
+args [{"name":"a","includeTlsChannelId":true}]="a"
+args ["ID",{"name":"own"}]="own"
+args ["abcdefghijklmnopabcdefghijklmnop"]=""
+  disc {"message":"Could not establish connection. Receiving end does not exist."}
+args ["a",{},3]!TypeError:Error in invocation of runtime.connect(optional string extensionId, optional object connectInfo): No matching signature.
+greet="hello"
+bg-throw-disconnects=no
+cs-throw-disconnects=no
+cs-throw-post=ok
+tc name=from-bg sender=undefined keys=disconnect,name,onDisconnect,onMessage,postMessage,sender
+cs-saw=id,origin,url true chrome-extension://ID/bg.js chrome-extension://ID undefined undefined
+echo-cs=cs:{"z":1}
+tc-unnamed=""
+badtab=fired:{"message":"Could not establish connection. Receiving end does not exist."}
+badframe=fired:{"message":"Could not establish connection. Receiving end does not exist."}
+frame0=timeout
+self=fired:{"message":"Could not establish connection. Receiving end does not exist."}
+tabs-args ["x"]!TypeError:Error in invocation of tabs.connect(integer tabId, optional object connectInfo): No matching signature.
+tabs-args []!TypeError:Error in invocation of tabs.connect(integer tabId, optional object connectInfo): No matching signature.
+tabs-args [T,"n"]!TypeError:Error in invocation of tabs.connect(integer tabId, optional object connectInfo): No matching signature.
+tabs-args [T,{"name":3}]!TypeError:Error in invocation of tabs.connect(integer tabId, optional object connectInfo): Error at parameter 'connectInfo': Error at property 'name': Invalid type: expected string, found integer.
+tabs-args [T,{"documentId":"nope"}]=fired:{"message":"Could not establish connection. Receiving end does not exist."}

@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn media_rules_filter() {
         let s = Stylesheet::parse("a{} @media (max-width: 100px) { b{} } @media screen { c{} } @font-face { x: y } d{}");
-        let env = MediaEnvironment { width: 800.0, height: 600.0 };
+        let env = MediaEnvironment { width: 800.0, height: 600.0, print: false };
         let f = |q: &MediaQueryList| q.matches(&env);
         let names: Vec<_> = s.style_rules(&f).map(|r| format!("{:?}", r.selectors[0])).collect();
         assert_eq!(names.len(), 3);

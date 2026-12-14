@@ -235,10 +235,21 @@ pub struct Document {
     /// Constructed stylesheets' text adopted by a document (the root
     /// node) or shadow root (`adoptedStyleSheets`), in order.
     pub adopted_sheets: std::collections::HashMap<NodeId, Vec<String>>,
+    /// Stylesheets extensions injected (content scripts' `css`,
+    /// `chrome.scripting.insertCSS`, ADR-0061): author sheets that cascade
+    /// before the document's own and are not in `document.styleSheets`.
+    pub injected_sheets: Vec<String>,
     /// Decoded images of `<img>` elements that scripts loaded after the
     /// page's own image loading (premultiplied RGBA), for the engine to
     /// paint.
     pub images: std::collections::HashMap<NodeId, CanvasPixels>,
+    /// Options whose selectedness differs from their `selected` attribute's
+    /// say: (selected, dirty) — dirty ones (HTML §4.10.10) no longer follow
+    /// the attribute.
+    option_selectedness: std::collections::HashMap<NodeId, (bool, bool)>,
+    /// Single selects script left with no option selected
+    /// (`selectedIndex = -1`).
+    selects_without_selection: std::collections::HashSet<NodeId>,
 }
 
 /// The elements the user's pointer and keyboard are on (Selectors 4 §9).
@@ -297,7 +308,159 @@ impl Document {
             defined_custom_elements: std::collections::HashSet::new(),
             open_popovers: std::collections::HashSet::new(),
             adopted_sheets: std::collections::HashMap::new(),
+            injected_sheets: Vec::new(),
+            option_selectedness: std::collections::HashMap::new(),
+            selects_without_selection: std::collections::HashSet::new(),
         }
+    }
+
+    // ---- option selectedness (HTML §4.10.7, §4.10.10) --------------------
+    //
+    // An option's selectedness starts as its `selected` attribute. Script
+    // can change it (the option it selects becomes "dirty", and then no
+    // longer follows the attribute); the attribute of an option that is
+    // not dirty still selects it, as in Chrome.
+
+    /// A select's list of options: option children, and option children of
+    /// optgroup children, in tree order.
+    #[must_use]
+    pub fn select_options(&self, select: NodeId) -> Vec<NodeId> {
+        let is = |n: NodeId, name: &str| self.node(n).as_element().is_some_and(|e| e.local_name == name);
+        let mut out = Vec::new();
+        for c in self.children(select) {
+            if is(c, "option") {
+                out.push(c);
+            } else if is(c, "optgroup") {
+                out.extend(self.children(c).filter(|&o| is(o, "option")));
+            }
+        }
+        out
+    }
+
+    /// The options of `select` that are selected: in a single select the
+    /// last selected one, or, for a drop-down with none, the first that is
+    /// not disabled (the "selectedness setting algorithm") unless script
+    /// left it with none.
+    #[must_use]
+    pub fn selected_options(&self, select: NodeId) -> Vec<NodeId> {
+        let Some(el) = self.node(select).as_element() else { return Vec::new() };
+        let opts = self.select_options(select);
+        let marked: Vec<NodeId> = opts.iter().copied().filter(|&o| self.option_flag(o)).collect();
+        if el.attr("multiple").is_some() {
+            return marked;
+        }
+        if let Some(&last) = marked.last() {
+            return vec![last];
+        }
+        let drop_down = el.attr("size").and_then(|s| s.trim().parse::<u32>().ok()).is_none_or(|n| n <= 1);
+        if !drop_down || self.selects_without_selection.contains(&select) {
+            return Vec::new();
+        }
+        opts.into_iter().find(|&o| self.node(o).as_element().is_some_and(|e| e.attr("disabled").is_none())).into_iter().collect()
+    }
+
+    /// Whether option `o` is selected (in its select, if it has one).
+    #[must_use]
+    pub fn option_selected(&self, o: NodeId) -> bool {
+        match self.select_of(o) {
+            Some(s) => self.selected_options(s).contains(&o),
+            None => self.option_flag(o),
+        }
+    }
+
+    /// The selectedness script or an attribute change gave `o`, with its
+    /// dirtiness (`None`: it still is what its `selected` attribute says).
+    #[must_use]
+    pub fn option_state(&self, o: NodeId) -> Option<(bool, bool)> {
+        self.option_selectedness.get(&o).copied()
+    }
+
+    fn option_flag(&self, o: NodeId) -> bool {
+        self.option_selectedness.get(&o).map_or_else(|| self.node(o).as_element().is_some_and(|e| e.attr("selected").is_some()), |s| s.0)
+    }
+
+    fn set_flag(&mut self, o: NodeId, selected: bool, dirty: Option<bool>) {
+        let was = self.option_selectedness.get(&o).is_some_and(|s| s.1);
+        self.option_selectedness.insert(o, (selected, dirty.unwrap_or(was)));
+    }
+
+    fn single(&self, select: NodeId) -> bool {
+        self.node(select).as_element().is_some_and(|e| e.attr("multiple").is_none())
+    }
+
+    /// The select `o` belongs to: its parent, or its optgroup's parent.
+    #[must_use]
+    pub fn select_of(&self, o: NodeId) -> Option<NodeId> {
+        let is = |n: NodeId, name: &str| self.node(n).as_element().is_some_and(|e| e.local_name == name);
+        let p = self.node(o).parent()?;
+        if is(p, "select") {
+            return Some(p);
+        }
+        let g = self.node(p).parent()?;
+        (is(p, "optgroup") && is(g, "select")).then_some(g)
+    }
+
+    /// `option.selected = v`: `o` becomes dirty; in a single select,
+    /// selecting it deselects the others.
+    pub fn set_option_selected(&mut self, o: NodeId, selected: bool) {
+        self.version += 1;
+        if let Some(s) = self.select_of(o) {
+            self.selects_without_selection.remove(&s);
+            if selected && self.single(s) {
+                for x in self.select_options(s) {
+                    self.set_flag(x, false, None);
+                }
+            }
+        }
+        self.set_flag(o, selected, Some(true));
+    }
+
+    /// Selects only `o` in `select`, or nothing (`selectedIndex`, `value`):
+    /// `o` becomes dirty.
+    pub fn select_only(&mut self, select: NodeId, o: Option<NodeId>) {
+        self.version += 1;
+        for x in self.select_options(select) {
+            if Some(x) == o {
+                self.set_flag(x, true, Some(true));
+            } else {
+                self.set_flag(x, false, None);
+            }
+        }
+        if o.is_some() {
+            self.selects_without_selection.remove(&select);
+        } else {
+            self.selects_without_selection.insert(select);
+        }
+    }
+
+    /// `o`'s `selected` attribute was set or removed: an option that is not
+    /// dirty follows it (and, selected, deselects the rest of a single
+    /// select).
+    pub fn option_attribute_changed(&mut self, o: NodeId) {
+        if self.option_selectedness.get(&o).is_some_and(|s| s.1) {
+            return;
+        }
+        self.version += 1;
+        let on = self.node(o).as_element().is_some_and(|e| e.attr("selected").is_some());
+        if let Some(s) = self.select_of(o)
+            && on
+            && self.single(s)
+        {
+            for x in self.select_options(s) {
+                self.set_flag(x, false, None);
+            }
+            self.selects_without_selection.remove(&s);
+        }
+        self.set_flag(o, on, Some(false));
+    }
+
+    /// Forgets script's selections in `select` (form reset, HTML §4.10.7).
+    pub fn reset_select(&mut self, select: NodeId) {
+        self.version += 1;
+        for x in self.select_options(select) {
+            self.option_selectedness.remove(&x);
+        }
+        self.selects_without_selection.remove(&select);
     }
 
     // ---- shadow trees, slots and templates -------------------------------

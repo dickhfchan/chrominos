@@ -1,0 +1,33 @@
+consts=-1,-2
+types={"APP":"app","CUSTOM_TAB":"custom-tab","DEVTOOLS":"devtools","NORMAL":"normal","PANEL":"panel","POPUP":"popup"} {"FULLSCREEN":"fullscreen","LOCKED_FULLSCREEN":"locked-fullscreen","MAXIMIZED":"maximized","MINIMIZED":"minimized","NORMAL":"normal"} {"NORMAL":"normal","PANEL":"panel","POPUP":"popup"}
+api=CreateType,WINDOW_ID_CURRENT,WINDOW_ID_NONE,WindowState,WindowType,create,get,getAll,getCurrent,getLastFocused,onBoundsChanged,onCreated,onFocusChanged,onRemoved,remove,update
+current keys=alwaysOnTop,focused,height,id,incognito,left,state,top,type,width type=normal state=normal focused=true incognito=false alwaysOnTop=false tabs=undefined
+populated tabs=1 windowIds=true tabkeys=active,audible,autoDiscardable,discarded,frozen,groupId,height,highlighted,id,incognito,index,lastAccessed,mutedInfo,pinned,selected,splitViewId,status,title,url,width,windowId
+lastFocused same=true
+all=1 first=true tabs=undefined
+all-populate=1
+all-types-normal=1 popup=0
+get same=true keys=alwaysOnTop,focused,height,id,incognito,left,state,top,type,width
+get-current-const same=true
+get-bad!Error:No window with id: 987654.
+get-none!Error:No window with id: -1.
+get-str!TypeError:Error in invocation of windows.get(integer windowId, optional windows.QueryOptions queryOptions, optional function callback): No matching signature.
+get-noarg!TypeError:Error in invocation of windows.get(integer windowId, optional windows.QueryOptions queryOptions, optional function callback): No matching signature.
+getAll-bad!TypeError:Error in invocation of windows.getAll(optional windows.QueryOptions queryOptions, optional function callback): Error at parameter 'queryOptions': Unexpected property: 'populat'.
+cb-bad=undefined:No window with id: 987654.
+tabs-windowId=true
+tabs-query-current=true bad=0
+update-focused="alwaysOnTop,focused,height,id,incognito,left,state,top,type,width true"
+update-bad!Error:No window with id: 987654.
+update-badprop!TypeError:Error in invocation of windows.update(integer windowId, object updateInfo, optional function callback): Error at parameter 'updateInfo': Unexpected property: 'focus'.
+update-state="normal"
+remove-bad!Error:No window with id: 987654.
+create keys=alwaysOnTop,focused,height,id,incognito,left,state,tabs,top,type,width tabs=1 tabWindow=true type=normal new=true pendingUrl=about:blank#w active=true index=0
+after-create all=2 events=created:alwaysOnTop,focused,height,id,incognito,left,state,top,type,width|focus:number
+create-badprop!TypeError:Error in invocation of windows.create(optional object createData, optional function callback): Error at parameter 'createData': Unexpected property: 'urll'.
+create-badtype!TypeError:Error in invocation of windows.create(optional object createData, optional function callback): Error at parameter 'createData': Error at property 'type': Value must be one of normal, panel, popup.
+remove=undefined
+after-remove all=1 events=removed:number
+remove-again!Error:No window with id: W.
+tabs.create windowId=true
+tab-events=

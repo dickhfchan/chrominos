@@ -22,6 +22,10 @@ impl Page {
     /// The pointer moved to document position `(x, y)` with `buttons`
     /// pressed (`MouseEvent.buttons`: 1 the primary).
     pub fn pointer_move(&mut self, x: f32, y: f32, buttons: u16) -> PageAction {
+        if self.devtools_inspect {
+            let n = self.devtools_node_at(x, y);
+            return self.devtools_highlight(n);
+        }
         // Moves are not waited for: the last one during a script task is
         // delivered when the task is over.
         if self.script_task.is_some() {
@@ -46,7 +50,13 @@ impl Page {
         let left = self.leave_hovered_frame();
         let target = self.hit_during_press(x, y);
         let left = merge(left, self.hover(target));
-        merge(left, self.pointer_move_script(UserInput::PointerMove { target, x, y, buttons, moved: true }))
+        let action = merge(left, self.pointer_move_script(UserInput::PointerMove { target, x, y, buttons, moved: true }));
+        // Dragging extends the selection the press began (FR-UI-28).
+        if buttons & 1 == 1 && self.selection_drag(x, y) {
+            self.repaint();
+            return merge(action, PageAction::Repaint);
+        }
+        action
     }
 
     /// The pointer left the page (into the browser's own UI, or out of the
@@ -62,6 +72,9 @@ impl Page {
     /// `pointerdown`/`mousedown`, and the keyboard focus moves (to a frame
     /// pressed in).
     pub fn pointer_down(&mut self, x: f32, y: f32) -> PageAction {
+        if self.devtools_inspect {
+            return self.devtools_pick(x, y);
+        }
         self.settle_scripts();
         if !self.frames.is_empty() {
             self.trace_press(x, y);
@@ -78,7 +91,14 @@ impl Page {
         self.focused_frame = None;
         let target = self.hit(x, y);
         self.pressed = Some(Pressed::Doc(target));
-        let styled = if self.interact(|i| i.active = target) { PageAction::Repaint } else { PageAction::Ignored };
+        let mut styled = if self.interact(|i| i.active = target) { PageAction::Repaint } else { PageAction::Ignored };
+        // A press starts a selection, or clears the one there was.
+        self.field_anchor = None;
+        if self.selection_press(x, y, target) {
+            self.repaint();
+            styled = PageAction::Repaint;
+        }
+        self.click_count = 1;
         match target {
             Some(t) => merge(styled, self.pointer_script(UserInput::PointerDown { target: t, x, y })),
             None => styled,
@@ -102,6 +122,7 @@ impl Page {
                 repaint_if_ignored(self.frame_action(node, action))
             }
             Some(Pressed::Doc(down)) => {
+                self.selection_release();
                 self.pressed = Some(Pressed::Doc(down)); // for hit_during_press
                 let target = self.hit_during_press(x, y);
                 self.pressed = None;
@@ -196,8 +217,8 @@ impl Page {
 /// repaint over nothing.
 pub(crate) fn merge(a: PageAction, b: PageAction) -> PageAction {
     match (&a, &b) {
-        (PageAction::Navigate(_) | PageAction::Post { .. }, _) => a,
-        (_, PageAction::Navigate(_) | PageAction::Post { .. }) | (PageAction::Ignored, _) => b,
+        (PageAction::Navigate(_) | PageAction::Post { .. } | PageAction::Download { .. }, _) => a,
+        (_, PageAction::Navigate(_) | PageAction::Post { .. } | PageAction::Download { .. }) | (PageAction::Ignored, _) => b,
         _ => a,
     }
 }

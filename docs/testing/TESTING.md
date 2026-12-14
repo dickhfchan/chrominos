@@ -44,6 +44,16 @@ For each page the harness:
 3. Diffs the two images: **mismatch %** (pixels beyond the tolerance) and **MAE** (mean absolute channel error).
 4. Writes `<page>.chrome.png`, `<page>.chrominos.png`, `<page>.diff.png`, `index.html` (side-by-side, diff and swipe views) and `results.json`.
 
+### Planned: the top 10 sites, pixel for pixel (FR-CMP-7)
+Synthetic pages are not the end goal. The roadmap (SRS §6, item 0) is
+zero changed pixels against Chrome on the home pages of the world's 10
+most visited sites. Both browsers will replay one recording of each page
+(FR-NET-14) with the same viewport, DPR, fonts and virtual time. Pages
+are compared at the top and at fixed scroll offsets, counting every RGBA
+channel: a diff of RGBA images by alpha or bounding box alone hides RGB
+changes in opaque screenshots. Until replay works in Chrome too, the live
+`chrominos-compare url` runs are indicative only.
+
 ### Media test assets
 
 `tests/pages/assets` holds the media clips the media tests play. Most were made
@@ -137,6 +147,14 @@ chip and URL positions are pinned by the `matches_chrome_measurements` unit
 test in `chrominos-ui`.
 
 Window capture fails while the screen is locked; the script reports this.
+
+The app menu (ADR-0040) is not drawn by headless Chrome, so it is checked
+against a capture of Chrome's open menu instead:
+`chrominos screenshot-ui page.html --menu --scale 2` (add `--submenu
+more-tools`, `find-and-edit`, `cast-save-share` or `help` for a submenu).
+Its sizes and colours were measured on Chrome's macOS menu: 322 DIP wide,
+32 DIP rows, 42 DIP section headers, 55 DIP tiles; the layout is pinned by
+`menu_opens_under_its_button_and_hit_tests`.
 
 `chrominos screenshot-ui` uses the same `frame::compose` as the live window,
 so the capture is exactly what users see. Calibrate the UI by changing
@@ -273,7 +291,69 @@ Web Crypto, `DOMRect`, document collections, interface tags, body bytes,
 `TextDecoder`, `FormData`, and the members `CHROMINOS_API_LOG` showed Google's
 pages looking for: `window.chrome`, `Navigator`, permissions, battery,
 storage, `PerformanceObserver`, Trusted Types, `getElementsByName`,
-`tabIndex`, `Screen`, WHATWG Streams, Compression Streams, `DOMStringMap`; 285 cases). Event order across tasks is checked by unit tests whose expected
+`tabIndex`, `Screen`, WHATWG Streams, Compression Streams, `DOMStringMap`; 285 cases) and
+`wasm` (FR-WASM-1, ADR-0055: the namespace, synchronous and promise
+compilation, imports, link errors and traps, settling order, every
+`compileStreaming` error, Memory/Table/Global; 41 cases, skipped under
+QuickJS, which has no WebAssembly) and
+`docwrite` (FR-JS-1, FR-JS-28, ADR-0067: whole pages rather than
+expressions — `tests/docwrite/pages/*.html` with their `_*.js` scripts,
+loaded from file:// with their source; the document each ends with is
+compared with Chrome's, recorded by `scripts/page-oracle.py docwrite`:
+written markup, synchronous and blocking written scripts, ad chains,
+ignored writes, open/close, and the order of blocking, async and defer
+scripts around DOMContentLoaded; 20 pages), `modules` (FR-JS-29,
+ADR-0068: like `docwrite`, but served over HTTP by a std TCP server in the
+test, since Chrome loads no module script from file://; the oracle serves a
+suite over HTTP when it has a `serve-http` file. Module graphs and their
+order, `import.meta`, dynamic import, import maps with scopes, errors and
+fetch failures, `async` modules, cycles, top-level await, strictness,
+inserted and written modules, JSON modules, `supports()` and module
+workers; 14 pages, under V8 and QuickJS. Chains whose order in Chrome is a
+network race log to attributes of their own), `formtables` (FR-JS-27, ADR-0065: select.options and the select and
+option members, add/remove/length and indexed setters with Chrome's
+errors, tables' sections, rows and cells and their insert/delete members,
+fieldset.elements, datalist.options, map.areas, and option selectedness
+apart from the `selected` attribute; 69 cases), `collections` (FR-JS-26, ADR-0065: NodeList, HTMLCollection,
+HTMLFormControlsCollection and RadioNodeList: the interfaces, which members
+return which, indexed and named properties with their descriptors and
+strict-mode rejections, liveness through adds, removes, id/class/name
+changes, identity, iteration, form owners, labels, radio groups; 78 cases)
+and `named` (FR-JS-25, ADR-0063: named access on the Window object: ids and
+embed/form/img/object names as globals, below window's own members and its
+prototypes', repeated names as live HTMLCollections, named iframes as their
+windows, the named properties object's traps, child windows by index,
+`Location`, strict and sloppy stores to undeclared names; 71 cases,
+skipped under QuickJS) and
+`webgl` (FR-WEBGL-1, ADR-0056: contexts and attributes, the interfaces'
+shape and key order, parameters, extensions, errors, shaders and programs,
+drawing, blending, depth, stencil, culling, textures from arrays, images and
+canvases, framebuffers, readPixels, WebGL 2's uniform blocks, MRT, instancing
+and integer textures; 74 cases recorded with `js-oracle.py webgl --gpu`, i.e.
+Chrome with its GPU; pixel cases use flat colours and nearest filtering so
+any GPU agrees; skipped without a GPU) and
+`webgpu` (FR-WEBGPU-1, ADR-0057: the interfaces' shape and key order,
+adapters, devices, limits and features, buffers and mapping, error scopes,
+compilation info, compute, rendering, bundles, copies, queries, external
+images, the canvas context and device loss; 58 cases recorded with
+`node scripts/gpu-oracle.mjs webgpu`, which drives Chrome with its GPU over
+the DevTools protocol and waits in real time for GPU promises, which
+`--dump-dom` doesn't; skipped without a GPU) and
+`websocket` (FR-NET-16, FR-NET-17, ADR-0064: `WebSocket`'s and
+`EventSource`'s shape, constructor checks and messages, `CloseEvent`, and
+real connections to `tests/common/ws_server.rs` on 127.0.0.1:47123: echo of
+text, `Blob`, `ArrayBuffer` and views, `bufferedAmount`, closes from either
+side, dropped and rejected handshakes, a wrong accept key, subprotocols,
+`permessage-deflate`, ping, the handshake's headers; event streams with
+fields split across reads, reconnection with `Last-Event-ID`, failures; 65
+cases. Recorded in real time, as connections need it: run
+`cargo run --release -p chrominos-js --example ws-test-server` and then
+`node scripts/gpu-oracle.mjs websocket`; the connection cases run one at a
+time, as Chrome allows one connecting socket per host). `chrominos-webgpu`'s own tests
+(`tests/session.rs`) drive `Session::call` as `webgpu.js` does. `chrominos-webgl`'s own tests
+(`tests/render.rs`) draw through `Context::call` on the GPU and check pixels,
+errors and parameters; its translator has unit tests that validate the WGSL
+with naga. Event order across tasks is checked by unit tests whose expected
 strings were recorded by running the same page in headless Chrome, e.g.
 `media_events_autoplay_policy_and_link_sheets_follow_chrome`.
 
@@ -399,6 +479,31 @@ test's expected strings are that output (FR-INPUT-1); rerun it when changing
 the pointer sequence or after a Chrome upgrade. Leaving the document cannot
 be replayed this way and is checked against the specification only.
 
+### Extensions against Chrome (ADR-0060)
+
+Branded Chrome ignores `--load-extension`. A scratch Chrome loads an unpacked extension over the DevTools pipe instead:
+1. Start Chrome with `--remote-debugging-pipe --enable-unsafe-extension-debugging --headless=new --user-data-dir=$(mktemp -d)`.
+2. Send `Extensions.loadUnpacked {path}` on the pipe: messages are JSON separated by NUL bytes, written to fd 3 and read from fd 4.
+3. The reply is the id, or Chrome's manifest error as the error message.
+4. Open a page with `Target.createTarget`, and read what the extension did from the page (`Runtime.evaluate` on an attached session).
+5. A graceful `Browser.close` writes the profile's `Secure Preferences` (`extensions.settings.<id>`).
+
+The unit tests `manifest_errors_are_chromes`, `content_scripts_run_as_in_chrome` and `messages_and_storage_as_in_chrome` hold Chrome's answers from such runs. Each replays the same extension and page in Chrominos.
+
+Later comparisons (ADR-0066) keep the extension and Chrome's answers side by side in `crates/chrominos-js/tests/extensions/<name>/`: the extension's files, and `expected*.txt`, Chrome's output one case per line. The unit test installs the same files and compares line for line, so a difference names its case.
+* `ports`: the content script runs its cases once the page is idle and writes them into `#out`; it asks the worker (`go-bg`) to run the `tabs.connect` cases against its tab. For `expected-multi.txt`, open `chrome-extension://<id>/ep.html` in a second tab first, then load the page with `#multi`. For `expected-close.txt`, load it with `#close`, wait for `#stage` to read `armed`, close the tab (`Target.closeTarget`), and read the worker's `closeLog`. `ports_as_in_chrome` and `port_into_closed_tab_as_in_chrome` replay them; the second removes the tab through `update_tabs`.
+* `windows`: the worker's `runCases()`, evaluated in Chrome's worker (attach to its target and `Runtime.evaluate`; await it by polling a global, as a hanging case would otherwise block the pipe). Window ids are shown by what they equal. `windows_as_in_chrome` asks for it from an extension page, with a stand-in browser that answers `tabs`/`windows` requests as the shell does; the lines where one window answers differently from Chrome's new window are listed in the test.
+* `lifetime`: `page.html#30000` runs the cases in Chrome (about three minutes). Do not attach DevTools to the worker meanwhile: an attached worker is never stopped. `worker_stops_when_idle_as_in_chrome` runs the same `page.js` with the idle time set to 400 ms (`set_worker_idle_timeout`), so the waits scale with it.
+* Timings in Chrome vary from run to run (the worker may be slow to start). Run a comparison twice and keep cases whose answers do not depend on timing, or give their waits a second of slack.
+
+The browser's side (ADR-0062) is compared by eye and by pixel against a headed scratch Chrome:
+1. Start Chrome as above but without `--headless`, at `--window-size=1000,700`. Load the extension over the pipe.
+2. Capture Chrome's window with `screencapture -l <window id>`. Capture the extensions page the same way at 1200 × 800 (`chrome://extensions`, with Developer mode turned on through `developerPrivate` or by hand in the scratch window).
+3. Run Chrominos with a scratch profile and the same folder: `CHROMINOS_PROFILE_DIR=$(mktemp -d) chrominos --load-extension=<folder> <page>`. Capture its window the same way.
+4. Compare positions: toolbar buttons, badge, separator, the popup's place and size.
+
+Chrome's own UI cannot be clicked from outside, so its popup and puzzle menu are opened by the extension (`chrome.action.openPopup()` from the worker) or not at all. `buttons_and_popup_sit_where_chromes_do` and `popups_take_their_contents_size` hold the measured numbers.
+
 ### Debugging live sites: environment switches
 
 All are off by default and write to stderr (or files) only:
@@ -409,12 +514,13 @@ All are off by default and write to stderr (or files) only:
 | `CHROMINOS_JS_STACK=1` | full stacks in script errors |
 | `CHROMINOS_LAYOUT_LOG=1` | logs each layout a script forced (`[layout] … ms, after <cause>`) and, for those of 50 ms or more, where the time went (`[layout-parts]`: stylesheets, style with elements reused/computed, layout with boxes reused, the rest); in the window also frames that took 12 ms or more (`[paint] N ms, of which M ms to draw and C ms to copy; WxH px`: the display list drawn into the retained canvas, then copied to the screen's surface) |
 | `CHROMINOS_GPU=1` | macOS window: draws frames with the GPU (`chrominos-gpu`, ADR-0036) straight into the window's IOSurfaces, and prints the adapter; with `CHROMINOS_LAYOUT_LOG=1`, frames are drawn on the compositor thread, and slow ones log `[paint] N ms on the compositor thread; WxH px; whole | K rects; Stats {…}` (what was drawn natively and as CPU patches). In `chrominos-compare`, rasterises Chrominos's side on the GPU |
-| `CHROMINOS_JS_ENGINE=quickjs` | runs scripts on QuickJS instead of V8 (ADR-0030); run the suite and `chrominos-compare pages --check` with it too while both engines are kept |
+| `CHROMINOS_JS_ENGINE=quickjs` | runs scripts on QuickJS instead of V8 (ADR-0030) in a build with the `quickjs` feature (ADR-0069; without it, scripts fail with an error naming the feature): `CHROMINOS_JS_ENGINE=quickjs cargo test -p chrominos-js --features quickjs`, and `chrominos-compare pages --check` built with `--features chrominos-shell/quickjs` |
 | `CHROMINOS_LAYOUT_CHECK=1` | checks every layout that could reuse kept subtrees against a layout from nothing (ADR-0027) and logs `[layout-check] ok: N boxes reused, …` or `MISMATCH: …` with the first differing box |
 | `CHROMINOS_STYLE_CHECK=1` | checks every cached style pass against a full one (ADR-0026) and logs `[style-check] ok: N reused, M computed` or `MISMATCH at node …`; a mismatch is a bug in the cache's fingerprints |
 | `CHROMINOS_SAVE_DIR=<dir>` | where ⌘S (Save page) writes; default `~/Downloads/chrominos/` |
 | `CHROMINOS_SAVE_ON_LOAD=1` | saves every page the active tab finishes loading, as ⌘S does |
 | `CHROMINOS_API_LOG=1` | `[js]` lines naming each member a page looks up that Chrominos lacks (window, DOM objects, `navigator`, `screen`), once per context; also `[media]` lines for each `isTypeSupported`, `canPlayType` and `decodingInfo` question and the answer given (put them to Chrome to compare, as ADR-0039 did) |
+| `CHROMINOS_DEVTOOLS_LOG=1` | `[devtools] →` and `←` lines for each DevTools Protocol message received and sent (first 300 characters): which methods the front-end calls and which ones Chrominos answers `'X' wasn't found` (ADR-0041) |
 | `CHROMINOS_NET_LOG=1` | one `[net]` line per request: start time, duration, source (cache, disk, preload), size |
 | `CHROMINOS_MSG_LOG=1` | `[msg]` lines for cross-context messaging: workers, `MessagePort`s, `postMessage` between frames (delivered or dropped and why), frames loading or skipped, each press in a page with frames (the element hit and every frame's box and visibility, bottom to top), each page load's phases (`load phase: scripts done / subresources done / page ready after N ms`) and `tab N finished loading`; `[msg]` and `[js]` lines carry a wall-clock `ss.mmm` stamp and `[js]` lines name their script context (`ctx N`), so delays between contexts can be measured |
 | `CHROMINOS_FRAME_DUMP=<dir>` | a click in a frame writes the frame's DOM to `<dir>/frame-<node>.txt`; a page with frames rewrites its own DOM to `<dir>/frame-parent.txt` after each script change |
@@ -423,6 +529,212 @@ All are off by default and write to stderr (or files) only:
 | `CHROMINOS_RECORD_DIR=<dir>` | the record directory; default `record/` in the disk cache directory |
 
 ## 5. Probes (calibration methods)
+
+**The browser's own pages against Chrome.** A `chrominos://` page
+(ADR-0042) is compared with Chrome's `chrome://` page by screenshot:
+Chrome headless with a scratch profile at 2× (`--force-device-scale-factor=2`,
+`Page.captureScreenshot`), Chrominos with `chrominos render
+chrominos://settings/clearBrowserData --width 1200 --height 800`; edges
+and colours are read off both images along a column and a row (the dialog
+at y 90, chips at 147–176, rows 52 px apart, backdrop #666 over white).
+What the page does is checked end to end over the DevTools Protocol in a
+window with a scratch profile (`CHROMINOS_PROFILE_DIR`,
+`CHROMINOS_CACHE_DIR`, `--remote-debugging-port`): a local page sets a
+cookie and `localStorage`, `Page.navigate` opens the dialog,
+`Runtime.evaluate` reads the counters and clicks Delete, and the cookie
+and `Local Storage.json` files are read back empty.
+
+**Downloads against Chrome** (ADR-0043). A small local server
+(Python's `http.server`, scratch) serves a 1 MB zip as an attachment
+(quickly, and slowly in 20 parts half a second apart), an
+`application/octet-stream` file and a page linking to them, one link with
+`download=saved.html`. Chrome headless with a scratch profile downloads
+them (`Browser.setDownloadBehavior` into a scratch folder) and
+`chrome://downloads` is screenshot at 2×, finished and mid-download.
+Chrominos runs in a window with a scratch profile and
+`CHROMINOS_DOWNLOAD_DIR`; over CDP, `Page.navigate` to the attachment and
+the binary file, and `Runtime.evaluate` clicks the `download` links (the
+page needs a script for an execution context). Checked: the tab's URL
+does not change; the folder holds `report 2026.zip`, `report 2026
+(1).zip`, `blob.bin`, `saved.html` as Chrome names them, and a
+`.crdownload` while the slow one runs; `chrominos://downloads` lists them
+newest first with Chrome's status line, and the window screenshot
+(`screencapture -l`) matches Chrome's page within 2 px; after a restart
+the list is read back from `Downloads.json`, and deleting download history
+(All time) empties it and leaves the files.
+
+**Settings against Chrome** (ADR-0048).
+
+*Layout.* In a scratch headless Chrome (`mktemp -d` profile,
+1200×800), capture `chrome://settings/appearance`, `/search`,
+`/onStartup`, `/downloads`, `/reset` and `/help`, and dump each text
+node's box through shadow roots. Read the select options from the
+`SELECT` elements in the shadow trees. Open the search engine dialog by
+clicking its Change button. Compare Chrominos's window captures of the
+same routes against these: the nav at x 64 with 40 px items, headings
+at x 337, cards 680 px wide from x 337, rows starting at x 357, radio
+rows 48 px apart, and the drop-down border #c4c7c5.
+
+*Behaviour.* Run a scratch profile with a `Preferences` that holds an
+unrelated key, and drive `chrominos.send('settings.*')` over
+`--remote-debugging-port`. Expect:
+* Page zoom 125% makes `innerWidth` and `innerHeight` (window − 121) ÷
+  1.25, with the bar on all pages.
+* The file holds Chrome's keys, and the unrelated key is still there.
+* After a restart, set startup pages open as the window's tabs.
+* With `restore_on_startup` 1, the last session's tabs open, read from
+  `Session.json`.
+* Reset restores the defaults.
+
+The folder chooser and the save panel are the system's and are tried by
+hand.
+
+**Name window** (ADR-0051). `chrominos screenshot-ui URL --name-window
+NAME` renders the prompt. In the window, OK sets the title to "NAME -
+Chrominos"; OK with a blank field brings the tab's title back.
+
+**QR codes** (ADR-0054). macOS's CoreImage QR detector is the oracle
+(`CIDetector` of type `CIDetectorTypeQRCode`, in a small Swift script in
+the scratchpad). `chrominos screenshot-ui URL --qr -o out.png` renders the
+bubble, and the detector must read back the URL. With
+`CHROMINOS_QR_SWEEP=<dir>` the same run also writes the Download image
+for texts of 1 to 2,000 characters (`<len>.png` beside `<len>.txt`). Every
+one must decode to its text.
+
+**Help pages** (ADR-0053). Render `chrominos://help`,
+`chrominos://whats-new` and `chrominos://feedback?url=…` with
+`screenshot-ui`. `feedback_send_opens_a_prefilled_issue` checks the issue
+link Send opens. In the window, ⌥⇧I on a web page fills in its URL.
+
+**Task manager** (ADR-0052). `chrominos screenshot-ui URL
+--task-manager` writes the table sampled from that process. Compare its
+Browser row with Activity Monitor's Memory column for the same pid; both
+are `phys_footprint`. In the window, End process on a tab shows "Aw,
+Snap!" with `RESULT_CODE_KILLED`, and Reload brings the page back.
+
+**Selection against Chrome** (ADR-0050). Open the same page in a
+scratch Chrome and run `getSelection().selectAllChildren(document.body);
+getSelection().toString()` over DevTools. The string is the expectation
+in `select_all_copies_chromes_text`. In Chrominos, drive drags and double
+clicks with `Input.dispatchMouseEvent` (scratch profile) and capture the
+window with `screencapture -l`: the highlight is #b3d7ff under the text,
+the spaces between selected words filled.
+
+**Print against Chrome** (ADR-0049).
+
+*PDFs.* Print the same page with `Page.printToPDF` in a scratch headless
+Chrome and in Chrominos (scratch profile, `--remote-debugging-port`).
+Use the same parameters, e.g. A4 with `displayHeaderFooter`. Render both
+PDFs at 96 and 192 dpi (PDFKit) and compare:
+* `tests/pages/020-document.html`: the header (date at x 32, title
+  around the middle + 60, first baseline 30 px down) and the footer (URL
+  and "1/1", 23 px up) within 1 px. "Chrominos Weekly" (white on dark)
+  prints #ababab-ish on white, as in Chrome.
+* An 80-paragraph page (`line-height: 1.5`, `@media print` and
+  `@media screen` rules): the same page count (5), and each page's
+  first and last line at the same height within 1 px. One page breaks a
+  paragraph two-and-one (orphans win), and one moves a two-line
+  paragraph to the next page. `pageRanges: "2-3"` gives 2 pages.
+* Chrome's print viewport, read with a ladder of `@media print and
+  (min-width: …)` rules: 720 px for A4 with 0.4 in margins; 712 px for
+  8 in paper with 0.3 in margins.
+
+*Dialog.* Call `print()` from a page with a script, then capture the
+window (`screencapture -l`) and compare it with Chrome's `chrome://print`
+at 1200×713:
+* the "Print" title centred at y 36; Destination, Pages and Layout
+  rows at 91, 195 and 249; More settings at 322;
+* Cancel and Save 42 px from the bottom.
+
+Over DevTools, in the preview page, check that:
+* Landscape and More settings work;
+* a Custom range past the last page shows the error and disables Save;
+* Cancel returns the same document, its script state kept;
+* navigating while the preview shows loads the new page, laid out for
+  the screen.
+
+The save panel is left to a person to try.
+**Bookmarks bar against Chrome** (ADR-0047).
+1. Seed a scratch Chrome profile with a `Default/Bookmarks` file and a
+   `Default/Preferences` containing `{"bookmark_bar":
+   {"show_on_all_tabs": true}}`.
+2. Open it in a headed Chrome, in a 1000×700 window, as
+   `scripts/compare-ui.sh` does, and capture the window with
+   `screencapture -l`.
+3. Render Chrominos with `chrominos screenshot-ui PAGE --width 1000
+   --height 700 --scale 2 --bookmarks <that file>`.
+4. In both, measure the runs of ink along the bar (columns with
+   non-white pixels at y 86–118) and the separator row.
+
+They agree to 1 px: apps 13–27, separator 42–44, the first favicon
+59–73, the labels' starts and widths, the elided "Rust Programming…",
+"All Bookmarks" at 905–985, and the bottom separator at 120 with the page
+at 121. `--bar-menu N|overflow|all` renders a drop-down.
+
+End to end, run a scratch profile with that `Preferences` and read
+`innerHeight` over `--remote-debugging-port`. Expect the window height
+minus 121, and minus 86 again once the setting is off and the tab has
+left the New Tab page, which shows the bar while there are bookmarks.
+
+**Bookmarks against Chrome** (ADR-0046). The manager was compared with
+a scratch headless Chrome (`--user-data-dir` from `mktemp -d`). Both read
+the same `Default/Bookmarks` file, written in Chrome's format. In each,
+`chrome://bookmarks` and `chrominos://bookmarks` show the same tree
+(collapsed, "Bookmarks Bar" selected, "Other Bookmarks"), the same items
+in the same order, the same header and search pill, and rows 40 px
+apart. To test the store end to end, run Chrominos with
+`CHROMINOS_PROFILE_DIR` on that file and drive `chrominos.send
+('bookmarks.*')` through `--remote-debugging-port`: add, add a folder,
+edit, move, remove and search. Then check that the file on disk keeps
+Chrome's shape. The star is filled on a bookmarked URL and empty after a
+redirect to a different URL. `chrominos screenshot-ui URL --bookmark`
+renders the "Bookmark added" bubble, and `--menu --submenu bookmarks`
+renders the submenu. Chrome's bubble can't be captured headless because
+the star is browser UI, so its geometry follows Chrome's views
+(320 px wide, under the star).
+`--bookmark-all` renders the "Bookmark all tabs" dialog. After Save
+in the window, the `Bookmarks` file has the new folder holding every
+tab, in order; open that file in a scratch Chrome profile to check it
+shows there too.
+
+**Find in page** (ADR-0045). `chrominos screenshot-ui URL --find QUERY
+--find-next N --scale 2` renders the window with the find bar open after
+N presses of Enter, scrolled as the window would be; on a local page of
+40 paragraphs with "fox", "Foxes" and "FOX" in each it reports 160
+matches and marks the 11th orange, and a match far down is centred.
+Chrome's find bar itself is browser UI and cannot be captured headless;
+compare it by eye in a visible scratch Chrome.
+
+**History against Chrome** (ADR-0044). Local pages (`http.server` on a
+scratch folder: three titled pages and one whose script sets its title
+after 300 ms) are visited in Chrome headless with a scratch profile,
+alpha twice; `chrome://history` is screenshot at 2× and its rows' boxes
+read from its shadow DOM (Chrome lists alpha once, at its latest visit).
+Chrominos visits the same pages over CDP in a window with a scratch
+profile; checked: the history page lists the same rows in the same order
+with the script's title, its window screenshot lines up with Chrome's
+within 1 px; `chrominos.send` answers the Delete browsing data counter,
+search and removal, and `History.json` holds the visits; a second window
+on a copy of the profile shows them after a restart, and deleting
+browsing history (All time) from the dialog empties the page and the
+file.
+
+**DevTools against Chrome.** The DevTools Protocol (ADR-0041) is checked
+by running one sequence of calls against Chrominos and against headless
+Chrome on the same page and diffing what comes back: console messages and
+their RemoteObjects and previews, `Runtime.evaluate` of a set of
+expressions (numbers, `-0`, `NaN`, bigint, arrays, nodes, functions, maps,
+regexps, symbols, `let` across inputs), `DOM.getDocument`, `DOM.getBoxModel`,
+`CSS.getComputedStyleForNode` and `DOM.getOuterHTML`. Start Chrominos with
+`--remote-debugging-port 9333` and Chrome with `--remote-debugging-port`,
+then run the probe (a ~60-line Python CDP client) on both WebSocket URLs.
+On `dt.html` (a heading, a box with margin, border and padding, logging
+script) everything matched except the box quads (Chrome snaps layout to
+1/64 px) and inline scripts' line numbers. The front-end itself was checked
+by loading `devtools://devtools/bundled/devtools_app.html?ws=…` in headless
+Chrome against Chrominos and screenshotting the Elements and Console panels;
+`CHROMINOS_DEVTOOLS_LOG=1` prints every message both ways and shows the
+methods Chrominos does not have yet.
 
 **Scripted probes.** Before scripts could read layout (SRS FR-JS-5, now
 covered by the `geometry` oracle suite), states reached by script (scroll
@@ -484,3 +796,30 @@ chrominos-compare --filter text` and pick the minimum mismatch (ADR-0006).
 
 * **check** (Linux): fmt, clippy (`-D warnings`), tests.
 * **compare** (macOS, with Chrome installed): the content comparison with `--check`. The report is uploaded as an artifact.
+
+### Tests on a loaded machine
+
+`cargo test --workspace` runs every test binary at once, alongside the GPU
+suites, so the tests must not depend on the machine being idle. Tests whose
+work happens in real time (video and audio playback, workers, timers)
+allow for it:
+
+* The engine's media tests (`videos_play_…`, `media_sources_play_…`,
+  `av1_media_sources_play`, `play_before_a_media_source_opens_…`) poll for
+  up to 60 s (`poll_until_for`). An idle machine needs about 3 s. With two
+  busy threads per core, playback completes in about 15 s, more than the
+  10 s other tests allow.
+* Tests that compare a sequence of states record the first state before
+  polling, since by the first poll a timer may already be due
+  (`a_busy_worker_does_not_block_its_page`).
+
+To check a change against load, run tests under two busy loops per core,
+stopped afterwards, e.g. with a script that starts
+`(while :; do :; done) &` 2×`hw.ncpu` times, `trap`s their kill on exit and
+runs `cargo test …`. On 2026-12-13, `chrominos-js` (twice), `chrominos-engine`,
+`chrominos-shell`, `-devtools`, `-ui`, `-net` and `-media` passed that way.
+
+`videos_play_their_frames_and_fire_media_events` takes its "before" frame
+from a paused seek to 0, not from the first look after load: on a loaded
+machine the 2 s clip could already be at its last frame by then. Playing
+again at half speed, it checks only that the frames advance.

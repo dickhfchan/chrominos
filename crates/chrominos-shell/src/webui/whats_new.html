@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>What's new</title>
+<style>
+  /* chrominos://whats-new: Help › What's new (ADR-0053). */
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/20px system-ui, sans-serif; color: #1f1f1f; background: #f8fafd; }
+  main { max-width: 880px; margin: 0 auto; padding: 48px 24px 64px; }
+  h1 { font-size: 32px; line-height: 40px; font-weight: 400; margin: 0 0 4px; }
+  .version { color: #474747; margin: 0 0 32px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: #fff; border-radius: 16px; padding: 24px; }
+  .card h2 { font-size: 18px; line-height: 24px; font-weight: 500; margin: 0 0 8px; }
+  .card p { margin: 0; color: #474747; }
+  kbd { font: 13px system-ui, sans-serif; background: #f1f3f4; border-radius: 4px; padding: 1px 6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>What's new in Chrominos</h1>
+  <p class="version" id="version"></p>
+  <div class="grid">
+    <div class="card"><h2>Select and copy text</h2><p>Drag over a page's text, double-click a word or triple-click a paragraph, then <kbd>⌘C</kbd>. Cut, Copy and Paste are in Find and edit.</p></div>
+    <div class="card"><h2>Print and save as PDF</h2><p><kbd>⌘P</kbd> shows the print preview: pages, layout, paper size, margins, scale, headers and footers.</p></div>
+    <div class="card"><h2>Task manager</h2><p>More tools › Task manager shows the memory and CPU each tab uses, and can stop a tab that misbehaves.</p></div>
+    <div class="card"><h2>Bookmark all tabs</h2><p><kbd>⇧⌘D</kbd> keeps every open tab in a new folder.</p></div>
+    <div class="card"><h2>Name your windows</h2><p>More tools › Name window… tells your windows apart.</p></div>
+    <div class="card"><h2>Find in page</h2><p><kbd>⌘F</kbd> finds text on the page and marks every match.</p></div>
+  </div>
+</main>
+<script>
+  const send = (name, args) => (globalThis.chrominos ? chrominos.send(name, args) : null);
+  const s = send('settings.get', {});
+  document.getElementById('version').textContent = s && s.version ? 'Version ' + s.version : '';
+</script>
+</body>
+</html>

@@ -12,10 +12,12 @@
 //! ```
 
 pub mod entities;
+pub mod incremental;
 pub mod tokenizer;
 pub mod tree_builder;
 
-pub use tokenizer::{Token, Tokenizer};
+pub use incremental::{IncrementalParser, Pause};
+pub use tokenizer::{Token, Tokenizer, TokenizerState};
 pub use tree_builder::{TreeBuilder, VOID_ELEMENTS};
 
 use chrominos_dom::Document;

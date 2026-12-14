@@ -35,6 +35,10 @@ struct Cookie {
     expires: Option<SystemTime>,
     secure: bool,
     http_only: bool,
+    /// When it was first set (kept when replaced, RFC 6265 §5.3 step
+    /// 11.3): what Delete browsing data's time range goes by. Cookies from
+    /// a store written before creation times were kept count as old.
+    created: SystemTime,
 }
 
 fn jar() -> &'static Mutex<Vec<Cookie>> {
@@ -45,7 +49,9 @@ fn jar() -> &'static Mutex<Vec<Cookie>> {
 static STORE: OnceLock<PathBuf> = OnceLock::new();
 /// A persistent cookie changed since the store was last written.
 static DIRTY: AtomicBool = AtomicBool::new(false);
-const STORE_TAG: &str = "chrominos-cookies 1";
+const STORE_TAG: &str = "chrominos-cookies 2";
+/// The format before creation times.
+const STORE_TAG_1: &str = "chrominos-cookies 1";
 
 /// Keeps cookies that have an expiry in the file `path` (its directory
 /// created if needed): loads those still valid now, and writes changes
@@ -122,15 +128,16 @@ fn unescape(s: &str) -> String {
 
 /// The store's text: a tag line, then one line per unexpired cookie with
 /// an expiry, in creation order: domain, host-only, path, expiry (Unix
-/// seconds), secure, HttpOnly, name, value.
+/// seconds), secure, HttpOnly, name, value, creation (Unix seconds).
 fn format_store(jar: &[Cookie], now: SystemTime) -> String {
     let mut out = format!("{STORE_TAG}\n");
     for c in jar {
         let Some(exp) = c.expires.filter(|&e| e > now) else { continue };
         let secs = exp.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let created = c.created.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let flag = |b: bool| if b { '1' } else { '0' };
         out.push_str(&format!(
-            "{}\t{}\t{}\t{secs}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{secs}\t{}\t{}\t{}\t{}\t{created}\n",
             escape(&c.domain),
             flag(c.host_only),
             escape(&c.path),
@@ -147,13 +154,19 @@ fn format_store(jar: &[Cookie], now: SystemTime) -> String {
 /// format reads as empty.
 fn parse_store(text: &str, now: SystemTime) -> Vec<Cookie> {
     let mut lines = text.lines();
-    if lines.next() != Some(STORE_TAG) {
-        return Vec::new();
-    }
+    let fields = match lines.next() {
+        Some(STORE_TAG) => 9,
+        Some(STORE_TAG_1) => 8,
+        _ => return Vec::new(),
+    };
     lines
         .filter_map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
-            let [domain, host_only, path, secs, secure, http_only, name, value] = f[..] else { return None };
+            if f.len() != fields {
+                return None;
+            }
+            let [domain, host_only, path, secs, secure, http_only, name, value] = f[..8] else { return None };
+            let created = f.get(8).and_then(|c| c.parse().ok()).map_or(SystemTime::UNIX_EPOCH, |c| SystemTime::UNIX_EPOCH + Duration::from_secs(c));
             let expires = SystemTime::UNIX_EPOCH + Duration::from_secs(secs.parse().ok()?);
             (expires > now).then(|| Cookie {
                 name: unescape(name),
@@ -164,6 +177,7 @@ fn parse_store(text: &str, now: SystemTime) -> Vec<Cookie> {
                 expires: Some(expires),
                 secure: secure == "1",
                 http_only: http_only == "1",
+                created,
             })
         })
         .collect()
@@ -329,6 +343,7 @@ fn set(url: &Url, line: &str, origin: Origin) {
         expires: None,
         secure: false,
         http_only: false,
+        created: SystemTime::now(),
     };
     let mut max_age: Option<i64> = None;
     for attr in parts {
@@ -374,13 +389,59 @@ fn set(url: &Url, line: &str, origin: Origin) {
     match old {
         // Replacing keeps the old cookie's creation time, so its place in
         // the order (RFC 6265 §5.3 step 11.3).
-        Some(i) if live => jar[i] = c,
+        Some(i) if live => {
+            c.created = jar[i].created;
+            jar[i] = c;
+        }
         Some(i) => {
             jar.remove(i);
         }
         None if live => jar.push(c),
         None => {}
     }
+}
+
+/// The site a host belongs to, as Delete browsing data counts them: its
+/// last two labels (Chrome uses the registrable domain from the public
+/// suffix list, which Chrominos does not have), or the host itself.
+#[must_use]
+pub fn site_of(host: &str) -> String {
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    labels[labels.len().saturating_sub(2)..].join(".")
+}
+
+fn remove_since(jar: &mut Vec<Cookie>, since: SystemTime) -> usize {
+    let before = jar.len();
+    jar.retain(|c| c.created < since);
+    before - jar.len()
+}
+
+/// The sites with cookies created at or after `since`.
+#[must_use]
+pub fn sites_since(since: SystemTime) -> Vec<String> {
+    let now = SystemTime::now();
+    let jar = jar().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sites: Vec<String> = jar.iter().filter(|c| c.created >= since && c.expires.is_none_or(|e| e > now)).map(|c| site_of(&c.domain)).collect();
+    sites.sort();
+    sites.dedup();
+    sites
+}
+
+/// Deletes the cookies created at or after `since` (Delete browsing
+/// data), from the store too; how many.
+pub fn delete_since(since: SystemTime) -> usize {
+    let mut jar = jar().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gone = remove_since(&mut jar, since);
+    if gone > 0 {
+        DIRTY.store(true, Ordering::Release);
+    }
+    drop(jar);
+    save_if_changed();
+    gone
 }
 
 #[cfg(test)]
@@ -460,6 +521,7 @@ mod tests {
             expires,
             secure: true,
             http_only,
+            created: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         };
         let jar = vec![
             mk("token", "a\tb%c=d", Some(year), true),
@@ -478,6 +540,11 @@ mod tests {
         // A cookie that expired while the window was closed is dropped.
         assert!(parse_store(&text, year + Duration::from_secs(1)).is_empty());
         assert!(parse_store("something else\n", now).is_empty());
+        // A store from before creation times reads, its cookies old.
+        let v1: String = text.replacen(STORE_TAG, STORE_TAG_1, 1).lines().map(|l| l.rsplit_once('\t').filter(|_| l.contains('\t')).map_or(l, |(head, _)| head).to_owned() + "\n").collect();
+        let old = parse_store(&v1, now);
+        assert_eq!(old.len(), 2);
+        assert!(old.iter().all(|c| c.created == SystemTime::UNIX_EPOCH));
         // The file is private to its owner.
         let dir = std::env::temp_dir().join(format!("chrominos-cookie-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -490,5 +557,30 @@ mod tests {
         }
         assert_eq!(parse_store(&std::fs::read_to_string(&path).unwrap(), now), back);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Delete browsing data takes the cookies created in its time range
+    /// (Chrome deletes by creation time) and counts their sites.
+    #[test]
+    fn deleting_by_creation_time() {
+        let now = SystemTime::now();
+        let mk = |domain: &str, age: u64| Cookie {
+            name: "n".into(),
+            value: "v".into(),
+            domain: domain.into(),
+            host_only: true,
+            path: "/".into(),
+            expires: None,
+            secure: false,
+            http_only: false,
+            created: now - Duration::from_secs(age),
+        };
+        let mut jar = vec![mk("www.a.test", 10), mk("b.test", 7200), mk("x.b.test", 30)];
+        assert_eq!(site_of("www.a.test"), "a.test");
+        assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
+        assert_eq!(site_of("localhost"), "localhost");
+        assert_eq!(remove_since(&mut jar, now - Duration::from_secs(3600)), 2);
+        assert_eq!(jar.len(), 1);
+        assert_eq!(jar[0].domain, "b.test");
     }
 }

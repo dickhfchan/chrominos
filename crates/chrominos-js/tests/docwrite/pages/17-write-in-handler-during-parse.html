@@ -1,0 +1,1 @@
+<!doctype html><html><head><script>function log(m){ const h = document.documentElement; h.setAttribute("data-log", (h.getAttribute("data-log") ? h.getAttribute("data-log") + "|" : "") + m); }</script></head><body><script>document.addEventListener('custom', () => document.write('<u>from handler</u>')); document.dispatchEvent(new Event('custom'));</script><p>after</p></body></html>

@@ -543,6 +543,19 @@ name = "chrominos-css"
 version = "0.1.0"
 
 [[package]]
+name = "chrominos-devtools"
+version = "0.1.0"
+dependencies = [
+ "chrominos-dom",
+ "chrominos-engine",
+ "chrominos-html",
+ "chrominos-layout",
+ "ring",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "chrominos-dom"
 version = "0.1.0"
 
@@ -614,6 +627,8 @@ dependencies = [
  "chrominos-net",
  "chrominos-style",
  "chrominos-text",
+ "chrominos-webgl",
+ "chrominos-webgpu",
  "getrandom 0.2.17",
  "image",
  "jiff",
@@ -663,9 +678,13 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "httpdate",
+ "miniz_oxide 0.8.9",
  "reqwest",
+ "ring",
+ "rustls",
  "tokio",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -685,6 +704,7 @@ name = "chrominos-shell"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "chrominos-devtools",
  "chrominos-dom",
  "chrominos-engine",
  "chrominos-gfx",
@@ -695,10 +715,12 @@ dependencies = [
  "chrominos-ui",
  "clap",
  "libc",
+ "miniz_oxide 0.8.9",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-io-surface",
  "objc2-quartz-core 0.3.2",
+ "serde_json",
  "softbuffer",
  "winit",
 ]
@@ -729,6 +751,23 @@ version = "0.1.0"
 dependencies = [
  "chrominos-gfx",
  "chrominos-text",
+]
+
+[[package]]
+name = "chrominos-webgl"
+version = "0.1.0"
+dependencies = [
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "chrominos-webgpu"
+version = "0.1.0"
+dependencies = [
+ "pollster",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]

@@ -494,6 +494,8 @@ fn blit_over(out: &mut tiny_skia::Pixmap, x: i32, y: i32, src: &tiny_skia::Pixma
     let odata = out.data_mut();
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     for oy in y0 as usize..y1 as usize {
+        // `y` and `x` may be negative (the source starts above or left of
+        // the output): subtract in i64.
         let sy = (oy as i64 - y) as usize;
         for ox in x0 as usize..x1 as usize {
             let sx = (ox as i64 - x) as usize;
@@ -2186,6 +2188,14 @@ impl Canvas {
     #[must_use]
     pub fn to_rgba(&self) -> Vec<u8> {
         self.pixmap.clone().take_demultiplied()
+    }
+
+    /// The pixels as a PNG file's bytes.
+    ///
+    /// # Errors
+    /// When encoding fails.
+    pub fn png(&self) -> Result<Vec<u8>, GfxError> {
+        self.pixmap.encode_png().map_err(|e| GfxError::Png(e.to_string()))
     }
 
     /// Writes a PNG.

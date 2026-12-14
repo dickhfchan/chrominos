@@ -72,9 +72,76 @@ fn color(c: Rgba) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a)
 }
 
+/// Marks painted under parts of text runs (find in page): for a run
+/// ([`TextMarks::key`]), `(start x, end x, colour)` relative to the
+/// fragment's origin, drawn from the ascent to the descent.
+#[derive(Clone, Debug, Default)]
+pub struct TextMarks(HashMap<MarkKey, Vec<(f32, f32, Color)>>);
+
+/// Identifies a text fragment within one layout ([`TextMarks::key`]).
+pub type MarkKey = (usize, u32, u32);
+
+impl TextMarks {
+    /// The key of a text fragment: its shaped run's address (shared by
+    /// fragments of the same text, as shaping is cached) and its origin.
+    #[must_use]
+    pub fn key(run: &Arc<chrominos_text::ShapedRun>, origin: (f32, f32)) -> MarkKey {
+        (Arc::as_ptr(run) as usize, origin.0.to_bits(), origin.1.to_bits())
+    }
+
+    /// The marks of fragment `key`, to add to.
+    pub fn entry(&mut self, key: MarkKey) -> std::collections::hash_map::Entry<'_, MarkKey, Vec<(f32, f32, Color)>> {
+        self.0.entry(key)
+    }
+
+    fn of(&self, t: &TextFragment) -> &[(f32, f32, Color)] {
+        self.0.get(&Self::key(&t.run, t.origin)).map_or(&[], Vec::as_slice)
+    }
+}
+
+thread_local! {
+    static PRINT_ECONOMY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Painting on this thread is for print without "Background graphics"
+/// (Chrome's default, `print-color-adjust: economy`): until turned off,
+/// boxes' background colours paint white, their background images not
+/// at all, and text too light for white paper is darkened, as Blink's
+/// `ShouldForceWhiteBackgroundForPrintEconomy` and
+/// `TextColorForWhiteBackground` do (ADR-0049).
+pub fn set_print_economy(on: bool) {
+    PRINT_ECONOMY.with(|p| p.set(on));
+}
+
+fn print_economy() -> bool {
+    PRINT_ECONOMY.with(std::cell::Cell::get)
+}
+
+/// Blink's `TextColorForWhiteBackground`: a colour within 255 (as the
+/// root of the summed squared channel differences) of white is darkened
+/// (`Color::Dark`: white to #ababab, others scaled by (v − ⅓) / v of
+/// their brightest channel).
+#[must_use]
+pub fn text_color_for_white_background(c: Rgba) -> Rgba {
+    let d = |v: u8| i32::from(255 - v).pow(2);
+    if d(c.r) + d(c.g) + d(c.b) > 65025 {
+        return c;
+    }
+    if (c.r, c.g, c.b) == (255, 255, 255) {
+        return Rgba { r: 0xab, g: 0xab, b: 0xab, a: c.a };
+    }
+    let (r, g, b) = (f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0);
+    let v = r.max(g).max(b);
+    let k = if v == 0.0 { 0.0 } else { ((v - 0.33) / v).max(0.0) };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ch = |x: f32| (x * k * 255.0).round().clamp(0.0, 255.0) as u8;
+    Rgba { r: ch(r), g: ch(g), b: ch(b), a: c.a }
+}
+
 /// Builds the display list for a laid-out document.
 ///
-/// `body` identifies the `<body>` element for background propagation.
+/// `body` identifies the `<body>` element for background propagation;
+/// `marks` are painted under the text they name (find in page).
 #[must_use]
 pub fn paint_document(
     layout: &LayoutResult,
@@ -82,6 +149,7 @@ pub fn paint_document(
     images: &HashMap<NodeId, Arc<Bitmap>>,
     css_images: &CssImages,
     scroll: &HashMap<NodeId, (f32, f32)>,
+    marks: &TextMarks,
 ) -> DisplayList {
     let mut dl = DisplayList::default();
     let doc_rect = RectF::new(0.0, 0.0, layout.document_width, layout.document_height);
@@ -104,13 +172,13 @@ pub fn paint_document(
     } else {
         Rgba::TRANSPARENT
     };
-    if !canvas_bg.is_transparent() {
+    if !canvas_bg.is_transparent() && !print_economy() {
         dl.push(DisplayItem::FillRect { rect: doc_rect, color: color(canvas_bg) });
     }
 
     let icon = broken_image_icon();
     let broken_images = images.values().any(|b| Arc::ptr_eq(b, &icon));
-    let mut painter = Painter { dl, skip_background, images, css_images, scroll, transform_depth: 0, broken_images };
+    let mut painter = Painter { dl, skip_background, images, css_images, scroll, transform_depth: 0, broken_images, marks };
     let translucent = root.style.opacity < 1.0;
     if translucent {
         painter.dl.push(DisplayItem::PushOpacity(root.style.opacity));
@@ -313,6 +381,7 @@ struct Painter<'i> {
     images: &'i HashMap<NodeId, Arc<Bitmap>>,
     css_images: &'i CssImages,
     scroll: &'i HashMap<NodeId, (f32, f32)>,
+    marks: &'i TextMarks,
     /// Transformed stacking contexts being painted (fixed boxes inside one
     /// are positioned against it and scroll with it).
     transform_depth: u32,
@@ -659,6 +728,7 @@ impl Painter<'_> {
         let s = &f.style;
         let bb = &f.border_box;
         let rect = RectF::new(bb.x, bb.y, bb.width, bb.height).snapped();
+        let economy = print_economy();
         let skip_bg = f.node.is_some() && f.node == self.skip_background;
         // A row's or row group's background is painted behind each of its
         // cells, not in the spacing between them, and never over a cell
@@ -678,11 +748,9 @@ impl Painter<'_> {
                         cells.extend(boxes(b).filter(|c| c.style.display == Display::TableCell).map(|c| c.border_box));
                     }
                 }
+                let bg = if economy { Color::WHITE } else { color(s.background_color) };
                 for c in cells {
-                    self.dl.push(DisplayItem::FillRect {
-                        rect: RectF::new(c.x, c.y, c.width, c.height).snapped(),
-                        color: color(s.background_color),
-                    });
+                    self.dl.push(DisplayItem::FillRect { rect: RectF::new(c.x, c.y, c.width, c.height).snapped(), color: bg });
                 }
             }
             return;
@@ -690,21 +758,17 @@ impl Painter<'_> {
         let rounded = border_rrect(f);
         if !skip_bg && !s.background_color.is_transparent() {
             // The colour is clipped like the bottom layer (§3.7).
-            let clip = s
-                .background_clip
-                .get(s.background_image.len().max(1) - 1)
-                .or(s.background_clip.last())
-                .copied()
-                .unwrap_or(BgBox::BorderBox);
+            let clip = s.background_clip.get(s.background_image.len().max(1) - 1).or(s.background_clip.last()).copied().unwrap_or(BgBox::BorderBox);
+            let bg = if economy { Color::WHITE } else { color(s.background_color) };
             match (rounded, clip) {
-                (None, BgBox::BorderBox) => self.dl.push(DisplayItem::FillRect { rect, color: color(s.background_color) }),
+                (None, BgBox::BorderBox) => self.dl.push(DisplayItem::FillRect { rect, color: bg }),
                 (rounded, clip) => {
                     let rrect = background::box_shape(f, clip, rounded);
-                    self.dl.push(DisplayItem::FillRRect { rrect, color: color(s.background_color) });
+                    self.dl.push(DisplayItem::FillRRect { rrect, color: bg });
                 }
             }
         }
-        if !skip_bg {
+        if !skip_bg && !economy {
             background::paint_layers(&mut self.dl, f, rounded, self.css_images);
         }
         let (first, last) = match f.kind {
@@ -1040,7 +1104,14 @@ impl Painter<'_> {
             return;
         }
         let (x0, baseline) = t.origin;
-        let c = color(t.style.color);
+        for &(a, b, mark) in self.marks.of(t) {
+            let top = baseline - t.metrics.ascent;
+            // Whole pixels, so the marks of neighbouring words meet without
+            // a seam.
+            let (l, r) = ((x0 + a).round(), (x0 + b).round());
+            self.dl.push(DisplayItem::FillRect { rect: RectF::new(l, top, r - l, t.metrics.ascent + t.metrics.descent), color: mark });
+        }
+        let c = color(if print_economy() { text_color_for_white_background(t.style.color) } else { t.style.color });
         let glyphs: Vec<PositionedGlyph> = t
             .run
             .glyphs

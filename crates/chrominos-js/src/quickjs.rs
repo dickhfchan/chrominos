@@ -3,10 +3,12 @@
 //! has no safe wrapper for: `mark_html_dda` here (ADR-0020) and the
 //! bytecode cache (`bytecode.rs`, ADR-0029).
 
-use crate::engine::{HostFn, HostValue, ScriptEngine, ScriptError};
+use crate::engine::{HostFn, HostValue, ModuleFailure, ModuleHost, ScriptEngine, ScriptError};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Rest;
-use rquickjs::{Array, Context, Ctx, Function, Object, Persistent, Runtime, Value};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::{Array, Context, Ctx, Function, Module, Object, Persistent, Runtime, Value};
+use std::collections::{HashMap, HashSet};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -15,11 +17,8 @@ use std::time::Instant;
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 /// Native stack cap (deep recursion throws a `RangeError`). QuickJS checks
 /// it against its own frames only, so the thread running scripts needs
-/// headroom beyond it: see [`THREAD_STACK`].
+/// headroom beyond it: see `THREAD_STACK` in lib.rs.
 const STACK_LIMIT: usize = 4 * 1024 * 1024;
-/// Stack size of the thread scripts run on: the cap plus room for host
-/// calls, the prelude and Rust frames, whatever thread the caller is on.
-pub(crate) const THREAD_STACK: usize = 4 * STACK_LIMIT;
 
 /// Realms for the page's blank same-origin frames (HTML §7.3.1: each
 /// browsing context has a window with built-ins of its own, and pages take
@@ -49,6 +48,27 @@ pub struct QuickJs {
     /// notified rejected promises"): id and description. Still unhandled
     /// when the microtask queue is empty, they are reported.
     rejections: Rc<RefCell<Vec<(u32, String)>>>,
+    modules: Rc<Modules>,
+}
+
+/// Module scripts (ADR-0068). QuickJS keeps the module map (by module
+/// name: the URL, `json:` before the URL of a JSON module); this keeps
+/// what fetches modules and the names that are not URLs.
+#[derive(Default)]
+struct Modules {
+    host: RefCell<Option<Box<dyn ModuleHost>>>,
+    /// The URLs of inline module scripts, by their (unique) names.
+    inline: RefCell<HashMap<String, String>>,
+    /// Names of the one-line modules that import an external module
+    /// script's URL (its graph's root goes into the module map that way).
+    entries: RefCell<HashSet<String>>,
+    /// Inline and entry modules named so far.
+    count: Cell<u32>,
+    /// Why the graph being linked could not be fetched.
+    fetch_failed: RefCell<Option<String>>,
+    /// Whether a module script's graph is being linked (else `import()`
+    /// is, whose resolution failures Chrome words differently).
+    linking: Cell<bool>,
 }
 
 /// The property tagging a rejected promise with its id in `rejections`
@@ -88,7 +108,7 @@ impl QuickJs {
             }
         })));
         let context = Context::full(&runtime).map_err(err)?;
-        let engine = Self { realms: Rc::default(), context, _runtime: runtime, deadline, rejections };
+        let engine = Self { realms: Rc::default(), context, _runtime: runtime, deadline, rejections, modules: Rc::default() };
         engine.refill_realms();
         Ok(engine)
     }
@@ -144,8 +164,87 @@ impl ScriptEngine for QuickJs {
         result
     }
 
+    fn eval_keep(&mut self, source: &str, name: &str, deadline: Instant, slot: &str) -> Result<bool, ScriptError> {
+        self.deadline.set(deadline);
+        let result = self.context.with(|ctx| {
+            let mut opts = EvalOptions::default();
+            opts.strict = false;
+            opts.filename = Some(name.to_owned());
+            let (value, threw) = match ctx.eval_with_options::<Value<'_>, _>(source, opts) {
+                Ok(v) => (v, false),
+                Err(rquickjs::Error::Exception) => (ctx.catch(), true),
+                Err(e) => return Err(ScriptError(e.to_string())),
+            };
+            ctx.globals().set(slot, value).map_err(|e| ScriptError(e.to_string()))?;
+            Ok(threw)
+        });
+        self.refill_realms();
+        result
+    }
+
     fn deadline_cell(&self) -> Rc<Cell<Instant>> {
         Rc::clone(&self.deadline)
+    }
+
+    fn install_modules(&mut self, host: Box<dyn ModuleHost>) {
+        *self.modules.host.borrow_mut() = Some(host);
+        self._runtime.set_loader(PageResolver(Rc::clone(&self.modules)), PageLoader(Rc::clone(&self.modules)));
+    }
+
+    fn eval_module(&mut self, source: Option<&str>, url: &str, deadline: Instant, slot: &str) -> Result<(), ModuleFailure> {
+        self.deadline.set(deadline);
+        let modules = Rc::clone(&self.modules);
+        let d = Rc::clone(&self.deadline);
+        let result = self.context.with(|ctx| {
+            let n = modules.count.get() + 1;
+            modules.count.set(n);
+            let (name, text) = match source {
+                Some(text) => {
+                    let name = format!("{url}#chrominos-inline-{n}");
+                    modules.inline.borrow_mut().insert(name.clone(), url.to_owned());
+                    (name, text.to_owned())
+                }
+                None => {
+                    let name = format!("{url}#chrominos-entry-{n}");
+                    modules.entries.borrow_mut().insert(name.clone());
+                    (name, format!("import {};", serde_json::Value::String(url.to_owned())))
+                }
+            };
+            *modules.fetch_failed.borrow_mut() = None;
+            modules.linking.set(true);
+            let evaluated = Module::declare(ctx.clone(), name, text).and_then(|m| {
+                if source.is_some() {
+                    set_meta(&ctx, &m, url, &modules)?;
+                }
+                m.eval().map(|(_, p)| p)
+            });
+            modules.linking.set(false);
+            if let Some(message) = modules.fetch_failed.borrow_mut().take() {
+                let _ = ctx.catch();
+                return Ok(Err(message));
+            }
+            let promise = match evaluated {
+                Ok(p) => p.into_value(),
+                Err(rquickjs::Error::Exception) => {
+                    let e = ctx.catch();
+                    if Instant::now() > d.get() {
+                        return Err(describe(&e));
+                    }
+                    let (p, _, reject) = ctx.promise().map_err(|e| ScriptError(e.to_string()))?;
+                    reject.call::<_, ()>((e,)).map_err(|e| ScriptError(e.to_string()))?;
+                    p.into_value()
+                }
+                Err(e) => return Err(ScriptError(e.to_string())),
+            };
+            ctx.globals().set(slot, promise).map_err(|e| ScriptError(e.to_string()))?;
+            Ok(Ok(()))
+        });
+        self.refill_realms();
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(ModuleFailure::Fetch(message)),
+            Err(e) => Err(ModuleFailure::Fatal(e)),
+        }
     }
 
     fn run_jobs(&mut self, deadline: Instant) -> Vec<ScriptError> {
@@ -168,6 +267,77 @@ impl ScriptEngine for QuickJs {
         self.refill_realms();
         errors
     }
+}
+
+/// Resolves the specifiers QuickJS meets to module names.
+struct PageResolver(Rc<Modules>);
+
+impl Resolver for PageResolver {
+    fn resolve<'js>(&mut self, ctx: &Ctx<'js>, base: &str, name: &str, attributes: Option<ImportAttributes<'js>>) -> rquickjs::Result<String> {
+        let m = &self.0;
+        // An external module script's root, imported by URL.
+        if m.entries.borrow().contains(base) {
+            return Ok(name.to_owned());
+        }
+        let referrer = m.inline.borrow().get(base).cloned().unwrap_or_else(|| base.to_owned());
+        let json = attributes.and_then(|a| a.get_type().ok().flatten()).is_some_and(|t| t == "json");
+        let resolved = m.host.borrow_mut().as_mut().map(|h| h.resolve(&referrer, name));
+        match resolved {
+            Some(Ok(url)) => Ok(if json { format!("json:{url}") } else { url }),
+            Some(Err(message)) => {
+                let message = if m.linking.get() { message } else { format!("Failed to resolve module specifier '{name}'") };
+                Err(rquickjs::Exception::throw_type(ctx, &message))
+            }
+            None => Err(rquickjs::Exception::throw_type(ctx, &format!("Failed to resolve module specifier '{name}'"))),
+        }
+    }
+}
+
+/// Fetches and declares the modules QuickJS asks for.
+struct PageLoader(Rc<Modules>);
+
+impl Loader for PageLoader {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _attributes: Option<ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        let m = &self.0;
+        let (url, json) = name.strip_prefix("json:").map_or((name, false), |u| (u, true));
+        let fetched = m.host.borrow_mut().as_mut().map_or_else(|| Err(format!("Failed to load module script {url}")), |h| h.fetch(url, json));
+        let text = match fetched {
+            Ok(t) => t,
+            Err(message) => {
+                *m.fetch_failed.borrow_mut() = Some(message);
+                return Err(rquickjs::Exception::throw_type(ctx, &format!("Failed to fetch dynamically imported module: {url}")));
+            }
+        };
+        let text = if json {
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
+                return Err(rquickjs::Exception::throw_syntax(ctx, &format!("Failed to parse JSON module {url}: {e}")));
+            }
+            format!("export default JSON.parse({});", serde_json::Value::String(text))
+        } else {
+            text
+        };
+        let module = Module::declare(ctx.clone(), name, text)?;
+        set_meta(ctx, &module, url, m)?;
+        Ok(module)
+    }
+}
+
+/// HTML §8.1.5.5 "HostGetImportMetaProperties": `import.meta.url` and
+/// `import.meta.resolve`.
+fn set_meta<'js, T>(ctx: &Ctx<'js>, module: &Module<'js, T>, url: &str, modules: &Rc<Modules>) -> rquickjs::Result<()> {
+    let meta = module.meta()?;
+    meta.set("url", url)?;
+    let (base, modules) = (url.to_owned(), Rc::clone(modules));
+    let resolve = Function::new(ctx.clone(), move |ctx: Ctx<'js>, specifier: rquickjs::Coerced<String>| -> rquickjs::Result<String> {
+        let resolved = modules.host.borrow_mut().as_mut().map(|h| h.resolve(&base, &specifier.0));
+        match resolved {
+            Some(Ok(url)) => Ok(url),
+            Some(Err(message)) => Err(rquickjs::Exception::throw_type(&ctx, &message)),
+            None => Err(rquickjs::Exception::throw_type(&ctx, "Failed to resolve module specifier")),
+        }
+    })?
+    .with_name("resolve")?;
+    meta.set("resolve", resolve)
 }
 
 /// Defines `__host(op, ...args)` on the global object.

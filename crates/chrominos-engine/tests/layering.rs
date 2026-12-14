@@ -19,11 +19,14 @@ const LAYERS: &[(&str, u8)] = &[
     ("chrominos-ui", 2),
     ("chrominos-media", 2),
     ("chrominos-gpu", 2),
+    ("chrominos-webgl", 2),
+        ("chrominos-webgpu", 2),
     ("chrominos-js", 3),
     ("chrominos-paint", 3),
     ("chrominos-engine", 4),
-    ("chrominos-shell", 5),
-    ("chrominos-compare", 5),
+    ("chrominos-devtools", 5),
+    ("chrominos-shell", 6),
+    ("chrominos-compare", 6),
 ];
 
 fn internal_deps(manifest: &str) -> Vec<String> {

@@ -16,11 +16,18 @@ chrominos-text.workspace = true
 chrominos-layout.workspace = true
 chrominos-net.workspace = true
 chrominos-ui.workspace = true
+chrominos-devtools.workspace = true
+serde_json.workspace = true
+miniz_oxide.workspace = true
 chrominos-gfx.workspace = true
 clap.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
 arboard.workspace = true
+
+[features]
+# QuickJS as a second script engine (ADR-0069).
+quickjs = ["chrominos-engine/quickjs"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

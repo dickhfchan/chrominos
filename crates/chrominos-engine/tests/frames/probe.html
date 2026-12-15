@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<!-- ADR-0070 / FR-FRAME-2: what a script sees of a same-origin frame's
+     window (a blank one, a src frame without scripts, one with scripts,
+     nested frames, messages, removal). Each line is name=value; the
+     expected lines are Chrome's (probe.chrome.txt), see frames.rs. -->
+<html><head><title>probe</title></head><body>
+<pre id="out"></pre>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(name + '=' + v); };
+let loadedSync = false;
+const f = document.createElement('iframe');
+f.onload = () => { loadedSync = true; };
+document.body.appendChild(f);
+t('loadSync', () => loadedSync);
+const w = f.contentWindow;
+t('cw', () => typeof w);
+t('cw!==window', () => w !== window);
+t('cw.window===cw', () => w.window === w);
+t('cw.self===cw', () => w.self === w);
+t('cw.parent===window', () => w.parent === window);
+t('cw.top===window', () => w.top === window);
+t('cw.frameElement===f', () => w.frameElement === f);
+t('frames.length', () => window.frames.length);
+t('frames[0]===cw', () => window.frames[0] === w);
+t('doc', () => String(f.contentDocument));
+t('doc===cw.document', () => f.contentDocument === w.document);
+t('doc.defaultView===cw', () => w.document.defaultView === w);
+t('doc.URL', () => w.document.URL);
+t('doc.readyState', () => w.document.readyState);
+t('doc.body', () => String(w.document.body));
+t('location', () => String(w.location));
+t('ownFunction', () => w.Function !== Function);
+t('ownArray', () => w.Array !== Array);
+t('ownObject', () => w.Object !== Object);
+t('typeof cw.Function', () => typeof w.Function);
+t('fnToString', () => w.Function.prototype.toString.call(w.setTimeout));
+t('crossToString', () => Function.prototype.toString.call(w.setTimeout));
+t('evalInFrame', () => w.eval('1+1'));
+t('frameArrayIsArray', () => Array.isArray(new w.Array()));
+t('instanceofCross', () => (new w.Array()) instanceof Array);
+t('nav', () => w.navigator === navigator);
+t('nav.ua', () => w.navigator.userAgent === navigator.userAgent);
+t('nav.webdriver', () => w.navigator.webdriver);
+t('nav.platform', () => w.navigator.platform === navigator.platform);
+t('nav.languages', () => JSON.stringify(w.navigator.languages) === JSON.stringify(navigator.languages));
+t('screen', () => w.screen.width === screen.width);
+t('innerWidth', () => w.innerWidth);
+t('innerHeight', () => w.innerHeight);
+t('devicePixelRatio', () => w.devicePixelRatio === devicePixelRatio);
+t('cw.chrome', () => typeof w.chrome);
+t('window.chrome', () => typeof window.chrome);
+t('cw.document.createElement', () => String(w.document.createElement('div')));
+t('cw.HTMLElement!==HTMLElement', () => w.HTMLElement !== HTMLElement);
+t('div instanceof cw.HTMLElement', () => w.document.createElement('div') instanceof w.HTMLElement);
+t('div instanceof HTMLElement', () => w.document.createElement('div') instanceof HTMLElement);
+t('cw.postMessage', () => typeof w.postMessage);
+t('cw.length', () => w.length);
+t('cw.name', () => JSON.stringify(w.name));
+t('cw.origin', () => w.origin === location.origin);
+t('cw.isSecureContext', () => w.isSecureContext);
+t('cw.performance', () => typeof w.performance);
+t('cw.crypto', () => typeof (w.crypto && w.crypto.getRandomValues));
+t('cw.localStorage', () => typeof w.localStorage);
+t('cw.indexedDB', () => typeof w.indexedDB);
+t('cw.Symbol', () => w.Symbol !== Symbol);
+t('cw.Date', () => typeof w.Date.now());
+t('keys', () => Object.getOwnPropertyNames(w).length > 200);
+t('docWrite', () => { w.document.open(); w.document.write('<p id=x>hi</p>'); w.document.close(); return w.document.getElementById('x') && w.document.getElementById('x').textContent; });
+t('afterRemove', () => { f.remove(); return String(f.contentWindow); });
+t('oldWinClosed', () => w.closed);
+t('oldWinDoc', () => typeof w.document);
+
+// ---- frames with a URL of this origin ----
+window.parentVar = 'parent';
+const load = (src, id) => new Promise((resolve) => {
+  const el = document.createElement('iframe');
+  el.id = id;
+  el.onload = () => resolve(el);
+  el.src = src;
+  document.body.appendChild(el);
+});
+const messages = [];
+addEventListener('message', (e) => messages.push(e));
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  // A frame without scripts of its own.
+  const p = await load('plain.html', 'plain');
+  const pw = p.contentWindow, pd = p.contentDocument;
+  t('plain.doc', () => String(pd));
+  t('plain.doc===cw.document', () => pd === pw.document);
+  t('plain.title', () => pd.title);
+  t('plain.text', () => pd.getElementById('p').textContent);
+  t('plain.pathname', () => pw.location.pathname);
+  t('plain.URL', () => pd.URL.endsWith('/plain.html'));
+  t('plain.readyState', () => pd.readyState);
+  t('plain.parent', () => pw.parent === window);
+  t('plain.top', () => pw.top === window);
+  t('plain.frameElement', () => pw.frameElement === p);
+  t('plain.defaultView', () => pd.defaultView === pw);
+  t('plain.ownHTMLElement', () => pw.HTMLElement !== HTMLElement);
+  t('plain.body instanceof cw.HTMLElement', () => pd.body instanceof pw.HTMLElement);
+  t('plain.body instanceof HTMLElement', () => pd.body instanceof HTMLElement);
+  t('plain.nav', () => pw.navigator !== navigator);
+  t('plain.innerWidth', () => pw.innerWidth);
+  t('plain.innerHeight', () => pw.innerHeight);
+  t('plain.origin', () => pw.origin === location.origin);
+  t('plain.write', () => { pd.body.innerHTML = '<b id=b>w</b>'; return pd.getElementById('b').textContent; });
+  t('plain.adopt', () => { const d = document.createElement('div'); pd.body.appendChild(d); return [d.ownerDocument === pd, d instanceof HTMLDivElement, pd.body.lastChild === d].join(); });
+  t('plain.created', () => { const d = pd.createElement('span'); document.body.appendChild(d); const r = [d.ownerDocument === document, d instanceof pw.HTMLSpanElement].join(); d.remove(); return r; });
+  t('plain.fnToString', () => Function.prototype.toString.call(pd.createElement));
+  t('plain.length', () => window.length);
+  t('plain.frames[0]', () => window.frames[0] === pw);
+  // A frame whose scripts run: its globals and the parent's are each
+  // other's to read.
+  const s = await load('scripted.html', 'scripted');
+  const sw = s.contentWindow;
+  t('scripted.childVar', () => sw.childVar);
+  t('scripted.seen', () => sw.seen);
+  t('scripted.fn', () => sw.childFn(2));
+  t('scripted.fnRealm', () => sw.childFn(2) instanceof sw.Array);
+  t('scripted.pathname', () => sw.location.pathname);
+  t('scripted.ownLocation', () => sw.location !== location);
+  t('scripted.doc', () => s.contentDocument.getElementById('made').textContent);
+  t('scripted.loaded', () => sw.loadedFired);
+  t('scripted.readyState', () => s.contentDocument.readyState);
+  t('scripted.length', () => window.length);
+  t('scripted.frames[1]', () => window.frames[1] === sw);
+  t('scripted.chrome', () => typeof sw.chrome);
+  t('scripted.webdriver', () => sw.navigator.webdriver);
+  t('scripted.keys', () => Math.abs(Object.getOwnPropertyNames(sw).length - Object.getOwnPropertyNames(window).length) < 40);
+  // Messages both ways: the source is the sender's window.
+  sw.postMessage('ping', '*');
+  await later(100);
+  t('message.toFrame', () => sw.got);
+  t('scripted.timer', () => typeof sw.timerRan);
+  t('message.fromFrame', () => messages.map((e) => [e.data, e.source === sw, e.origin === location.origin].join(':')).join(';'));
+  // structuredClone and instanceof across realms.
+  t('clone.ownRealm', () => sw.structuredClone(new sw.Map([[1, 2]])) instanceof sw.Map);
+  t('clone.callerRealm', () => structuredClone(new sw.Map([[1, 2]])) instanceof Map);
+  t('clone.object', () => [sw.structuredClone({ a: 1 }) instanceof sw.Object, sw.structuredClone({ a: 1 }) instanceof Object].join());
+  t('instanceof.array', () => [sw.eval('[]') instanceof Array, Array.isArray(sw.eval('[]'))].join());
+  t('instanceof.event', () => new sw.Event('x') instanceof Event);
+  t('crossEvent', () => { let n = 0; pd.body.addEventListener('x', () => n++); pd.body.dispatchEvent(new Event('x')); return n; });
+  t('crossToString', () => Function.prototype.toString.call(sw.fetch));
+  // Nested: a frame in a frame.
+  const n = await load('nested.html', 'nested');
+  const nw = n.contentWindow;
+  await later(300);
+  t('nested.length', () => nw.length);
+  t('nested.inner', () => nw.frames[0] === n.contentDocument.querySelector('iframe').contentWindow);
+  t('nested.parent', () => nw.frames[0].parent === nw);
+  t('nested.top', () => nw.frames[0].top === window);
+  t('nested.title', () => n.contentDocument.querySelector('iframe').contentDocument.title);
+  t('nested.blank', () => { const f2 = n.contentDocument.createElement('iframe'); n.contentDocument.body.appendChild(f2); return [f2.contentWindow.parent === nw, f2.contentWindow.top === window, nw.length].join(); });
+  // Removed: the window is closed and the frame has none.
+  s.remove();
+  t('removed.contentWindow', () => s.contentWindow);
+  t('removed.closed', () => sw.closed);
+  t('removed.length', () => window.length);
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+})();
+</script>
+</body></html>

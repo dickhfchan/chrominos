@@ -1,0 +1,6 @@
+<!DOCTYPE html><title>popup-frame</title>
+<script>
+window.name = 'renamed';
+const via = new URLSearchParams(location.search).get('via');
+if (via) parent.postMessage('frame0 via=' + via + ' name=' + name, '*');
+</script>

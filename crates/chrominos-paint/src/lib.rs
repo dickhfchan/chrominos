@@ -40,9 +40,11 @@
 mod background;
 mod border;
 mod broken_icon;
+mod clip_path;
 mod control;
 
 pub use broken_icon::broken_image_icon;
+pub use clip_path::{ClipShape, clip_path_shape};
 
 use chrominos_css::Rgba;
 use chrominos_css::properties::{BorderStyle, Display, Visibility};
@@ -325,23 +327,22 @@ fn content_box(f: &BoxFragment) -> RectF {
 
 /// The rectangle a box and everything inside it are clipped to by
 /// `clip` (an absolutely positioned box, CSS 2 §11.1.2: offsets from its
-/// border box's top-left corner, `auto` sides at the border edges) and by
-/// `clip-path: inset()` (CSS Masking 1 §5.1: insets from the border box's
-/// edges, percentages of its width and height); both: where they overlap.
+/// border box's top-left corner, `auto` sides at the border edges).
+/// `clip-path` is [`clip_path_shape`].
 pub fn css_clip(f: &BoxFragment) -> Option<RectF> {
     let bb = f.border_box;
-    let legacy = f.style.clip.filter(|_| matches!(f.style.position, Position::Absolute | Position::Fixed)).map(|c| {
+    f.style.clip.filter(|_| matches!(f.style.position, Position::Absolute | Position::Fixed)).map(|c| {
         let (top, right, bottom, left) = (c[0].unwrap_or(0.0), c[1].unwrap_or(bb.width), c[2].unwrap_or(bb.height), c[3].unwrap_or(0.0));
         RectF::new(bb.x + left, bb.y + top, (right - left).max(0.0), (bottom - top).max(0.0))
-    });
-    let inset = f.style.clip_path.map(|i| {
-        let (top, right, bottom, left) = (i[0].resolve(bb.height), i[1].resolve(bb.width), i[2].resolve(bb.height), i[3].resolve(bb.width));
-        RectF::new(bb.x + left, bb.y + top, (bb.width - left - right).max(0.0), (bb.height - top - bottom).max(0.0))
-    });
-    match (legacy, inset) {
-        (Some(a), Some(b)) => Some(a.intersect(&b)),
-        (a, b) => a.or(b),
-    }
+    })
+}
+
+/// Whether `clip` and `clip-path` leave the point `(x, y)` of `f` visible
+/// (and so able to hit `f` and its contents).
+#[must_use]
+pub fn inside_clips(f: &BoxFragment, x: f32, y: f32) -> bool {
+    css_clip(f).is_none_or(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+        && (f.style.clip_path.is_none() || clip_path_shape(f).is_none_or(|s| s.contains(x, y)))
 }
 
 /// Positioned descendants belonging to the stacking context of `f`, in tree
@@ -531,15 +532,31 @@ impl Painter<'_> {
         if let Some(layers) = &mask {
             self.dl.push(DisplayItem::PushMask(Arc::from(layers.as_slice())));
         }
-        // `clip` covers the box's own background and border too.
+        // `clip` and `clip-path` cover the box's own background and border
+        // too.
         let clip = css_clip(f);
         if let Some(r) = clip {
             self.dl.push(DisplayItem::PushClip(r));
+        }
+        let shape = f.style.clip_path.as_ref().and_then(|_| clip_path_shape(f));
+        match &shape {
+            Some(ClipShape::Rect(r)) => self.dl.push(DisplayItem::PushClip(*r)),
+            Some(ClipShape::RRect(rr)) => self.dl.push(DisplayItem::PushClipRRect(*rr)),
+            Some(ClipShape::Path { cmds, evenodd, bounds }) => self.dl.push(DisplayItem::PushMask(Arc::from(
+                [chrominos_gfx::MaskLayer { area: *bounds, source: chrominos_gfx::MaskSource::Path { cmds: Arc::clone(cmds), evenodd: *evenodd } }]
+                    .as_slice(),
+            ))),
+            None => {}
         }
         if f.style.creates_stacking_context() {
             self.paint_stacking_context(f);
         } else {
             self.paint_atomically(f);
+        }
+        match shape {
+            Some(ClipShape::Rect(_) | ClipShape::RRect(_)) => self.dl.push(DisplayItem::PopClip),
+            Some(ClipShape::Path { .. }) => self.dl.push(DisplayItem::PopMask),
+            None => {}
         }
         if clip.is_some() {
             self.dl.push(DisplayItem::PopClip);

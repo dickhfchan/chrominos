@@ -1,0 +1,8 @@
+<!doctype html><html><head><title>button</title></head>
+<body style="margin:0"><button id=b style="display:block;width:200px;height:100px">press</button>
+<script>
+document.getElementById('b').addEventListener('click', (e) => {
+  parent.document.title = ['clicked', e.target.id, e.isTrusted].join(',');
+});
+</script>
+</body></html>

@@ -241,11 +241,21 @@ impl Requests {
     /// HTTP cache, kept there for the engine's own use of it.
     pub(crate) fn start_subresource(&mut self, args: &[HostValue]) -> HostValue {
         let Some(Ok(url)) = args.first().map(|v| Url::parse(&v.as_str())) else { return HostValue::Null };
+        self.start_sheet(url, None)
+    }
+
+    /// [`Self::start_subresource`] for `url`, whose response `load` gives
+    /// when the embedder already has it on its way (the load's own
+    /// stylesheets, [`crate::LayoutProvider::parser_sheet`]).
+    pub(crate) fn start_sheet(&mut self, url: Url, load: Option<crate::SheetLoader>) -> HostValue {
         let u = url.clone();
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let f = Arc::clone(&flow);
         let thread = std::thread::spawn(chrominos_net::observe::carry(move || {
-            let r = chrominos_net::preload_wait(&u, chrominos_net::Priority::High);
+            let r = match load {
+                Some(load) => load(),
+                None => chrominos_net::preload_wait(&u, chrominos_net::Priority::High).map_err(|e| e.to_string()),
+            };
             let mut f = lock(&f);
             match r {
                 Ok(r) => {
@@ -260,8 +270,8 @@ impl Requests {
                     f.end = Some(Ok(()));
                 }
                 Err(e) => {
-                    f.head = Some(Err(e.to_string()));
-                    f.end = Some(Err(e.to_string()));
+                    f.head = Some(Err(e.clone()));
+                    f.end = Some(Err(e));
                 }
             }
         }));

@@ -1,0 +1,4 @@
+a GET /nav-inner.html?m=top body="" type=- origin=- referer=http://127.0.0.1:PORT/nav-mid-top.html
+a GET /nav-mid-top.html body="" type=- origin=- referer=http://127.0.0.1:PORT/navtop.html
+a GET /navtop.html body="" type=- origin=- referer=-
+a POST /echo?via=top body="via=deep-top" type=application/x-www-form-urlencoded origin=http://127.0.0.1:PORT referer=http://127.0.0.1:PORT/nav-inner.html?m=top

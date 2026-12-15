@@ -110,6 +110,9 @@ pub struct TreeBuilder {
     scripting: bool,
     /// Fragment parsing: no declarative shadow roots.
     fragment: bool,
+    /// The node that stands for the document, if not the document's root
+    /// (a frame's document held in another document's tree).
+    root: Option<NodeId>,
 }
 
 impl Default for TreeBuilder {
@@ -132,6 +135,7 @@ impl TreeBuilder {
             saw_doctype: false,
             scripting: false,
             fragment: false,
+            root: None,
         }
     }
 
@@ -170,7 +174,25 @@ impl TreeBuilder {
     /// made if no content made it.
     pub fn finish_in_place(&mut self) {
         self.ensure_body();
-        self.doc.quirks_mode = !self.saw_doctype;
+        if self.root.is_none() {
+            self.doc.quirks_mode = !self.saw_doctype;
+        }
+    }
+
+    /// Builds under `root` (standing for the document) rather than the
+    /// document's root.
+    pub fn set_root(&mut self, root: NodeId) {
+        self.root = Some(root);
+    }
+
+    /// Whether the builder builds under a node of its own.
+    #[must_use]
+    pub fn has_root(&self) -> bool {
+        self.root.is_some()
+    }
+
+    fn doc_root(&self) -> NodeId {
+        self.root.unwrap_or_else(|| self.doc.root())
     }
 
     /// Processes one token (for a parser driven token by token, see
@@ -220,7 +242,7 @@ impl TreeBuilder {
     }
 
     fn current(&self) -> NodeId {
-        *self.open.last().unwrap_or(&self.doc.root())
+        self.open.last().copied().unwrap_or_else(|| self.doc_root())
     }
 
     fn local_name(&self, id: NodeId) -> &str {
@@ -232,7 +254,7 @@ impl TreeBuilder {
             return h;
         }
         let html = self.doc.create_element("html", vec![]);
-        self.doc.append_child(self.doc.root(), html);
+        self.doc.append_child(self.doc_root(), html);
         self.open = vec![html];
         self.html = Some(html);
         self.phase = Phase::BeforeHead;
@@ -376,11 +398,11 @@ impl TreeBuilder {
                 if self.html.is_none() && !self.saw_doctype {
                     self.saw_doctype = name == "html";
                     let dt = self.doc.create_doctype(&name);
-                    self.doc.append_child(self.doc.root(), dt);
+                    self.doc.append_child(self.doc_root(), dt);
                 }
             }
             Token::Comment(text) => {
-                let parent = if self.html.is_none() { self.doc.root() } else { self.current() };
+                let parent = if self.html.is_none() { self.doc_root() } else { self.current() };
                 let c = self.doc.create_comment(&text);
                 let parent = self.place(parent);
                 self.doc.append_child(parent, c);

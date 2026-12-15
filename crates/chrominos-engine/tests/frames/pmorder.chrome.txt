@@ -1,0 +1,5 @@
+iframe load
+top got "hello" from=http://127.0.0.1:P srcIsFrame=true ports=0
+top got "frame got \"fromTopOnLoad\" from=http://127.0.0.1:P" from=http://127.0.0.1:P srcIsFrame=true ports=0
+top got "frame got \"ack\" from=http://127.0.0.1:P" from=http://127.0.0.1:P srcIsFrame=true ports=0
+top port got "via port, topIsParent=true"

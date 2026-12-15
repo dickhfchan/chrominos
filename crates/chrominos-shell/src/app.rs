@@ -1017,6 +1017,11 @@ impl App {
             self.popup_event(event);
             return;
         }
+        // Windows any tab's page opened become tabs of their own.
+        if let PageEvent::Popups(requests) = event {
+            self.popups(requests);
+            return;
+        }
         // A scroll the page asked for applies to its tab, active or not.
         if let PageEvent::ScrollTo(y) = event {
             if self.browser.scroll_page_to(host, y) {
@@ -1061,8 +1066,32 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 let _ = frames;
             }
-            PageEvent::ScrollTo(_) => {}
+            PageEvent::ScrollTo(_) | PageEvent::Popups(_) => {}
         }
+    }
+
+    /// Opens, navigates or closes the tabs of windows pages opened.
+    fn popups(&mut self, requests: Vec<chrominos_engine::popup::PopupRequest>) {
+        use chrominos_engine::popup::PopupRequest;
+        for r in requests {
+            match r {
+                PopupRequest::Open { id, url, referrer } => {
+                    let req = self.browser.new_popup_tab(id, url, referrer);
+                    self.start(req);
+                }
+                PopupRequest::Navigate { id, url, referrer } => {
+                    if let Some(req) = self.browser.navigate_popup(id, url, referrer) {
+                        self.start(req);
+                    }
+                }
+                PopupRequest::Close { id } => {
+                    if let Some(i) = self.browser.popup_tab(id) {
+                        let _ = self.browser.close_tab(i);
+                    }
+                }
+            }
+        }
+        self.refresh();
     }
 
     /// Starts the navigation a form submission asked for. Returns whether

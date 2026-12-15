@@ -1,0 +1,35 @@
+<!DOCTYPE html><html><head><style>body{margin:0;height:1000px} #m{position:absolute;top:400px;left:0;width:50px;height:20px}</style></head>
+<body><div id=m></div>
+<script>
+const log = (s) => parent.flog.push(s);
+const m = document.getElementById('m');
+const where = () => 'scrollY=' + scrollY + ' pageYOffset=' + pageYOffset + ' html.scrollTop=' + document.documentElement.scrollTop + ' body.scrollTop=' + document.body.scrollTop
+  + ' m.top=' + m.getBoundingClientRect().top + ' at(10,30)=' + (document.elementFromPoint(10, 30) || {}).id + ' scrollingElement=' + document.scrollingElement.localName;
+let events = 0, quiet = false;
+addEventListener('scroll', (e) => { events++; if (!quiet) log('scroll event target=' + (e.target === document ? 'document' : e.target) + ' bubbles=' + e.bubbles + ' ' + where()); });
+addEventListener('wheel', (e) => log('wheel at ' + e.target.localName + ' deltaY=' + e.deltaY + ' clientX=' + e.clientX + ' clientY=' + e.clientY + ' trusted=' + e.isTrusted + ' view=' + (e.view === window) + ' ' + where()));
+parent.addEventListener('wheel', () => log('wheel reached the page'));
+const frame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 50)));
+addEventListener('load', async () => {
+  log('start ' + where() + ' innerHeight=' + innerHeight + ' scrollHeight=' + document.documentElement.scrollHeight);
+  scrollTo(0, 200); log('after scrollTo(0, 200) ' + where());
+  await frame();
+  scrollBy(0, 50); log('after scrollBy(0, 50) ' + where());
+  scrollTo(0, 99999); log('after scrollTo(0, 99999) ' + where());
+  await frame();
+  scroll({ top: 10 }); log('after scroll({top: 10}) ' + where());
+  await frame();
+  document.documentElement.scrollTop = 380; log('after html.scrollTop = 380 ' + where());
+  await frame();
+  document.body.scrollTop = 5; log('after body.scrollTop = 5 ' + where());
+  scrollTo(0, 380); log('after scrollTo(0, 380) (unchanged) ' + where());
+  await frame();
+  log('events so far ' + events);
+  scrollTo(0, 0);
+  await frame();
+  quiet = true; events = 0;
+  parent.document.title = 'ready';
+  // The wheel turns now.
+  setTimeout(() => { log('after the wheel ' + where() + ' events>0=' + (events > 0)); parent.finish(); }, 1200);
+});
+</script></body></html>

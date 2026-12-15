@@ -19,3 +19,9 @@ ring.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 miniz_oxide.workspace = true
+
+[dev-dependencies]
+h2.workspace = true
+http.workspace = true
+bytes.workspace = true
+tokio = { workspace = true, features = ["net"] }

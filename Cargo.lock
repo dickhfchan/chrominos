@@ -529,10 +529,12 @@ dependencies = [
 name = "chrominos-compare"
 version = "0.1.0"
 dependencies = [
+ "chrominos-devtools",
  "chrominos-engine",
  "chrominos-gfx",
  "chrominos-gpu",
  "chrominos-html",
+ "chrominos-net",
  "chrominos-text",
  "clap",
  "serde_json",
@@ -548,6 +550,7 @@ version = "0.1.0"
 dependencies = [
  "chrominos-dom",
  "chrominos-engine",
+ "chrominos-gfx",
  "chrominos-html",
  "chrominos-layout",
  "chrominos-net",
@@ -677,7 +680,10 @@ dependencies = [
 name = "chrominos-net"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "encoding_rs",
+ "h2",
+ "http",
  "httpdate",
  "miniz_oxide 0.8.9",
  "reqwest",

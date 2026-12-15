@@ -20,3 +20,4 @@ chrominos-layout.workspace = true
 
 [dev-dependencies]
 chrominos-html.workspace = true
+chrominos-gfx.workspace = true

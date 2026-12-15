@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<!-- The page's own URL state while same-origin frames' windows run
+     timers, events and messages (ADR-0070): history.pushState and
+     replaceState, location, document.URL, baseURI and URL resolution
+     stay the page's. -->
+<html><head><title></title></head><body>
+<iframe id=blank></iframe>
+<iframe id=f src="histframe.html?q=1#frag"></iframe>
+<a id=rel href="rel/page.html?a=b">rel</a>
+<pre id=out></pre>
+<script>
+const out = [];
+const t = (k, fn) => { let v; try { v = fn(); } catch (e) { v = 'throws ' + e.name + ': ' + e.message; } out.push(k + '=' + v); };
+const path = (u) => { try { const x = new URL(u); return x.pathname + x.search + x.hash; } catch (e) { return 'bad ' + u; } };
+const bw = document.getElementById('blank').contentWindow;
+// The blank frame's window runs a timer and hears an event.
+bw.setTimeout(() => { bw.document.body.textContent = 'blank timer ran'; }, 0);
+bw.addEventListener('ping', () => { bw.document.title = 'pinged'; });
+bw.dispatchEvent(new bw.Event('ping'));
+let heard = 0;
+window.addEventListener('message', (e) => {
+  heard++;
+  if (heard === 1) {
+    // In the page's listener for a frame's message.
+    t('push.inMessage', () => { history.pushState({ n: 1 }, '', '/history.html?step=1'); return path(location.href); });
+  }
+});
+document.getElementById('f').addEventListener('load', () => {
+  const w = document.getElementById('f').contentWindow;
+  // The page's function called from the frame's script.
+  window.pushFromFrame = () => { history.pushState(null, '', 'history.html?step=2'); return path(location.href); };
+  w.callParent();
+  setTimeout(() => {
+    t('frame.timers', () => w.document.title);
+    t('blank.timer', () => bw.document.body.textContent);
+    t('blank.event', () => bw.document.title);
+    t('fromFrame', () => w.lastPush);
+    t('push.relative', () => { history.pushState(null, '', '/history.html?step=3'); return path(location.href); });
+    t('replace.absolute', () => { history.replaceState(null, '', location.origin + '/history.html?step=4#h'); return path(location.href); });
+    t('push.root', () => { history.pushState(null, '', '/'); return path(location.href); });
+    t('push.rootAbsolute', () => { history.pushState(null, '', location.origin + '/'); return path(document.URL); });
+    t('back.to', () => { history.replaceState(null, '', '/history.html?done'); return path(location.href); });
+    // Operations taken from a blank frame (as libraries keep pristine
+    // copies) and called on this window's objects act on them.
+    const pf = document.createElement('iframe');
+    document.body.append(pf);
+    const pw = pf.contentWindow;
+    const pPush = pw.History.prototype.pushState, pReplace = pw.history.replaceState, pTimeout = pw.setTimeout;
+    const pCreate = pw.Document.prototype.createElement, pById = pw.Document.prototype.getElementById;
+    const pTitle = Object.getOwnPropertyDescriptor(pw.Document.prototype, 'title').get;
+    const pStyle = pw.getComputedStyle;
+    t('borrowed.push', () => { pPush.call(history, null, '', '/history.html?borrowed=1'); return path(location.href); });
+    t('borrowed.replace', () => { pReplace.call(history, { b: 2 }, '', location.origin + '/history.html?borrowed=2'); return path(location.href) + ' ' + JSON.stringify(history.state); });
+    t('borrowed.create', () => { const e = pCreate.call(document, 'div'); return [e instanceof HTMLDivElement, e instanceof pw.HTMLDivElement, e.ownerDocument === document].join(','); });
+    t('borrowed.byId', () => pById.call(document, 'rel').id);
+    t('borrowed.title', () => JSON.stringify(pTitle.call(document)));
+    t('borrowed.style', () => pStyle.call(window, document.body).display);
+    let timerRan = 'no';
+    pTimeout.call(window, () => { timerRan = 'yes'; }, 0);
+    pf.remove();
+    t('removed.push', () => { pPush.call(history, null, '', '/history.html?borrowed=3'); return path(location.href); });
+    t('removed.create', () => { const e = pCreate.call(document, 'span'); return e instanceof HTMLSpanElement; });
+    setTimeout(() => {
+      t('removed.timer', () => timerRan);
+      document.getElementById('out').textContent = out.join('\n');
+      document.title = 'done';
+    }, 50);
+    history.replaceState(null, '', '/history.html?done');
+    t('document.URL', () => path(document.URL));
+    t('baseURI', () => path(document.baseURI));
+    t('resolve', () => path(new URL('rel/x.html', document.baseURI).href));
+    t('a.href', () => path(document.getElementById('rel').href));
+    t('location.origin===frame', () => location.origin === w.location.origin);
+    t('state', () => JSON.stringify(history.state));
+    t('history.length', () => history.length);
+    t('frame.href', () => path(w.location.href));
+    t('frame.baseURI', () => path(w.document.baseURI));
+    t('blank.href', () => bw.location.href);
+    t('blank.baseURI', () => path(bw.document.baseURI));
+    t('blank.push', () => { bw.history.pushState(null, '', '/x'); return bw.location.href; });
+    t('frame.push', () => { w.history.pushState(null, '', 'histframe.html?pushed=1'); return path(w.location.href) + ' ' + path(location.href); });
+  }, 300);
+});
+</script>
+</body></html>

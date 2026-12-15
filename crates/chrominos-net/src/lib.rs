@@ -13,7 +13,7 @@ pub mod download;
 pub mod encoding;
 mod limiter;
 pub mod observe;
-mod replay;
+pub mod replay;
 mod transport;
 pub mod websocket;
 
@@ -82,6 +82,10 @@ pub enum NetError {
     /// The navigation's response is a download, handed over as
     /// [`download::take`]`(id)` (ADR-0043).
     Download(u64),
+    /// Refused without a request, Chrome's `net::ERR_FAILED`: a
+    /// `chrome-extension:` resource of an extension that is not installed
+    /// (pages probe for extensions that way).
+    Failed,
 }
 
 impl fmt::Display for NetError {
@@ -93,6 +97,8 @@ impl fmt::Display for NetError {
             NetError::Http(e) => write!(f, "network error: {e}"),
             NetError::BadDataUrl => f.write_str("malformed data: URL"),
             NetError::Download(_) => f.write_str("the response is a download"),
+            // What Chrome's console says for it.
+            NetError::Failed => f.write_str("Failed to load resource: net::ERR_FAILED"),
         }
     }
 }
@@ -130,6 +136,37 @@ pub fn stored(url: &Url) -> Option<Resource> {
 /// See [`NetError`].
 pub fn fetch(url: &Url) -> Result<Resource, NetError> {
     fetch_with_body(url, None)
+}
+
+/// What a subresource request is for (Fetch §2.2.5 "request"): its
+/// destination, mode and the document or worker asking. It decides the
+/// request metadata Chrome sends: `Sec-Fetch-Dest`, `Sec-Fetch-Mode`,
+/// `Sec-Fetch-Site`, `Referer` and `Accept: */*` instead of a navigation's.
+#[derive(Clone, Debug)]
+pub struct Subresource {
+    /// `Sec-Fetch-Dest`: `worker`, `sharedworker`, `script`, …
+    pub dest: String,
+    /// `Sec-Fetch-Mode`: `same-origin`, `cors`, `no-cors`.
+    pub mode: String,
+    /// The document or worker asking.
+    pub initiator: Option<Url>,
+}
+
+thread_local! {
+    static SUBRESOURCE: std::cell::RefCell<Option<Subresource>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`fetch`] for a subresource: the same HTTP cache and connection
+/// handling, with the request headers Chrome sends for `sub`. A response
+/// already in the cache is used as it is.
+///
+/// # Errors
+/// See [`NetError`].
+pub fn fetch_subresource(url: &Url, sub: Subresource) -> Result<Resource, NetError> {
+    SUBRESOURCE.with(|s| *s.borrow_mut() = Some(sub));
+    let r = fetch(url);
+    SUBRESOURCE.with(|s| *s.borrow_mut() = None);
+    r
 }
 
 /// Fetches `url` with an `application/x-www-form-urlencoded` POST body (a
@@ -242,10 +279,12 @@ pub fn set_extension_resolver(resolve: ExtensionResolver) {
 }
 
 /// A `chrome-extension:` resource: the file, as Chrome serves it from an
-/// unpacked extension's folder.
+/// unpacked extension's folder. One of an extension that is not installed
+/// (or a path outside its folder) fails as in Chrome, with
+/// `net::ERR_FAILED`: Facebook probes for extensions this way, and each
+/// probe was logged as a missing file.
 fn fetch_extension(url: &Url) -> Result<Resource, NetError> {
-    let path =
-        EXTENSION_RESOLVER.get().and_then(|r| r(url)).ok_or_else(|| NetError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)))?;
+    let path = EXTENSION_RESOLVER.get().and_then(|r| r(url)).ok_or(NetError::Failed)?;
     let body = std::fs::read(&path).map_err(NetError::Io)?;
     Ok(Resource { url: url.clone(), mime_type: mime_from_path(url.path()).to_owned(), body, status: 200, charset: None })
 }
@@ -289,13 +328,20 @@ pub fn preload(url: &Url, priority: Priority) {
 /// [`preload`], then `then(&response)` on the same background thread once
 /// it has arrived (the preload stays available for its one real use). The
 /// preload scanner uses this to scan a stylesheet for `@import`s and fonts.
+///
+/// The URL is claimed in the cache before this returns: a [`fetch`] of it
+/// made after, on any thread, gets the preload's response, however late
+/// the preload's own thread starts. Otherwise a busy machine could run the
+/// page's own request first and the preload after it, downloading (and
+/// listing in DevTools) a response HTTP does not let us reuse twice.
 pub fn preload_then(url: &Url, priority: Priority, then: impl FnOnce(&Resource) + Send + 'static) {
     if !matches!(url.scheme(), "http" | "https") {
         return;
     }
     let url = url.clone();
+    let claim = cache::claim(url.as_str());
     std::thread::spawn(observe::carry(move || {
-        if let Ok(res) = preload_wait(&url, priority) {
+        if let Ok(res) = preload_with(&url, priority, claim) {
             then(&res);
         }
     }));
@@ -309,10 +355,18 @@ pub fn preload_wait(url: &Url, priority: Priority) -> Result<Resource, NetError>
     if !matches!(url.scheme(), "http" | "https") {
         return fetch(url);
     }
+    preload_with(url, priority, None)
+}
+
+/// A preload of an `http`/`https` URL, through the cache, or into it when
+/// the preload has `claim`ed the URL.
+fn preload_with(url: &Url, priority: Priority, claim: Option<cache::Claim>) -> Result<Resource, NetError> {
     let t = std::time::Instant::now();
     let tracker = observe::start(url, "GET", &[], None, None, None);
-    let (r, source) = observe::sending(tracker.as_ref(), || {
-        cache::get(url.as_str(), true, || retry_idempotent(true, || fetch_http_once(url, None, priority, None)))
+    let load = || retry_idempotent(true, || fetch_http_once(url, None, priority, None));
+    let (r, source) = observe::sending(tracker.as_ref(), || match claim {
+        Some(claim) => cache::fill(claim, true, load),
+        None => cache::get(url.as_str(), true, load),
     });
     report_cached(tracker.as_ref(), &r, &source);
     match source {
@@ -447,6 +501,22 @@ fn dropped_connection(e: &NetError) -> bool {
 fn document_headers(at: &Url, nav: Option<&NavigationContext>) -> Vec<(String, String)> {
     {
         let mut headers: Vec<(String, String)> = CLIENT_HINTS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        if nav.is_none()
+            && let Some(sub) = SUBRESOURCE.with(|s| s.borrow().clone())
+        {
+            headers.push(("accept".into(), "*/*".to_owned()));
+            headers.push(("accept-language".into(), "en-US,en;q=0.9".to_owned()));
+            let ctx = NavigationContext::from_page(sub.initiator.as_ref());
+            if sub.initiator.is_some() {
+                headers.push(("sec-fetch-site".into(), ctx.site(at).to_owned()));
+            }
+            headers.push(("sec-fetch-mode".into(), sub.mode.clone()));
+            headers.push(("sec-fetch-dest".into(), sub.dest.clone()));
+            if let Some(r) = ctx.referrer(at) {
+                headers.push(("referer".into(), r));
+            }
+            return headers;
+        }
         headers.push(("accept".into(), ACCEPT.to_owned()));
         headers.push(("accept-language".into(), "en-US,en;q=0.9".to_owned()));
         if let Some(nav) = nav {
@@ -962,6 +1032,20 @@ pub fn fixup_url_relative_to(input: &str, base_dir: &std::path::Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A resource of an extension that is not installed fails as Chrome's
+    /// does (`net::ERR_FAILED`, logged as "Failed to load resource:
+    /// net::ERR_FAILED"), not as a missing local file.
+    #[test]
+    fn unknown_extension_resources_fail_as_in_chrome() {
+        let url = Url::parse("chrome-extension://abcdefghijklmnopabcdefghijklmnop/manifest.json").unwrap();
+        let req = Request { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: None, credentials: false };
+        for e in [fetch(&url).unwrap_err(), request_streaming(&req).err().unwrap()] {
+            assert!(matches!(e, NetError::Failed), "{e:?}");
+            assert_eq!(observe::error_name(&e), "net::ERR_FAILED");
+            assert_eq!(e.to_string(), "Failed to load resource: net::ERR_FAILED");
+        }
+    }
 
     /// A document is decoded in the `charset` it is served with, over a
     /// contradicting `<meta>` (Taobao's GBK "My Taobao" page declares

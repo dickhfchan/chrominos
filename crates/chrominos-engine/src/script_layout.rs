@@ -8,7 +8,7 @@
 //! linked sheets are fetched first if they have not arrived (Chrome runs no
 //! script before them), while one script inserted applies once loaded.
 
-use crate::{SheetKey, Viewport, extent, find_fragment, gather_stylesheets, hit_test, padding_box, parse_linked_sheet, scroll_range};
+use crate::{SheetKey, SheetMemo, Viewport, extent, find_fragment, gather_stylesheets, hit_test, padding_box, scroll_range};
 use chrominos_css::{MediaEnvironment, Stylesheet};
 use chrominos_dom::{Document, NodeId};
 use chrominos_js::{ElementBoxes, PageLayout};
@@ -40,6 +40,11 @@ pub(crate) struct Inputs {
     /// The parser's linked stylesheets, fetched before the first layout
     /// during the load.
     parser_sheets: Vec<Url>,
+    /// The same, kept for script's own requests of them during the load
+    /// ([`chrominos_js::LayoutProvider::parser_sheet`]).
+    parser_links: Vec<Url>,
+    /// The load's linked sheets, fetched once for all its passes.
+    memo: Arc<SheetMemo>,
     /// After the load: nothing is waited for.
     live: bool,
     /// Query containers' sizes from the last script layout (`@container`).
@@ -58,7 +63,7 @@ pub(crate) struct Inputs {
 pub(crate) struct Shared(Arc<Mutex<Inputs>>);
 
 impl Shared {
-    pub(crate) fn new(base: Option<Url>, viewport: Viewport, parser_sheets: Vec<Url>) -> Self {
+    pub(crate) fn new(base: Option<Url>, viewport: Viewport, parser_sheets: Vec<Url>, memo: Arc<SheetMemo>) -> Self {
         Self(Arc::new(Mutex::new(Inputs {
             base,
             viewport,
@@ -69,7 +74,9 @@ impl Shared {
             decoded: Arc::default(),
             web_fonts: Arc::new(WebFonts::new()),
             sheets: HashMap::new(),
+            parser_links: parser_sheets.clone(),
             parser_sheets,
+            memo,
             live: false,
             container_sizes: HashMap::new(),
             style_cache: chrominos_style::StyleCache::default(),
@@ -140,6 +147,15 @@ impl chrominos_js::LayoutProvider for Shared {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).generation
     }
 
+    fn parser_sheet(&self, url: &Url) -> Option<chrominos_js::SheetLoader> {
+        let i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if i.live || !i.parser_links.contains(url) {
+            return None;
+        }
+        let (memo, url) = (Arc::clone(&i.memo), url.clone());
+        Some(Box::new(move || memo.response(&url)))
+    }
+
     fn layout(&self, doc: &Document, scrolls: &HashMap<NodeId, (f32, f32)>) -> Box<dyn PageLayout> {
         let started = std::time::Instant::now();
         let mut i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -148,9 +164,9 @@ impl chrominos_js::LayoutProvider for Shared {
             for url in std::mem::take(&mut i.parser_sheets) {
                 let key = SheetKey::Linked(url.clone());
                 if !i.sheets.contains_key(&key)
-                    && let Ok(res) = chrominos_net::fetch(&url)
+                    && let Some(sheets) = i.memo.load(&url)
                 {
-                    i.sheets.insert(key, parse_linked_sheet(&res));
+                    i.sheets.insert(key, sheets);
                 }
             }
         }
@@ -178,6 +194,9 @@ impl chrominos_js::LayoutProvider for Shared {
         let mut offsets = i.scroll_offsets.clone();
         if let Some(root) = &result.root {
             for (&n, &(x, y)) in scrolls {
+                if doc.document_element() == Some(n) {
+                    continue; // the viewport's
+                }
                 if let Some(f) = find_fragment(root, n).filter(|f| f.style.is_scroll_container()) {
                     let (mx, my) = scroll_range(f);
                     offsets.insert(n, (x.clamp(0.0, mx), y.clamp(0.0, my)));
@@ -217,10 +236,48 @@ impl chrominos_js::LayoutProvider for Shared {
             fragments: std::sync::OnceLock::new(),
             scroll_offsets: offsets,
             viewport: (w, h),
-            viewport_scroll: i.viewport_scroll,
+            // Where script scrolled the viewport this task (the root's
+            // entry, clamped by the script host), else the embedder's.
+            viewport_scroll: doc.document_element().and_then(|r| scrolls.get(&r)).copied().unwrap_or(i.viewport_scroll),
             transition_starts,
             wants_transitions,
         })
+    }
+
+    fn layout_frame(&self, doc: &Document, base: Option<&Url>, (w, h): (f32, f32), scroll: (f32, f32)) -> Option<Box<dyn PageLayout>> {
+        let mut i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = &mut *i;
+        let sheets = gather_stylesheets(doc, base, &mut i.sheets);
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h, print: false }, scripting: true, undisplayed: true, container_sizes: None };
+        let mut images = ImageSizes::new();
+        images.extend(doc.images.iter().map(|(&n, px)| (n, px.natural)));
+        let lctx = LayoutContext {
+            fonts: FontContext::global(),
+            web_fonts: Some(&i.web_fonts),
+            viewport_width: w,
+            viewport_height: h,
+            images: &images,
+            cache: None,
+        };
+        let mut sizes = HashMap::new();
+        let mut style_cache = chrominos_style::StyleCache::default();
+        let (styles, result, _) = crate::style_and_layout(doc, &ctx, &lctx, &mut sizes, &mut style_cache);
+        let offsets = HashMap::new();
+        let mut boxes = HashMap::new();
+        if let Some(root) = &result.root {
+            index(root, (0.0, 0.0), false, IDENTITY, &offsets, &mut boxes);
+        }
+        Some(Box::new(Laid {
+            result,
+            styles: Arc::new(styles),
+            boxes,
+            fragments: std::sync::OnceLock::new(),
+            scroll_offsets: offsets,
+            viewport: (w, h),
+            viewport_scroll: scroll,
+            transition_starts: Vec::new(),
+            wants_transitions: false,
+        }))
     }
 
     fn viewport_scroll(&self) -> (f32, f32) {

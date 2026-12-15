@@ -104,6 +104,77 @@ pub enum VerticalAlign {
     Shift(LengthPercentage),
 }
 
+/// A computed `clip-path` value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipPath {
+    /// `url(…)`: an SVG `<clipPath>` element, as written.
+    Url(Arc<str>),
+    /// A basic shape in a reference box, or the reference box itself.
+    Shape {
+        /// The shape (`None`: the box itself).
+        shape: Option<BasicShape>,
+        /// The reference box as written (`border-box` with a shape is
+        /// dropped, as Chrome serialises it).
+        reference: Option<chrominos_css::shapes::GeometryBox>,
+    },
+}
+
+/// A computed `<shape-radius>`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeRadius {
+    /// `closest-side`.
+    ClosestSide,
+    /// `farthest-side`.
+    FarthestSide,
+    /// A length (percentages of the reference box's normalised diagonal
+    /// for `circle()`, of its width or height for `ellipse()`).
+    Length(LengthPercentage),
+}
+
+/// A computed basic shape (CSS Shapes 1 §3.1); `xywh()` and `rect()`
+/// compute to `inset()`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BasicShape {
+    /// `circle()`; `at` is `None` when not given (the centre).
+    Circle {
+        /// Radius.
+        radius: ShapeRadius,
+        /// Centre.
+        at: Option<(LengthPercentage, LengthPercentage)>,
+    },
+    /// `ellipse()`.
+    Ellipse {
+        /// Horizontal radius.
+        rx: ShapeRadius,
+        /// Vertical radius.
+        ry: ShapeRadius,
+        /// Centre.
+        at: Option<(LengthPercentage, LengthPercentage)>,
+    },
+    /// `polygon()`.
+    Polygon {
+        /// `evenodd` fill rule.
+        evenodd: bool,
+        /// Vertices.
+        points: Arc<[(LengthPercentage, LengthPercentage)]>,
+    },
+    /// `inset()`: top, right, bottom, left, and the corner radii
+    /// (horizontal, vertical; top-left first).
+    Inset {
+        /// Insets.
+        sides: [LengthPercentage; 4],
+        /// Corner radii.
+        radii: [(LengthPercentage, LengthPercentage); 4],
+    },
+    /// `path()`, in the reference box's coordinates.
+    Path {
+        /// `evenodd` fill rule.
+        evenodd: bool,
+        /// Absolute commands.
+        segments: Arc<[chrominos_css::shapes::PathSegment]>,
+    },
+}
+
 impl LengthPercentage {
     /// Zero pixels.
     pub const ZERO: Self = Self::Px(0.0);
@@ -500,10 +571,9 @@ pub struct ComputedStyle {
     /// right, bottom, left; `None` = that border edge), or `None` for
     /// `auto`. Only absolutely positioned boxes are clipped.
     pub clip: Option<[Option<f32>; 4]>,
-    /// `clip-path: inset()`: how far the clip is inside the border box's
-    /// top, right, bottom and left edges; `None` for `none`. The box and
+    /// `clip-path` (CSS Masking 1 §5.1); `None` for `none`. The box and
     /// everything inside it are clipped, and it forms a stacking context.
-    pub clip_path: Option<[LengthPercentage; 4]>,
+    pub clip_path: Option<Arc<ClipPath>>,
     /// `width: min-content | max-content | fit-content`; `width` is then
     /// `auto` and layout takes the width from the content.
     pub width_keyword: Option<chrominos_css::properties::SizeKeyword>,

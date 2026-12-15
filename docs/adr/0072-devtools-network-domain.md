@@ -51,7 +51,15 @@ crate is global: nothing in a request says which tab made it.
 * **Listed once.** A response that a preload already listed for the
   context since its last document is not listed again when the engine
   uses it, and a GET that joined a load in flight is never listed (the
-  load in flight is): Chrome lists a preloaded resource once.
+  load in flight is): Chrome lists a preloaded resource once. That
+  holds only if the page's own uses really find the preload, whatever
+  the threads' timing: a preload claims its URL in the HTTP cache before
+  its thread starts (`cache::claim`), so a request made after waits for
+  it; and a load fetches each linked stylesheet once for all its passes
+  (previews, scripts' layout, the finished page, and the parser's
+  `<link>`s' `load` events and `sheet`, `SheetMemo` in the engine), as
+  Blink loads a resource once per document until its `load` event, even
+  one HTTP does not let it reuse (`no-store`).
 * **The protocol in `chrominos-devtools` (`network.rs`).** `Network.enable`
   observes the target's context (`Backend::network_context`; by default the
   target id read as the hex tab id). Events are written as Chrome writes

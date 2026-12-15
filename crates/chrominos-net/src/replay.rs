@@ -14,22 +14,60 @@
 //! the disk cache directory. Entries are keyed by method, URL and a hash of
 //! the request body. One file per key holds the key, the final URL, the
 //! status and headers, a blank line, then the body.
+//!
+//! A program can also replay from a directory of its choosing with
+//! [`replay_from`] (the site comparison, FR-CMP-7, switches recordings per
+//! site), and read or write entries in any directory with [`load_from`]
+//! and [`write_to`]: `chrominos-compare` records with Chrome and replays
+//! the same files to both browsers. A recorded redirect (a 3xx with
+//! `Location` and no body, as Chrome's recordings hold them) is followed
+//! within the recording.
 
 use crate::{NetError, Resource};
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use url::Url;
 
 /// A recorded response.
-pub(crate) struct Recorded {
+#[derive(Clone, Debug)]
+pub struct Recorded {
+    /// The final URL (after redirects the recorder followed).
     pub url: Url,
+    /// The HTTP status.
     pub status: u16,
+    /// Response headers, names in lower case.
     pub headers: Vec<(String, String)>,
+    /// The decoded body.
     pub body: Vec<u8>,
+}
+
+/// The directory [`replay_from`] set: replay from it, whatever the
+/// environment says.
+static REPLAY_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Requests offline replay could not answer since the last call.
+static MISSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Answers every later request from `dir` (no network, no disk cache);
+/// `None` goes back to what the environment says.
+pub fn replay_from(dir: Option<PathBuf>) {
+    *REPLAY_DIR.write().unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+/// The requests offline replay failed to answer since the last call
+/// (`METHOD URL`), oldest first.
+#[must_use]
+pub fn take_misses() -> Vec<String> {
+    std::mem::take(&mut *MISSES.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+fn replay_dir() -> Option<PathBuf> {
+    REPLAY_DIR.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 impl Recorded {
     /// The response's MIME type, from `Content-Type`, else the URL.
+    #[must_use]
     pub fn mime_type(&self, url: &Url) -> String {
         self.headers.iter().find(|(k, _)| k == "content-type").map_or_else(
             || crate::mime_from_path(url.path()).to_owned(),
@@ -37,7 +75,7 @@ impl Recorded {
         )
     }
 
-    pub fn into_resource(self, url: &Url) -> Resource {
+    pub(crate) fn into_resource(self, url: &Url) -> Resource {
         let mime_type = self.mime_type(url);
         let charset = self.headers.iter().find(|(k, _)| k == "content-type").and_then(|(_, v)| crate::encoding::charset_param(v));
         Resource { url: self.url, mime_type, body: self.body, status: self.status, charset }
@@ -53,7 +91,7 @@ fn flag(name: &str) -> bool {
 /// Whether requests are answered without the network.
 pub(crate) fn offline() -> bool {
     static OFFLINE: OnceLock<bool> = OnceLock::new();
-    *OFFLINE.get_or_init(|| flag("CHROMINOS_OFFLINE"))
+    replay_dir().is_some() || *OFFLINE.get_or_init(|| flag("CHROMINOS_OFFLINE"))
 }
 
 pub(crate) fn recording() -> bool {
@@ -88,8 +126,8 @@ fn fnv(bytes: &[u8]) -> u64 {
     h
 }
 
-fn file_for(key: &str) -> Option<PathBuf> {
-    Some(dir()?.join(format!("{:016x}", fnv(key.as_bytes()))))
+fn file_in(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{:016x}", fnv(key.as_bytes())))
 }
 
 /// Writes a response, when recording.
@@ -97,8 +135,16 @@ pub(crate) fn record(method: &str, url: &Url, body: Option<&[u8]>, res: &Recorde
     if !recording() || offline() {
         return;
     }
+    if let Some(d) = dir() {
+        write_to(&d, method, url, body, res);
+    }
+}
+
+/// Writes a response into the recording in `dir`, replacing any entry for
+/// the same method, URL and request body.
+pub fn write_to(dir: &Path, method: &str, url: &Url, body: Option<&[u8]>, res: &Recorded) {
     let k = key(method, url, body);
-    let Some(path) = file_for(&k) else { return };
+    let path = file_in(dir, &k);
     if k.contains('\n') {
         return;
     }
@@ -117,13 +163,39 @@ pub(crate) fn record(method: &str, url: &Url, body: Option<&[u8]>, res: &Recorde
     }
 }
 
-fn load(method: &str, url: &Url, body: Option<&[u8]>) -> Option<Recorded> {
+/// The recorded answer in `dir` to a request, following recorded
+/// redirects (a 303, and a 301 or 302 to a POST, turn into a GET, as
+/// Fetch says); the final response carries the final URL.
+#[must_use]
+pub fn load_from(dir: &Path, method: &str, url: &Url, body: Option<&[u8]>) -> Option<Recorded> {
+    let (mut method, mut url, mut body) = (method.to_owned(), url.clone(), body.map(<[u8]>::to_vec));
+    for _ in 0..20 {
+        let r = load_entry(dir, &method, &url, body.as_deref())?;
+        let location = r.headers.iter().find(|(k, _)| k == "location").and_then(|(_, v)| url.join(v).ok());
+        match location {
+            Some(next) if matches!(r.status, 301 | 302 | 303 | 307 | 308) && r.body.is_empty() => {
+                if r.status == 303 || (matches!(r.status, 301 | 302) && method == "POST") {
+                    method = "GET".to_owned();
+                    body = None;
+                }
+                url = next;
+            }
+            _ => return Some(r),
+        }
+    }
+    None
+}
+
+/// The recorded response in `dir` to one request, without following a
+/// recorded redirect.
+#[must_use]
+pub fn load_entry(dir: &Path, method: &str, url: &Url, body: Option<&[u8]>) -> Option<Recorded> {
     let k = key(method, url, body);
-    std::fs::read(file_for(&k)?).ok().and_then(|d| parse(&d, |rk| rk == k)).or_else(|| {
+    std::fs::read(file_in(dir, &k)).ok().and_then(|d| parse(&d, |rk| rk == k)).or_else(|| {
         // Same method and URL, any body: the most recent recording.
         let prefix = format!("{} #", key(method, url, None));
         let mut files: Vec<_> =
-            std::fs::read_dir(dir()?).ok()?.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+            std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let data: Vec<Vec<u8>> = files.into_iter().filter_map(|(_, p)| std::fs::read(p).ok()).collect();
         data.iter().find_map(|d| parse(d, |rk| rk.starts_with(&prefix))).or_else(|| {
@@ -154,8 +226,13 @@ fn parse(data: &[u8], key_ok: impl Fn(&str) -> bool) -> Option<Recorded> {
 /// The offline answer to a request: recorded, else (for GET) the disk
 /// cache's entry even if expired.
 pub(crate) fn replay(method: &str, url: &Url, body: Option<&[u8]>) -> Result<Recorded, NetError> {
-    if let Some(r) = load(method, url, body) {
+    let only = replay_dir();
+    if let Some(r) = only.clone().or_else(dir).and_then(|d| load_from(&d, method, url, body)) {
         return Ok(r);
+    }
+    if only.is_some() {
+        MISSES.lock().unwrap_or_else(PoisonError::into_inner).push(format!("{method} {url}"));
+        return Err(NetError::Http(format!("offline: {method} {url} was not recorded")));
     }
     if method == "GET"
         && let Some(res) = crate::disk::load_any(url.as_str())

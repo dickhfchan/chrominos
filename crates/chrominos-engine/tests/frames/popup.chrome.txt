@@ -1,0 +1,20 @@
+message from frame1 origin=http://127.0.0.1:P: xrenamed to xrenamed
+frame0 name=renamed frames.renamed=true frames.orig=undefined
+w1 object closed=false length=0 self=true top=true opener=true document=object
+w2 object closed=false length=0 self=true top=true opener=true document=object same as w1=false
+w4 noopener null
+w5 noreferrer null
+message from w1 origin=http://127.0.0.1:P: hello n=1 name= opener=true referrer=http://127.0.0.1:P/ history=1 parent=true top=true
+message from w2 origin=http://127.0.0.1:P: hello n=2 name=pname opener=true referrer=http://127.0.0.1:P/ history=1 parent=true top=true
+message from w1 origin=http://127.0.0.1:P: pong n=1 source is opener=true
+message from w2 origin=http://127.0.0.1:P: pong n=2 source is opener=true
+w3 same as w2=true
+message from w2 origin=http://127.0.0.1:P: hello n=3 name=pname opener=true referrer=http://127.0.0.1:P/ history=2 parent=true top=true
+open renamed is frame0=true
+message from frame0 origin=http://127.0.0.1:P: frame0 via=open name=renamed
+open xrenamed is frame1=true
+message from frame1 origin=http://127.0.0.1:P: xrenamed via=open name=xrenamed
+open orig object closed=false length=0 self=true top=true opener=true document=object is frame0=false
+message from w6 origin=http://127.0.0.1:P: hello n=6 name=orig opener=true referrer=http://127.0.0.1:P/ history=1 parent=true top=true
+w1 closed right after close()=true
+w1 closed later=true w2 closed=false

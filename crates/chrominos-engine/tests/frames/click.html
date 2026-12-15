@@ -1,0 +1,8 @@
+<!doctype html>
+<!-- A click in a same-origin frame whose scripts run in this page's
+     runtime (ADR-0070) reaches the frame's listeners. -->
+<html><head><title></title></head>
+<body style="margin:0">
+<iframe id=f src="button.html" width=200 height=100 frameborder=0 style="display:block"></iframe>
+<script>window.parentReady = true;</script>
+</body></html>

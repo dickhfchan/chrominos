@@ -204,6 +204,13 @@ mod tests {
         assert_eq!(back, res);
         assert!(left > Duration::from_secs(590) && left <= Duration::from_secs(600));
         assert!(load("https://cache.test/other").is_none());
+        // An entry whose file has gone (trimmed, cleared by another
+        // process) is a miss, to be fetched again, not a failed load.
+        let gone = "https://cache.test/gone.js";
+        store(gone, &res, Duration::from_secs(600));
+        std::fs::remove_file(file_for(gone).unwrap()).unwrap();
+        assert!(load(gone).is_none());
+        assert!(load_any(gone).is_none());
         // An expired entry is a miss, and is removed.
         let stale = "https://cache.test/stale.js";
         store(stale, &res, Duration::from_secs(1));

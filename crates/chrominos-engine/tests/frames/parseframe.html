@@ -1,0 +1,27 @@
+<!DOCTYPE html><html><head><title>pf</title>
+<script>
+const log = (s) => parent.flog.push(s);
+log('head: body=' + document.body + ' state=' + document.readyState + ' scripts=' + document.scripts.length);
+document.addEventListener('readystatechange', () => log('readystatechange ' + document.readyState));
+document.addEventListener('DOMContentLoaded', () => log('DOMContentLoaded ' + document.querySelectorAll('p').length + ' p'));
+addEventListener('load', () => log('frame load ' + document.readyState));
+</script>
+<script src="parse-defer.js" defer></script>
+<script type="module">
+log('inline module: p=' + document.querySelectorAll('p').length + ' state=' + document.readyState + ' this=' + typeof this);
+</script>
+<script type="module" src="parse-mod.js"></script>
+</head><body>
+<p id=a>a</p>
+<script>
+log('after a: p=' + document.querySelectorAll('p').length + ' next=' + document.currentScript.nextSibling + ' cur=' + document.currentScript.previousElementSibling.id);
+document.write('<p id=w>w</p><script>log("written ran: w=" + !!document.getElementById("w") + " b=" + !!document.getElementById("b"))<\/script>');
+log('after write: w=' + !!document.getElementById('w'));
+document.write('<script src="parse-ext.js"><\/script>');
+log('after external write: ext=' + typeof window.extRan);
+</script>
+<script>log('next script: ext=' + window.extRan + ' last=' + document.body.lastElementChild.id);</script>
+<p id=b>b</p>
+<script>log('after b: p=' + document.querySelectorAll('p').length + ' ids=' + Array.from(document.querySelectorAll('p'), (p) => p.id).join());</script>
+<p id=c>c</p>
+</body></html>

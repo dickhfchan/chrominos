@@ -69,6 +69,9 @@ struct Shared {
     watch: Arc<Watch>,
     /// The realms made for blank frames, alive as long as the page.
     realms: RefCell<Vec<v8::Global<v8::Context>>>,
+    /// The realm the host was last told calls come from (ADR-0070): 0 is
+    /// the page's, others are same-origin frames' (`__bootRealm`).
+    host_realm: Cell<u32>,
     /// Promises rejected with no handler yet (HTML §8.1.7.3), with what
     /// to report if none is added by the end of the microtask checkpoint.
     rejections: RefCell<Vec<(v8::Global<v8::Promise>, String)>>,
@@ -137,6 +140,7 @@ impl V8 {
             deadline: Rc::new(Cell::new(Instant::now())),
             watch: Arc::clone(&watch),
             realms: RefCell::default(),
+            host_realm: Cell::new(0),
             rejections: RefCell::default(),
             modules: RefCell::default(),
             module_host: RefCell::new(None),
@@ -189,6 +193,12 @@ impl V8 {
             let scope = &mut v8::ContextScope::new(scope, context);
             f(scope)
         };
+        // The embedder reads the host's fields as the page's own.
+        if self.shared.host_realm.replace(0) != 0
+            && let Some(host) = self.shared.host.borrow_mut().as_mut()
+        {
+            host("realmEnter", &[HostValue::Number(0.0)]);
+        }
         let mut running = watch.running.lock().unwrap_or_else(PoisonError::into_inner);
         *running = false;
         let terminated = self.isolate.is_execution_terminating();
@@ -220,11 +230,7 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
-                let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
-                global.set(scope, key.into(), function.into());
-            }
-            Ok(())
+            if install_natives(scope, global, 0) { Ok(()) } else { Err(ScriptError("out of memory".into())) }
         });
         if let Err(e) = installed {
             eprintln!("[js] cannot install the host function: {e}");
@@ -408,6 +414,30 @@ impl ScriptEngine for V8 {
     }
 }
 
+/// Puts the natives the prelude takes into `global`: `__host` bound to
+/// realm `realm` (0 for the page's own), and the realm makers.
+fn install_natives(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<'_, v8::Object>, realm: u32) -> bool {
+    let data = v8::Integer::new_from_unsigned(scope, realm);
+    let host = v8::Function::builder(host_call).data(data.into()).build(scope);
+    let natives = [
+        ("__host", host),
+        ("__newRealm", v8::Function::new(scope, new_realm)),
+        ("__realmRun", v8::Function::new(scope, realm_run)),
+        ("__bootRealm", v8::Function::new(scope, boot_realm)),
+        ("__realmCall", v8::Function::new(scope, realm_call)),
+        ("__realmModule", v8::Function::new(scope, realm_module)),
+        ("__dropRealm", v8::Function::new(scope, drop_realm)),
+        ("__incumbent", v8::Function::new(scope, incumbent)),
+        ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)),
+        ("__newNamedProperties", v8::Function::new(scope, new_named_properties)),
+    ];
+    for (name, function) in natives {
+        let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return false };
+        global.set(scope, key.into(), function.into());
+    }
+    true
+}
+
 /// `__host(op, ...args)`.
 ///
 /// A call made after the running script's deadline terminates it, as the
@@ -418,6 +448,15 @@ fn host_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     if Instant::now() > shared.deadline.get() {
         scope.terminate_execution();
         return;
+    }
+    // The realm the calling `__host` belongs to (ADR-0070): the host
+    // swaps in that realm's document and URL when it changes.
+    let realm = args.data().uint32_value(scope).unwrap_or(0);
+    if shared.host_realm.get() != realm {
+        shared.host_realm.set(realm);
+        if let Some(host) = shared.host.borrow_mut().as_mut() {
+            host("realmEnter", &[HostValue::Number(f64::from(realm))]);
+        }
     }
     let op = args.get(0).to_rust_string_lossy(scope);
     let values: Vec<HostValue> = (1..args.length()).map(|i| to_host(scope, args.get(i))).collect();
@@ -466,6 +505,126 @@ fn realm_run(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     if let Some(value) = v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)) {
         rv.set(value);
     }
+}
+
+/// `__realmModule(global, source, url)`: runs a module script in the
+/// realm whose global object is `global` (a frame's window, ADR-0070):
+/// `source` for an inline one (`null` to fetch `url`). Returns the
+/// promise of its evaluation, or `false` when it could not be fetched; a
+/// parse or link error rejects the promise.
+fn realm_module(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let Some(realm) = realm else { return };
+    let source = (!args.get(1).is_null_or_undefined()).then(|| args.get(1).to_rust_string_lossy(scope));
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    v8::tc_scope!(let tc, scope);
+    *shared.fetch_failed.borrow_mut() = None;
+    let module = match source.as_deref() {
+        Some(text) => compile_module(tc, &shared, &url, text),
+        None => match load_module(tc, &shared, &url, false) {
+            Ok(m) => Some(m),
+            Err(LoadError::Fetch(_)) => {
+                rv.set(v8::Boolean::new(tc, false).into());
+                return;
+            }
+            Err(LoadError::Thrown) => None,
+        },
+    };
+    let promise = match module {
+        Some(m) if m.get_status() == v8::ModuleStatus::Errored => {
+            let e = m.get_exception();
+            tc.throw_exception(e);
+            None
+        }
+        Some(m) => m.instantiate_module(tc, resolve_module).filter(|ok| *ok).and_then(|_| m.evaluate(tc)),
+        None => None,
+    };
+    if shared.fetch_failed.borrow_mut().take().is_some() {
+        tc.reset();
+        rv.set(v8::Boolean::new(tc, false).into());
+        return;
+    }
+    let promise = match promise {
+        Some(p) => p,
+        None if tc.has_terminated() => return,
+        None => {
+            let e = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            tc.reset();
+            let Some(r) = v8::PromiseResolver::new(tc) else { return };
+            r.reject(tc, e);
+            r.get_promise(tc).into()
+        }
+    };
+    rv.set(promise);
+}
+
+/// `__bootRealm(global, key, world)`: makes the realm whose global object
+/// is `global` (one `__newRealm` made) a window of its own (ADR-0070):
+/// its natives, its `__host` bound to the host's realm `key`, `__world`
+/// set to `world` (what the realms of the page share), then the Intl stub
+/// and the prelude run in it. Returns true; an exception propagates.
+fn boot_realm(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let Some(realm) = realm else { return };
+    let key = args.get(1).uint32_value(scope).unwrap_or(0);
+    let world = args.get(2);
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    let global = realm.global(scope);
+    if !install_natives(scope, global, key) {
+        return;
+    }
+    let Some(name) = v8::String::new(scope, "__world") else { return };
+    global.set(scope, name.into(), world);
+    for (source, name) in [(crate::INTL_STUB, "chrominos:intl-stub.js"), (crate::PRELUDE, "chrominos:prelude.js")] {
+        let (Some(code), Some(name)) = (v8::String::new(scope, source), v8::String::new(scope, name)) else { return };
+        let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, false, None);
+        if v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)).is_none() {
+            return;
+        }
+    }
+    rv.set(v8::Boolean::new(scope, true).into());
+}
+
+/// `__realmCall(global, f, ...args)`: calls `f` with the realm whose
+/// global object is `global` entered, as the embedder enters a window's
+/// realm to run its tasks (a frame's timers, ADR-0070). Returns what `f`
+/// returns; an exception propagates.
+fn realm_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let (Some(realm), Ok(f)) = (realm, v8::Local::<v8::Function>::try_from(args.get(1))) else { return };
+    let rest: Vec<v8::Local<'_, v8::Value>> = (2..args.length()).map(|i| args.get(i)).collect();
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    let recv = v8::undefined(scope).into();
+    if let Some(v) = f.call(scope, recv, &rest) {
+        rv.set(v);
+    }
+}
+
+/// `__dropRealm(global)`: forgets the realm whose global object is
+/// `global` (a removed frame's window, ADR-0070), so it no longer counts
+/// against the page's limit; script that holds its objects keeps them.
+fn drop_realm(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, _rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let mut realms = shared.realms.borrow_mut();
+    if let Some(i) = realms.iter().position(|r| v8::Local::new(scope, r).global(scope).strict_equals(target)) {
+        realms.remove(i);
+    }
+}
+
+/// `__incumbent()`: the global object of the realm whose script the
+/// embedder last entered (HTML's incumbent settings object, as near as
+/// V8's API gives it): a `postMessage` event's `source`.
+fn incumbent(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let context = scope.get_entered_or_microtask_context();
+    rv.set(context.global(scope).into());
 }
 
 /// `__newHTMLDDA(prototype, call)`: an object with the [[IsHTMLDDA]]
@@ -721,7 +880,10 @@ fn compile_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, 
 /// into it. A JSON module becomes a module whose default export is the
 /// parsed value.
 fn load_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, json: bool) -> Result<v8::Local<'s, v8::Module>, LoadError> {
-    let key = if json { format!("json:{url}") } else { url.to_owned() };
+    // Each realm has a module map of its own (HTML §8.1.5: a module map
+    // per global): its modules are its context's.
+    let context = scope.get_current_context().global(scope).get_identity_hash().get();
+    let key = if json { format!("{context}:json:{url}") } else { format!("{context}:{url}") };
     if let Some(m) = shared.modules.borrow().by_key.get(&key) {
         return Ok(v8::Local::new(scope, m));
     }

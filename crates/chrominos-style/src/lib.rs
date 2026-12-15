@@ -32,8 +32,8 @@ pub use cascade::{
     Generated, StyleCache, StyleContext, StyleMap, compute_styles, compute_styles_cached, keyframe_style, user_agent_stylesheet,
 };
 pub use computed::{
-    Appearance, BgBox, BgSize, CalcExpr, ComputedGradient, ComputedImage, ComputedStyle, ContentAlignment, FlexDirection, FlexWrap,
+    Appearance, BasicShape, BgBox, BgSize, CalcExpr, ClipPath, ComputedGradient, ComputedImage, ComputedStyle, ContentAlignment, FlexDirection, FlexWrap,
     GradientShape, GridTrackList, GridTrackSize, ImageLayers, ItemAlignment, LengthPercentage, LengthPercentageAuto, LineHeight,
-    LinearDirection, Overflow, OverflowWrap, Position, RadialExtent, TransformOp, VerticalAlign,
+    LinearDirection, Overflow, OverflowWrap, Position, RadialExtent, ShapeRadius, TransformOp, VerticalAlign,
 };
 pub use dom_adapter::{DomElement, SiblingIndices};

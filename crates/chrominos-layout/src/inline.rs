@@ -195,11 +195,24 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                             (Atomic::Measured(min), max)
                         }
                     };
-                    // Soft wrap opportunities exist before and after atomics.
-                    if let Some(prev) = self.pieces.last_mut()
-                        && !matches!(prev.kind, PieceKind::Open(_))
-                    {
-                        prev.break_after = prev.style.white_space.wraps();
+                    // Soft wrap opportunities exist before and after atomics,
+                    // where lines wrap in the box the atomic sits in: an
+                    // atomic is one character of its parent's text, so its
+                    // own `white-space` (which applies inside it) has no say
+                    // (CSS Text 3 §5.1; a `nowrap` carousel row of
+                    // `white-space: normal` cards stays one line in Blink).
+                    let parent_wraps = self.enclosing.last().copied().unwrap_or(true);
+                    if let Some(prev) = self.pieces.last_mut() {
+                        match prev.kind {
+                            PieceKind::Open(_) => {}
+                            // An atomic before decided its break from its own
+                            // parent when it was pushed.
+                            PieceKind::Atomic(_) => {}
+                            // After an inline box ends, the line may wrap
+                            // if it wraps in that box or in the one around.
+                            PieceKind::Close(_) => prev.break_after = prev.style.white_space.wraps() || parent_wraps,
+                            _ => prev.break_after = prev.style.white_space.wraps(),
+                        }
                     }
                     self.atomics.push(atomic);
                     self.push(Piece {
@@ -207,7 +220,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                         style: Arc::clone(&child.style),
                         width,
                         trailing: 0.0,
-                        break_after: child.style.white_space.wraps(),
+                        break_after: parent_wraps,
                     });
                     self.prev_space = false;
                 }

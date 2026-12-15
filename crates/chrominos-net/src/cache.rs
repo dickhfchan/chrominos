@@ -9,6 +9,8 @@
 //!   waits for that fetch instead of starting another, so a resource the
 //!   preload scanner requested early is downloaded once (Chrome's cache
 //!   lock, `HttpCache::Transaction`).
+//!   A preload claims its URL before its thread starts ([`claim`]), so
+//!   the page's own request waits for it however late that thread runs.
 //! * **Disk**: when enabled ([`crate::enable_disk_cache`]), a miss in
 //!   memory looks on disk before the network, and fresh responses are
 //!   written there too ([`crate::disk`]).
@@ -70,6 +72,62 @@ pub(crate) enum Source {
     Disk,
 }
 
+/// The right to load a URL into the cache: whoever holds it is the load
+/// in flight that later requests for the URL wait for ([`fill`]).
+pub(crate) struct Claim {
+    url: String,
+    slot: Slot,
+}
+
+/// What the cache has for a URL.
+enum Lookup {
+    /// A usable response.
+    Hit(Resource),
+    /// A load in flight, to wait for.
+    Wait(Slot),
+    /// Nothing: the caller is now the load in flight.
+    Mine(Claim),
+}
+
+fn lookup(url: &str, preload: bool) -> Lookup {
+    let mut st = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = st.entries.get(url) {
+        if e.expires > Instant::now() && !(preload && e.single_use) {
+            let res = e.res.clone();
+            if e.single_use {
+                let used = st.entries.remove(url).map_or(0, |e| e.res.body.len());
+                st.bytes -= used;
+            }
+            return Lookup::Hit(res);
+        }
+        if e.expires <= Instant::now() {
+            let stale = st.entries.remove(url).map_or(0, |e| e.res.body.len());
+            st.bytes -= stale;
+        } else {
+            // A second preload of a pending single-use entry: nothing to do.
+            return Lookup::Hit(e.res.clone());
+        }
+    }
+    if let Some(slot) = st.in_flight.get(url) {
+        return Lookup::Wait(Arc::clone(slot));
+    }
+    let slot: Slot = Arc::default();
+    st.in_flight.insert(url.to_owned(), Arc::clone(&slot));
+    Lookup::Mine(Claim { url: url.to_owned(), slot })
+}
+
+/// Claims `url` for a preload when the cache neither has it nor is
+/// loading it: requests for it from now on wait for the preload's
+/// [`fill`], even before the preload's thread has started (Blink's
+/// preload scanner issues its requests as it scans, before the parser
+/// reaches the elements, so the parser's request always finds them).
+pub(crate) fn claim(url: &str) -> Option<Claim> {
+    match lookup(url, true) {
+        Lookup::Mine(claim) => Some(claim),
+        Lookup::Hit(_) | Lookup::Wait(_) => None,
+    }
+}
+
 /// Fetches `url` with GET through the cache. `load` performs the network
 /// fetch and returns the resource with its freshness lifetime.
 /// With `preload`, the result is kept for one later use even if it is
@@ -79,40 +137,30 @@ pub(crate) fn get(
     preload: bool,
     load: impl FnOnce() -> Result<(Resource, Duration), NetError>,
 ) -> (Result<Resource, NetError>, Source) {
-    let slot = {
-        let mut st = state().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(e) = st.entries.get(url) {
-            if e.expires > Instant::now() && !(preload && e.single_use) {
-                let res = e.res.clone();
-                if e.single_use {
-                    let used = st.entries.remove(url).map_or(0, |e| e.res.body.len());
-                    st.bytes -= used;
-                }
-                return (Ok(res), Source::Cache);
-            }
-            if e.expires <= Instant::now() {
-                let stale = st.entries.remove(url).map_or(0, |e| e.res.body.len());
-                st.bytes -= stale;
-            } else {
-                // A second preload of a pending single-use entry: nothing to do.
-                return (Ok(e.res.clone()), Source::Cache);
-            }
-        }
-        if let Some(slot) = st.in_flight.get(url) {
-            let slot = Arc::clone(slot);
-            drop(st);
+    match lookup(url, preload) {
+        Lookup::Hit(res) => (Ok(res), Source::Cache),
+        Lookup::Wait(slot) => {
             let (lock, cvar) = &*slot;
             let mut done = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             while done.is_none() {
                 done = cvar.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             let r = done.clone().expect("set before notify").map_err(NetError::Http);
-            return (r, Source::Shared);
+            (r, Source::Shared)
         }
-        let slot: Slot = Arc::default();
-        st.in_flight.insert(url.to_owned(), Arc::clone(&slot));
-        slot
-    };
+        Lookup::Mine(claim) => fill(claim, preload, load),
+    }
+}
+
+/// Loads a claimed URL (from disk, else with `load`), keeps the response
+/// as [`get`] does and hands it to the requests that waited for it.
+pub(crate) fn fill(
+    claim: Claim,
+    preload: bool,
+    load: impl FnOnce() -> Result<(Resource, Duration), NetError>,
+) -> (Result<Resource, NetError>, Source) {
+    let Claim { url, slot } = claim;
+    let url = url.as_str();
     let (result, source) = match crate::disk::load(url) {
         Some((res, fresh)) => (Ok((res, fresh)), Source::Disk),
         None => {
@@ -294,5 +342,28 @@ mod tests {
         assert_eq!(get(url, false, || panic!("taken from the preload")).0.unwrap(), res);
         let (r, src) = get(url, false, || Err(NetError::Http("gone".into())));
         assert!(r.is_err() && matches!(src, Source::Network), "single use");
+    }
+
+    #[test]
+    fn a_claimed_preload_is_waited_for_before_it_starts() {
+        let url = "https://cache.test/claimed";
+        let res = Resource {
+            url: url::Url::parse(url).unwrap(),
+            mime_type: "text/css".into(),
+            body: b"b{}".to_vec(),
+            status: 200,
+            charset: None,
+        };
+        let mine = claim(url).expect("nothing has it");
+        assert!(claim(url).is_none(), "claimed once");
+        // The page's own request comes before the preload's thread runs:
+        // it waits for the preload rather than loading again.
+        let page = std::thread::spawn(move || get(url, false, || panic!("loaded twice")));
+        std::thread::sleep(Duration::from_millis(50));
+        let r2 = res.clone();
+        assert!(matches!(fill(mine, true, move || Ok((r2, Duration::ZERO))).1, Source::Network));
+        let (r, src) = page.join().unwrap();
+        assert!(matches!(src, Source::Shared));
+        assert_eq!(r.unwrap(), res);
     }
 }

@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><title></title>
+<script>
+  // A loader inserts the page's sheet (as Amazon's does); the sheet is
+  // slow, so it is still loading when the parser finishes.
+  window.log = [];
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = 'card.css?ms=300';
+  link.onload = () => log.push('link load ' + !!link.sheet);
+  document.head.appendChild(link);
+</script>
+</head>
+<body>
+<div class="viewport" id="v"><ul class="carousel">
+  <li class="card"><svg width="400" height="500"></svg><p>A product title that wraps</p></li>
+  <li class="card"><svg width="400" height="500"></svg><p>Another</p></li>
+</ul></div>
+<script>
+  const cards = () => [...document.querySelectorAll('.card')].map((c) => c.offsetHeight).join('/');
+  document.addEventListener('DOMContentLoaded', () => log.push('dcl ' + document.styleSheets.length));
+  window.addEventListener('load', () => {
+    // A carousel's auto height, as AUI's measures it: the viewport is set
+    // to its tallest card.
+    const v = document.getElementById('v');
+    const tallest = Math.max(...[...document.querySelectorAll('.card')].map((c) => c.offsetHeight));
+    v.style.height = tallest + 'px';
+    log.push('window load ' + document.styleSheets.length + ' cards ' + cards() + ' viewport ' + v.offsetHeight);
+    setTimeout(() => { document.title = log.join(' | '); }, 50);
+  });
+</script>
+</body></html>

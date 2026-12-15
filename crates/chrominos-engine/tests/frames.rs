@@ -36,14 +36,26 @@ fn serve(dir: PathBuf) -> u16 {
                 while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
                     header.clear();
                 }
-                let path = line.split_whitespace().nth(1).unwrap_or("/").split(['?', '#']).next().unwrap_or("/").to_owned();
+                let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let path = target.split(['?', '#']).next().unwrap_or("/").to_owned();
+                // `?ms=N`: the answer comes N ms late.
+                if let Some(ms) = target.split(['?', '&']).find_map(|p| p.strip_prefix("ms=")).and_then(|v| v.parse::<u64>().ok()) {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
                 let body = (!path.contains("..")).then(|| std::fs::read(dir.join(path.trim_start_matches('/'))).ok()).flatten();
                 let mut out = &stream;
                 match body {
                     Some(body) => {
                         let _ = write!(
                             out,
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: {}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            if path.ends_with(".js") {
+                                "text/javascript"
+                            } else if path.ends_with(".css") {
+                                "text/css"
+                            } else {
+                                "text/html"
+                            },
                             body.len()
                         );
                         let _ = out.write_all(&body);
@@ -87,4 +99,452 @@ fn same_origin_frames_are_the_parents_to_read_and_write() {
         // QuickJS keeps every frame out of reach (ADR-0070).
         assert!(title.is_empty() || title.contains("x:true,object"), "{title}");
     }
+}
+
+/// Loads `page` from `dir` and waits until its scripts set the title to
+/// `done`; returns the text of its `#out` element, the server's port as
+/// `PORT`.
+fn probe_output(dir: PathBuf, page: &str) -> String {
+    let port = serve(dir);
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/{page}")).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while page.title() != "done" && Instant::now() < end {
+        page.poll_scripts();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    doc.text_content(out).replace(&format!("127.0.0.1:{port}"), "127.0.0.1:PORT")
+}
+
+/// Compares `<probe>.html`'s lines with Chrome's in `<probe>.chrome.txt`,
+/// allowing the lines in `gaps` (each must still be ours).
+fn check_probe(probe: &str, gaps: &[&str]) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let expected = std::fs::read_to_string(dir.join(format!("{probe}.chrome.txt"))).unwrap();
+    let got = probe_output(dir, &format!("{probe}.html"));
+    let mut diffs = Vec::new();
+    let ours: Vec<&str> = got.lines().collect();
+    for (i, want) in expected.lines().enumerate() {
+        let have = ours.get(i).copied().unwrap_or("(missing)");
+        if have != want && !gaps.contains(&have) {
+            diffs.push(format!("Chrome: {want}\n  ours: {have}"));
+        }
+    }
+    // A gap closed: its line leaves the list.
+    for gap in gaps {
+        assert!(ours.contains(gap), "{gap:?} is no longer ours: take it off the known gaps");
+    }
+    if ours.len() > expected.lines().count() {
+        diffs.push(format!("extra lines: {:?}", &ours[expected.lines().count()..]));
+    }
+    assert!(diffs.is_empty(), "{probe}: {} differences from Chrome:\n{}", diffs.len(), diffs.join("\n"));
+}
+
+/// Where Chrominos still differs from Chrome's lines (ADR-0070, "what
+/// remains"): a frame with a URL inside a same-origin frame's document is
+/// not yet held by the top-level page, so its window is the cross-context
+/// proxy (its `parent` is the top window, and it has no document).
+const KNOWN_GAPS: &[&str] = &[];
+
+/// What a script sees of same-origin frames' windows (`probe.html`): a
+/// blank frame, a frame without scripts, one whose scripts run, nested
+/// frames, messages both ways, objects across realms and a removed frame.
+/// Each window is a realm of its own, as in Chrome (ADR-0070). The
+/// expected lines are Chrome's, recorded by `record_frame_probe`
+/// (chrominos-devtools' tests, which drive Chrome over the DevTools
+/// protocol) into `probe.chrome.txt`.
+#[test]
+fn same_origin_frame_windows_are_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return; // QuickJS keeps frames isolated (ADR-0070)
+    }
+    check_probe("probe", KNOWN_GAPS);
+}
+
+/// What a parent reads of a same-origin frame's document and window
+/// (`docprobe.html`, a frame without scripts held in the parent's tree):
+/// its URL, referrer, cookies, focus, `location`, navigation timing, and
+/// its own styles and layout at the `<iframe>`'s size. Chrome's lines are
+/// in `docprobe.chrome.txt`.
+#[test]
+fn a_held_frames_document_reads_as_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("docprobe", &[]);
+}
+
+/// A click in a same-origin frame whose scripts run in the parent's
+/// runtime (ADR-0070) reaches the frame's listeners, as a trusted click
+/// at the element under the pointer.
+#[test]
+fn clicks_in_a_same_origin_frame_reach_its_scripts() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    let port = serve(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames"));
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/click.html")).unwrap();
+    let mut page = Page::load(&url, Viewport::new(400, 300)).unwrap();
+    // Clicks until the frame has loaded and its listener has run.
+    let end = Instant::now() + Duration::from_secs(20);
+    while page.title() != "clicked,b,true" && Instant::now() < end {
+        page.poll_scripts();
+        page.pointer_down(50.0, 50.0);
+        page.pointer_up(50.0, 50.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(page.title(), "clicked,b,true");
+}
+
+/// The page's URL state stays its own while same-origin frames' windows
+/// run timers, events and messages (`history.html`): `pushState` and
+/// `replaceState` with relative and absolute same-origin URLs, `location`,
+/// `document.URL`, `baseURI` and URL resolution. Chrome's lines are in
+/// `history.chrome.txt`.
+#[test]
+fn the_pages_url_state_is_its_own_beside_frame_windows() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("history", &[]);
+}
+
+/// Web Animations as `document.timeline` implies them (`animations.html`):
+/// `Animation`, `KeyframeEffect`, `Element.animate`, `getAnimations`, their
+/// states, promises and events on the page's clock. Chrome's lines are in
+/// `animations.chrome.txt`.
+#[test]
+fn web_animations_time_as_chromes() {
+    check_probe("animations", &[]);
+}
+
+/// A same-origin frame's scripts as its parser reaches them
+/// (`parse.html`, its frame `parseframe.html`): the document they see,
+/// `document.write` (inline and external scripts written), `defer`,
+/// inline and external module scripts, `readyState` and the events, in
+/// Chrome's order (`parse.chrome.txt`).
+#[test]
+fn frame_scripts_run_as_the_parser_reaches_them() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("parse", &[]);
+}
+
+/// Typing into a same-origin frame's field (`type.html`, ADR-0070): a
+/// click at (20, 20), then a, b, Backspace, c and Enter. The frame's
+/// listeners see each key, the edits and the submission as Chrome's do
+/// (`type.chrome.txt`), and what its script writes into the field and the
+/// frame's document is what the frame shows.
+#[test]
+fn typing_in_a_same_origin_frame_reaches_its_scripts() {
+    use chrominos_engine::EditKey;
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let expected = std::fs::read_to_string(dir.join("type.chrome.txt")).unwrap();
+    let port = serve(dir);
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/type.html")).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let wait = |page: &mut Page, title: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while page.title() != title && Instant::now() < end {
+            page.poll_scripts();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(page.title(), title);
+    };
+    wait(&mut page, "ready");
+    page.pointer_down(20.0, 20.0);
+    page.pointer_up(20.0, 20.0);
+    // What the frame shows after each key: the typed text with what the
+    // frame's `input` listener made of it, the caret where Chrome puts it.
+    let shown = [("a", 1), ("abX", 3), ("abX", 3), ("abXc", 4)];
+    for (key, shown) in [EditKey::Text("a".into()), EditKey::Text("b".into()), EditKey::Backspace, EditKey::Text("c".into())].into_iter().zip(shown) {
+        page.edit(key);
+        page.poll_scripts();
+        assert_eq!(page.focused_field(), Some((shown.0.to_owned(), shown.1)));
+    }
+    page.edit(EditKey::Enter);
+    wait(&mut page, "done");
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    let got = doc.text_content(out);
+    let diffs: Vec<String> = expected
+        .lines()
+        .zip(got.lines().chain(std::iter::repeat("(missing)")))
+        .filter(|(w, h)| w != h)
+        .map(|(w, h)| format!("Chrome: {w}\n  ours: {h}"))
+        .collect();
+    assert!(diffs.is_empty() && got.lines().count() == expected.lines().count(), "type: differences from Chrome:\n{}\n--- ours:\n{got}", diffs.join("\n"));
+}
+
+/// Clicks and typing in a frame inside a same-origin frame
+/// (`clicknest.html`, ADR-0070): both documents are held by the page's
+/// runtime, and the events, focus moves and values are Chrome's
+/// (`clicknest.chrome.txt`).
+#[test]
+fn clicks_in_frames_inside_held_frames_reach_their_scripts() {
+    use chrominos_engine::EditKey;
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let expected = std::fs::read_to_string(dir.join("clicknest.chrome.txt")).unwrap();
+    let port = serve(dir);
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/clicknest.html")).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let wait = |page: &mut Page, title: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while page.title() != title && Instant::now() < end {
+            page.poll_scripts();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(page.title(), title);
+    };
+    wait(&mut page, "ready");
+    let click = |page: &mut Page, x: f32, y: f32| {
+        page.pointer_down(x, y);
+        page.pointer_up(x, y);
+        page.poll_scripts();
+    };
+    click(&mut page, 40.0, 70.0);
+    click(&mut page, 40.0, 110.0);
+    page.edit(EditKey::Text("x".into()));
+    page.edit(EditKey::Text("y".into()));
+    assert_eq!(page.focused_field(), Some(("xy".to_owned(), 2)));
+    click(&mut page, 40.0, 20.0);
+    wait(&mut page, "done");
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    let got = doc.text_content(out);
+    let diffs: Vec<String> = expected
+        .lines()
+        .zip(got.lines().chain(std::iter::repeat("(missing)")))
+        .filter(|(w, h)| w != h)
+        .map(|(w, h)| format!("Chrome: {w}\n  ours: {h}"))
+        .collect();
+    assert!(diffs.is_empty() && got.lines().count() == expected.lines().count(), "clicknest: differences from Chrome:\n{}\n--- ours:\n{got}", diffs.join("\n"));
+}
+
+/// A same-origin frame's document scrolls (`scroll.html`, ADR-0070): by
+/// its scripts (`scrollTo`, `scrollBy`, `documentElement.scrollTop`),
+/// with `scroll` events in its window, then by the wheel over the frame,
+/// as in Chrome (`scroll.chrome.txt`).
+#[test]
+fn a_same_origin_frames_document_scrolls() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let expected = std::fs::read_to_string(dir.join("scroll.chrome.txt")).unwrap();
+    let port = serve(dir);
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/scroll.html")).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let wait = |page: &mut Page, title: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while page.title() != title && Instant::now() < end {
+            page.poll_scripts();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(page.title(), title);
+    };
+    wait(&mut page, "ready");
+    assert!(page.scroll_regions().iter().any(|r| r.contains(100.0, 75.0, 0.0)), "the frame takes the wheel");
+    page.wheel(100.0, 75.0, 0.0, 100.0, 0);
+    assert_eq!(page.viewport_scroll(), (0.0, 0.0), "the frame took the wheel's scroll");
+    wait(&mut page, "done");
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    let got = doc.text_content(out);
+    let diffs: Vec<String> = expected
+        .lines()
+        .zip(got.lines().chain(std::iter::repeat("(missing)")))
+        .filter(|(w, h)| w != h)
+        .map(|(w, h)| format!("Chrome: {w}\n  ours: {h}"))
+        .collect();
+    assert!(diffs.is_empty() && got.lines().count() == expected.lines().count(), "scroll: differences from Chrome:\n{}\n--- ours:\n{got}", diffs.join("\n"));
+}
+
+/// Loading with a sheet a script inserts (`loadtimers.html`, FR-JS-3):
+/// the window's `load` waits for the sheet and the sheet it `@import`s,
+/// and timers that come due meanwhile run before `load`, as in Chrome
+/// (`loadtimers.chrome.txt`). Works without frames too (QuickJS).
+#[test]
+fn timers_run_while_a_script_inserted_sheet_delays_load() {
+    check_probe("loadtimers", &[]);
+}
+
+/// Windows script opens (`popup.html`, HTML §7.2.2.1, §7.3.1.7): `_blank`
+/// and unmatched names open new windows (tabs, here as the shell does:
+/// [`Page::take_popup_requests`]) and return their `WindowProxy`s;
+/// messages both ways, `closed`, `close()`, a name finding the window
+/// again, `noopener`/`noreferrer`, and frames renaming their windows for
+/// targets; the lines and requests are Chrome's.
+#[test]
+fn window_open_opens_windows_as_chromes() {
+    use chrominos_js::popup::PopupRequest;
+    if !chrominos_js::same_origin_frames() {
+        return; // window.open's new windows are V8's alone (ADR-0070)
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let vp = Viewport::new(1200, 774);
+    let url = Url::parse(&format!("http://127.0.0.1:{}/popup.html", site.port)).unwrap();
+    let mut page = Page::load(&url, vp).unwrap();
+    // The other tabs, as the shell keeps them.
+    let mut tabs: Vec<Page> = Vec::new();
+    let end = Instant::now() + Duration::from_secs(40);
+    while page.title() != "done" && Instant::now() < end {
+        page.poll_scripts();
+        for t in &mut tabs {
+            t.poll_scripts();
+        }
+        let mut requests = page.take_popup_requests();
+        for t in &mut tabs {
+            requests.extend(t.take_popup_requests());
+        }
+        for r in requests {
+            match r {
+                PopupRequest::Open { id, url, referrer } => tabs.push(Page::load_popup(&url, id, referrer.as_ref(), vp).unwrap()),
+                PopupRequest::Navigate { id, url, referrer } => {
+                    if let Some(t) = tabs.iter_mut().find(|t| t.popup_id() == Some(id)) {
+                        *t = Page::load_popup(&url, id, referrer.as_ref(), vp).unwrap();
+                    }
+                }
+                PopupRequest::Close { id } => {
+                    tabs.retain(|t| t.popup_id() != Some(id));
+                    chrominos_js::popup::close(id);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // `history.length` counts only the document's own entries here, not
+    // the tab's session history (FR-FRAME-4).
+    let history = (
+        "message from w2 origin=http://127.0.0.1:P: hello n=3 name=pname opener=true referrer=http://127.0.0.1:P/ history=2 parent=true top=true",
+        "message from w2 origin=http://127.0.0.1:P: hello n=3 name=pname opener=true referrer=http://127.0.0.1:P/ history=1 parent=true top=true",
+    );
+    nav_compare(&dir, "popup", &site, &page, &[history]);
+}
+
+/// A cross-origin frame's `load` and its messages (`pmorder.html`): the
+/// frame posts to the page as it is parsed, the page answers and posts in
+/// the frame's onload, and a MessageChannel goes both ways. In Chrome the
+/// `<iframe>`'s `load` comes first, then the frame's message, then the
+/// answers in the order they were posted (`pmorder.chrome.txt`, in order).
+#[test]
+fn a_cross_origin_frames_load_comes_before_its_messages() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let url = Url::parse(&format!("http://127.0.0.1:{}/pmorder.html", site.port)).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while page.title() != "done" && Instant::now() < end {
+        page.poll_scripts();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    let want = std::fs::read_to_string(dir.join("pmorder.chrome.txt")).unwrap();
+    assert_eq!(site.normalize(&doc.text_content(out)).trim_end(), want.trim_end());
+}
+
+#[path = "frames/server.rs"]
+mod nav_server;
+
+/// Runs navigation probe `probe` (`<probe>.html`) on a server of its own,
+/// following the page's own navigations as the shell does (a form's POST
+/// with its body, from the page's URL), and compares what it shows and
+/// the requests made with Chrome's (`<probe>.chrome.txt`,
+/// `<probe>.requests.txt`).
+fn check_nav_probe(probe: &str) {
+    use chrominos_engine::{NavigationContext, PageAction};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let url = Url::parse(&format!("http://127.0.0.1:{}/{probe}.html", site.port)).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while page.title() != "done" && Instant::now() < end {
+        let (to, body) = match page.poll_scripts() {
+            PageAction::Navigate(u) => (u, None),
+            PageAction::Post { url, body } => (url, Some(body)),
+            _ => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+        };
+        // As the shell: from the document that asked, else the page.
+        let nav = NavigationContext::from_page(page.navigation_initiator().or(page.url()));
+        page = Page::load_navigation(&to, body.as_deref(), &nav, Viewport::new(1200, 774), |_| {}).unwrap();
+    }
+    nav_compare(&dir, probe, &site, &page, &[]);
+}
+
+/// The probe's lines and its server's request log against Chrome's, in
+/// any order.
+/// `gaps`: Chrome's line and ours where Chrominos still differs.
+fn nav_compare(dir: &Path, probe: &str, site: &nav_server::Site, page: &Page, gaps: &[(&str, &str)]) {
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    let mut diffs = Vec::new();
+    for (ext, got) in [("chrome.txt", site.normalize(&doc.text_content(out))), ("requests.txt", site.requests())] {
+        let want = std::fs::read_to_string(dir.join(format!("{probe}.{ext}"))).unwrap();
+        let (mut want, mut ours): (Vec<&str>, Vec<&str>) = (want.lines().collect(), got.lines().collect());
+        for (chrome, us) in gaps.iter().filter(|_| ext == "chrome.txt") {
+            if let (Some(w), Some(o)) = (want.iter().position(|l| l == chrome), ours.iter().position(|l| l == us)) {
+                want.remove(w);
+                ours.remove(o);
+            } else {
+                diffs.push(format!("{ext}: known gap closed or changed, update it: {chrome}"));
+            }
+        }
+        for w in &want {
+            if !ours.contains(w) {
+                diffs.push(format!("{ext}: Chrome's, not ours: {w}"));
+            }
+        }
+        for o in &ours {
+            if !want.contains(o) {
+                diffs.push(format!("{ext}: ours, not Chrome's: {o}"));
+            }
+        }
+        let (mut a, mut b) = (want.clone(), ours.clone());
+        a.sort_unstable();
+        b.sort_unstable();
+        if diffs.is_empty() && a != b {
+            diffs.push(format!("{ext}: the same lines, other counts:\n{}\n--\n{}", want.join("\n"), ours.join("\n")));
+        }
+    }
+    assert!(diffs.is_empty(), "{probe}: {} differences from Chrome:\n{}", diffs.len(), diffs.join("\n"));
+}
+
+/// Frames navigated by name, keyword and reference (HTML §7.3.1.7), from
+/// the page and from frames' documents (`nav.html`): forms (GET and POST,
+/// `submit()`, `requestSubmit()`, a submit button, `formtarget`), links
+/// (`target`, `<base target>`), `window.open(url, name)` returning the
+/// frame's window, same-origin frames held by the page, a cross-origin
+/// frame, and frames' frames targeting their parent, a sibling of it, and
+/// being targeted from the page.
+#[test]
+fn named_targets_navigate_as_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_nav_probe("nav");
+}
+
+/// A frame's frame submits a POST form to `_top`; a form in a held frame's
+/// document targets `_parent`: the response replaces the page.
+#[test]
+fn frames_forms_replace_the_page_as_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_nav_probe("navtop");
+    check_nav_probe("navparent");
 }

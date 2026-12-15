@@ -34,9 +34,20 @@ fn grid_layout_matches_chrome() {
     check("grid", include_str!("grid/cases.js"), include_str!("grid/expected.json"));
 }
 
+/// Soft wrap opportunities around atomic inlines (FR-LAYOUT-5).
+#[test]
+fn atomic_inline_wrapping_matches_chrome() {
+    check("wrap", include_str!("wrap/cases.js"), include_str!("wrap/expected.json"));
+}
+
 #[test]
 fn computed_style_matches_chrome() {
     check("computed", include_str!("computed/cases.js"), include_str!("computed/expected.json"));
+}
+
+#[test]
+fn clip_path_matches_chrome() {
+    check("clippath", include_str!("clippath/cases.js"), include_str!("clippath/expected.json"));
 }
 
 fn check(suite: &str, cases: &str, expected: &str) {

@@ -1,0 +1,107 @@
+<!DOCTYPE html><html><head><title>nav</title></head><body><pre id=out></pre><script>
+// Named-target navigation (HTML §7.3.1.7): what each frame loads when
+// the page, or a document in a frame, navigates it by name, keyword or
+// reference. Every load of every frame is logged; the server's request
+// log (nav.requests.txt) holds the requests that made them.
+const log = [];
+const T = 'nav-t.html';
+const X = '{{X}}'; // another origin (the test server's second port)
+function form(attrs, inputs) {
+  const fm = document.createElement('form');
+  for (const [k, v] of Object.entries(attrs)) fm.setAttribute(k, v);
+  for (const [k, v] of Object.entries(inputs)) {
+    const i = document.createElement('input'); i.name = k; i.value = v; fm.append(i);
+  }
+  document.body.append(fm);
+  return fm;
+}
+const cases = {
+  src: [T + '?via=init', (f) => { f.src = T + '?via=src'; }],
+  setAttr: [T + '?via=init', (f) => { f.setAttribute('src', T + '?via=attr'); }],
+  assign: [T + '?via=init', (f) => { f.contentWindow.location.assign(T + '?via=assign'); }],
+  replace: [T + '?via=init', (f) => { f.contentWindow.location.replace(T + '?via=replace'); }],
+  href: [T + '?via=init', (f) => { f.contentWindow.location.href = T + '?via=href'; }],
+  reload: [T + '?via=init', (f) => { f.contentWindow.location.reload(); }],
+  docLoc: [T + '?via=init', (f) => { f.contentDocument.location = T + '?via=docLoc'; }],
+  formGet: [T + '?via=init', (f) => { form({ target: f.name, action: T }, { via: 'formGet' }).submit(); }],
+  formPost: [T + '?via=init', (f) => { form({ target: f.name, action: 'echo?via=formPost', method: 'post' }, { a: '1' }).submit(); }],
+  requestSubmit: [T + '?via=init', (f) => {
+    const fm = form({ target: f.name, action: T }, { via: 'requestSubmit' });
+    fm.addEventListener('submit', (e) => log.push('requestSubmit submit event ' + (e.submitter === null)));
+    fm.requestSubmit();
+  }],
+  buttonClick: [T + '?via=init', (f) => {
+    const fm = form({ target: f.name, action: 'echo?via=buttonClick', method: 'POST' }, { c: 'three 3' });
+    const b = document.createElement('button'); b.name = 'btn'; b.value = 'v'; fm.append(b);
+    b.click();
+  }],
+  formtarget: [T + '?via=init', (f) => {
+    const fm = form({ action: T }, { via: 'formtarget' });
+    const b = document.createElement('button'); b.setAttribute('formtarget', f.name); fm.append(b);
+    b.click();
+  }],
+  upperKeyword: [T + '?via=init', (f) => {
+    // A keyword in a frame's document, any case: the frame itself.
+    const d = f.contentDocument;
+    const a = d.createElement('a'); a.href = T + '?via=upperSelf'; a.target = '_SELF'; d.body.append(a); a.click();
+  }],
+  linkTarget: [T + '?via=init', (f) => {
+    const a = document.createElement('a'); a.href = T + '?via=link'; a.target = f.name; document.body.append(a); a.click();
+  }],
+  openName: [T + '?via=init', (f) => { log.push('openName same ' + (window.open(T + '?via=open', f.name) === f.contentWindow)); }],
+  openEmpty: [T + '?via=init', (f) => { log.push('openEmpty same ' + (window.open('', f.name) === f.contentWindow)); }],
+  openSelfFrame: [T + '?via=init', (f) => {
+    // window.open from a frame's window, naming its own frame.
+    log.push('openSelfFrame same ' + (f.contentWindow.open(T + '?via=openSelf', f.name) === f.contentWindow));
+  }],
+  baseTarget: [T + '?via=init', null],
+  // After the target's own first load, so the loads come in one order.
+  baseDoc: ['nav-base.html', (f) => { loaded.fr_baseTarget.then(() => f.contentDocument.querySelector('a').click()); }],
+  heldSibling: [T + '?via=init', null],
+  heldDoc: ['nav-held.html', (f) => {
+    loaded.fr_heldSibling.then(() => { const d = f.contentDocument; d.forms[0].requestSubmit(d.querySelector('button')); });
+  }],
+  cross: [X + '/' + T + '?via=init', (f) => { form({ target: f.name, action: X + '/echo?via=cross', method: 'post' }, { d: '4' }).submit(); }],
+  crossOpen: [X + '/' + T + '?via=init', (f) => { log.push('crossOpen same ' + (window.open(X + '/' + T + '?via=crossOpen', f.name) === f.contentWindow)); }],
+  deepParent: ['nav-mid.html', null],
+  deepSibling: ['nav-mid-sibling.html', null],
+  deepSiblingTarget: [T + '?via=init', null],
+  deepNamed: ['nav-mid-named.html', (f) => {
+    // A frame in a same-origin frame's document is found by name.
+    log.push('deepNamed open ' + (window.open('', 'inner_named') === f.contentWindow.frames[0]));
+    setTimeout(() => form({ target: 'inner_named', action: 'echo?via=deepNamed', method: 'post' }, { e: '5' }).submit(), 500);
+  }],
+  // The page changes a same-origin frame's document around its frame:
+  // the frame stays as it is; a frame added to it loads.
+  nestedKeep: ['nav-mid-keep.html', (f) => {
+    const d = f.contentDocument;
+    const inner = d.querySelector('iframe');
+    for (let i = 0; i < 3; i++) d.body.insertBefore(d.createElement('p'), inner);
+    const added = d.createElement('iframe'); added.name = 'inner_added'; added.src = T + '?via=added';
+    added.addEventListener('load', () => log.push('nestedKeep added load ' + added.contentWindow.location.search + ' ' + (added.contentWindow.parent === f.contentWindow)));
+    d.body.append(added);
+    setTimeout(() => log.push('nestedKeep inner ' + inner.contentWindow.location.search + ' ' + inner.contentDocument.title + ' ' + (inner.contentWindow.parent === f.contentWindow)), 600);
+  }],
+};
+const loaded = window.loaded = {};
+for (const [k, [src, first]] of Object.entries(cases)) {
+  // Each frame's first URL its own: the requests are told apart.
+  const f = document.createElement('iframe'); f.name = 'fr_' + k; f.src = src.endsWith('?via=init') ? src + '&f=' + k : src;
+  let n = 0, firstLoad;
+  loaded[f.name] = new Promise((r) => { firstLoad = r; });
+  f.addEventListener('load', () => {
+    n++;
+    if (n === 1) firstLoad();
+    let s, echo = '';
+    try {
+      s = f.contentWindow.location.search;
+      const o = f.contentDocument.getElementById('out');
+      if (o) echo = ' [' + o.textContent + ']';
+    } catch (e) { s = 'x'; }
+    log.push(k + ' load' + n + ' ' + s + echo);
+    if (n === 1 && first) { try { first(f); } catch (e) { log.push(k + ' threw ' + e.name + ': ' + e.message); } }
+  });
+  document.body.append(f);
+}
+setTimeout(() => { document.getElementById('out').textContent = log.sort().join('\n'); document.title = 'done'; }, 5000);
+</script></body></html>

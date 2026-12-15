@@ -52,6 +52,16 @@ impl IncrementalParser {
         Self { builder: TreeBuilder::new().with_scripting(scripting), src: src.to_owned(), tokenizer, insertion_points: Vec::new(), closed: true, finished: false }
     }
 
+    /// A parser for a whole document's source that builds under `root`, a
+    /// node of the document it is given standing for the document (a
+    /// frame's document held in its parent's tree).
+    #[must_use]
+    pub fn with_root(src: &str, scripting: bool, root: NodeId) -> Self {
+        let mut p = Self::new(src, scripting);
+        p.builder.set_root(root);
+        p
+    }
+
     /// A script-created parser (`document.open`, HTML §3.5.1): no input
     /// yet, and open until [`IncrementalParser::close`].
     #[must_use]
@@ -60,6 +70,13 @@ impl IncrementalParser {
         p.closed = false;
         p.insertion_points.push(0);
         p
+    }
+
+    /// Whether the parser builds under a node of its own (see
+    /// [`IncrementalParser::with_root`]).
+    #[must_use]
+    pub fn has_root(&self) -> bool {
+        self.builder.has_root()
     }
 
     /// Whether the parser has finished the document.

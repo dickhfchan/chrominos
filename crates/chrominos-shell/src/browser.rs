@@ -57,6 +57,9 @@ pub struct LoadRequest {
     pub post: Option<String>,
     /// What started the navigation (its `Referer` and Fetch Metadata).
     pub context: chrominos_engine::NavigationContext,
+    /// The window the tab is, when script or a link opened it
+    /// (`chrominos_engine::popup`).
+    pub popup: Option<u64>,
 }
 
 /// Why a load gave no page.
@@ -95,7 +98,7 @@ pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Se
     if req.url.scheme() == "chrominos" {
         return Ok(internal_page(&req.url, req.viewport));
     }
-    Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| match e {
+    Page::load_navigation_in(&req.url, req.post.as_deref(), &req.context, req.popup, req.viewport, first_paint).map_err(|e| match e {
         chrominos_engine::EngineError::Net(chrominos_net::NetError::Download(id)) => Failure::Download(id),
         e => Failure::Error(e.to_string()),
     })
@@ -152,6 +155,8 @@ pub struct Tab {
     pub scroll_y: f32,
     /// Whether a navigation is in flight.
     pub loading: bool,
+    /// The window this tab is, when script or a link opened it.
+    pub popup: Option<u64>,
     pending_nav: u64,
     /// Where the load under way is going.
     pending_url: Option<Url>,
@@ -279,15 +284,61 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, pending_url: None, previewing: false, favicon: None, favicon_nav: 0, printing: None });
+        self.tabs.push(Tab {
+            id,
+            page: None,
+            history: Vec::new(),
+            index: 0,
+            scroll_y: 0.0,
+            loading: false,
+            popup: None,
+            pending_nav: 0,
+            pending_url: None,
+            previewing: false,
+            favicon: None,
+            favicon_nav: 0,
+            printing: None,
+        });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
+    }
+
+    /// Opens window `popup`, which a page opened (`window.open`, a link's
+    /// `target`), as a new tab loading `url`, `referrer` the document
+    /// that asked.
+    pub fn new_popup_tab(&mut self, popup: u64, url: Url, referrer: Option<Url>) -> LoadRequest {
+        let mut req = self.new_tab(url);
+        self.tabs[self.active].popup = Some(popup);
+        req.popup = Some(popup);
+        req.context = chrominos_engine::NavigationContext { scripted: true, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
+        req
+    }
+
+    /// Navigates window `popup`'s tab to `url`, if it is open.
+    pub fn navigate_popup(&mut self, popup: u64, url: Url, referrer: Option<Url>) -> Option<LoadRequest> {
+        let i = self.tabs.iter().position(|t| t.popup == Some(popup))?;
+        let active = self.active;
+        self.active = i;
+        let mut req = self.navigate(url);
+        self.active = active;
+        req.context = chrominos_engine::NavigationContext { scripted: true, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
+        Some(req)
+    }
+
+    /// The tab of window `popup`, if open.
+    #[must_use]
+    pub fn popup_tab(&self, popup: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.popup == Some(popup))
     }
 
     /// Closes tab `i`. Returns `false` if it was the last tab.
     pub fn close_tab(&mut self, i: usize) -> bool {
         if i >= self.tabs.len() {
             return true;
+        }
+        // A window a page opened: its opener sees it `closed`.
+        if let Some(id) = self.tabs[i].popup {
+            chrominos_engine::popup::close(id);
         }
         if self.tabs[i].printing.is_some() {
             crate::print::end();
@@ -313,7 +364,7 @@ impl Browser {
         tab.previewing = false;
         tab.pending_nav = nav_id;
         tab.pending_url = Some(url.clone());
-        LoadRequest { tab_id: tab.id, nav_id, url, viewport, post: None, context: chrominos_engine::NavigationContext::default() }
+        LoadRequest { tab_id: tab.id, nav_id, url, viewport, post: None, context: chrominos_engine::NavigationContext::default(), popup: tab.popup }
     }
 
     /// Follows a page's `<meta http-equiv=refresh>` once its delay is over:
@@ -379,12 +430,19 @@ impl Browser {
         let Some(tab) = self.tab_of_host(id) else { return false };
         let Some(host) = tab.page.as_ref() else { return false };
         let v = host.view();
-        let max = if v.viewport_scrolls { (v.document_height - vh).max(0.0) } else { 0.0 };
+        // Script and fragments scroll the viewport even where the user
+        // cannot (`overflow: hidden`), as in Chrome.
+        let max = (v.document_height - vh).max(0.0);
         let before = tab.scroll_y;
         tab.scroll_y = y.clamp(0.0, max);
         let sy = tab.scroll_y;
+        // A page that scrolled itself (script, a wheel from DevTools) is
+        // there already, and may have moved on since: only a page still
+        // where the tab was (a fragment, find) is moved.
         host.send(move |p, _| {
-            p.set_viewport_scroll(0.0, sy);
+            if p.viewport_scroll().1 == before {
+                p.set_viewport_scroll(0.0, sy);
+            }
             PageAction::Ignored
         });
         active == Some(tab.id) && sy != before
@@ -393,7 +451,10 @@ impl Browser {
     /// Navigates the active tab as the user asked from its page (a link
     /// or a form): the page is the navigation's initiator.
     pub fn navigate_from_page(&mut self, url: Url, post: Option<String>) -> LoadRequest {
-        let initiator = self.tabs[self.active].page.as_ref().and_then(|h| h.view().url.clone());
+        let initiator = self.tabs[self.active].page.as_ref().and_then(|h| {
+            let view = h.view();
+            view.navigation_initiator.clone().or_else(|| view.url.clone())
+        });
         let mut req = match post {
             Some(body) => self.navigate_post(url, body),
             None => self.navigate(url),
@@ -892,6 +953,7 @@ mod tests {
             viewport: Viewport::new(800, 600),
             post: None,
             context: chrominos_engine::NavigationContext::default(),
+            popup: None,
         };
         assert_eq!(execute(&req).unwrap().title(), "New Tab");
     }

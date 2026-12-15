@@ -754,6 +754,7 @@ pub fn error_name(e: &NetError) -> &'static str {
         NetError::Io(_) => "net::ERR_ACCESS_DENIED",
         NetError::BadDataUrl => "net::ERR_INVALID_URL",
         NetError::Download(_) => "net::ERR_ABORTED",
+        NetError::Failed => "net::ERR_FAILED",
         NetError::Http(m) => {
             let m = m.to_ascii_lowercase();
             if m.contains("refused") {

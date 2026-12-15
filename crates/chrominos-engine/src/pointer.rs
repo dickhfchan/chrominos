@@ -83,8 +83,13 @@ impl Page {
             self.focused_frame = Some(node);
             self.focus = None;
             self.pressed = Some(Pressed::Frame(node));
-            let Some(page) = self.frame_page(node) else { return PageAction::Repaint };
-            let action = page.pointer_down(fx, fy);
+            // A frame whose document this page's scripts hold (ADR-0070):
+            // its listeners are in this page's runtime.
+            let held = self
+                .held_target(node, fx, fy)
+                .map_or(PageAction::Ignored, |(t, x, y)| self.pointer_script(UserInput::PointerDown { target: t, x, y }));
+            let Some(page) = self.frame_page(node) else { return merge(held, PageAction::Repaint) };
+            let action = merge(held, page.pointer_down(fx, fy));
             trace(|| format!("press at ({fx:.0}, {fy:.0}) in frame {}", page.url().map_or("?", url::Url::as_str)));
             return repaint_if_ignored(self.frame_action(node, action));
         }
@@ -115,6 +120,15 @@ impl Page {
             None => PageAction::Ignored,
             Some(Pressed::Frame(node)) => {
                 let Some((fx, fy)) = self.frame_point(node, x, y) else { return PageAction::Repaint };
+                if let Some((t, x, y)) = self.held_target(node, fx, fy) {
+                    let r = self.script_input(UserInput::PointerUp { target: t, x, y });
+                    if let Some(action) = r.action {
+                        return action;
+                    }
+                    if !r.allowed {
+                        return PageAction::Repaint; // the scripts canceled the click
+                    }
+                }
                 let Some(page) = self.frame_page(node) else { return PageAction::Repaint };
                 let action = page.pointer_up(fx, fy);
                 trace(|| format!("click at ({fx:.0}, {fy:.0}) in frame {}: {action:?}", page.url().map_or("?", url::Url::as_str)));
@@ -146,6 +160,37 @@ impl Page {
         }
     }
 
+    /// For a frame whose document this page's scripts hold (ADR-0070): the
+    /// element of the held document at frame point `(fx, fy)`.
+    /// Through frames inside the held document whose documents are held
+    /// too: the element of the innermost one.
+    /// With it, the point in that frame's viewport, offset by this page's
+    /// scroll as the scripts take points (so that `clientX`/`clientY` are
+    /// the frame's).
+    pub(crate) fn held_target(&mut self, frame: NodeId, fx: f32, fy: f32) -> Option<(NodeId, f32, f32)> {
+        if self.script.is_none() || !self.document.frame_documents.contains_key(&frame) {
+            return None;
+        }
+        let (mut frame, mut fx, mut fy) = (frame, fx, fy);
+        for _ in 0..crate::frames::MAX_DEPTH {
+            let page = crate::frames::held_page(self, frame)?;
+            let hit = page.hit(fx, fy)?;
+            let scroll = page.viewport_scroll;
+            let inner = page.frame_at(fx, fy);
+            if let Some((child, cx, cy)) = inner
+                && let Some(held) = self.held_node(frame, child)
+                && self.document.frame_documents.contains_key(&held)
+            {
+                (frame, fx, fy) = (held, cx, cy);
+                continue;
+            }
+            // In the frame's viewport, then as the scripts take points.
+            let (sx, sy) = self.viewport_scroll;
+            return self.held_node(frame, hit).map(|t| (t, fx - scroll.0 + sx, fy - scroll.1 + sy));
+        }
+        None
+    }
+
     /// The pointer is over `target` now (`:hover`).
     fn hover(&mut self, target: Option<NodeId>) -> PageAction {
         if self.interact(|i| i.hover = target) { PageAction::Repaint } else { PageAction::Ignored }
@@ -167,7 +212,8 @@ impl Page {
     /// its box during a drag).
     fn frame_point(&self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
         let r = self.frame_rect(node)?;
-        Some((x - r.x, y - r.y))
+        let (sx, sy) = self.frame_scroll(node);
+        Some((x - r.x + sx, y - r.y + sy))
     }
 
     /// Tells the frame the pointer was over, if any, that it left.

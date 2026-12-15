@@ -15,9 +15,47 @@ use objc2_image_io::CGImageSource;
 /// claims an enormous size).
 const MAX_PIXELS: usize = 64 << 20;
 
+/// The most decodes the system runs at once. ImageIO hands AVIF and HEIC
+/// to the media decoding service, which serves a few requests at a time:
+/// a page with a hundred AVIF pictures (Amazon's deals grid) decoding all
+/// at once left every decode waiting on the service, and the page never
+/// reached `load`. Chrome too decodes on a few worker threads.
+fn max_decodes() -> usize {
+    std::thread::available_parallelism().map_or(2, std::num::NonZero::get).clamp(1, 4)
+}
+
+/// Decodes running now, and the condition decoders wait on for a turn.
+static RUNNING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// A turn at the system's decoder: taken by [`Turn::take`], given back
+/// when dropped.
+struct Turn;
+
+impl Turn {
+    fn take() -> Self {
+        let (count, freed) = &RUNNING;
+        let mut n = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *n >= max_decodes() {
+            n = freed.wait(n).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *n += 1;
+        Self
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (count, freed) = &RUNNING;
+        *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        freed.notify_one();
+    }
+}
+
 /// Decodes `bytes` to `(width, height, premultiplied sRGB RGBA rows from
-/// the top)`, if the system can read the format.
+/// the top)`, if the system can read the format. At most
+/// [`max_decodes`] run at once; the others wait their turn.
 pub(crate) fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let _turn = Turn::take();
     let data = CFData::from_bytes(bytes);
     // SAFETY: `data` is a valid CFData for the call; no options.
     let source = unsafe { CGImageSource::with_data(&data, None) }?;
@@ -42,4 +80,28 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     CGContext::draw_image(Some(&context), rect, Some(&image));
     drop(context);
     Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many pictures decoded at once all finish, never more than
+    /// [`max_decodes`] at a time.
+    #[test]
+    fn many_decodes_at_once_take_turns() {
+        let avif = include_bytes!("../testdata/red-blue.avif");
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..64 {
+                s.spawn(|| {
+                    assert!(decode(avif).is_some());
+                    let now = *RUNNING.0.lock().unwrap();
+                    peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        });
+        assert!(peak.load(std::sync::atomic::Ordering::Relaxed) <= max_decodes());
+        assert_eq!(*RUNNING.0.lock().unwrap(), 0, "every turn was given back");
+    }
 }

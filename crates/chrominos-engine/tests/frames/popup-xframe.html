@@ -1,0 +1,6 @@
+<!DOCTYPE html><title>popup-xframe</title>
+<script>
+const via = new URLSearchParams(location.search).get('via');
+if (via) parent.postMessage('xrenamed via=' + via + ' name=' + name, '*');
+else { window.name = 'xrenamed'; parent.postMessage('xrenamed to ' + name, '*'); }
+</script>

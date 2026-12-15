@@ -21,6 +21,27 @@ thread_local! {
     pub(crate) static FRAMED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// In a frame: the embedding page's origin, serialised.
     pub(crate) static FRAME_PARENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// In a frame whose parent runs scripts (V8, ADR-0070): the parent's
+    /// origin. A document of that origin does not run its scripts here:
+    /// they run in a realm of the parent's runtime once the parent holds
+    /// the document.
+    pub(crate) static JOIN_PARENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// On a frame's loader thread: how deeply the frame is nested (the
+    /// page loading knows it is a frame before its own frames start).
+    pub(crate) static FRAME_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Loading a document into a window script or a link opened
+    /// (`chrominos_js::popup`): its id.
+    pub(crate) static POPUP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The `Referer` the document being loaded was requested with
+    /// (`document.referrer`).
+    pub(crate) static DOC_REFERRER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the document at `url`, loading on this thread, leaves its
+/// scripts to its parent's runtime (see [`JOIN_PARENT`]).
+pub(crate) fn joins_parent(url: Option<&Url>) -> bool {
+    let Some(url) = url.filter(|u| matches!(u.scheme(), "http" | "https")) else { return false };
+    chrominos_js::same_origin_frames() && JOIN_PARENT.with(|p| p.borrow().as_deref() == Some(url.origin().ascii_serialization().as_str()))
 }
 
 static INTERACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -78,6 +99,8 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
         echo_console: std::env::var("CHROMINOS_JS_LOG").map_or(true, |v| v != "0"),
         framed: FRAMED.with(|f| f.borrow().is_some()),
         window_name: FRAMED.with(|f| f.borrow().clone()).unwrap_or_default(),
+        popup: POPUP.with(std::cell::Cell::get),
+        referrer: DOC_REFERRER.with(|r| r.borrow().clone()),
         parent_origin: FRAME_PARENT.with(|f| f.borrow().clone()),
         layout: Some(layout),
         media: Some(media),
@@ -90,7 +113,7 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
     if opts.echo_console {
         eprintln!("[js] {}", report.summary());
     }
-    Ran { session, navigation: report.navigation, messages: report.messages, scrolls: report.scrolls }
+    Ran { session, navigation: report.navigation, messages: report.messages, scrolls: report.scrolls, popups: report.popups, names: report.names }
 }
 
 /// What running a document's scripts left for the page.
@@ -104,6 +127,10 @@ pub struct Ran {
     pub messages: Vec<chrominos_js::OutMessage>,
     /// Scroll offsets script set on scroll containers during the load.
     pub scrolls: Vec<(chrominos_dom::NodeId, f32, f32)>,
+    /// Windows script opened, navigated or closed during the load.
+    pub popups: Vec<chrominos_js::popup::PopupRequest>,
+    /// `window.name` set by script during the load.
+    pub names: Vec<(Option<chrominos_dom::NodeId>, String)>,
 }
 
 #[cfg(test)]

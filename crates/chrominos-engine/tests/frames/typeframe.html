@@ -1,0 +1,21 @@
+<!DOCTYPE html><html><head><title>tf</title><style>body{margin:0} input{position:absolute;left:10px;top:10px;width:100px;height:20px;border:1px solid;padding:0;font:14px monospace}</style></head>
+<body><form id=form><input id=f name=q><button>go</button></form><span id=echo></span>
+<script>
+const log = (s) => parent.flog.push(s);
+const f = document.getElementById('f');
+for (const t of ['focus', 'keydown', 'keypress', 'input', 'keyup', 'change']) {
+  f.addEventListener(t, (e) => {
+    log(t + (e.key !== undefined ? ' ' + e.key : '') + (e.inputType ? ' ' + e.inputType + ' ' + e.data : '') + ' value=' + f.value + ' trusted=' + e.isTrusted + ' view=' + (e.view === window) + ' hasFocus=' + document.hasFocus());
+    // A script that changes the field and the page as the user types.
+    if (t === 'input') {
+      document.getElementById('echo').textContent = f.value.toUpperCase();
+      if (f.value === 'ab') f.value = 'abX';
+    }
+  });
+}
+document.getElementById('form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  log('submit ' + new FormData(e.target).get('q') + ' submitter=' + (e.submitter && e.submitter.localName));
+  setTimeout(() => parent.finish(), 100);
+});
+</script></body></html>

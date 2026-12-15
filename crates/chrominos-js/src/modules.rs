@@ -152,7 +152,13 @@ pub(crate) fn fetch_module(url: &Url, json: bool) -> Result<String, String> {
     if !(200..300).contains(&r.status) {
         return Err(format!("Failed to load module script {url}: the server responded with a status of {}", r.status));
     }
-    let mime = r.mime_type.as_str();
+    module_mime_ok(&r.mime_type, json)?;
+    Ok(r.text())
+}
+
+/// A module script's MIME type checked as Chrome checks it: a JavaScript
+/// one, or a JSON one for a JSON module.
+fn module_mime_ok(mime: &str, json: bool) -> Result<(), String> {
     let ok = if json {
         mime == "application/json" || mime == "text/json" || mime.ends_with("+json")
     } else {
@@ -162,7 +168,7 @@ pub(crate) fn fetch_module(url: &Url, json: bool) -> Result<String, String> {
         let want = if json { "a JSON" } else { "a JavaScript-or-Wasm" };
         return Err(format!("Failed to load module script: Expected {want} module script but the server responded with a MIME type of \"{mime}\". Strict MIME type checking is enforced for module scripts per HTML spec."));
     }
-    Ok(r.text())
+    Ok(())
 }
 
 /// MIME Sniffing §4.6 "JavaScript MIME type".
@@ -210,7 +216,23 @@ impl ModuleHost for PageModules {
     fn fetch(&mut self, url: &str, json: bool) -> Result<String, String> {
         let url = Url::parse(url).map_err(|e| format!("Failed to load module script {url}: {e}"))?;
         let t = Instant::now();
-        let r = fetch_module(&url, json);
+        // In a module worker the whole graph is fetched as the worker's
+        // (HTML §10.2.4 "fetch a module worker script graph"): destination
+        // `worker`; the worker's own script in mode `same-origin` with the
+        // starting document as referrer, its imports in mode `cors`.
+        let in_worker = {
+            let h = self.host.borrow();
+            h.worker.as_ref().map(|w| {
+                let top = h.base.as_ref() == Some(&url);
+                (top, if top { w.owner_url.clone() } else { h.base.clone() })
+            })
+        };
+        let r = match in_worker {
+            Some((top, initiator)) => crate::fetch_script_as(&url, "worker", if top { "same-origin" } else { "cors" }, initiator.as_ref())
+                .map_err(|e| format!("Failed to load module script {url}: {e}"))
+                .and_then(|(mime, text)| module_mime_ok(&mime, json).map(|()| text)),
+            None => fetch_module(&url, json),
+        };
         let w = t.elapsed();
         self.deadline.set(self.deadline.get() + w);
         self.net_wait.set(self.net_wait.get() + w);

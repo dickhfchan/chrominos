@@ -68,7 +68,7 @@ pub fn write(dir: &Path, cases: &[CaseResult], chrome_version: &str, viewport: (
 </style></head><body>
 <h1>Chrominos vs Chrome — viewport comparison</h1>
 <div class="meta">{chrome} · viewport {w}×{h} · <span class="{cls}">{passed}/{total} within budget</span></div>
-<table class="summary"><tr><th>Case</th><th>Status</th><th>Mismatch %</th><th>Budget %</th><th>Mean abs err</th><th>Render ms</th></tr>
+<table class="summary"><tr><th>Case</th><th>Status</th><th>Changed px</th><th>Mismatch %</th><th>Budget %</th><th>Mean abs err</th><th>Render ms</th></tr>
 "#,
         chrome = esc(chrome_version),
         w = viewport.0,
@@ -77,17 +77,18 @@ pub fn write(dir: &Path, cases: &[CaseResult], chrome_version: &str, viewport: (
         total = cases.len(),
     );
     for c in cases {
-        let (status, pct, mae) = match &c.outcome {
+        let (status, changed, pct, mae) = match &c.outcome {
             Ok(s) => (
                 if c.passed() { "<span class=pass>PASS</span>" } else { "<span class=fail>FAIL</span>" },
+                s.changed.to_string(),
                 format!("{:.2}", s.mismatch_percent),
                 format!("{:.2}", s.mean_abs_error),
             ),
-            Err(_) => ("<span class=fail>ERROR</span>", "–".into(), "–".into()),
+            Err(_) => ("<span class=fail>ERROR</span>", "–".into(), "–".into(), "–".into()),
         };
         let _ = writeln!(
             html,
-            "<tr><td><a href=\"#{id}\">{name}</a></td><td>{status}</td><td class=num>{pct}</td><td class=num>{budget:.2}</td><td class=num>{mae}</td><td class=num>{ms:.1}</td></tr>",
+            "<tr><td><a href=\"#{id}\">{name}</a></td><td>{status}</td><td class=num>{changed}</td><td class=num>{pct}</td><td class=num>{budget:.2}</td><td class=num>{mae}</td><td class=num>{ms:.1}</td></tr>",
             id = esc(&c.name),
             name = esc(&c.name),
             budget = c.budget_percent,
@@ -139,6 +140,7 @@ pub fn write(dir: &Path, cases: &[CaseResult], chrome_version: &str, viewport: (
             match &c.outcome {
                 Ok(s) => {
                     v["mismatch_percent"] = s.mismatch_percent.into();
+                    v["changed_pixels"] = s.changed.into();
                     v["mean_abs_error"] = s.mean_abs_error.into();
                     v["size_mismatch"] = s.size_mismatch.into();
                 }

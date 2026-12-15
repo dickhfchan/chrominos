@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><head><title>type</title><style>body{margin:0} iframe{border:0;width:300px;height:100px;display:block}</style></head>
+<body><iframe src="typeframe.html"></iframe><pre id=out></pre>
+<script>
+// Typing into a same-origin frame's field (its scripts are the page's
+// runtime's, ADR-0070): the test clicks at (20, 20), types a, b,
+// Backspace, c, Enter, then the page reports. `flog` is the frame's log.
+window.flog = [];
+const f = document.querySelector('iframe');
+f.addEventListener('load', () => { document.title = 'ready'; });
+for (const t of ['focus', 'blur']) f.addEventListener(t, (e) => flog.push('iframe ' + t + ' trusted=' + e.isTrusted));
+addEventListener('blur', () => flog.push('page window blur'));
+window.finish = () => {
+  const d = f.contentDocument;
+  flog.push('end: value=' + d.getElementById('f').value + ' echo=' + d.getElementById('echo').textContent + ' active=' + d.activeElement.id + ' top active=' + document.activeElement.localName);
+  document.getElementById('out').textContent = flog.join('\n');
+  document.title = 'done';
+};
+</script></body></html>

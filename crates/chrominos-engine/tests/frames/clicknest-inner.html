@@ -1,0 +1,12 @@
+<!DOCTYPE html><html><head><style>body{margin:0} #b{position:absolute;left:10px;top:10px;width:80px;height:20px;padding:0;border:0} #f{position:absolute;left:10px;top:50px;width:100px;height:20px;padding:0;border:1px solid;font:14px monospace}</style></head>
+<body><button id=b>inner</button><input id=f>
+<script>
+const log = (s) => parent.parent.flog.push(s);
+for (const id of ['b', 'f']) {
+  for (const t of ['pointerdown', 'mousedown', 'focus', 'blur', 'mouseup', 'click', 'keydown', 'input', 'keyup']) {
+    document.getElementById(id).addEventListener(t, (e) => log('inner ' + id + ' ' + t + (e.clientX !== undefined ? ' x=' + e.clientX + ' y=' + e.clientY : '') + (e.key ? ' ' + e.key : '') + ' value=' + document.getElementById('f').value + ' trusted=' + e.isTrusted + ' hasFocus=' + document.hasFocus() + ' active=' + document.activeElement.localName));
+  }
+}
+addEventListener('blur', () => log('inner window blur'));
+addEventListener('focus', (e) => { if (e.target === window) log('inner window focus'); });
+</script></body></html>

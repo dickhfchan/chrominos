@@ -1,0 +1,19 @@
+<!DOCTYPE html><html><head><title>parse</title></head><body><pre id=out></pre>
+<script>
+// A same-origin frame's scripts run as its parser reaches them (HTML
+// §13.2.6.4.4): what they see of the document then, what
+// `document.write` adds, and the order of classic, deferred, async and
+// module scripts. The frame logs into `flog`; the page adds what it sees
+// at the frame's `load`.
+window.flog = [];
+const f = document.createElement('iframe');
+f.src = 'parseframe.html';
+f.addEventListener('load', () => {
+  const d = f.contentDocument;
+  flog.push('page load: ' + d.readyState + ' ' + d.querySelectorAll('p').length + ' p, w=' + !!d.getElementById('w') + ', last=' + d.body.lastElementChild.id);
+  flog.push('page load: frame Array ' + (f.contentWindow.Array !== Array) + ', mod=' + f.contentWindow.modRan + ', meta=' + String(f.contentWindow.modMeta).replace(/^.*\//, ''));
+  setTimeout(() => { document.getElementById('out').textContent = flog.join('\n'); document.title = 'done'; }, 300);
+});
+document.body.append(f);
+</script>
+</body></html>

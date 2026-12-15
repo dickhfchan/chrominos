@@ -1,0 +1,10 @@
+<!DOCTYPE html><html><head><style>body{margin:0} iframe{position:absolute;left:0;top:50px;border:0;width:300px;height:120px} #mb{position:absolute;left:10px;top:10px;width:80px;height:20px;padding:0;border:0}</style></head>
+<body><button id=mb>mid</button><iframe src="clicknest-inner.html"></iframe>
+<script>
+const log = (s) => parent.flog.push(s);
+for (const t of ['pointerdown', 'mousedown', 'focus', 'mouseup', 'click']) document.getElementById('mb').addEventListener(t, (e) => log('mid ' + t + ' x=' + e.clientX + ' y=' + e.clientY + ' trusted=' + e.isTrusted + ' view=' + (e.view === window)));
+document.getElementById('mb').addEventListener('click', () => setTimeout(() => parent.finish(), 100));
+addEventListener('blur', () => log('mid window blur'));
+addEventListener('focus', (e) => { if (e.target === window) log('mid window focus'); });
+document.querySelector('iframe').addEventListener('load', () => parent.mark());
+</script></body></html>

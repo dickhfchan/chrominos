@@ -8,15 +8,23 @@
   'use strict';
   const hostCall = g.__host;
   delete g.__host;
+  // The realms of this window's same-origin frames (ADR-0070), see `startRealm`.
+  const childRealms = new Set();
   const startEval = g.eval; // the realm's own, before any page script
   // Changes to anything layout depends on, counted: observers recompute
   // only after one (or now and then, for changes the embedder made).
   let layoutGeneration = 0;
-  const mutatingOps = new Set(['setOptionSelected', 'selectOnly', 'resetSelect', 'docWrite', 'docWriteResume', 'docOpen', 'docClose', 'insert', 'remove', 'setAttr', 'removeAttr', 'setTextContent', 'setInnerHTML', 'touch', 'attachShadow', 'ceDefined', 'adoptSheets', 'popover', 'scrollSet']);
+  const mutatingOps = new Set(['sheetOverride', 'setOptionSelected', 'selectOnly', 'resetSelect', 'docWrite', 'docWriteResume', 'docOpen', 'docClose', 'realmPump', 'insert', 'remove', 'setAttr', 'removeAttr', 'setTextContent', 'setInnerHTML', 'touch', 'attachShadow', 'ceDefined', 'adoptSheets', 'popover', 'scrollSet']);
   const H = (op, ...args) => {
-    if (mutatingOps.has(op)) layoutGeneration++;
+    if (!mutatingOps.has(op)) return hostCall(op, ...args);
+    layoutGeneration++;
     const result = hostCall(op, ...args);
-    if (op === 'insert' && hostCall('inlineReady')) runInsertedScripts();
+    if (op === 'insert') {
+      if (hostCall('inlineReady')) runInsertedScripts();
+      if (joined) runRealmPending();
+    }
+    // Frames taken out of the document close their windows (ADR-0070).
+    if (childRealms.size && (op === 'remove' || op === 'insert' || op === 'setInnerHTML' || op === 'setTextContent')) closeRemovedRealms();
     return result;
   };
   // The browser's own pages (chrominos://, as chrome.send is for
@@ -88,8 +96,33 @@
   // like any uncaught error.
   function runInsertedScripts() {
     for (const [id, text] of hostCall('takeInline')) {
-      const previous = hostCall('setCurrentScript', id);
-      try { (0, eval)(text); } catch (e) { reportError(e); } finally { hostCall('setCurrentScript', previous); }
+      // A script inserted into a same-origin frame's document runs in
+      // that frame's window (ADR-0070).
+      if (world && world.realms.size > 1) {
+        const k = hostCall('realmOf', id);
+        const r = k !== null && k !== realmKey ? world.realms.get(k) : null;
+        if (r) { r.runInline(id, text); continue; }
+      }
+      runInline(id, text);
+    }
+  }
+  function runInline(id, text) {
+    const previous = hostCall('setCurrentScript', id);
+    try { (0, eval)(text); } catch (e) { reportError(e); } finally { hostCall('setCurrentScript', previous); }
+  }
+  // In a frame realm (ADR-0070): external classic scripts inserted into
+  // its document are fetched and run in it as tasks, then fire `load` or
+  // `error` at their element.
+  function runRealmPending() {
+    for (const [id, url] of hostCall('takeRealmPending')) {
+      addTimer(() => {
+        const el = wrap(id);
+        const text = url === null ? null : hostCall('importScript', url);
+        if (text === null) { el.dispatchEvent(new Event('error')); return; }
+        const previous = hostCall('setCurrentScript', id);
+        try { realmRun(g, text, url); } catch (e) { reportError(e); } finally { hostCall('setCurrentScript', previous); }
+        el.dispatchEvent(new Event('load'));
+      }, 0, [], false);
     }
   }
   const markHTMLDDA = g.__markHTMLDDA;
@@ -102,6 +135,28 @@
   const frameAccess = H('frameAccess') === true;
   const realmRun = g.__realmRun; // V8 only: a classic script in a realm
   delete g.__realmRun;
+  // Same-origin frames' windows (ADR-0070, V8 only): a realm of the
+  // page's runtime each, booted with this prelude (`bootRealm`) and bound
+  // to the frame's document. `joined` is set in such a realm: its key in
+  // the host, its parent window and its <iframe>; `world` is what the
+  // realms of a page share (one wrapper per node, the realms by key, the
+  // platform functions' native names).
+  const bootRealm = g.__bootRealm;
+  delete g.__bootRealm;
+  const incumbentNative = g.__incumbent;
+  delete g.__incumbent;
+  const realmCall = g.__realmCall;
+  delete g.__realmCall;
+  const realmModule = g.__realmModule; // V8 only: a module script in a realm
+  delete g.__realmModule;
+  const dropRealm = g.__dropRealm;
+  delete g.__dropRealm;
+  const joined = g.__world || null;
+  delete g.__world;
+  const realmKey = joined ? joined.key : 0;
+  const world = joined ? joined.world : bootRealm && frameAccess && realmRun ? { cache: null, realms: new Map(), natives: new WeakMap(), top: g, ran: new Set(), focus: new Map(), focused: g } : null;
+  // The window whose script is running (`postMessage`'s `source`).
+  const incumbent = () => { const w = incumbentNative ? incumbentNative() : g; return w && world && [...world.realms.values()].some((r) => r.g === w) ? w : g; };
   const newNamedProperties = g.__newNamedProperties; // V8 only (ADR-0063)
   delete g.__newNamedProperties;
   // Platform APIs return native promises even after a page replaces the
@@ -116,7 +171,8 @@
   const resolvedPromise = Promise.resolve();
 
   // ---- wrappers -----------------------------------------------------------
-  const cache = new Map();
+  const cache = (world && world.cache) || new Map();
+  if (world && !world.cache) world.cache = cache;
   // Custom element definitions by name and by constructor; an element's
   // custom element state is kept under `CE` (see "custom elements").
   const ceDefs = new Map();
@@ -169,6 +225,20 @@
   }
   function wrap(id) {
     if (id === null || id === undefined) return null;
+    const w = cached(id);
+    if (w) return w;
+    // A node of another realm's document gets that realm's wrapper
+    // (its interfaces are that window's, as in Chrome).
+    if (world && world.realms.size > 1) {
+      const k = H('realmOf', id);
+      if (k !== null && k !== realmKey) {
+        const r = world.realms.get(k);
+        if (r) return r.make(id);
+      }
+    }
+    return makeWrapper(id);
+  }
+  function makeWrapper(id) {
     let w = cached(id);
     if (w) return w;
     const t = H('type', id);
@@ -364,7 +434,7 @@
     if (n === null || n === undefined || typeof nid(n) !== 'number') throw new TypeError('parameter is not of type \'Node\'');
     return nid(n);
   };
-  const toNode = (v) => (v instanceof Node ? v : new Text(H('text', String(v))));
+  const toNode = (v) => (isNodeV(v) ? v : new Text(H('text', String(v))));
   // The tree as the DOM has it, never through a node's (overridable)
   // properties: built-ins must not call page code, and polyfills such as
   // ShadyDOM override childNodes/parentNode on their own nodes.
@@ -535,12 +605,12 @@
     }
     const inserted = isFrag ? nKids(child) : [child];
     // Moving a connected custom element disconnects it first.
-    const moved = ceDefs.size && !isFrag && nParent(child) && nRoot(child, true) instanceof Document ? ceWalk(child) : null;
+    const moved = ceDefs.size && !isFrag && nParent(child) && isDocumentV(nRoot(child, true)) ? ceWalk(child) : null;
     if (!H('insert', nid(parent), idOf(child), ref ? idOf(ref) : null)) {
       throw domError('HierarchyRequestError', 'The new child element contains the parent.');
     }
     if (moved) for (const el of moved) ceCallback(el, 'disconnectedCallback', []);
-    if (ceDefs.size && nRoot(parent, true) instanceof Document) for (const n of inserted) ceConnected(n);
+    if (ceDefs.size && isDocumentV(nRoot(parent, true))) for (const n of inserted) ceConnected(n);
     slotChangeAfter(slotChangeBefore(parent, null));
     startImageLoads(inserted);
     blankFrameLoads(inserted, parent);
@@ -560,7 +630,9 @@
   // An event's state lives behind a private symbol; its attributes are
   // enumerable accessors on the interface prototypes, as Web IDL places
   // them (`isTrusted` alone is the instance's own, [LegacyUnforgeable]).
-  const EV = Symbol('event');
+  // Shared by the realms of a page (ADR-0070): an event made in one
+  // window may be dispatched at another's nodes.
+  const EV = world ? world.EV || (world.EV = Symbol('event')) : Symbol('event');
   const evState = (e) => {
     const s = e !== null && (typeof e === 'object' || typeof e === 'function') ? e[EV] : undefined;
     if (!s) throw new TypeError('Illegal invocation');
@@ -723,6 +795,7 @@
       initFields(this, init, Object.assign({ touches: [], targetTouches: [], changedTouches: [] }, MODIFIERS));
     }
   }
+  readonly(WheelEvent, ['deltaX', 'deltaY', 'deltaZ', 'deltaMode']);
   idl(WheelEvent);
   idl(DragEvent);
   idl(TouchEvent);
@@ -832,19 +905,85 @@
   // The focused element (HTML §6.6.3), shared with the host's focus.
   let active = null;
   function moveFocus(to) {
+    if (to) focusWindow();
     const prev = active;
     if (prev === to) return;
-    active = to;
     // `:focus` follows at once: the handlers below may read styles.
     H('focusState', to ? nid(to) : null);
+    // Focus events are trusted, from the user and from `focus()` alike.
+    // While `blur` runs no element has the focus (`activeElement` is the
+    // body, as in Chrome).
     if (prev) {
-      prev.dispatchEvent(new FocusEvent('blur', { relatedTarget: to }));
-      prev.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: to }));
+      active = null;
+      trustedEvent(FocusEvent, 'blur', prev, { relatedTarget: to, view: g });
+      trustedEvent(FocusEvent, 'focusout', prev, { bubbles: true, relatedTarget: to, view: g });
     }
+    active = to;
     if (to) {
-      to.dispatchEvent(new FocusEvent('focus', { relatedTarget: prev }));
-      to.dispatchEvent(new FocusEvent('focusin', { bubbles: true, relatedTarget: prev }));
+      trustedEvent(FocusEvent, 'focus', to, { relatedTarget: prev, view: g });
+      trustedEvent(FocusEvent, 'focusin', to, { bubbles: true, relatedTarget: prev, view: g });
     }
+  }
+  // The focus moves into this window (HTML §6.6.4 focus update steps,
+  // with frames whose windows share this runtime, ADR-0070): the window
+  // that had it loses its focused element (unless it is one of this
+  // window's ancestors, whose focused element becomes the <iframe> on the
+  // way here) and gets `blur`; each window between loses its focused
+  // element without events.
+  function focusWindow() {
+    if (!world || !world.focus || world.focused === g) return;
+    const old = world.focused;
+    world.focused = g;
+    const chain = [];
+    for (let w = g; joinedOf(w); w = joinedOf(w).parent) chain.push([joinedOf(w).parent, joinedOf(w).frameElement]);
+    const above = new Set([g, ...chain.map((c) => c[0])]);
+    const ops = world.focus.get(old);
+    if (ops && !above.has(old)) {
+      ops.leave(true);
+      for (let w = old; joinedOf(w) && !above.has(joinedOf(w).parent); w = joinedOf(w).parent) {
+        const up = world.focus.get(joinedOf(w).parent);
+        if (up) up.leave(false);
+      }
+    } else if (old) {
+      trustedEvent(FocusEvent, 'blur', old, { view: old });
+    }
+    for (const [w, frame] of chain) {
+      const up = world.focus.get(w);
+      if (up) up.into(frame);
+    }
+    trustedEvent(FocusEvent, 'focus', g, { view: g });
+  }
+  // A script scrolled this window's viewport (a frame's, `moved`): its
+  // document gets one `scroll` at the next rendering step (CSSOM View
+  // §13.1), before animation frame callbacks.
+  let viewportScrollPending = false;
+  function viewportScrolled(moved) {
+    if (moved !== true || viewportScrollPending) return;
+    viewportScrollPending = true;
+    addTimer(() => { viewportScrollPending = false; trustedEvent(Event, 'scroll', document, { bubbles: true }); }, 0, [], false);
+  }
+  // `wheel` events waiting for their scroll (shared by the windows of
+  // one runtime: the event may be a frame's).
+  const wheelQueue = world ? (world.wheelQueue = world.wheelQueue || []) : [];
+  function joinedOf(w) { return w === g ? joined : (world.focus.get(w) || {}).joined; }
+  if (world && world.focus) {
+    world.focus.set(g, {
+      joined,
+      // The window loses the focus: its focused element blurs (`events`)
+      // or just stops being focused, then `blur` at the window.
+      leave(events) {
+        const prev = active;
+        active = null;
+        H('focusState', null);
+        if (!events) return;
+        if (prev && !(prev instanceof HTMLIFrameElement)) {
+          trustedEvent(FocusEvent, 'blur', prev, { view: g });
+          trustedEvent(FocusEvent, 'focusout', prev, { bubbles: true, view: g });
+        }
+        trustedEvent(FocusEvent, 'blur', g, { view: g });
+      },
+      into(frame) { active = frame; },
+    });
   }
   function isFocusable(el) {
     const n = el.localName;
@@ -859,7 +998,8 @@
       if (!(n instanceof Element)) break;
       if (n.localName === 'a' && aHas(n, 'href')) {
         if (aHas(n, 'download')) { const r = H('resolve', String(aGet(n, 'href'))); if (r) H('download', r, aGet(n, 'download')); return; }
-        navigate(aGet(n, 'href')); return;
+        // The link's own document asks (HTML §7.4.2.2 follow the hyperlink).
+        navigate(aGet(n, 'href'), linkTarget(n), true); return;
       }
       const type = (aGet(n, 'type') || '').toLowerCase();
       if ((n.localName === 'button' && type !== 'button' && type !== 'reset') || (n.localName === 'input' && (type === 'submit' || type === 'image'))) {
@@ -871,13 +1011,92 @@
   }
   // Navigation requested by script; the embedder performs it after the
   // current task (HTML §7.4.2: navigation is asynchronous).
-  function navigate(u) {
+  // A link's target (HTML §4.6.4): its `target`, else the document's
+  // (the first `<base target>`).
+  function linkTarget(a) {
+    if (aHas(a, 'target')) return String(aGet(a, 'target'));
+    const doc = a.ownerDocument || document;
+    const base = doc.querySelector('base[target]');
+    return base ? String(aGet(base, 'target')) : '';
+  }
+  // The window `window.open(url, name)` navigates (HTML §7.3.1.7, the
+  // rules for choosing a navigable): a keyword's, else the first frame of
+  // that name in this window's tree, then in its ancestors' trees.
+  // A frame's navigable's name: its window's `name` (script may have set
+  // it), the `<iframe name>` until then.
+  function frameName(f) {
+    const w = f.contentWindow;
+    if (w && world && [...world.realms.values()].some((r) => r.g === w && !r.closed)) return w.name;
+    const set = H('frameName', nid(f));
+    return set !== null && set !== undefined ? set : aGet(f, 'name');
+  }
+  function framesNamed(doc, t) {
+    const fs = Array.from(doc.querySelectorAll('iframe, frame'));
+    for (const f of fs) if (frameName(f) === t) return f.contentWindow;
+    for (const f of fs) {
+      let d = null;
+      try { d = f.contentDocument; } catch (e) { d = null; }
+      const w = d ? framesNamed(d, t) : null;
+      if (w) return w;
+    }
+    return null;
+  }
+  function namedWindow(t) {
+    if (/^_self$/i.test(t)) return g;
+    if (/^_parent$/i.test(t)) return g.parent;
+    if (/^_top$/i.test(t)) return g.top;
+    if (g.name === t && g.parent !== g) return g;
+    let w = framesNamed(document, t);
+    for (let a = g; !w && a.parent !== a;) {
+      a = a.parent;
+      let d = null;
+      try { d = a.document; } catch (e) { break; }
+      if (!d) break;
+      w = framesNamed(d, t);
+    }
+    return w;
+  }
+  function openWindow(u, name, features) {
+    const t = name === undefined ? '' : String(name);
+    if (t !== '' && !/^_blank$/i.test(t)) {
+      const w = namedWindow(t);
+      if (w) {
+        // An empty URL opens nothing: the window comes back as it is.
+        if (u !== undefined && String(u) !== '') navigate(u, t);
+        return w;
+      }
+    }
+    // A new window (HTML §7.2.2.1 window open steps): `_blank`, or a name
+    // no navigable here has (a window opened before may have it). The
+    // features string's `noopener` and `noreferrer` tokens cut the opener
+    // (and the `Referer`): the call returns null.
+    const tokens = String(features === undefined ? '' : features).toLowerCase().split(/[\s,]+/).map((x) => x.split('=')[0]);
+    const url = u === undefined || String(u) === '' ? '' : H('resolve', String(u)) || '';
+    const id = H('openPopup', url, t, tokens.includes('noopener'), tokens.includes('noreferrer'));
+    return id === null ? null : remoteWindow('popup', id);
+  }
+  // The key of the realm whose script is running, when it is another
+  // window's than this one (a page's script setting a frame's `location`).
+  function entryRealm() {
+    if (!world || world.realms.size < 2) return null;
+    const w = incumbent();
+    if (w === g) return null;
+    for (const [k, r] of world.realms) if (r.g === w) return k;
+    return null;
+  }
+  function navigate(u, target, own) {
     const r = H('resolve', String(u));
     if (!r) return;
+    // Another navigable's: the host chooses it (HTML §7.3.1.7).
+    // The window whose script asked (the entry realm) is the referrer,
+    // unless the document itself asks (a link).
+    const by = own ? null : entryRealm();
+    const via = by === null ? undefined : by;
+    if (target && !/^_self$/i.test(target)) { H('navigate', r, target, via); return; }
     // To the same document with a fragment: no load (HTML §7.4.2.3.3).
     if (r.includes('#') && r.split('#')[0] === href.split('#')[0]) { fragmentNavigate(r); return; }
     if (H('fullStacks')) H('log', 'info', `navigate to ${r} from ${new Error().stack.replace(/\s+/g, ' ')}`);
-    H('navigate', r);
+    H('navigate', r, '', via);
   }
   // HTML §8.1.7.3: constructible, so feature detection (core-js keeps
   // the native Promise only when it exists) sees a Chrome-like browser.
@@ -951,6 +1170,9 @@
   // Whether a listener or handler threw during the last dispatch
   // (IndexedDB aborts the transaction then, §5.7).
   let dispatchThrew = false;
+  // Targets whose `on…` handlers are listeners of their own, in the order
+  // they were first set (HTML §8.1.8.1), not called again after the rest.
+  const attrHandled = new WeakSet();
   const ET = {
     addEventListener(type, fn, opts) {
       if (!fn) return;
@@ -960,7 +1182,13 @@
       const l = this.__l || (this.__l = Object.create(null));
       const a = l[type] || (l[type] = []);
       if (a.some((x) => x.fn === fn && x.capture === capture)) return;
-      const entry = { fn, capture, once: !!o.once, passive: !!o.passive, removed: false };
+      // Wheel and touch listeners on the window, the document, its root
+      // and body are passive unless asked otherwise, as in Chrome (DOM
+      // §2.7 "default passive value").
+      const passive = o.passive !== undefined ? !!o.passive
+        : (type === 'wheel' || type === 'mousewheel' || type === 'touchstart' || type === 'touchmove')
+          && !!g.document && (this === g || this === g.document || this === g.document.documentElement || this === g.document.body);
+      const entry = { fn, capture, once: !!o.once, passive, removed: false };
       a.push(entry);
       if (o.signal && typeof o.signal.addEventListener === 'function') {
         o.signal.addEventListener('abort', () => ET.removeEventListener.call(this, type, fn, { capture }));
@@ -1037,7 +1265,7 @@
       };
       // HTML §8.1.8.1 "the event handler processing algorithm".
       const callHandler = (t) => {
-        const h = t['on' + s.type];
+        const h = attrHandled.has(t) ? null : t['on' + s.type];
         if (typeof h !== 'function') return;
         try {
           // window.onerror is called (message, source, lineno, colno, error)
@@ -1068,6 +1296,17 @@
       return !s.canceled;
     },
   };
+  // Called with no `this` (`addEventListener(…)` in strict code: a
+  // module, a worker's bundle), an operation acts on the global (Web IDL
+  // §3.7.6 "create an operation function": "If thisValue is null or
+  // undefined, set O to realm's global object"). In a worker the global's
+  // methods are EventTarget.prototype's own, and Dexie's bare
+  // `dispatchEvent(…)`/`addEventListener(…)` read listeners off `undefined`.
+  for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
+    const op = ET[k];
+    ET[k] = { [k](...a) { return op.apply(this ?? g, a); } }[k];
+    Object.defineProperty(ET[k], 'length', { value: op.length, configurable: true });
+  }
   class EventTarget {}
   Object.assign(EventTarget.prototype, ET);
   // Whether `a` is a shadow-including inclusive ancestor of `b`.
@@ -1142,14 +1381,14 @@
     get nextSibling() { return sibling(this, 1, false); }
     get previousSibling() { return sibling(this, -1, false); }
     get ownerDocument() {
-      if (this instanceof Document) return null;
+      if (isDocumentV(this)) return null;
       const r = nRoot(this, true);
-      if (r instanceof Document) return r;
+      if (isDocumentV(r)) return r;
       // Template contents belong to an inert document of their own.
       if (templateContents.has(r)) return templateDocument || (templateDocument = document.implementation.createHTMLDocument(''));
       return document;
     }
-    get isConnected() { return nRoot(this, true) instanceof Document; }
+    get isConnected() { return isDocumentV(nRoot(this, true)); }
     get textContent() { return H('textContent', nid(this)); }
     set textContent(v) {
       v = v === null ? '' : String(v);
@@ -1195,7 +1434,26 @@
   delete Node.nid;
   // Selects are proxies (indexed like their options); the node is the target.
   const proxiedNodes = new WeakMap();
-  const nid = (n) => { const i = nidOwn(n); return i !== undefined || n === null || typeof n !== 'object' ? i : nidOwn(proxiedNodes.get(n)); };
+  const nid = (n) => {
+    const i = nidOwn(n);
+    if (i !== undefined || n === null || typeof n !== 'object') return i;
+    const p = proxiedNodes.get(n);
+    if (p) return nidOwn(p);
+    // A node of another realm (ADR-0070).
+    if (world && world.realms.size > 1) {
+      for (const r of world.realms.values()) {
+        if (r.nidOwn === nidOwn) continue;
+        const j = r.nid(n);
+        if (j !== undefined) return j;
+      }
+    }
+    return undefined;
+  };
+  // Brand checks that hold for nodes of every realm (`instanceof` sees
+  // only this realm's interfaces).
+  const isNodeV = (v) => typeof nid(v) === 'number';
+  const isElementV = (v) => isNodeV(v) && nType(v) === 1;
+  const isDocumentV = (v) => v === document || (isNodeV(v) && nType(v) === 9);
   function sibling(node, dir, elementsOnly) {
     return wrap(H(dir > 0 ? 'nextSibling' : 'prevSibling', nid(node), elementsOnly));
   }
@@ -1245,6 +1503,138 @@
   // ---- elements -------------------------------------------------------------
   const kebab = (p) => (p === 'cssFloat' ? 'float' : p.startsWith('--') ? p
     : p.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()).replace(/^(webkit|moz|ms)-/, '-$1-'));
+  // The properties a CSSStyleDeclaration names (CSSOM §6.7: each
+  // property's camel-cased attribute, its webkit-cased one for `-webkit-`
+  // properties, and its dashed one), as Chrome lists them: feature
+  // detection (`'transform' in el.style`) finds these, and other names are
+  // plain JS properties of the object (`style[undefined] = v` sets none).
+  const CSS_PROPERTY_ATTRIBUTES =
+    'accentColor additiveSymbols alignContent alignItems alignSelf alignmentBaseline all anchorName anchorScope '
+    + 'animation animationComposition animationDelay animationDirection animationDuration animationFillMode '
+    + 'animationIterationCount animationName animationPlayState animationRange animationRangeEnd animationRangeStart '
+    + 'animationTimeline animationTimingFunction animationTrigger appRegion appearance ascentOverride aspectRatio '
+    + 'backdropFilter backfaceVisibility background backgroundAttachment backgroundBlendMode backgroundClip '
+    + 'backgroundColor backgroundImage backgroundOrigin backgroundPosition backgroundPositionX backgroundPositionY '
+    + 'backgroundRepeat backgroundSize basePalette baselineShift baselineSource blockSize border borderBlock '
+    + 'borderBlockColor borderBlockEnd borderBlockEndColor borderBlockEndStyle borderBlockEndWidth borderBlockStart '
+    + 'borderBlockStartColor borderBlockStartStyle borderBlockStartWidth borderBlockStyle borderBlockWidth '
+    + 'borderBottom borderBottomColor borderBottomLeftRadius borderBottomRightRadius borderBottomStyle '
+    + 'borderBottomWidth borderCollapse borderColor borderEndEndRadius borderEndStartRadius borderImage '
+    + 'borderImageOutset borderImageRepeat borderImageSlice borderImageSource borderImageWidth borderInline '
+    + 'borderInlineColor borderInlineEnd borderInlineEndColor borderInlineEndStyle borderInlineEndWidth '
+    + 'borderInlineStart borderInlineStartColor borderInlineStartStyle borderInlineStartWidth borderInlineStyle '
+    + 'borderInlineWidth borderLeft borderLeftColor borderLeftStyle borderLeftWidth borderRadius borderRight '
+    + 'borderRightColor borderRightStyle borderRightWidth borderShape borderSpacing borderStartEndRadius '
+    + 'borderStartStartRadius borderStyle borderTop borderTopColor borderTopLeftRadius borderTopRightRadius '
+    + 'borderTopStyle borderTopWidth borderWidth bottom boxDecorationBreak boxShadow boxSizing breakAfter breakBefore '
+    + 'breakInside bufferedRendering captionSide caretAnimation caretColor caretShape clear clip clipPath clipRule '
+    + 'color colorInterpolation colorInterpolationFilters colorRendering colorScheme columnCount columnFill columnGap '
+    + 'columnHeight columnRule columnRuleBreak columnRuleColor columnRuleInset columnRuleInsetCap '
+    + 'columnRuleInsetCapEnd columnRuleInsetCapStart columnRuleInsetEnd columnRuleInsetJunction '
+    + 'columnRuleInsetJunctionEnd columnRuleInsetJunctionStart columnRuleInsetStart columnRuleStyle '
+    + 'columnRuleVisibilityItems columnRuleWidth columnSpan columnWidth columnWrap columns contain '
+    + 'containIntrinsicBlockSize containIntrinsicHeight containIntrinsicInlineSize containIntrinsicSize '
+    + 'containIntrinsicWidth container containerName containerType content contentVisibility cornerBlockEndShape '
+    + 'cornerBlockStartShape cornerBottomLeftShape cornerBottomRightShape cornerBottomShape cornerEndEndShape '
+    + 'cornerEndStartShape cornerInlineEndShape cornerInlineStartShape cornerLeftShape cornerRightShape cornerShape '
+    + 'cornerStartEndShape cornerStartStartShape cornerTopLeftShape cornerTopRightShape cornerTopShape '
+    + 'counterIncrement counterReset counterSet cursor cx cy d descentOverride direction display dominantBaseline '
+    + 'dynamicRangeLimit emptyCells fallback fieldSizing fill fillOpacity fillRule filter flex flexBasis '
+    + 'flexDirection flexFlow flexGrow flexLineCount flexShrink flexWrap floodColor floodOpacity font fontDisplay '
+    + 'fontFamily fontFeatureSettings fontKerning fontLanguageOverride fontOpticalSizing fontPalette fontSize '
+    + 'fontSizeAdjust fontStretch fontStyle fontSynthesis fontSynthesisSmallCaps fontSynthesisStyle '
+    + 'fontSynthesisWeight fontVariant fontVariantAlternates fontVariantCaps fontVariantEastAsian fontVariantEmoji '
+    + 'fontVariantLigatures fontVariantNumeric fontVariantPosition fontVariationSettings fontWeight forcedColorAdjust '
+    + 'frameSizing gap grid gridArea gridAutoColumns gridAutoFlow gridAutoRows gridColumn gridColumnEnd gridColumnGap '
+    + 'gridColumnStart gridGap gridRow gridRowEnd gridRowGap gridRowStart gridTemplate gridTemplateAreas '
+    + 'gridTemplateColumns gridTemplateRows height hyphenateCharacter hyphenateLimitChars hyphens imageOrientation '
+    + 'imageRendering inherits initialLetter initialValue inlineSize inset insetBlock insetBlockEnd insetBlockStart '
+    + 'insetInline insetInlineEnd insetInlineStart interactivity interestDelay interestDelayEnd interestDelayStart '
+    + 'interpolateSize isolation justifyContent justifyItems justifySelf left letterSpacing lightingColor lineBreak '
+    + 'lineGapOverride lineHeight listStyle listStyleImage listStylePosition listStyleType margin marginBlock '
+    + 'marginBlockEnd marginBlockStart marginBottom marginInline marginInlineEnd marginInlineStart marginLeft '
+    + 'marginRight marginTop marginTrim marker markerEnd markerMid markerStart mask maskClip maskComposite maskImage '
+    + 'maskMode maskOrigin maskPosition maskRepeat maskSize maskType mathDepth mathShift mathStyle maxBlockSize '
+    + 'maxHeight maxInlineSize maxWidth minBlockSize minHeight minInlineSize minWidth mixBlendMode navigation '
+    + 'negative objectFit objectPosition objectViewBox offset offsetAnchor offsetDistance offsetPath offsetPosition '
+    + 'offsetRotate opacity order orphans outline outlineColor outlineOffset outlineStyle outlineWidth overflow '
+    + 'overflowAnchor overflowBlock overflowClipMargin overflowInline overflowWrap overflowX overflowY overlay '
+    + 'overrideColors overscrollBehavior overscrollBehaviorBlock overscrollBehaviorInline overscrollBehaviorX '
+    + 'overscrollBehaviorY pad padding paddingBlock paddingBlockEnd paddingBlockStart paddingBottom paddingInline '
+    + 'paddingInlineEnd paddingInlineStart paddingLeft paddingRight paddingTop page pageBreakAfter pageBreakBefore '
+    + 'pageBreakInside pageMarginSafety pageOrientation paintOrder perspective perspectiveOrigin placeContent '
+    + 'placeItems placeSelf pointerEvents position positionAnchor positionArea positionTry positionTryFallbacks '
+    + 'positionTryOrder positionVisibility prefix printColorAdjust quotes r range readingFlow readingOrder resize '
+    + 'result right rotate rowGap rowRule rowRuleBreak rowRuleColor rowRuleInset rowRuleInsetCap rowRuleInsetCapEnd '
+    + 'rowRuleInsetCapStart rowRuleInsetEnd rowRuleInsetJunction rowRuleInsetJunctionEnd rowRuleInsetJunctionStart '
+    + 'rowRuleInsetStart rowRuleStyle rowRuleVisibilityItems rowRuleWidth rubyAlign rubyOverhang rubyPosition rule '
+    + 'ruleBreak ruleColor ruleInset ruleInsetCap ruleInsetEnd ruleInsetJunction ruleInsetStart ruleOverlap ruleStyle '
+    + 'ruleVisibilityItems ruleWidth rx ry scale scrollAxisLock scrollBehavior scrollInitialTarget scrollMargin '
+    + 'scrollMarginBlock scrollMarginBlockEnd scrollMarginBlockStart scrollMarginBottom scrollMarginInline '
+    + 'scrollMarginInlineEnd scrollMarginInlineStart scrollMarginLeft scrollMarginRight scrollMarginTop '
+    + 'scrollMarkerGroup scrollPadding scrollPaddingBlock scrollPaddingBlockEnd scrollPaddingBlockStart '
+    + 'scrollPaddingBottom scrollPaddingInline scrollPaddingInlineEnd scrollPaddingInlineStart scrollPaddingLeft '
+    + 'scrollPaddingRight scrollPaddingTop scrollSnapAlign scrollSnapStop scrollSnapType scrollTargetGroup '
+    + 'scrollTimeline scrollTimelineAxis scrollTimelineName scrollbarColor scrollbarGutter scrollbarWidth '
+    + 'shapeImageThreshold shapeMargin shapeOutside shapeRendering size sizeAdjust speak speakAs src stopColor '
+    + 'stopOpacity stroke strokeDasharray strokeDashoffset strokeLinecap strokeLinejoin strokeMiterlimit '
+    + 'strokeOpacity strokeWidth suffix symbols syntax system tabSize tableLayout textAlign textAlignLast textAnchor '
+    + 'textAutospace textBox textBoxEdge textBoxTrim textCombineUpright textDecoration textDecorationColor '
+    + 'textDecorationInset textDecorationLine textDecorationSkipInk textDecorationStyle textDecorationThickness '
+    + 'textEmphasis textEmphasisColor textEmphasisPosition textEmphasisStyle textFit textIndent textJustify '
+    + 'textOrientation textOverflow textRendering textShadow textSizeAdjust textSpacingTrim textTransform '
+    + 'textUnderlineOffset textUnderlinePosition textWrap textWrapMode textWrapStyle timelineScope timelineTrigger '
+    + 'timelineTriggerActivationRange timelineTriggerActivationRangeEnd timelineTriggerActivationRangeStart '
+    + 'timelineTriggerActiveRange timelineTriggerActiveRangeEnd timelineTriggerActiveRangeStart timelineTriggerName '
+    + 'timelineTriggerSource top touchAction transform transformBox transformOrigin transformStyle transition '
+    + 'transitionBehavior transitionDelay transitionDuration transitionProperty transitionTimingFunction translate '
+    + 'triggerScope types unicodeBidi unicodeRange userSelect vectorEffect verticalAlign viewTimeline '
+    + 'viewTimelineAxis viewTimelineInset viewTimelineName viewTransitionClass viewTransitionGroup viewTransitionName '
+    + 'viewTransitionScope visibility webkitAlignContent webkitAlignItems webkitAlignSelf webkitAnimation '
+    + 'webkitAnimationDelay webkitAnimationDirection webkitAnimationDuration webkitAnimationFillMode '
+    + 'webkitAnimationIterationCount webkitAnimationName webkitAnimationPlayState webkitAnimationTimingFunction '
+    + 'webkitAppRegion webkitAppearance webkitBackfaceVisibility webkitBackgroundClip webkitBackgroundOrigin '
+    + 'webkitBackgroundSize webkitBorderAfter webkitBorderAfterColor webkitBorderAfterStyle webkitBorderAfterWidth '
+    + 'webkitBorderBefore webkitBorderBeforeColor webkitBorderBeforeStyle webkitBorderBeforeWidth '
+    + 'webkitBorderBottomLeftRadius webkitBorderBottomRightRadius webkitBorderEnd webkitBorderEndColor '
+    + 'webkitBorderEndStyle webkitBorderEndWidth webkitBorderHorizontalSpacing webkitBorderImage webkitBorderRadius '
+    + 'webkitBorderStart webkitBorderStartColor webkitBorderStartStyle webkitBorderStartWidth '
+    + 'webkitBorderTopLeftRadius webkitBorderTopRightRadius webkitBorderVerticalSpacing webkitBoxAlign '
+    + 'webkitBoxDecorationBreak webkitBoxDirection webkitBoxFlex webkitBoxOrdinalGroup webkitBoxOrient webkitBoxPack '
+    + 'webkitBoxReflect webkitBoxShadow webkitBoxSizing webkitClipPath webkitColumnBreakAfter webkitColumnBreakBefore '
+    + 'webkitColumnBreakInside webkitColumnCount webkitColumnGap webkitColumnRule webkitColumnRuleColor '
+    + 'webkitColumnRuleStyle webkitColumnRuleWidth webkitColumnSpan webkitColumnWidth webkitColumns webkitFilter '
+    + 'webkitFlex webkitFlexBasis webkitFlexDirection webkitFlexFlow webkitFlexGrow webkitFlexShrink webkitFlexWrap '
+    + 'webkitFontFeatureSettings webkitFontSmoothing webkitHyphenateCharacter webkitJustifyContent webkitLineBreak '
+    + 'webkitLineClamp webkitLocale webkitLogicalHeight webkitLogicalWidth webkitMarginAfter webkitMarginBefore '
+    + 'webkitMarginEnd webkitMarginStart webkitMask webkitMaskBoxImage webkitMaskBoxImageOutset '
+    + 'webkitMaskBoxImageRepeat webkitMaskBoxImageSlice webkitMaskBoxImageSource webkitMaskBoxImageWidth '
+    + 'webkitMaskClip webkitMaskComposite webkitMaskImage webkitMaskOrigin webkitMaskPosition webkitMaskPositionX '
+    + 'webkitMaskPositionY webkitMaskRepeat webkitMaskSize webkitMaxLogicalHeight webkitMaxLogicalWidth '
+    + 'webkitMinLogicalHeight webkitMinLogicalWidth webkitOpacity webkitOrder webkitPaddingAfter webkitPaddingBefore '
+    + 'webkitPaddingEnd webkitPaddingStart webkitPerspective webkitPerspectiveOrigin webkitPerspectiveOriginX '
+    + 'webkitPerspectiveOriginY webkitPrintColorAdjust webkitRtlOrdering webkitRubyPosition webkitShapeImageThreshold '
+    + 'webkitShapeMargin webkitShapeOutside webkitTapHighlightColor webkitTextCombine webkitTextDecorationsInEffect '
+    + 'webkitTextEmphasis webkitTextEmphasisColor webkitTextEmphasisPosition webkitTextEmphasisStyle '
+    + 'webkitTextFillColor webkitTextOrientation webkitTextSecurity webkitTextSizeAdjust webkitTextStroke '
+    + 'webkitTextStrokeColor webkitTextStrokeWidth webkitTransform webkitTransformOrigin webkitTransformOriginX '
+    + 'webkitTransformOriginY webkitTransformOriginZ webkitTransformStyle webkitTransition webkitTransitionDelay '
+    + 'webkitTransitionDuration webkitTransitionProperty webkitTransitionTimingFunction webkitUserDrag '
+    + 'webkitUserModify webkitUserSelect webkitWritingMode whiteSpace whiteSpaceCollapse widows width willChange '
+    + 'windowDrag wordBreak wordSpacing wordWrap writingMode x y zIndex zoom ';
+  let cssPropertyNames = null;
+  function isCssPropertyName(p) {
+    if (!cssPropertyNames) {
+      cssPropertyNames = new Set(['cssFloat', 'float']);
+      for (const c of CSS_PROPERTY_ATTRIBUTES.split(' ')) {
+        if (!c) continue;
+        cssPropertyNames.add(c);
+        cssPropertyNames.add(kebab(c));
+        if (c.startsWith('webkit')) cssPropertyNames.add('W' + c.slice(1));
+      }
+    }
+    return cssPropertyNames.has(p);
+  }
   function parseStyle(el) {
     const m = new Map();
     for (const d of (aGet(el, 'style') || '').split(';')) {
@@ -1257,7 +1647,15 @@
     const s = [...m].map(([k, v]) => `${k}: ${v};`).join(' ');
     if (s) aSet(el, 'style', s); else aRemove(el, 'style');
   }
+  // One declaration object per element (`el.style === el.style`, and
+  // script's own properties on it stay).
+  const inlineStyles = new WeakMap();
   function styleFor(el) {
+    let st = inlineStyles.get(el);
+    if (!st) inlineStyles.set(el, (st = newStyleFor(el)));
+    return st;
+  }
+  function newStyleFor(el) {
     // Its target only gives it CSSStyleDeclaration's prototype (instanceof).
     return new Proxy(Object.create(CSSStyleDeclaration.prototype), {
       get(t, p) {
@@ -1279,12 +1677,17 @@
           case 'cssText': return aGet(el, 'style') || '';
           case 'length': return parseStyle(el).size;
           case 'item': return (i) => [...parseStyle(el).keys()][i] || '';
-          default: return parseStyle(el).get(kebab(p)) || '';
+          case 'parentRule': return null;
+          default:
+            if (isCssPropertyName(p)) return parseStyle(el).get(kebab(p)) || '';
+            return /^\d+$/.test(p) ? [...parseStyle(el).keys()][+p] : t[p];
         }
       },
-      set(_, p, v) {
-        if (typeof p !== 'string') return true;
+      has(t, p) { return typeof p === 'string' && (isCssPropertyName(p) || (/^\d+$/.test(p) && +p < parseStyle(el).size)) || p in t; },
+      set(t, p, v) {
+        if (typeof p !== 'string') return Reflect.set(t, p, v);
         if (p === 'cssText') { aSet(el, 'style', String(v)); return true; }
+        if (!isCssPropertyName(p)) return Reflect.set(t, p, v);
         const m = parseStyle(el);
         const k = kebab(p);
         if (v === null || v === undefined || v === '') m.delete(k); else m.set(k, String(v));
@@ -1325,12 +1728,13 @@
           case 'length': return read().size;
           case 'item': return (i) => [...read().keys()][i] || '';
           case 'parentRule': return null;
-          default: return /^\d+$/.test(p) ? [...read().keys()][+p] : value(kebab(p));
+          default: return /^\d+$/.test(p) ? [...read().keys()][+p] : isCssPropertyName(p) ? value(kebab(p)) : t[p];
         }
       },
-      set(_, p) {
-        if (typeof p === 'string') readOnly(p);
-        return true;
+      has(t, p) { return typeof p === 'string' && (isCssPropertyName(p) || (/^\d+$/.test(p) && +p < read().size)) || p in t; },
+      set(t, p, v) {
+        if (typeof p === 'string' && isCssPropertyName(p)) readOnly(p);
+        return Reflect.set(t, p, v);
       },
     });
   }
@@ -1666,22 +2070,70 @@
       const x = Math.min(...real.map((r) => r.left)), y = Math.min(...real.map((r) => r.top));
       return new DOMRect(x, y, Math.max(...real.map((r) => r.right)) - x, Math.max(...real.map((r) => r.bottom)) - y);
     }
+    // CSSOM View §6.1 checkVisibility(): whether it has a box, outside
+    // `content-visibility: hidden` subtrees, and optionally whether it is
+    // transparent (`checkOpacity`) or `visibility`-hidden.
+    checkVisibility(options) {
+      const o = options && typeof options === 'object' ? options : {};
+      const g = geometry(this);
+      if (g === undefined) return this.isConnected;
+      if (!g) return false;
+      const value = (el, p) => H('computedValue', nid(el), p);
+      for (let a = nParent(this); a && a.nodeType === 1; a = nParent(a)) {
+        if (value(a, 'content-visibility') === 'hidden') return false;
+      }
+      if (o.checkOpacity || o.opacityProperty) {
+        for (let a = this; a && a.nodeType === 1; a = nParent(a)) if (value(a, 'opacity') === '0') return false;
+      }
+      if ((o.checkVisibilityCSS || o.visibilityProperty) && value(this, 'visibility') !== 'visible') return false;
+      return true;
+    }
     get clientTop() { return geometryPart(this, 3, 1); }
     get clientLeft() { return geometryPart(this, 3, 0); }
     get clientWidth() { return geometryPart(this, 3, 2); }
     get clientHeight() { return geometryPart(this, 3, 3); }
     get scrollTop() { const g = geometry(this); return g ? g[4][1] : 0; }
-    set scrollTop(v) { H('scrollSet', nid(this), null, +v); }
+    set scrollTop(v) { viewportScrolled(H('scrollSet', nid(this), null, +v)); }
     get scrollLeft() { const g = geometry(this); return g ? g[4][0] : 0; }
-    set scrollLeft(v) { H('scrollSet', nid(this), +v, null); }
+    set scrollLeft(v) { viewportScrolled(H('scrollSet', nid(this), +v, null)); }
     get scrollWidth() { return geometryPart(this, 4, 2); }
     get scrollHeight() { return geometryPart(this, 4, 3); }
-    scrollIntoView() {}
+    // CSSOM View §6.1 "scroll an element into view", instant: each scroll
+    // container around it, then the viewport, brings it to the start
+    // (`false` or `block: 'end'`: the end; 'center', 'nearest').
+    scrollIntoView(arg) {
+      if (!this.isConnected) return;
+      const o = arg === false ? { block: 'end' } : arg !== null && typeof arg === 'object' ? arg : {};
+      const block = ['start', 'center', 'end', 'nearest'].includes(o.block) ? o.block : 'start';
+      const inline = ['start', 'center', 'end', 'nearest'].includes(o.inline) ? o.inline : 'nearest';
+      const delta = (lo, hi, plo, phi, how) => {
+        if (how === 'start') return lo - plo;
+        if (how === 'end') return hi - phi;
+        if (how === 'center') return (lo + hi) / 2 - (plo + phi) / 2;
+        if (lo < plo && hi - lo <= phi - plo || hi > phi && hi - lo > phi - plo) return lo - plo;
+        if (hi > phi || lo < plo) return hi - phi;
+        return 0;
+      };
+      const root = document.documentElement;
+      for (let p = this.parentElement; p && p !== root && p !== document.body; p = p.parentElement) {
+        const cs = getComputedStyle(p);
+        if (!/(auto|scroll|hidden)/.test(cs.overflowX + ' ' + cs.overflowY)) continue;
+        if (p.scrollHeight <= p.clientHeight && p.scrollWidth <= p.clientWidth) continue;
+        const r = this.getBoundingClientRect(), pr = p.getBoundingClientRect();
+        const top = pr.top + p.clientTop, left = pr.left + p.clientLeft;
+        p.scrollTo({
+          left: p.scrollLeft + delta(r.left, r.right, left, left + p.clientWidth, inline),
+          top: p.scrollTop + delta(r.top, r.bottom, top, top + p.clientHeight, block),
+        });
+      }
+      const r = this.getBoundingClientRect();
+      g.scrollBy({ left: delta(r.left, r.right, 0, g.innerWidth, inline), top: delta(r.top, r.bottom, 0, g.innerHeight, block) });
+    }
     // CSSOM View §6: (x, y) or a ScrollToOptions dictionary; scrolling is
     // instant (`behavior` is ignored).
     scrollTo(x, y) {
-      if (x !== null && typeof x === 'object') H('scrollSet', nid(this), x.left === undefined ? null : +x.left, x.top === undefined ? null : +x.top);
-      else if (x !== undefined) H('scrollSet', nid(this), +x, +y || 0);
+      if (x !== null && typeof x === 'object') viewportScrolled(H('scrollSet', nid(this), x.left === undefined ? null : +x.left, x.top === undefined ? null : +x.top));
+      else if (x !== undefined) viewportScrolled(H('scrollSet', nid(this), +x, +y || 0));
     }
     scroll(x, y) { this.scrollTo(x, y); }
     scrollBy(x, y) {
@@ -2852,7 +3304,7 @@
       throw new TypeError(`Failed to execute 'add' on '${where}': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.`);
     }
     let parent = sel, ref = null;
-    if (typeof before === 'number' || (before !== null && before !== undefined && !(before instanceof Node))) {
+    if (typeof before === 'number' || (before !== null && before !== undefined && !isNodeV(before))) {
       const o = optionList(sel)[Number(before) | 0];
       if (o) { ref = o; parent = nParent(o); }
     } else if (before) {
@@ -3241,12 +3693,11 @@
     get charset() { return 'UTF-8'; }
     get visibilityState() { return 'visible'; }
     get hidden() { return false; }
-    get referrer() { return ''; }
+    get referrer() { return this === document ? docReferrer() : ''; }
     get scrollingElement() { return this.documentElement; }
     get activeElement() { return active && active.isConnected ? active : this.body; }
     getSelection() { return selection; }
     createRange() { return new Range(); }
-    hasFocus() { return true; }
     getElementById(id) { return wrap(H('byId', String(id))); }
     createElement(tag) {
       const id = H('create', String(tag));
@@ -3283,7 +3734,13 @@
       if (!cls) throw domError('NotSupportedError', `Failed to execute 'createEvent' on 'Document': The provided event type ('${name}') is invalid.`);
       return new cls('');
     }
-    hasFocus() { return true; }
+    // A frame's document has the focus when its <iframe> is its parent's
+    // focused element, in a focused document (HTML §6.6.3).
+    hasFocus() {
+      if (this !== document) return false;
+      if (!joined) return true;
+      try { return joined.parent.document.activeElement === joined.frameElement && joined.parent.document.hasFocus(); } catch (e) { return false; }
+    }
     // HTML §8.4.3 `document.write`: the text goes into the parser's input
     // at the insertion point and is parsed at once (ADR-0067). Inline
     // scripts it contains run before `write` returns; an external one
@@ -3336,11 +3793,14 @@
   // is one). Its `readyState` is the prototype's accessor and `location`
   // its own property, as in browsers.
   class HTMLDocument extends Document {}
-  let docState = 'loading';
+  // A frame realm's document has been loaded already (ADR-0070), unless
+  // the realm runs the frame's scripts, which load it.
+  let docState = joined && !joined.scripts ? 'complete' : 'loading';
   Object.defineProperty(Document.prototype, 'readyState', { get() { return this === document ? docState : 'complete'; }, enumerable: true, configurable: true });
-  const document = new HTMLDocument(0);
+  const docRootId = joined ? H('docRoot') : 0;
+  const document = new HTMLDocument(docRootId);
   Object.defineProperty(document, 'location', { get() { return location; }, set(v) { location.assign(v); }, enumerable: true });
-  cache.set(0, document);
+  cache.set(docRootId, document);
 
   // ---- legacy RegExp statics (ECMAScript Annex B proposal) ---------------
   // `RegExp.$1`…`$9`, `lastMatch`, `leftContext`… reflect the last
@@ -4309,8 +4769,11 @@
   // its `href` changes, then fires `load` (or `error`) at itself in a task.
   // Loaders (captcha widgets, loadCSS) wait for that event. The fetch is a
   // no-cors GET kept in the HTTP cache, where the engine's style pass
-  // finds it; the sheet is applied at the next rendering update.
+  // finds it; the sheet is applied at the next rendering update. A sheet
+  // still loading delays the window's `load` (HTML §4.2.4 "delay the load
+  // event"): its `load` fires, and it applies, before the window's.
   const linkLoads = new WeakMap(); // element → href being loaded
+  const linkPending = new Map(); // element → finishes its load in flight
   function linkHref(el) {
     if (el.nodeType !== 1 || H('name', nid(el)) !== 'link' || !el.isConnected) return null;
     const rel = String(aGet(el, 'rel') || '').toLowerCase().split(/\s+/);
@@ -4325,25 +4788,78 @@
     // A data: sheet is there at once (`sheet` is set on insertion, as in
     // Chrome); its load event still fires in a task.
     const immediate = !sync && /^\s*data:/i.test(href);
+    let finished = false;
     const done = () => {
+      if (finished) return;
+      finished = true;
+      if (linkPending.get(el) === done) linkPending.delete(el);
       const r = id === null ? null : H('netTake', id);
       if (linkLoads.get(el) !== href) return; // superseded by a new href
-      H('touch'); // the sheet can now apply: restyle
       // A network error or an error status fails the load (HTML §4.2.4.5).
       const ok = !!(r && r[0] >= 200 && r[0] < 300);
-      if (ok) linkSheets.set(el, { url: r[2], text: r[4] });
-      else linkSheets.delete(el);
-      const fire = () => el.dispatchEvent(new Event(ok ? 'load' : 'error'));
-      if (immediate) addTimer(fire, 0, [], false); else fire();
+      let completed = false, rest = null;
+      const complete = () => {
+        completed = true;
+        if (rest !== null && linkPending.get(el) === rest) linkPending.delete(el);
+        if (linkLoads.get(el) !== href) return;
+        H('touch'); // the sheet can now apply: restyle
+        if (ok) linkSheets.set(el, { url: r[2], text: r[4] });
+        else linkSheets.delete(el);
+        const fire = () => el.dispatchEvent(new Event(ok ? 'load' : 'error'));
+        if (immediate) addTimer(fire, 0, [], false); else fire();
+      };
+      // The sheets it `@import`s load first: the link's `load`, and the
+      // window's, wait for them (CSSOM §6.3.2, as in Chrome).
+      if (!ok || immediate) { complete(); return; }
+      if (sync) { sheetImports(r[4], r[2], 0, () => {})(); complete(); return; }
+      const finish = sheetImports(r[4], r[2], 0, complete);
+      if (!completed) { rest = finish; linkPending.set(el, finish); }
     };
-    if (sync || immediate) done(); else whenArrived(id, done);
+    if (sync || immediate) done();
+    else {
+      linkPending.set(el, done);
+      whenArrived(id, done);
+    }
   }
   const linkSheets = new WeakMap(); // element → { url, text } of its loaded sheet
+  // Fetches the sheets `text` (at `base`) imports, and theirs, then calls
+  // `then`. Returns what takes the rest at once (blocking), for the
+  // window's `load`.
+  function sheetImports(text, base, depth, then) {
+    const urls = [];
+    if (depth < 4) {
+      const src = String(text).replace(/\/\*[\s\S]*?\*\//g, '');
+      const re = /@import\s+(?:url\(\s*(['"]?)([^'")]*)\1\s*\)|(['"])([^'"]*)\3)/gi;
+      for (let m; (m = re.exec(src));) {
+        const u = m[2] !== undefined ? m[2] : m[4];
+        try { urls.push(new URL(u, base).href); } catch (e) { /* not a URL */ }
+      }
+    }
+    let left = urls.length + 1;
+    const one = () => { if (--left === 0) then(); };
+    const takers = [];
+    for (const u of urls) {
+      const id = H('subresourceStart', u);
+      let taken = false;
+      const take = () => {
+        if (taken) return;
+        taken = true;
+        const r = id === null ? null : H('netTake', id);
+        if (r && r[0] >= 200 && r[0] < 300) takers.push(sheetImports(r[4], r[2], depth + 1, one));
+        else one();
+      };
+      takers.push(take);
+      whenArrived(id, take);
+    }
+    one();
+    return () => { for (let i = 0; i < takers.length; i++) takers[i](); };
+  }
 
   // CSSOM (CSSOM §6): `link.sheet`, `style.sheet`, `document.styleSheets`.
-  // A sheet object reads its rules from the source text (rules are listed,
-  // not interpreted: `insertRule`/`deleteRule` edit the list but do not
-  // restyle). Rules of a sheet from another origin throw SecurityError.
+  // A sheet object reads its rules from the source text; `insertRule`,
+  // `deleteRule` and `disabled` on a <style>'s sheet restyle with the
+  // rules as text (`sheetOverride`). Rules of a sheet from another origin
+  // throw SecurityError.
   const sheetObjects = new WeakMap(); // owner element → CSSStyleSheet
   const sheetState = new WeakMap(); // CSSStyleSheet → { owner, text, rules }
   function sheetFor(el) {
@@ -4519,14 +5035,15 @@
       // Properties by name too: `rule.style.backgroundColor`.
       d.style = new Proxy(st, {
         get(t, k, recv) {
-          if (typeof k !== 'string' || k in t) return Reflect.get(t, k, recv);
+          if (typeof k !== 'string' || k in t || !isCssPropertyName(k)) return Reflect.get(t, k, recv);
           return t.getPropertyValue(kebab(k));
         },
         set(t, k, v, recv) {
-          if (typeof k !== 'string' || k in t) return Reflect.set(t, k, v, recv);
+          if (typeof k !== 'string' || k in t || !isCssPropertyName(k)) return Reflect.set(t, k, v, recv);
           t.setProperty(kebab(k), v);
           return true;
         },
+        has(t, k) { return (typeof k === 'string' && isCssPropertyName(k)) || k in t; },
       });
     }
     return d.style;
@@ -4548,8 +5065,8 @@
   }
   class CSSGroupingRule extends CSSRule {
     get cssRules() { return ruleList(childRules(this)); }
-    insertRule(rule, index = 0) { return insertInto(childRules(this), String(rule), index, RD(this).sheet, this); }
-    deleteRule(index) { deleteFrom(childRules(this), index); }
+    insertRule(rule, index = 0) { const i = insertInto(childRules(this), String(rule), index, RD(this).sheet, this); if (RD(this).sheet) resyncAdopters(RD(this).sheet); return i; }
+    deleteRule(index) { deleteFrom(childRules(this), index); if (RD(this).sheet) resyncAdopters(RD(this).sheet); }
   }
   class CSSConditionRule extends CSSGroupingRule { get conditionText() { return ws(RD(this).prelude); } }
   class CSSMediaRule extends CSSConditionRule { get media() { return mediaList(() => RD(this).prelude); } }
@@ -4635,7 +5152,12 @@
     get title() { const o = sheetState.get(this).owner; const t = o && aGet(o, 'title'); return t === null || t === '' ? null : t; }
     get media() { const st = sheetState.get(this); const el = st.owner; return mediaList(() => (el ? aGet(el, 'media') : st.media) || ''); }
     get disabled() { return sheetState.get(this).disabled; }
-    set disabled(v) { sheetState.get(this).disabled = !!v; }
+    set disabled(v) {
+      const st = sheetState.get(this);
+      if (st.disabled === !!v) return;
+      st.disabled = !!v;
+      resyncAdopters(this);
+    }
   }
   class CSSStyleSheet extends StyleSheet {
     // CSSOM §6.1.2 constructed stylesheets (for `adoptedStyleSheets`).
@@ -4666,6 +5188,7 @@
     addRule(selector = 'undefined', style = 'undefined', index) {
       const list = this.__rules('addRule');
       insertInto(list, `${selector} { ${style} }`, index === undefined ? list.length : index, this, null);
+      resyncAdopters(this);
       return -1;
     }
     removeRule(index = 0) { this.deleteRule(index); }
@@ -5308,9 +5831,61 @@
     }, 0, [], false);
   }
   const part = (k, d) => (url ? url[k] : d);
+  // An about:blank frame's origin is its creator's (HTML §7.3.1).
+  const inheritedOrigin = joined ? H('inheritedOrigin') : null;
+  // `document.referrer` (HTML §3.1.2): a frame loaded from its <iframe>'s
+  // `src` was requested with its parent's URL as the referrer, cut down
+  // by the referrer policy (Referrer Policy §8.3; the default,
+  // strict-origin-when-cross-origin, keeps the whole URL for the same
+  // origin). A top-level page's comes from its navigation (not kept yet).
+  function docReferrer() {
+    // A top-level document, or a frame on its own thread (cross-origin):
+    // the `Referer` its request was sent with.
+    if (!joined) return String(H('docReferrer') || '');
+    if (!joined.frameElement || location.protocol === 'about:') return '';
+    let from;
+    try { from = new URL(joined.parent.location.href); } catch (e) { return ''; }
+    if (!/^https?:$/.test(from.protocol)) return '';
+    from.hash = '';
+    from.username = '';
+    from.password = '';
+    const policy = String(joined.frameElement.getAttribute('referrerpolicy') || '').toLowerCase();
+    const same = from.origin === location.origin;
+    const downgrade = from.protocol === 'https:' && location.protocol !== 'https:';
+    switch (policy) {
+      case 'no-referrer': return '';
+      case 'origin': return from.origin + '/';
+      case 'same-origin': return same ? from.href : '';
+      case 'strict-origin': return downgrade ? '' : from.origin + '/';
+      case 'origin-when-cross-origin': return same ? from.href : from.origin + '/';
+      case 'no-referrer-when-downgrade': return downgrade ? '' : from.href;
+      case 'unsafe-url': return from.href;
+      default: return same ? from.href : downgrade ? '' : from.origin + '/';
+    }
+  }
+  let ancestorList = null;
   const location = {
+    // The origins of the windows above this one, nearest first (HTML
+    // §7.10.1): a frame's parent's, then the parent's own.
+    get ancestorOrigins() {
+      if (!ancestorList) {
+        let a = [];
+        if (joined) {
+          try { a = [joined.parent.location.origin, ...joined.parent.location.ancestorOrigins]; } catch (e) { a = []; }
+        } else if (framed) {
+          const o = H('parentOrigin');
+          if (o) a = [o];
+        }
+        ancestorList = Object.create(DOMStringList.prototype);
+        Object.defineProperty(ancestorList, '__a', { value: a });
+        a.forEach((n, i) => Object.defineProperty(ancestorList, i, { value: n, enumerable: true }));
+      }
+      return ancestorList;
+    },
     get href() { return href; },
     set href(v) { navigate(v); },
+    // Chrome reports "file://" for file: documents (an opaque origin elsewhere).
+    get origin() { return this.protocol === 'file:' ? 'file://' : (this.protocol === 'about:' && inheritedOrigin) || part('origin', 'null'); },
     get protocol() { return part('protocol', 'about:'); },
     get host() { return part('host', ''); },
     get hostname() { return part('hostname', ''); },
@@ -5327,14 +5902,13 @@
       if (u.href === href) return;
       fragmentNavigate(u.href);
     },
-    // Chrome reports "file://" for file: documents (an opaque origin elsewhere).
-    get origin() { return this.protocol === 'file:' ? 'file://' : part('origin', 'null'); },
+    // Members in Chrome's order (its own properties, [LegacyUnforgeable]).
     assign(v) { navigate(v); },
-    replace(v) { navigate(v); },
     reload() {
       if (H('fullStacks')) H('log', 'info', `reload ${href} from ${new Error().stack.replace(/\s+/g, ' ')}`);
       H('navigate', href);
     },
+    replace(v) { navigate(v); },
     toString() { return href; },
   };
   // Session history of this document (HTML §7.4.3–7.4.4). Traversal to
@@ -5347,7 +5921,7 @@
   const stateUrl = (u, method) => {
     if (u === undefined || u === null) return href;
     const r = H('resolve', String(u));
-    if (r === null || !sameOrigin(r)) throw domError('SecurityError', `Failed to execute '${method}' on 'History': A history state object with URL '${u}' cannot be created in a document with origin '${location.origin}'.`);
+    if (r === null || !sameOrigin(r)) throw domError('SecurityError', `Failed to execute '${method}' on 'History': A history state object with URL '${r === null ? u : r}' cannot be created in a document with origin '${location.origin}' and URL '${href}'.`);
     return r;
   };
   let scrollRestoration = 'auto';
@@ -5402,7 +5976,9 @@
   }
   Object.defineProperty(History.prototype, Symbol.toStringTag, { value: 'History', configurable: true });
   const history = Object.create(History.prototype);
-  const [vw, vh] = H('viewport');
+  // A frame's window (ADR-0070) has its box as its viewport, and the
+  // top-level window's screen and outer size.
+  const [vw, vh] = joined ? [world.top.screen.width, world.top.screen.height] : H('viewport');
   const ua = H('ua');
   // High Resolution Time and Navigation Timing (L1 `timing`/`navigation`
   // and the L2 `navigation` entry). Offsets are a plausible sequence
@@ -5416,7 +5992,7 @@
   timing.toJSON = function () { return Object.assign({}, this); };
   class PerformanceEntry { toJSON() { return Object.assign({}, this); } }
   const navEntry = Object.assign(Object.create(PerformanceEntry.prototype), navOffsets, {
-    name: '', entryType: 'navigation', startTime: 0, duration: 201, initiatorType: 'navigation', nextHopProtocol: 'h2',
+    name: /^(https?|file):/.test(href) ? href : '', entryType: 'navigation', startTime: 0, duration: 201, initiatorType: 'navigation', nextHopProtocol: 'h2',
     workerStart: 0, redirectStart: 0, redirectEnd: 0, redirectCount: 0, unloadEventStart: 0, unloadEventEnd: 0,
     transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, type: 'navigate', serverTiming: [],
   });
@@ -5454,6 +6030,330 @@
     toJSON() { return { timeOrigin, timing, navigation: this.navigation }; }
   }
   const performance = new Performance();
+  // Resource Timing (§4.3): an entry for each <iframe> navigated to a URL
+  // (the frame's load), as `initiatorType` 'iframe'.
+  class PerformanceResourceTiming extends PerformanceEntry {}
+  Object.defineProperty(PerformanceResourceTiming.prototype, Symbol.toStringTag, { value: 'PerformanceResourceTiming', configurable: true });
+  function frameResourceEntry(name) {
+    const start = Math.max(vnow - 1, 0.1);
+    const e = Object.assign(Object.create(PerformanceResourceTiming.prototype), {
+      name, entryType: 'resource', startTime: start, duration: vnow - start, initiatorType: 'iframe', nextHopProtocol: 'http/1.1',
+      renderBlockingStatus: 'non-blocking', contentType: 'text/html', workerStart: 0, redirectStart: 0, redirectEnd: 0,
+      fetchStart: start, domainLookupStart: start, domainLookupEnd: start, connectStart: start, secureConnectionStart: 0, connectEnd: start,
+      requestStart: start, responseStart: vnow, firstInterimResponseStart: 0, finalResponseHeadersStart: vnow, responseEnd: vnow,
+      transferSize: 300, encodedBodySize: 0, decodedBodySize: 0, responseStatus: 200, serverTiming: [],
+    });
+    perfEntries.push(e);
+    perfNotify(e);
+  }
+
+  // Permissions Policy (Chrome's `document.featurePolicy`): the features
+  // Chrome 159 knows, each allowed for the document's origin but
+  // 'unload', which Chrome denies by default. A cross-origin frame (no
+  // `allow`) has no fullscreen.
+  const policyFeatures = ['geolocation', 'ch-ua-full-version-list', 'cross-origin-isolated', 'screen-wake-lock', 'on-device-speech-recognition', 'translator',
+    'publickey-credentials-get', 'ch-ua-arch', 'bluetooth', 'compute-pressure', 'focus-without-user-activation', 'ch-prefers-reduced-transparency',
+    'deferred-fetch', 'web-app-installation', 'usb', 'ch-save-data', 'publickey-credentials-create', 'deferred-fetch-minimal', 'ch-downlink',
+    'ch-ua-form-factors', 'otp-credentials', 'payment', 'ch-ua', 'ch-ua-model', 'ch-ect', 'autoplay', 'camera', 'language-detector',
+    'private-state-token-issuance', 'digital-credentials-get', 'accelerometer', 'ch-ua-platform-version', 'idle-detection', 'language-model',
+    'speaker-selection', 'ch-viewport-height', 'captured-surface-control', 'local-fonts', 'ch-ua-platform', 'midi', 'ch-ua-full-version',
+    'xr-spatial-tracking', 'clipboard-read', 'gamepad', 'display-capture', 'keyboard-map', 'aria-notify', 'local-network',
+    'ch-ua-high-entropy-values', 'ch-width', 'ch-prefers-reduced-motion', 'encrypted-media', 'local-network-access', 'gyroscope', 'serial', 'ch-rtt',
+    'ch-ua-mobile', 'window-management', 'unload', 'ch-dpr', 'ch-prefers-color-scheme', 'ch-ua-wow64', 'fullscreen', 'identity-credentials-get',
+    'private-state-token-redemption', 'hid', 'summarizer', 'ch-ua-bitness', 'digital-credentials-create', 'storage-access', 'sync-xhr',
+    'ch-device-memory', 'ch-viewport-width', 'picture-in-picture', 'loopback-network', 'magnetometer', 'clipboard-write',
+    'media-playback-while-not-visible', 'microphone'];
+  const crossOriginFrame = () => !!H('framed') && !joined;
+  const policyAllows = (f) => policyFeatures.includes(f) && f !== 'unload' && !(f === 'fullscreen' && crossOriginFrame());
+  class PermissionsPolicy {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    allowsFeature(feature) { return policyAllows(String(feature)); }
+    features() { return policyFeatures.slice(); }
+    allowedFeatures() { return policyFeatures.filter(policyAllows); }
+    getAllowlistForFeature(feature) { return policyAllows(String(feature)) && location.origin !== 'null' ? [location.origin] : []; }
+  }
+  Object.defineProperty(PermissionsPolicy.prototype, Symbol.toStringTag, { value: 'PermissionsPolicy', configurable: true });
+  const policies = new WeakMap();
+  const policyOf = (d) => { let p = policies.get(d); if (!p) { p = Object.create(PermissionsPolicy.prototype); policies.set(d, p); } return p; };
+
+  // Web Animations' document timeline (§4.6): its time is the document's
+  // (`performance.now()`), less its origin time.
+  class AnimationTimeline {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get currentTime() { const t = timelineOrigins.get(this); return t === undefined ? null : vnow - t; }
+    get duration() { return null; }
+  }
+  Object.defineProperty(AnimationTimeline.prototype, Symbol.toStringTag, { value: 'AnimationTimeline', configurable: true });
+  const timelineOrigins = new WeakMap();
+  const DocumentTimeline = function DocumentTimeline(options) {
+    if (!new.target) throw new TypeError("Failed to construct 'DocumentTimeline': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    const self = Object.create(new.target.prototype);
+    timelineOrigins.set(self, Number(options && options.originTime) || 0);
+    return self;
+  };
+  DocumentTimeline.prototype = Object.create(AnimationTimeline.prototype, { constructor: { value: DocumentTimeline, writable: true, configurable: true } });
+  Object.setPrototypeOf(DocumentTimeline, AnimationTimeline);
+  Object.defineProperty(DocumentTimeline.prototype, Symbol.toStringTag, { value: 'DocumentTimeline', configurable: true });
+  const timelines = new WeakMap();
+  const timelineOf = (d) => { let t = timelines.get(d); if (!t) { t = new DocumentTimeline(); timelines.set(d, t); } return t; };
+
+  // Web Animations (§4.4–4.5, §6): animations and keyframe effects with
+  // their timing on the document timeline (the page's clock): playing,
+  // pausing, finishing (`finished`, the `finish` event), cancelling,
+  // `getAnimations()`. The effects' values are not applied to the
+  // rendering: an animated element shows its own style throughout.
+  class AnimationPlaybackEvent extends Event {
+    constructor(type, init) { super(...arguments); initFields(this, init, { currentTime: null, timelineTime: null }); }
+  }
+  readonly(AnimationPlaybackEvent, ['currentTime', 'timelineTime']);
+  idl(AnimationPlaybackEvent);
+  const EFFECT = new WeakMap(); // effect → { target, frames, timing }
+  const timingOf = (options) => {
+    const o = typeof options === 'number' ? { duration: options } : options && typeof options === 'object' ? options : {};
+    const num = (v, d) => (v === undefined ? d : Number(v));
+    const t = { delay: num(o.delay, 0), endDelay: num(o.endDelay, 0), fill: o.fill || 'auto', iterationStart: num(o.iterationStart, 0),
+      iterations: num(o.iterations, 1), duration: o.duration === undefined ? 'auto' : o.duration, direction: o.direction || 'normal', easing: o.easing || 'linear' };
+    if (typeof t.duration === 'string' && t.duration !== 'auto') throw new TypeError(`Failed to read the 'duration' property from 'EffectTiming': The provided value '${t.duration}' is not a valid enum value.`);
+    if (typeof t.duration === 'number' && (t.duration < 0 || Number.isNaN(t.duration))) throw new TypeError("Failed to execute 'animate' on 'Element': duration must be non-negative or auto.");
+    if (t.iterations < 0 || Number.isNaN(t.iterations)) throw new TypeError("Failed to execute 'animate' on 'Element': iterationCount must be non-negative.");
+    return t;
+  };
+  const framesOf = (keyframes) => {
+    if (keyframes === null || keyframes === undefined) return [];
+    if (Array.isArray(keyframes)) return keyframes.map((f) => Object.assign({ offset: null, easing: 'linear', composite: 'auto' }, f));
+    if (typeof keyframes !== 'object') throw new TypeError("Failed to execute 'animate' on 'Element': parameter 1 is not of type 'object'.");
+    // A property-indexed keyframe: one keyframe per value.
+    const props = Object.keys(keyframes).filter((k) => !['offset', 'easing', 'composite'].includes(k));
+    const n = Math.max(0, ...props.map((k) => (Array.isArray(keyframes[k]) ? keyframes[k].length : 1)));
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const f = { offset: null, easing: 'linear', composite: 'auto' };
+      for (const k of props) { const v = keyframes[k]; const a = Array.isArray(v) ? v : [v]; if (i < a.length) f[k] = String(a[i]); }
+      out.push(f);
+    }
+    return out;
+  };
+  class AnimationEffect {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    getTiming() { const t = EFFECT.get(this).timing; return { ...t, duration: t.duration === 'auto' ? 'auto' : t.duration }; }
+    getComputedTiming() {
+      const t = EFFECT.get(this).timing;
+      const duration = t.duration === 'auto' ? 0 : t.duration;
+      const active = duration * t.iterations;
+      const anim = EFFECT.get(this).animation;
+      const local = anim ? anim.currentTime : null;
+      const end = Math.max(t.delay + active + t.endDelay, 0);
+      let progress = null, iter = null;
+      if (local !== null && local >= t.delay && (local < t.delay + active || (t.fill === 'forwards' || t.fill === 'both'))) {
+        const into = Math.min(Math.max(local - t.delay, 0), active);
+        iter = duration > 0 ? Math.min(Math.floor(into / duration), Math.max(t.iterations - 1, 0)) : 0;
+        progress = duration > 0 ? (into - iter * duration) / duration : 1;
+        if (into === active && active > 0) progress = 1;
+      }
+      return { ...t, duration, endTime: end, activeDuration: active, localTime: local, progress, currentIteration: iter };
+    }
+    updateTiming(options) { const s = EFFECT.get(this); s.timing = timingOf({ ...s.timing, ...(options || {}) }); if (s.animation) animationState.get(s.animation).reschedule(); }
+  }
+  class KeyframeEffect extends AnimationEffect {
+    constructor(target, keyframes, options) {
+      if (arguments.length < 2) throw new TypeError(`Failed to construct 'KeyframeEffect': 2 arguments required, but only ${arguments.length} present.`);
+      const self = Object.create(new.target.prototype);
+      if (target instanceof KeyframeEffect) {
+        const src = EFFECT.get(target);
+        EFFECT.set(self, { target: src.target, frames: src.frames.map((f) => ({ ...f })), timing: { ...src.timing }, composite: src.composite, pseudo: src.pseudo, animation: null });
+        return self;
+      }
+      const o = typeof options === 'object' && options ? options : {};
+      EFFECT.set(self, { target: target || null, frames: framesOf(keyframes), timing: timingOf(options), composite: o.composite || 'replace', pseudo: o.pseudoElement || null, animation: null });
+      return self;
+    }
+    get target() { return EFFECT.get(this).target; }
+    set target(v) { EFFECT.get(this).target = v || null; }
+    get pseudoElement() { return EFFECT.get(this).pseudo; }
+    set pseudoElement(v) { EFFECT.get(this).pseudo = v === null ? null : String(v); }
+    get composite() { return EFFECT.get(this).composite; }
+    set composite(v) { EFFECT.get(this).composite = String(v); }
+    getKeyframes() {
+      const fs = EFFECT.get(this).frames;
+      return fs.map((f, i) => ({ ...f, computedOffset: f.offset !== null && f.offset !== undefined ? f.offset : fs.length > 1 ? i / (fs.length - 1) : 1 }));
+    }
+    setKeyframes(k) { EFFECT.get(this).frames = framesOf(k); }
+  }
+  const animationState = new WeakMap();
+  const liveAnimations = new Set();
+  let animationIds = 0;
+  class Animation extends EventTarget {
+    constructor(effect = null, timeline) {
+      super();
+      const self = this;
+      let resolveFinished, rejectFinished, resolveReady;
+      const st = {
+        effect: null, timeline: timeline === undefined ? timelineOf(document) : timeline, startTime: null, hold: null, rate: 1,
+        state: 'idle', pending: false, timer: 0, id: '', seq: ++animationIds,
+        finished: null, ready: null, onfinish: null, oncancel: null, onremove: null,
+        newFinished() { st.finished = new Promise((res, rej) => { resolveFinished = res; rejectFinished = rej; }); st.finished.catch(() => {}); },
+        newReady() { st.ready = new Promise((res) => { resolveReady = res; }); },
+        now() { return st.timeline ? st.timeline.currentTime : null; },
+        end() {
+          const e = st.effect ? EFFECT.get(st.effect).timing : null;
+          if (!e) return 0;
+          const d = e.duration === 'auto' ? 0 : e.duration;
+          return Math.max(e.delay + d * e.iterations + e.endDelay, 0);
+        },
+        current() {
+          if (st.hold !== null) return st.hold;
+          if (st.startTime === null || st.now() === null) return null;
+          return (st.now() - st.startTime) * st.rate;
+        },
+        reschedule() {
+          if (st.timer) { timers.delete(st.timer); st.timer = 0; }
+          if (st.state !== 'running') return;
+          const end = st.end();
+          if (!Number.isFinite(end)) return;
+          const left = st.rate > 0 ? (end - st.current()) / st.rate : st.rate < 0 ? st.current() / -st.rate : Infinity;
+          if (!Number.isFinite(left)) return;
+          st.timer = addTimer(() => { st.timer = 0; st.finishNow(false); }, Math.max(0, left), [], false);
+        },
+        finishNow(explicit) {
+          if (st.state === 'finished' || st.state === 'idle') return;
+          const limit = st.rate >= 0 ? st.end() : 0;
+          // Its time holds at the end (Web Animations §4.4.14).
+          st.startTime = st.now() === null ? null : st.now() - limit / (st.rate || 1);
+          st.hold = limit;
+          st.state = 'finished';
+          st.pending = false;
+          liveAnimations.delete(self);
+          // The promise settles now; the event is a task of its own.
+          resolveFinished(self);
+          const ev = new AnimationPlaybackEvent('finish', { currentTime: self.currentTime, timelineTime: st.now() });
+          addTimer(() => self.dispatchEvent(ev), 0, [], false);
+          void explicit;
+        },
+        // `onfinish`/`oncancel`/`onremove` are event handlers: listeners
+        // in the order they were first set.
+        handler(type, f) {
+          const key = 'on' + type;
+          st[key] = typeof f === 'function' ? f : null;
+          if (st[key] && !st['h' + type]) {
+            st['h' + type] = true;
+            attrHandled.add(self);
+            ET.addEventListener.call(self, type, (e) => { if (typeof st[key] === 'function') return st[key].call(self, e); });
+          }
+        },
+        // A play or pause is pending until the next frame (`ready`).
+        settle() {
+          st.pending = true;
+          st.newReady();
+          addTimer(() => { st.pending = false; st.resolveReady(); }, 16, [], false);
+        },
+      };
+      animationState.set(this, st);
+      st.newFinished();
+      st.newReady();
+      st.resolveReady = () => resolveReady(self);
+      resolveReady(this);
+      st.rejectFinished = (e) => rejectFinished(e);
+      this.effect = effect;
+    }
+    get id() { return animationState.get(this).id; }
+    set id(v) { animationState.get(this).id = String(v); }
+    get effect() { return animationState.get(this).effect; }
+    set effect(e) {
+      const st = animationState.get(this);
+      if (st.effect && EFFECT.has(st.effect)) EFFECT.get(st.effect).animation = null;
+      st.effect = e || null;
+      if (st.effect && EFFECT.has(st.effect)) EFFECT.get(st.effect).animation = this;
+      st.reschedule();
+    }
+    get timeline() { return animationState.get(this).timeline; }
+    set timeline(t) { animationState.get(this).timeline = t; }
+    get startTime() { return animationState.get(this).startTime; }
+    set startTime(v) { const st = animationState.get(this); st.startTime = v === null ? null : Number(v); st.hold = null; if (v !== null && st.state !== 'finished') st.state = 'running'; st.reschedule(); }
+    get currentTime() { return animationState.get(this).current(); }
+    set currentTime(v) {
+      const st = animationState.get(this);
+      if (v === null) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': currentTime may not be changed from resolved to unresolved");
+      if (st.state === 'paused' || st.state === 'idle') st.hold = Number(v);
+      else { st.hold = null; st.startTime = st.now() - Number(v) / (st.rate || 1); }
+      if (st.state === 'finished' && Number(v) < st.end()) { st.state = 'running'; liveAnimations.add(this); st.newFinished(); }
+      st.reschedule();
+    }
+    get playbackRate() { return animationState.get(this).rate; }
+    set playbackRate(v) { const st = animationState.get(this); const c = st.current(); st.rate = Number(v); if (c !== null && st.state === 'running') st.startTime = st.now() - c / (st.rate || 1); st.reschedule(); }
+    updatePlaybackRate(v) { this.playbackRate = v; }
+    get playState() { return animationState.get(this).state; }
+    get replaceState() { return 'active'; }
+    get pending() { return animationState.get(this).pending; }
+    get ready() { return animationState.get(this).ready; }
+    get finished() { return animationState.get(this).finished; }
+    get onfinish() { return animationState.get(this).onfinish; }
+    set onfinish(f) { animationState.get(this).handler('finish', f); }
+    get oncancel() { return animationState.get(this).oncancel; }
+    set oncancel(f) { animationState.get(this).handler('cancel', f); }
+    get onremove() { return animationState.get(this).onremove; }
+    set onremove(f) { animationState.get(this).handler('remove', f); }
+    play() {
+      const st = animationState.get(this);
+      const end = st.end();
+      let c = st.current();
+      if (st.state === 'finished' || c === null || (st.rate >= 0 && c >= end) || (st.rate < 0 && c <= 0)) {
+        c = st.rate >= 0 ? 0 : end;
+        if (st.state === 'finished') st.newFinished();
+      }
+      st.hold = null;
+      st.startTime = st.now() === null ? null : st.now() - c / (st.rate || 1);
+      st.state = 'running';
+      liveAnimations.add(this);
+      st.settle();
+      st.reschedule();
+    }
+    pause() {
+      const st = animationState.get(this);
+      if (st.state === 'paused') return;
+      const c = st.current();
+      st.hold = c === null ? (st.rate >= 0 ? 0 : st.end()) : c;
+      st.startTime = null;
+      st.state = 'paused';
+      liveAnimations.add(this);
+      st.settle();
+      st.reschedule();
+    }
+    finish() {
+      const st = animationState.get(this);
+      if (st.rate === 0 || (st.rate > 0 && !Number.isFinite(st.end()))) throw domError('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with an infinite target effect end.");
+      if (st.state === 'idle' || st.state === 'paused') st.state = 'running';
+      st.finishNow(true);
+    }
+    cancel() {
+      const st = animationState.get(this);
+      if (st.state === 'idle') return;
+      if (st.timer) { timers.delete(st.timer); st.timer = 0; }
+      st.state = 'idle';
+      st.startTime = null;
+      st.hold = null;
+      liveAnimations.delete(this);
+      st.rejectFinished(domError('AbortError', 'The user aborted a request.'));
+      st.newFinished();
+      const ev = new AnimationPlaybackEvent('cancel', { currentTime: null, timelineTime: st.now() });
+      addTimer(() => this.dispatchEvent(ev), 0, [], false);
+    }
+    reverse() { const st = animationState.get(this); const c = st.current(); st.rate = -st.rate; if (c !== null) st.hold = c; st.startTime = null; st.state = 'paused'; this.play(); }
+    persist() {}
+    commitStyles() {}
+  }
+  for (const C of [AnimationEffect, KeyframeEffect, Animation]) idl(C);
+  // getAnimations(): the animations playing or paused whose effect's
+  // target is in `root` (an element, its subtree, or a document).
+  function animationsIn(root, subtree) {
+    const out = [];
+    for (const a of liveAnimations) {
+      const e = a.effect && EFFECT.get(a.effect);
+      const t = e && e.target;
+      if (!t) continue;
+      if (t === root || (subtree && typeof root.contains === 'function' && root.contains(t)) || (isDocumentV(root) && t.isConnected && t.ownerDocument === root)) out.push(a);
+    }
+    return out.sort((x, y) => animationState.get(x).seq - animationState.get(y).seq);
+  }
 
   // Web Storage (HTML §12.2): in memory per page, like a fresh profile.
   // A Proxy makes `storage.key = v` / `storage.key` / `delete` behave as
@@ -5964,12 +6864,15 @@
 
   // Timers run on virtual time (like Chrome's --virtual-time-budget): the
   // host advances the clock to each due timer in order.
-  let vnow = 0;
+  let vnow = joined ? world.now() : 0;
   let seq = 0;
+  let realmClosed = false; // a frame realm whose frame was removed (ADR-0070)
   let nesting = 0;
   const timers = new Map();
   function addTimer(fn, delay, args, repeat) {
     if (typeof fn !== 'function') { const src = String(fn); fn = () => (0, eval)(src); }
+    // A frame realm's clock is the page's (ADR-0070).
+    if (joined) { if (realmClosed) return ++seq; vnow = Math.max(vnow, world.now()); }
     delay = Math.max(0, Number(delay) || 0);
     if (nesting >= 5 && delay < 4) delay = 4; // HTML timer nesting clamp
     const id = ++seq;
@@ -6009,6 +6912,25 @@
   };
   const VIEWS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'DataView'];
   const cloneError = (what) => domError('DataCloneError', `Failed to execute 'postMessage': ${what} could not be cloned.`);
+  // A typed array's [[TypedArrayName]] (undefined for a DataView), and
+  // a value's class as its realm's built-ins would tell it.
+  const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+  const tagOf = (v) => { try { return ArrayBuffer.isView(v) ? typedArrayTag.call(v) : undefined; } catch (e) { return undefined; } };
+  const cloneBrands = {
+    Date: (v) => Date.prototype.getTime.call(v),
+    RegExp: (v) => Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(v),
+    Map: (v) => Map.prototype.has.call(v),
+    Set: (v) => Set.prototype.has.call(v),
+    WeakMap: (v) => WeakMap.prototype.has.call(v, {}),
+    WeakSet: (v) => WeakSet.prototype.has.call(v, {}),
+    ArrayBuffer: (v) => Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(v),
+    Promise: (v) => { if (Object.prototype.toString.call(v) !== '[object Promise]') throw new TypeError(); },
+    Error: (v) => { if (Object.prototype.toString.call(v) !== '[object Error]') throw new TypeError(); },
+    Boolean: (v) => Boolean.prototype.valueOf.call(v),
+    Number: (v) => Number.prototype.valueOf.call(v),
+    String: (v) => String.prototype.valueOf.call(v),
+  };
+  const isBuiltin = (v, ...names) => names.some((n) => { try { cloneBrands[n](v); return true; } catch (e) { return false; } });
   function ser(v, seen, ports) {
     switch (typeof v) {
       case 'undefined': return { $: 'u' };
@@ -6026,24 +6948,26 @@
       if (k < 0) throw cloneError('A MessagePort');
       return { $: 'p', i: k };
     }
-    if (typeof Node !== 'undefined' && v instanceof Node) throw cloneError('A DOM node');
-    if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) throw cloneError(Object.prototype.toString.call(v));
+    if (typeof Node !== 'undefined' && (v instanceof Node || isNodeV(v))) throw cloneError('A DOM node');
+    if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || (world && isBuiltin(v, 'Promise', 'WeakMap', 'WeakSet'))) throw cloneError(Object.prototype.toString.call(v));
     const i = seen.size;
     seen.set(v, i);
     const rec = (x) => ser(x, seen, ports);
     if (Array.isArray(v)) return { $: 'a', i, v: Array.from(v, rec) };
-    if (v instanceof Date) return { $: 'd', i, v: v.getTime() };
-    if (v instanceof RegExp) return { $: 're', i, s: v.source, f: v.flags };
-    if (v instanceof Map) return { $: 'm', i, v: Array.from(v, ([k, x]) => [rec(k), rec(x)]) };
-    if (v instanceof Set) return { $: 's', i, v: Array.from(v, rec) };
-    if (v instanceof ArrayBuffer) return { $: 'ab', i, v: bytesToStr(new Uint8Array(v)) };
+    // Objects of another realm (a same-origin frame's, ADR-0070) by
+    // their brand, as `instanceof` sees only this realm's.
+    if (v instanceof Date || (world && isBuiltin(v, 'Date'))) return { $: 'd', i, v: Date.prototype.getTime.call(v) };
+    if (v instanceof RegExp || (world && isBuiltin(v, 'RegExp'))) return { $: 're', i, s: v.source, f: v.flags };
+    if (v instanceof Map || (world && isBuiltin(v, 'Map'))) return { $: 'm', i, v: Array.from(Map.prototype.entries.call(v), ([k, x]) => [rec(k), rec(x)]) };
+    if (v instanceof Set || (world && isBuiltin(v, 'Set'))) return { $: 's', i, v: Array.from(Set.prototype.values.call(v), rec) };
+    if (v instanceof ArrayBuffer || (world && isBuiltin(v, 'ArrayBuffer'))) return { $: 'ab', i, v: bytesToStr(new Uint8Array(v)) };
     if (ArrayBuffer.isView(v)) {
-      const t = VIEWS.find((n) => g[n] && v instanceof g[n]) || 'Uint8Array';
+      const t = VIEWS.find((n) => g[n] && (v instanceof g[n] || tagOf(v) === n)) || (tagOf(v) === undefined ? 'DataView' : 'Uint8Array');
       return { $: 'tv', i, t, b: rec(v.buffer), o: v.byteOffset, l: t === 'DataView' ? v.byteLength : v.length };
     }
     if (v instanceof Blob) return { $: 'bl', i, v: bytesToStr(v.__bytes), t: v.type, n: v instanceof File ? v.name : null };
-    if (v instanceof Error) return { $: 'e', i, n: v.name, m: v.message, s: v.stack };
-    if (v instanceof Boolean || v instanceof Number || v instanceof String) return { $: 'w', i, v: rec(v.valueOf()) };
+    if (v instanceof Error || (world && isBuiltin(v, 'Error'))) return { $: 'e', i, n: v.name, m: v.message, s: v.stack };
+    if (v instanceof Boolean || v instanceof Number || v instanceof String || (world && isBuiltin(v, 'Boolean', 'Number', 'String'))) return { $: 'w', i, v: rec(v.valueOf()) };
     const o = {};
     for (const k of Object.keys(v)) o[k] = rec(v[k]);
     return { $: 'o', i, v: o };
@@ -6264,7 +7188,29 @@
       get document() { throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.'); },
     };
     w.window = w.self = w;
-    w.parent = w.top = kind === 'parent' ? w : g.top;
+    w.parent = w.top = kind === 'parent' || kind === 'popup' || kind === 'opener' ? w : g.top;
+    // A window this one opened (a tab, `kind` popup) or this one's opener:
+    // top-level windows of their own, on other threads (popup.rs).
+    if (kind === 'popup' || kind === 'opener') {
+      let blank = null;
+      Object.defineProperties(w, {
+        closed: { get: () => H(kind === 'popup' ? 'popupClosed' : 'openerClosed', id), enumerable: true },
+        close: { value: () => { if (kind === 'popup') H('popupClose', id); }, writable: true },
+        location: {
+          get() { throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.'); },
+          set(v) { const u = H('resolve', String(v)); if (kind === 'popup' && u) H('popupNavigate', id, u); },
+        },
+        // Until its document arrives, a new window shows its initial
+        // about:blank, which is this document's origin (HTML §7.3.1.2).
+        document: {
+          get() {
+            if (kind === 'popup' && !H('popupBound', id)) return blank || (blank = document.implementation.createHTMLDocument(''));
+            throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.');
+          },
+        },
+        opener: { get: () => (kind === 'popup' ? g : null), enumerable: true },
+      });
+    }
     // The parent's other frames, by name (`parent.frames[name]`).
     w.frames = kind !== 'parent' ? w : new Proxy(w, {
       get(t, k) { return typeof k === 'string' && !(k in t) && !/^\d+$/.test(k) ? remoteWindow('sibling', k) : t[k]; },
@@ -6285,6 +7231,7 @@
     // `self`, `window` and (for frames) `frames` are the proxy itself.
     w.window = w.self = proxy;
     if (kind !== 'parent') w.frames = proxy;
+    if (kind === 'popup' || kind === 'opener') w.parent = w.top = proxy;
     remoteWindows.set(key, proxy);
     return proxy;
   }
@@ -6313,60 +7260,55 @@
     try { return new URL(String(H('resolve', src) || src)).origin === g.origin; } catch (e) { return false; }
   }
   const framed = H('framed');
-  const parentWindow = framed ? remoteWindow('parent', 0) : g;
+  const parentWindow = joined ? joined.parent : framed ? remoteWindow('parent', 0) : g;
+  // postMessage to this window, from this window or another realm's
+  // (same-origin frames, ADR-0070): `source` is the caller's window.
   function postToSelf(data, targetOrigin, transfer) {
     const copy = clone(data);
-    const origin = location.origin;
+    const source = incumbent();
+    let origin = location.origin;
+    try { origin = source.origin; } catch (e) { /* this window's */ }
     const ports = transferredPorts(transfer !== undefined ? transfer : targetOrigin);
-    addTimer(() => ET.dispatchEvent.call(g, new MessageEvent('message', { data: copy, origin, source: g, ports })), 0, [], false);
+    addTimer(() => ET.dispatchEvent.call(g, new MessageEvent('message', { data: copy, origin, source, ports })), 0, [], false);
   }
   // A blank frame (no `src`, or about:blank) is same-origin and its window
-  // is reachable at once (HTML §7.3.1): a realm of its own, so its
-  // `Array`, `JSON`, `eval`… are not the page's (pages take pristine
-  // built-ins from one, and compare `frame.Array !== Array`), with an
-  // empty document and this page's Web APIs as they were before its
-  // scripts ran (`platformGlobals`, taken when the prelude ends; the
-  // interfaces' prototypes are shared with the page). The frame's
-  // document is not rendered.
+  // is reachable at once (HTML §7.3.1). With V8 it is a window of its own
+  // (`realmFrameWindow` below, ADR-0070). Under QuickJS (ADR-0022), and
+  // with V8 only when the page has made too many realms, it is a stand-in:
+  // a realm with its own `Array`, `JSON`, `eval`… (pages take pristine
+  // built-ins from one, and compare `frame.Array !== Array`), an empty
+  // document and this page's Web APIs as they were before its scripts ran
+  // (`platformGlobals`, taken when the prelude ends; the interfaces'
+  // prototypes are shared with the page).
   let platformGlobals = [];
   let nativeToString = null; // set when the prelude ends
-  const blankWindows = new WeakMap(); // el → [window, the adopted document's id or null]
+  const blankWindows = new WeakMap(); // el → its stand-in window
   const blankFrame = (el) => !aHas(el, 'srcdoc') && /^(about:blank)?$/i.test((aGet(el, 'src') || '').trim());
-  // A same-origin frame whose document this page's scripts reach
-  // (ADR-0070): [document id, URL] when the engine has put the frame's
-  // document into this tree (V8 only), else null.
+  // A same-origin frame whose document the engine has put into this tree
+  // (ADR-0070, V8 only): [document id, URL, whether its scripts are this
+  // runtime's to run], else null.
   const adoptedFrame = (el) => (frameAccess ? H('frameDoc', nid(el)) : null);
-  // The window of a blank frame, or of an adopted same-origin frame
-  // (`adopted`: [document id, URL]), whose document is the frame's own.
-  function blankWindow(el, adopted) {
-    const key = adopted ? adopted[0] : null;
+  // The stand-in window of a blank frame (see above).
+  function blankWindow(el) {
     const known = blankWindows.get(el);
-    if (known && known[1] === key) return known[0];
+    if (known) return known;
     // With no realm ready (a script may take only a few at a time), the
     // window is an object with the page's own built-ins.
     const w = (newRealm && newRealm()) || {};
     delete w[Symbol.toStringTag];
-    let doc, loc, href = 'about:blank';
+    const href = 'about:blank';
     const navigate = (u) => aSet(el, 'src', String(u));
-    if (adopted) {
-      doc = wrap(adopted[0]);
-      href = adopted[1];
-      const u = new URL(href);
-      loc = { ancestorOrigins: [], assign: navigate, replace: navigate, reload() {}, toString: () => href, get href() { return href; }, set href(v) { navigate(v); } };
-      for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) Object.defineProperty(loc, k, { get: () => u[k], set(v) { const n = new URL(href); n[k] = v; navigate(n.href); }, enumerable: true });
-    } else {
-      doc = document.implementation.createHTMLDocument('');
-      for (const t of doc.querySelectorAll('title')) t.remove();
-      loc = {
-        protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
-        get href() { return 'about:blank'; },
-        set href(u) { navigate(u); },
-        assign: navigate,
-        replace: navigate,
-        reload() {},
-        toString() { return 'about:blank'; },
-      };
-    }
+    const doc = document.implementation.createHTMLDocument('');
+    for (const t of doc.querySelectorAll('title')) t.remove();
+    const loc = {
+      protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
+      get href() { return 'about:blank'; },
+      set href(u) { navigate(u); },
+      assign: navigate,
+      replace: navigate,
+      reload() {},
+      toString() { return 'about:blank'; },
+    };
     const own = {
       window: w, self: w, frames: w, parent: g, top: g.top, frameElement: el, document: doc, location: loc, length: 0, closed: false, opener: null,
       name: aGet(el, 'name') || '', event: undefined,
@@ -6387,27 +7329,87 @@
       Object.defineProperty(doc, k, { get: () => v, set(u) { if (k === 'location') loc.href = u; }, configurable: true });
     }
     liveDocuments.add(doc);
-    blankWindows.set(el, [w, key]);
+    blankWindows.set(el, w);
     return w;
   }
   // The frame's window and document as script reaches them: a blank or
   // adopted same-origin frame's own, else (another origin, or a frame
   // with scripts of its own) the proxy of ADR-0011, with no document.
   function frameWindow(el) {
+    if (world) return realmFrameWindow(el);
     if (!el.isConnected) {
       blankWindows.delete(el); // a frame put back in gets a new window
       return null;
     }
-    const adopted = adoptedFrame(el);
-    if (adopted) return blankWindow(el, adopted);
     return (blankFrame(el) && blankWindow(el)) || remoteWindow('frame', nid(el));
   }
+  // With V8 (ADR-0070), a same-origin frame's window is a realm of this
+  // runtime booted with this prelude, so it has its own `document`,
+  // `location`, `navigator`, timers and interfaces, as in Chrome: for a
+  // blank frame, bound to a new blank document; for a frame whose
+  // document the engine put into this tree, to that document.
+  const frameRealms = new WeakMap(); // <iframe> → its realm (see `realmApi`)
+  function realmFrameWindow(el) {
+    const known = frameRealms.get(el);
+    if (!el.isConnected || !liveDocument(nRoot(el, true))) {
+      if (known) closeRealm(el, known);
+      return null;
+    }
+    const adopted = adoptedFrame(el);
+    const key = adopted ? adopted[0] : blankFrame(el) ? 'blank' : null;
+    if (known && !known.closed && known.docKey === key) return known.g;
+    if (known) closeRealm(el, known);
+    if (key === null) return remoteWindow('frame', nid(el));
+    const r = startRealm(el, adopted, false);
+    if (!r) return key === 'blank' ? blankWindow(el) : remoteWindow('frame', nid(el));
+    r.docKey = key;
+    return r.g;
+  }
+  // Boots a realm for `el`'s window; `adopted` is [document, URL] for a
+  // held document, else the realm gets a blank one. With `scripts`, the
+  // realm runs the document's scripts and its load (see `__realmLoad`).
+  function startRealm(el, adopted, scripts) {
+    const w = newRealm && newRealm();
+    if (!w) return null;
+    const made = H('realmNew', nid(el), adopted ? adopted[0] : null, adopted ? adopted[1] : 'about:blank');
+    if (!made) return null;
+    try {
+      bootRealm(w, made[0], { world, key: made[0], parent: g, frameElement: el, scripts });
+    } catch (e) {
+      reportError(e);
+      return null;
+    }
+    const r = world.realms.get(made[0]);
+    if (!r) return null;
+    frameRealms.set(el, r);
+    childRealms.add(r);
+    liveDocuments.add(r.g.document);
+    return r;
+  }
+  function closeRealm(el, r) {
+    frameRealms.delete(el); // a frame put back in gets a new window
+    childRealms.delete(r);
+    r.close();
+  }
+  // After a change to the tree: the windows of frames no longer in a
+  // live document are closed (HTML §7.3.3 "destroy a child navigable").
+  function closeRemovedRealms() {
+    for (const r of childRealms) {
+      const el = r.frameElement;
+      if (!el.isConnected || !liveDocument(nRoot(el, true))) closeRealm(el, r);
+    }
+  }
+  // Whether `d` is the document of a live window: this one's, or a frame
+  // realm's whose window is open.
+  const liveDocument = (d) => d === document || liveDocuments.has(d);
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentWindow', { get() { return frameWindow(this); }, configurable: true });
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentDocument', {
     get() {
+      if (world) {
+        const w = realmFrameWindow(this);
+        return w && frameRealms.get(this) ? w.document : null;
+      }
       if (!this.isConnected) return null;
-      const adopted = adoptedFrame(this);
-      if (adopted) return blankWindow(this, adopted).document;
       return blankFrame(this) ? (blankWindow(this) || {}).document || null : null;
     },
     configurable: true,
@@ -6532,7 +7534,7 @@
     constructor(form, submitter) {
       this[FD] = [];
       if (form === undefined) return;
-      if (!(form instanceof Element) || form.localName !== 'form') throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+      if (!isElementV(form) || form.localName !== 'form') throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
       if (submitter !== undefined && submitter !== null && submitter.form !== form) throw domError('NotFoundError', "Failed to construct 'FormData': The specified element is not owned by this form element");
       this[FD] = formEntries(form, submitter);
     }
@@ -7723,7 +8725,7 @@
       return w.promise;
     }
     upgrade(root) {
-      if (!(root instanceof Node)) throw new TypeError("Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.");
+      if (!isNodeV(root)) throw new TypeError("Failed to execute 'upgrade' on 'CustomElementRegistry': parameter 1 is not of type 'Node'.");
       ceUpgradeTree(root);
     }
   }
@@ -7965,9 +8967,13 @@
     adoptedLists.set(scope, arr);
     pushAdopted(scope);
   }
+  // A sheet whose rules script changed restyles what uses it: the
+  // documents and shadow roots that adopted it, or its <style> element
+  // (a <link>'s sheet keeps its text: its URLs are relative to it).
   function resyncAdopters(sh) {
     const st = sheetState.get(sh);
     if (st.adopters) for (const scope of st.adopters) pushAdopted(scope);
+    else if (st.owner && typeof st.source === 'string' && nid(st.owner) !== undefined) H('sheetOverride', nid(st.owner), sheetText(sh));
   }
   Object.defineProperty(Document.prototype, 'adoptedStyleSheets', {
     get() { return adoptedOf(this); },
@@ -8184,11 +9190,11 @@
   }
   Object.assign(Document.prototype, {
     createTreeWalker(root, whatToShow = 0xFFFFFFFF, filter = null) {
-      if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
+      if (!isNodeV(root)) throw new TypeError("Failed to execute 'createTreeWalker' on 'Document': parameter 1 is not of type 'Node'.");
       return new TreeWalker(root, whatToShow, filter);
     },
     createNodeIterator(root, whatToShow = 0xFFFFFFFF, filter = null) {
-      if (!(root instanceof Node)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
+      if (!isNodeV(root)) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
       return new NodeIterator(root, whatToShow, filter);
     },
     // One document per window: importing is cloning; adopting detaches.
@@ -8292,7 +9298,7 @@
       this.__weak = mkWeak(this);
     }
     observe(target) {
-      if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+      if (!isElementV(target)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
       observeTarget(this, target);
     }
     unobserve(target) { unobserveTarget(this, target); }
@@ -8335,7 +9341,7 @@
       this.thresholds = Object.freeze(t.map(Number).sort((a, b) => a - b));
     }
     observe(target) {
-      if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
+      if (!isElementV(target)) throw new TypeError("Failed to execute 'observe' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
       observeTarget(this, target);
     }
     unobserve(target) { unobserveTarget(this, target); }
@@ -9494,7 +10500,7 @@
 
   const props = {
     crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, NodeList, RadioNodeList, HTMLCollection, HTMLFormControlsCollection, WebSocket, CloseEvent, EventSource, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
-    window: g, self: g, top: framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
+    window: g, self: g, top: joined ? parentWindow.top : framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
     MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,
     indexedDB, IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
@@ -9502,9 +10508,11 @@
     AnimationEvent, TransitionEvent, PageTransitionEvent, HashChangeEvent, PopStateEvent, StorageEvent, SubmitEvent, FormDataEvent, ToggleEvent,
     BeforeUnloadEvent, CompositionEvent, SecurityPolicyViolationEvent, GamepadEvent, DeviceOrientationEvent, DataTransfer, ClipboardEvent,
     WheelEvent, DragEvent, Touch, TouchEvent, ElementInternals, CustomStateSet, ShadowRoot, HTMLSlotElement, DOMImplementation,
-    frameElement: null,
+    frameElement: joined ? joined.frameElement : null,
     name: H('windowName'),
-    document, location, navigator, console, PromiseRejectionEvent, Performance, PerformanceEntry, Storage, localStorage, sessionStorage, MimeType, Plugin, PluginArray, MimeTypeArray,
+    document, location, navigator, console, PromiseRejectionEvent, Performance, PerformanceEntry, PerformanceResourceTiming,
+    PermissionsPolicy, FeaturePolicy: PermissionsPolicy, AnimationTimeline, DocumentTimeline, Animation, AnimationEffect, KeyframeEffect,
+    AnimationPlaybackEvent, Storage, localStorage, sessionStorage, MimeType, Plugin, PluginArray, MimeTypeArray,
     Node, Element, HTMLElement, SVGElement, Text, Comment, CharacterData, DocumentFragment, DocumentType, Document,
     HTMLDocument, EventTarget, Event, CustomEvent, DOMTokenList,
     UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, ProgressEvent, Range, Selection,
@@ -9544,12 +10552,17 @@
       return a;
     },
     structuredClone: (v) => clone(v),
-    scrollTo() {}, scroll() {}, scrollBy() {}, alert() {}, confirm: () => false, prompt: () => null,
-    // A single-tab simplification: `open()` navigates this tab.
-    open: (u) => { if (u) navigate(u); return null; },
+    // CSSOM View §12: the viewport scrolls as the scrolling element does
+    // (the root element; instant, `behavior` ignored); a frame's root
+    // element scrolls its frame's viewport (ADR-0070).
+    scrollTo(x, y) { const r = document.documentElement; if (r) r.scrollTo(x, y); },
+    scroll(x, y) { const r = document.documentElement; if (r) r.scrollTo(x, y); },
+    scrollBy(x, y) { const r = document.documentElement; if (r) r.scrollBy(x, y); },
+    alert() {}, confirm: () => false, prompt: () => null,
+    open: (...a) => openWindow(a[0], a[1], a[2]),
     focus() {}, blur() {}, print() { H('print'); }, postMessage: postToSelf,
     getComputedStyle: (el) => {
-      if (!(el instanceof Element)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
+      if (!isElementV(el)) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
       return computedFor(el);
     },
     matchMedia: (q) => {
@@ -9567,6 +10580,16 @@
   };
   for (const [k, v] of Object.entries(props)) {
     Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: k !== 'globalThis' });
+  }
+  // `window.name` names the navigable (HTML §7.3.1.7): setting it renames
+  // it for targets, and for the window it is in when script opened that.
+  if (!isWorker) {
+    let windowName = String(props.name);
+    Object.defineProperty(g, 'name', {
+      get: () => windowName,
+      set: (v) => { windowName = String(v); if (world && joined) world.renamed = true; H('setWindowName', windowName); },
+      enumerable: true, configurable: true,
+    });
   }
   // Every interface prototype has its name as Symbol.toStringTag (Web IDL
   // §3.7.3), so `Object.prototype.toString` says `[object HTMLDivElement]`.
@@ -9608,13 +10631,20 @@
         if (p === self) continue;
         if (has.call(p, k)) return undefined;
       }
+      // Child navigables by their names (HTML §7.2.2.3), which their
+      // windows' scripts may have changed from the `<iframe name>`.
+      if ((world && world.renamed) || H('framesRenamed')) {
+        for (const f of document.querySelectorAll('iframe, frame')) {
+          if (frameName(f) === k && f.contentWindow) return f.contentWindow;
+        }
+      }
       let r;
       try { r = H('named', k); } catch (e) { return undefined; }
       if (!r) return undefined;
       const [found, frames] = r;
       if (frames.length) {
-        const w = wrap(frames[0]).contentWindow;
-        if (w) return w;
+        const f = wrap(frames[0]);
+        if (frameName(f) === k && f.contentWindow) return f.contentWindow;
       }
       if (found.length === 1) return wrap(found[0]);
       return found.length ? namedCollection(k) : undefined;
@@ -9675,7 +10705,7 @@
     // zoom), as `resize` reports.
     for (const [k, i] of [['innerWidth', 0], ['outerWidth', 0], ['innerHeight', 1], ['outerHeight', 1]]) {
       Object.defineProperty(g, k, {
-        get() { return H('viewport')[i]; },
+        get() { return joined && k.startsWith('outer') ? world.top[k] : H('viewport')[i]; },
         set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: true }); },
         enumerable: true, configurable: true,
       });
@@ -9889,7 +10919,7 @@
     screenLeft: g.screenX, screenTop: g.screenY,
     moveTo(x, y) {}, moveBy(x, y) {}, resizeTo(width, height) {}, resizeBy(x, y) {},
     captureEvents() {}, releaseEvents() {}, stop() {}, find() { return false; },
-    close() { H('log', 'warn', 'Scripts may close only the windows that were opened by them.'); },
+    close() { H('selfClose'); },
     clientInformation: navigator, webkitURL: URL,
     webkitRequestAnimationFrame: function webkitRequestAnimationFrame(callback) { return g.requestAnimationFrame(callback); },
     webkitCancelAnimationFrame: function webkitCancelAnimationFrame(handle) { return g.cancelAnimationFrame(handle); },
@@ -9897,6 +10927,12 @@
   };
   for (const [k, v] of Object.entries(small)) {
     Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: !/^[A-Z]/.test(k) });
+  }
+  // A window script opened has its opener (HTML §7.2.2.1), unless
+  // `noopener` cut it: a window on another thread.
+  if (!isWorker) {
+    const openerId = H('opener');
+    if (openerId !== null && openerId !== undefined) g.opener = remoteWindow('opener', openerId);
   }
   Object.defineProperty(g, 'constructor', { value: Window, writable: true, configurable: true, enumerable: false });
   // `length` (the number of child frames) and `event` are live.
@@ -10045,8 +11081,56 @@
     boundary(PointerEvent, 'pointerout', 'pointerleave', 'pointerover', 'pointerenter');
     boundary(MouseEvent, 'mouseout', 'mouseleave', 'mouseover', 'mouseenter');
   }
+  // The next timer due in this window's realm and its frames' (ADR-0070):
+  // [realm or null for this one, due].
+  function nextAcrossRealms() {
+    let best = null, due = ownNextDue();
+    if (world && realmKey === 0) {
+      for (const r of world.realms.values()) {
+        if (r.key === 0 || r.closed) continue;
+        const d = r.nextDue();
+        if (d !== null && (due === null || d < due)) { best = r; due = d; }
+      }
+    }
+    return [best, due];
+  }
+  function ownNextDue() {
+    let d = null;
+    for (const t of timers.values()) if (d === null || t.due < d) d = t.due;
+    return d;
+  }
+  // An <iframe> in a frame's document is that frame's window's to handle
+  // (its parent): `hook` runs there, the window made first if script had
+  // not reached it (before the <iframe> is wrapped: its wrapper is that
+  // window's). Whether it did.
+  function ownerRealm(id) {
+    if (!world) return null;
+    const owner = H('heldOwner', id);
+    const mine = joined && joined.frameElement ? nid(joined.frameElement) : null;
+    if (owner === null || owner === mine) return null;
+    const fe = wrap(owner);
+    if (!fe || !fe.contentWindow) return null;
+    return [...world.realms.values()].find((x) => x.frameElement === fe && !x.closed) || null;
+  }
+  function byOwner(id, hook) {
+    const r = ownerRealm(id);
+    if (!r || !r[hook]) return false;
+    r[hook](id);
+    return true;
+  }
   const hooks = {
-    __runNextTimer: runNextTimer,
+    __runNextTimer(limit) {
+      if (!world || world.realms.size < 2) return runNextTimer(limit);
+      const [r, due] = nextAcrossRealms();
+      if (!r) return runNextTimer(limit);
+      if (due > limit) return false;
+      r.setNow(vnow);
+      // The frame's task runs with its realm entered (its script is the
+      // incumbent one, e.g. for `postMessage`'s source).
+      const ran = realmCall ? realmCall(r.g, r.runNext, limit) : r.runNext(limit);
+      vnow = Math.max(vnow, r.now());
+      return ran;
+    },
     __transitions: runTransitions,
     __fire(type) {
       if (isWorker) return; // a worker has no document to load
@@ -10060,14 +11144,19 @@
       if (type === 'DOMContentLoaded') {
         document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
       } else if (type === 'load') {
-        // The parser's stylesheets have loaded before the window has.
+        // The parser's stylesheets have loaded before the window has, and
+        // so have those script inserted that are still connected.
         startLinkLoads(document, true);
+        for (const [el, finish] of [...linkPending]) if (linkHref(el) !== null) finish();
         docState = 'complete';
         document.dispatchEvent(new Event('readystatechange'));
         ET.dispatchEvent.call(g, new Event('load'));
         g.dispatchEvent(new Event('pageshow'));
       }
     },
+    // Whether a stylesheet a script inserted still delays the window's
+    // `load` (HTML §4.2.4): the load loop runs timers until it has loaded.
+    __loadDelayed() { for (const el of linkPending.keys()) if (linkHref(el) !== null) return true; return false; },
     __vnow: () => vnow,
     // After load the clock is the wall clock's at each task's start, so a
     // timer set by a message or input handler counts from now (ADR-0066).
@@ -10078,15 +11167,17 @@
     __devtoolsBefore: (json) => devtools.before(json),
     __devtoolsEvaluated: (json, slot, threw) => devtools.evaluated(json, slot, threw),
     // When the next timer is due (virtual ms), or null.
-    __nextDue() {
-      let d = null;
-      for (const t of timers.values()) if (d === null || t.due < d) d = t.due;
-      return d;
-    },
+    __nextDue() { return nextAcrossRealms()[1]; },
     // Trusted user input from the embedder (UI Events §3–5). Returns
     // whether the default action should happen.
     __user(kind, id, init) {
       if (kind === 'leave') { pointerHover(null, {}); ptr.x = ptr.y = null; return true; }
+      // Input at a node of a frame's document is that frame's window's
+      // (its events, its focus).
+      if (id !== null && world) {
+        const r = ownerRealm(id);
+        if (r && r.user) return r.user(kind, id, init);
+      }
       const t = id === null ? (active || document.body) : wrap(id);
       if (!t) return true;
       if (kind === 'click' || kind === 'down' || kind === 'up' || kind === 'key' || kind === 'keydown') stickyActivation = true;
@@ -10098,6 +11189,21 @@
           return hooks.__user('up', id, init);
         case 'hover':
           pointerHover(t, init);
+          return true;
+        case 'wheel': {
+          // UI Events §5.2, pixels. Chrome makes it cancelable only when a
+          // listener on its path is not passive (it waits for none other).
+          const blocking = (n) => { const a = n.__l && n.__l.wheel; return !!a && a.some((x) => !x.removed && !x.passive); };
+          let cancelable = blocking(g);
+          for (let n = t; n && !cancelable; n = n.parentNode || (n instanceof ShadowRoot ? n.host : null)) cancelable = blocking(n);
+          if (cancelable) return fire(WheelEvent, 'wheel', { composed: true, deltaMode: 0, cancelable });
+          // Nothing can cancel it: Chrome scrolls first, and the event
+          // reaches the page after (`wheeldone`), seeing the new offsets.
+          wheelQueue.push(() => fire(WheelEvent, 'wheel', { composed: true, deltaMode: 0, cancelable }));
+          return true;
+        }
+        case 'wheeldone':
+          for (const f of wheelQueue.splice(0)) f();
           return true;
         case 'move': {
           pointerHover(t, init);
@@ -10124,6 +11230,7 @@
             // Focus moves to the clicked focusable element, else to none.
             let f = t;
             while (f && !(f instanceof Element && isFocusable(f))) f = f.parentNode;
+            focusWindow();
             moveFocus(f || null);
           }
           ptr.down = t;
@@ -10158,10 +11265,11 @@
         case 'focus':
           moveFocus(t);
           return true;
+        // `input` and `change` have no view (as in Chrome).
         case 'input':
-          return fire(InputEvent, 'input', { cancelable: false });
+          return fire(InputEvent, 'input', { cancelable: false, view: null });
         case 'change':
-          return fire(Event, 'change', { cancelable: false });
+          return fire(Event, 'change', { cancelable: false, view: null });
         default:
           return true;
       }
@@ -10231,6 +11339,71 @@
     __submit(id, sub) { submitSteps(wrap(id), sub === null ? null : wrap(sub)); },
     // Fires `load` / `error` on a script element after it ran or failed.
     __scriptDone(id, ok) { wrap(id).dispatchEvent(new Event(ok ? 'load' : 'error')); },
+    // A frame finished loading: `load` at its <iframe>. A same-origin
+    // frame whose scripts are this runtime's to run (ADR-0070) first gets
+    // its window, which runs them and its own load.
+    // The document of frame `id`, held in this tree, has arrived (ADR-0070):
+    // a frame whose scripts are this runtime's to run gets its window,
+    // which parses the document and runs them as the parser reaches them.
+    // The viewports of these frames scrolled (CSSOM View §13.1 scroll
+    // steps): `scroll` at each one's document, bubbling to its window.
+    __framesScrolled(ids) {
+      if (!world) return;
+      for (const id of ids) {
+        // A frame in a frame's document: that frame's window's.
+        const owner = ownerRealm(id);
+        if (owner && owner.framesScrolled) { owner.framesScrolled([id]); continue; }
+        const fe = wrap(id);
+        const r = fe && [...world.realms.values()].find((x) => !x.closed && x.frameElement === fe);
+        if (r && r.scrolled) r.scrolled();
+      }
+    },
+    __frameReady(id) {
+      if (byOwner(id, 'frameReady')) return;
+      const el = wrap(id);
+      if (!el || !world) return;
+      const a = adoptedFrame(el);
+      if (!a || !a[2] || world.ran.has(a[0])) return;
+      world.ran.add(a[0]);
+      const known = frameRealms.get(el);
+      if (known) closeRealm(el, known);
+      const r = startRealm(el, a, true);
+      if (!r) return;
+      r.docKey = a[0];
+      r.loadPending = true;
+      r.parse();
+    },
+    // A frame finished loading: `load` at its <iframe>. A same-origin
+    // frame whose scripts are this runtime's to run (ADR-0070) first gets
+    // its window's `load` (and its scripts, if its document was not
+    // parsed here as it arrived).
+    __frameLoaded(id) {
+      if (byOwner(id, 'frameLoaded')) return;
+      const el = wrap(id);
+      if (!el) return;
+      const src = (aGet(el, 'src') || '').trim();
+      if (src && !aHas(el, 'srcdoc')) {
+        const u = H('resolve', src);
+        if (u && /^https?:/.test(u)) frameResourceEntry(u);
+      }
+      if (world) {
+        const a = adoptedFrame(el);
+        const known = frameRealms.get(el);
+        if (a && a[2] && !world.ran.has(a[0])) {
+          world.ran.add(a[0]);
+          if (known) closeRealm(el, known);
+          const r = startRealm(el, a, true);
+          if (r) {
+            r.docKey = a[0];
+            r.load();
+          }
+        } else if (known && known.loadPending && !known.closed) {
+          known.loadPending = false;
+          known.finishLoad();
+        }
+      }
+      el.dispatchEvent(new Event('load'));
+    },
     // A module script's evaluation promise (ADR-0068): its rejection is
     // reported as an uncaught error (HTML §8.1.4.2 "run a module script").
     __moduleRan() {
@@ -10706,8 +11879,11 @@
         setHTML: method(function setHTML(html) { this.innerHTML = html; }),
         moveBefore: method(function moveBefore(n, ref) { return this.insertBefore(n, ref); }),
         scrollIntoViewIfNeeded: method(function scrollIntoViewIfNeeded() { this.scrollIntoView(); }),
-        animate: method(function animate() { return makeAnimation(this); }),
-        getAnimations: method(function getAnimations() { return []; }),
+        animate: method(function animate(keyframes, options) {
+          if (arguments.length < 1) throw new TypeError("Failed to execute 'animate' on 'Element': 1 argument required, but only 0 present.");
+          return makeAnimation(this, keyframes, options);
+        }),
+        getAnimations: method(function getAnimations(opts) { return animationsIn(this, !!(opts && opts.subtree)); }),
         setPointerCapture: method(function setPointerCapture(id) { pointerCaptures.set(id, this); }),
         releasePointerCapture: method(function releasePointerCapture(id) { if (pointerCaptures.get(id) === this) pointerCaptures.delete(id); }),
         hasPointerCapture: method(function hasPointerCapture(id) { return pointerCaptures.get(id) === this; }),
@@ -10723,19 +11899,23 @@
         }
       }
       // A finished Web Animation, for code that only awaits it.
-      function makeAnimation(el) {
-        const done = Promise.resolve();
-        const a = { effect: { target: el }, playState: 'finished', currentTime: 0, startTime: 0, playbackRate: 1, pending: false, id: '',
-          finished: null, ready: done, onfinish: null, oncancel: null, onremove: null,
-          play() {}, pause() {}, cancel() {}, finish() {}, reverse() {}, persist() {}, commitStyles() {}, updatePlaybackRate() {},
-          addEventListener() {}, removeEventListener() {} };
-        a.finished = done.then(() => a);
-        setTimeout(() => { if (typeof a.onfinish === 'function') a.onfinish({ type: 'finish', target: a }); }, 0);
+      // Element.animate (Web Animations §6.4): a KeyframeEffect played
+      // on the document timeline.
+      function makeAnimation(el, keyframes, options) {
+        const a = new Animation(new KeyframeEffect(el, keyframes, options), timelineOf(document));
+        if (options && typeof options === 'object' && options.id !== undefined) a.id = options.id;
+        a.play();
         return a;
       }
       // Node.
       Object.defineProperties(Node.prototype, {
-        baseURI: accessor(function () { const b = document.querySelector('base[href]'); try { return b ? new URL(aGet(b, 'href'), location.href).href : location.href; } catch (e) { return location.href; } }),
+        // An about:blank document's base URL is its creator's (HTML §2.4.3
+        // "fallback base URL").
+        baseURI: accessor(function () {
+          const b = document.querySelector('base[href]');
+          const fallback = location.protocol === 'about:' && inheritedOrigin ? H('fallbackBase') || location.href : location.href;
+          try { return b ? new URL(aGet(b, 'href'), fallback).href : fallback; } catch (e) { return fallback; }
+        }),
         normalize: method(function normalize() {
           for (const c of [...this.childNodes]) {
             if (c.nodeType === 1) { c.normalize(); continue; }
@@ -10798,7 +11978,9 @@
         xmlStandalone: accessor(function () { return false; }, function () {}),
         rootElement: accessor(function () { return null; }),
         fullscreen: accessor(function () { return false; }),
-        fullscreenEnabled: accessor(function () { return false; }),
+        fullscreenEnabled: accessor(function () { return policyAllows('fullscreen'); }),
+        featurePolicy: accessor(function () { return policyOf(this); }),
+        timeline: accessor(function () { return timelineOf(this); }),
         fullscreenElement: accessor(function () { return null; }),
         webkitIsFullScreen: accessor(function () { return false; }),
         webkitFullscreenEnabled: accessor(function () { return false; }),
@@ -10824,7 +12006,7 @@
         captureEvents: method(function captureEvents() {}),
         releaseEvents: method(function releaseEvents() {}),
         clear: method(function clear() {}),
-        getAnimations: method(function getAnimations() { return []; }),
+        getAnimations: method(function getAnimations() { return animationsIn(this, true); }),
         moveBefore: method(function moveBefore(n, ref) { return this.insertBefore(n, ref); }),
         caretRangeFromPoint: method(function caretRangeFromPoint(x, y) {
           const el = this.elementFromPoint(x, y);
@@ -10920,7 +12102,7 @@
       Object.defineProperties(ShadowRoot.prototype, {
         getSelection: method(function getSelection() { return document.getSelection(); }),
         setHTML: method(function setHTML(h) { this.innerHTML = h; }),
-        getAnimations: method(function getAnimations() { return []; }),
+        getAnimations: method(function getAnimations() { return animationsIn(this, true); }),
         onslotchange: accessor(function () { return (this.__h && this.__h.slotchange) || null; }, function (f) { (this.__h || (this.__h = Object.create(null))).slotchange = typeof f === 'function' ? f : null; }),
       });
       // HTMLTemplateElement's declarative shadow root reflections.
@@ -10983,7 +12165,54 @@
   // reachable from the globals now (interfaces, their prototypes' methods
   // and accessors, statics, and objects like `navigator`) is recorded;
   // what pages define later prints its own source.
-  const natives = new WeakMap();
+  // Operations a page takes from another window and calls on this one's
+  // objects act on their receiver, as Web IDL's do (§3.7.6): libraries
+  // keep pristine copies of `setTimeout`, `History.prototype.pushState`
+  // or `Document.prototype.createElement` from a blank frame and call them
+  // on the page's own window, history or document (ADR-0070). Each such
+  // member checks its receiver and, when it is another window's, runs
+  // that window's own.
+  const pristine = { window: Object.create(null), history: Object.create(null), document: Object.create(null) };
+  if (world) {
+    const ownerOf = (kind, obj) => {
+      if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
+      for (const r of world.realms.values()) if (r[kind] === obj && !r.closed) return r;
+      return null;
+    };
+    const receiverAware = (f, kind, key, self) => {
+      if (typeof f !== 'function') return f;
+      pristine[kind][key] = f;
+      const name = f.name || key;
+      const w = { [name](...args) {
+        if (this !== self && this !== undefined && this !== null && world.realms.size > 1) {
+          const r = ownerOf(kind, this);
+          if (r && r.key !== realmKey && r.pristine[kind][key]) return r.pristine[kind][key].apply(this, args);
+        }
+        return f.apply(this, args);
+      } }[name];
+      Object.defineProperty(w, 'length', { value: f.length, configurable: true });
+      return w;
+    };
+    const aware = (holder, keys, kind, self) => {
+      for (const k of keys) {
+        if (typeof k !== 'string' || k === 'constructor') continue;
+        const d = Object.getOwnPropertyDescriptor(holder, k);
+        if (!d || !d.configurable) continue;
+        if ('value' in d) {
+          if (typeof d.value === 'function' && !/^[A-Z]/.test(k)) Object.defineProperty(holder, k, { ...d, value: receiverAware(d.value, kind, k, self) });
+        } else {
+          Object.defineProperty(holder, k, { ...d, get: d.get && receiverAware(d.get, kind, 'get ' + k, self), set: d.set && receiverAware(d.set, kind, 'set ' + k, self) });
+        }
+      }
+    };
+    aware(g, ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback',
+      'cancelIdleCallback', 'fetch', 'getComputedStyle', 'matchMedia', 'getSelection', 'scrollTo', 'scroll', 'scrollBy', 'open', 'postMessage'], 'window', g);
+    if (!isWorker) {
+      aware(History.prototype, Reflect.ownKeys(History.prototype), 'history', history);
+      aware(Document.prototype, Reflect.ownKeys(Document.prototype), 'document', document);
+    }
+  }
+  const natives = world ? world.natives : new WeakMap();
   const record = (f, name) => { if (typeof f === 'function' && !natives.has(f)) natives.set(f, name); };
   const recordMembers = (o) => {
     for (const k of Reflect.ownKeys(o)) {
@@ -11019,4 +12248,104 @@
     return toString;
   };
   Function.prototype.toString = nativeToString(Function.prototype.toString);
+
+  // This window among the page's realms (ADR-0070): what the others use
+  // to wrap its nodes, read their ids, run its timers and close it.
+  if (world) {
+    const api = {
+      key: realmKey, g, frameElement: joined ? joined.frameElement : null, closed: false, docKey: null,
+      window: g, history, document, pristine,
+      make: makeWrapper, nidOwn, nid: nidOwn, runInline,
+      frameLoaded: (id) => hooks.__frameLoaded(id),
+      frameReady: (id) => hooks.__frameReady(id),
+      user: (kind, id, init) => hooks.__user(kind, id, init),
+      scrolled: () => trustedEvent(Event, 'scroll', document, { bubbles: true }),
+      framesScrolled: (ids) => hooks.__framesScrolled(ids),
+      nextDue: ownNextDue,
+      runNext: runNextTimer,
+      setNow: (t) => { if (t > vnow) vnow = t; },
+      now: () => vnow,
+      close() {
+        if (api.closed) return;
+        api.closed = true;
+        realmClosed = true;
+        timers.clear();
+        for (const r of childRealms) r.close();
+        childRealms.clear();
+        H('realmClose', realmKey);
+        if (dropRealm) dropRealm(g);
+      },
+    };
+    // A frame's document whose scripts are this realm's to run: they run
+    // in document order (deferred ones after the others), then the
+    // document finishes loading (`DOMContentLoaded`, `load`).
+    const classicType = (el) => {
+      if (aHas(el, 'nomodule')) return false;
+      const t = (aGet(el, 'type') || '').trim().toLowerCase();
+      return t === '' || /^(text|application)\/(x-)?(java|ecma)script$/.test(t) || t === 'text/jscript' || t === 'text/livescript';
+    };
+    const moduleType = (el) => (aGet(el, 'type') || '').trim().toLowerCase() === 'module';
+    // Runs script element `el` of this realm's document: a classic script
+    // (inline, or fetched now), or a module script.
+    const runScript = (el) => {
+      const external = aHas(el, 'src');
+      if (moduleType(el)) {
+        const url = external ? el.src : location.href;
+        const ok = realmModule ? realmModule(g, external ? null : el.textContent, url) : false;
+        if (ok === false) { if (external) el.dispatchEvent(new Event('error')); return; }
+        if (ok && typeof ok === 'object') nativeThen.call(ok, () => { if (external) el.dispatchEvent(new Event('load')); }, (e) => reportError(e));
+        return;
+      }
+      const url = external ? el.src : location.href;
+      const text = external ? (url ? H('importScript', url) : null) : el.textContent;
+      if (text === null) { el.dispatchEvent(new Event('error')); return; }
+      const previous = H('setCurrentScript', nid(el));
+      try { realmRun(g, text, url); } catch (e) { reportError(e); } finally { H('setCurrentScript', previous); }
+      if (external) el.dispatchEvent(new Event('load'));
+    };
+    // A frame's document whose scripts are this realm's to run: parsed
+    // here from its source when the host has it, each script run as the
+    // parser reaches it (HTML §13.2.6.4.4: parser-blocking ones at once,
+    // with `document.write` writing after them; `defer` and module
+    // scripts after parsing, in order; `async` ones then), else run in
+    // document order on the document as parsed; then `DOMContentLoaded`.
+    api.parse = () => {
+      const later = [];
+      const asyncs = [];
+      if (H('realmParse')) {
+        for (let id = H('realmPump'); id !== null; id = H('realmPump')) {
+          const el = wrap(id);
+          if (!el || !(classicType(el) || moduleType(el))) continue;
+          if (moduleType(el)) { (aHas(el, 'async') ? asyncs : later).push(el); continue; }
+          if (aHas(el, 'src') && aHas(el, 'async')) { asyncs.push(el); continue; }
+          if (aHas(el, 'src') && aHas(el, 'defer')) { later.push(el); continue; }
+          H('parserPushIP');
+          runScript(el);
+          // External scripts `document.write` wrote block the parser too.
+          for (let p = H('takeParserPending'); p !== null; p = H('takeParserPending')) runScript(wrap(p));
+          H('parserPopIP');
+        }
+      } else {
+        const all = Array.from(document.querySelectorAll('script')).filter((el) => classicType(el) || moduleType(el));
+        for (const el of all) {
+          if (moduleType(el)) (aHas(el, 'async') ? asyncs : later).push(el);
+          else if (aHas(el, 'src') && aHas(el, 'async')) asyncs.push(el);
+          else if (aHas(el, 'src') && aHas(el, 'defer')) later.push(el);
+          else runScript(el);
+        }
+      }
+      hooks.__fire('interactive');
+      for (const el of later) runScript(el);
+      hooks.__fire('DOMContentLoaded');
+      for (const el of asyncs) runScript(el);
+    };
+    api.finishLoad = () => hooks.__fire('load');
+    api.load = () => {
+      api.parse();
+      api.finishLoad();
+    };
+    world.realms.set(realmKey, api);
+    if (realmKey === 0) world.now = () => vnow;
+    if (joined) Object.defineProperty(g, 'closed', { get() { return realmClosed; }, set(v) { void v; }, enumerable: true, configurable: true });
+  }
 })(globalThis);

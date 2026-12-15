@@ -195,6 +195,11 @@ fn repeat(p: &mut Parser<'_>) -> Option<BgRepeat> {
     Some((x, y))
 }
 
+/// A `<position>` (the `at` of a basic shape): as `background-position`.
+pub fn shape_position(p: &mut Parser<'_>) -> Option<BgPosition> {
+    bg_position(p)
+}
+
 /// `<bg-position>` (CSS Backgrounds 3 §3.6): one to four values.
 fn bg_position(p: &mut Parser<'_>) -> Option<BgPosition> {
     #[derive(Clone)]

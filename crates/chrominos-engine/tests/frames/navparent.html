@@ -1,0 +1,7 @@
+<!DOCTYPE html><title>navparent</title><pre id=out></pre>
+<!-- A form in a same-origin frame's document, submitted by the page,
+     targets _parent: the page is replaced by the response. -->
+<iframe name="fr_parent" src="nav-parent-held.html"></iframe>
+<script>
+document.querySelector('iframe').addEventListener('load', (e) => e.target.contentDocument.forms[0].submit());
+</script>

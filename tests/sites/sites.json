@@ -1,0 +1,16 @@
+{
+  "viewport": [1280, 800],
+  "scrolls": [0, 800],
+  "sites": [
+    { "name": "google", "url": "https://www.google.com/", "budget": null },
+    { "name": "youtube", "url": "https://www.youtube.com/", "budget": null },
+    { "name": "facebook", "url": "https://www.facebook.com/", "budget": null },
+    { "name": "instagram", "url": "https://www.instagram.com/", "budget": null },
+    { "name": "wikipedia", "url": "https://www.wikipedia.org/", "budget": null },
+    { "name": "x", "url": "https://x.com/", "budget": null },
+    { "name": "reddit", "url": "https://www.reddit.com/", "budget": null },
+    { "name": "amazon", "url": "https://www.amazon.com/", "budget": null },
+    { "name": "baidu", "url": "https://www.baidu.com/", "budget": null },
+    { "name": "bing", "url": "https://www.bing.com/", "budget": null }
+  ]
+}

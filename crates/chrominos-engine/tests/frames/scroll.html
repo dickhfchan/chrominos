@@ -1,0 +1,17 @@
+<!DOCTYPE html><html><head><title>scroll</title><style>body{margin:0} iframe{border:0;width:300px;height:150px;display:block}</style></head>
+<body><iframe src="scrollframe.html"></iframe><pre id=out></pre>
+<script>
+// A same-origin frame's document scrolls (its window's scrollTo/scrollBy,
+// its documentElement.scrollTop, the user's wheel), and its `scroll`
+// events run in its window (ADR-0070). The frame runs its script steps,
+// then the title is `ready` and the test turns the wheel over the frame
+// (100 px down at (100, 75)); 600 ms after, the frame reports where it is.
+window.flog = [];
+const f = document.querySelector('iframe');
+window.finish = () => {
+  const w = f.contentWindow;
+  flog.push('top sees frame scrollY=' + w.scrollY + ' top scrollY=' + scrollY);
+  document.getElementById('out').textContent = flog.join('\n');
+  document.title = 'done';
+};
+</script></body></html>

@@ -127,6 +127,195 @@ its form into it, and the frame navigates to the captcha URL as in
 Chrome. The recording has no captcha response, so phase 4's check of
 the captcha appearing still needs the live site.
 
+**Step 2 (2026-12-14): real windows, and frames with scripts.** Step 1
+gave a held document a stand-in window: an object of a fresh realm
+whose `navigator`, interfaces (`HTMLElement`, `Node`, `Event`…),
+`document`, `location` and timers were the parent's, with a
+`Window.prototype` of the parent's. Scripts that inspect a frame's
+window could tell it from Chrome's (`cw.navigator === navigator`,
+`cw.HTMLElement === HTMLElement`, the frame's `innerWidth` being the
+top window's, no `indexedDB`, `document.write` doing nothing, `closed`
+staying false after removal). Step 2 replaces it with the real thing,
+V8 only:
+
+* **A same-origin frame's window is a realm booted with the prelude.**
+  `__bootRealm(global, key, info)` (v8.rs) installs the natives in a
+  realm `__newRealm` made, its `__host` bound to realm `key`, and runs
+  the Intl stub and the prelude there. The window so has its own
+  `document`, `location`, `history`, `navigator`, `screen`, timers,
+  event handlers, `indexedDB` and storage objects (the same origin's
+  data), and its own copy of every interface, as in Chrome. A blank
+  frame's realm gets a new blank document (`about:blank`, the creator's
+  origin and base URL); a held document's realm is bound to it.
+  Realms are made when script first reaches the window
+  (`contentWindow`, `contentDocument`, `frames[i]`), about 5–10 ms each.
+* **The host swaps in the calling realm's state.** Each `__host` call
+  carries its realm; when it changes, `Host::enter_realm` swaps the
+  fields a window has of its own (URL, base, parser, current script,
+  import map, name, …) and `docRoot`, `documentElement`, `body`,
+  `getElementById`, named access and `document.open/write/close` work
+  on that realm's document. The frame's `innerWidth`/`innerHeight` are
+  its `<iframe>`'s content box. A frame realm's `location` navigates its
+  frame (`Navigation::Frame`). Node handles need no document: frame
+  documents are in the parent's arena.
+* **The realms share a world.** One wrapper per node, made by the realm
+  whose document the node is in (`realmOf`), so a frame's elements are
+  instances of the frame's interfaces; node ids, events' state and the
+  platform functions' native names are readable from every realm, so
+  DOM calls, `dispatchEvent`, `Function.prototype.toString` and
+  `structuredClone` work across realms. The page's realm runs the
+  frames' timers on its clock, each with its realm entered, so
+  `postMessage` gives the sender's window as `source`.
+* **Frames with scripts join.** A frame loading for a top-level page
+  that runs scripts, whose final URL is that page's origin, does not
+  run its scripts on its own thread (`JOIN_PARENT`); the page holds its
+  document as in step 1, and before the `<iframe>`'s `load` its realm
+  runs the scripts in document order (deferred, then async ones after),
+  `DOMContentLoaded` and its own `load`. Clicks in a held frame reach
+  its listeners in the page's runtime.
+* **A frame's document has style and layout of its own.** Geometry
+  and style reads on a node of a frame realm's document
+  (`getComputedStyle`, `getBoundingClientRect`, `offset*`/`client*`/
+  `scroll*`, `elementFromPoint`, the document's size) lay out a copy of
+  that document with its own sheets at its `<iframe>`'s content box
+  (`LayoutProvider::layout_frame`, read through `MappedLayout` with the
+  original nodes' ids), kept until script changes something; `matchMedia`
+  and `innerWidth`/`innerHeight` use the same box, so resizing the
+  `<iframe>` is seen at once.
+* **What a page reads of the frame's document is Chrome's:** its
+  `referrer` (the parent's URL under the `<iframe>`'s referrer policy),
+  `hasFocus()` (only when its `<iframe>` is the focused element),
+  `location.ancestorOrigins`, its navigation entry's `name`, the parent's
+  `resource` entry for the frame (`initiatorType` `iframe`),
+  `fullscreenEnabled`, `featurePolicy` and `timeline`.
+* **Operations act on their receiver.** Each realm's platform
+  functions close over that realm's state, but Web IDL operations act on
+  `this`: libraries take pristine copies from a blank frame
+  (`frame.contentWindow.History.prototype.pushState`, `setTimeout`,
+  `Document.prototype.createElement`) and call them on the page's own
+  objects, often after removing the frame. The window's timer, fetch,
+  style and scrolling functions and every `History.prototype` and
+  `Document.prototype` member check their receiver and, when it is
+  another live realm's window, history or document, run that realm's
+  own. Without it YouTube's watch page got `SecurityError` from
+  `pushState` with its own URLs (the frame's `about:blank` check ran).
+* **Removal closes the window**: `closed` becomes true, its timers stop,
+  `contentWindow` is null and a frame put back gets a new window.
+* QuickJS keeps the step-1 stand-in for blank frames and isolates every
+  `src` frame, as before.
+
+Checked against Chrome in `crates/chrominos-engine/tests/frames.rs`
+(`probe.html`: 114 facts about blank, script-less, scripted, nested and
+removed frames, messages and objects across realms; the expected lines
+are Chrome 159's, recorded over the DevTools protocol by
+`chrominos-devtools/tests/chrome_frames.rs`).
+
+Also checked: `docprobe.html` (119 facts a parent reads of a held
+frame's document and window, Chrome's in `docprobe.chrome.txt`).
+
+Also checked: navigation by target (FR-FRAME-4; `nav.html`,
+`navtop.html`, `navparent.html` and the requests their server saw,
+Chrome's in `<probe>.chrome.txt` and `<probe>.requests.txt`). A
+navigation names its navigable: the host's `navigate` op carries the
+target and the entry realm, and a form's target is the engine's to
+compute from its document (held or the page's). The engine looks for a
+name in the page's frame tree (the frames' own pages included); a
+frame's page that does not find it, or is asked for `_parent`/`_top`,
+hands the navigation to its parent (`up_targets`), which looks in its
+own tree. A load into a held frame drops the held document; the
+response is held again, with a new realm, and the `<iframe>`'s `load`
+fires. A frame's page knows its depth while it loads, so a frame's own
+frames are never left to a parent runtime that will not hold them.
+
+Frames inside held frames (`probe.html`'s `nested` lines, `nav.html`'s
+`deep*` and `nestedKeep` cases): a same-origin frame's page whose
+document the page holds loads its own frames with their scripts left to
+the page's runtime too, and reports them up (`held_events`): the page
+holds their documents under the `<iframe>`s of the held copy, which it
+finds through the frame pages' node maps (`HeldMap`, made when a copy is
+made, so a frame page's frames are renumbered when its document is
+redrawn, and `<iframe>`s script added load). Their `load` fires in the
+window of the frame they are in, after their own frames', and a frame's
+`load` waits for its frames', as Chrome's does.
+
+Scripts as the parser reaches them (`parse.html`): a frame document
+with scripts is held empty with its source; when it arrives
+(`FrameReady`), its realm parses it into the held document with the
+incremental parser of ADR-0067 rooted at the held document node,
+running each script as it is reached (`document.write` goes into that
+parse, so written scripts run), `defer` and module scripts after
+parsing and `async` ones then; module scripts run in the realm through
+`__realmModule`, with a module map per realm. The frame page's copy is
+matched to the parsed document by aligning the two parses.
+
+Input in held frames (`type.html`, `clicknest.html`): a click is
+hit-tested down through the frame pages to the innermost held document
+(each frame page's point offset by its viewport scroll) and sent to the
+page's runtime at that element, with the frame's viewport point; the
+runtime hands input at a node of a frame's document to that frame's
+realm (`ownerRealm`), so the events, `ptr` state and focus are its. A
+key in a held frame (`KeyAt`) goes to the focused field of the
+innermost focused held frame: `keydown`/`keypress` there, the edit made
+by the frame's page (its caret, selection and `maxlength`) and copied
+to the held field, `input`, `keyup`; Enter in a one-line field fires
+`change` (if edited) and submits through the scripts. A value the
+`input` listener wrote is put back into the frame's page with the caret
+at its end even when the held copy looks unchanged, and a redraw of the
+frame's copy keeps the field's focus and caret. Focus moves between
+windows through a `focus` map in the shared world: the window that had
+the focus loses its focused element (`blur`, `focusout`) and gets
+`blur`, windows in between lose theirs silently, each ancestor's
+focused element becomes the `<iframe>` on the way down, and the new
+window gets `focus`, in Chrome's order.
+
+Scrolling (`scroll.html`): a frame page's viewport scroll is how it is
+drawn in its `<iframe>` (`Painter`/`EmbedSnapshot` carry it) and how
+points in it are mapped. The wheel over a frame scrolls what it can in
+the frame, then its viewport, then chains out; frames that can scroll
+are scroll regions, so the shell asks. The runtime keeps each held
+frame's viewport scroll by `<iframe>` (`scrollY`, the frame layout's
+client rects and `elementFromPoint` use it): `scrollTo`/`scroll`/
+`scrollBy` (through the root element, as the page's own viewport is
+scrolled, FR-JS-5) and `documentElement.scrollTop` in a frame's window scroll it
+clamped to the document and report it with the element scrolls (keyed
+by the `<iframe>`), and one `scroll` fires at the document at the next
+step; the page's scroll of a held frame (the wheel) reaches the runtime
+as `FrameScroll` and fires `scroll` at the next task's scroll steps.
+`Page::wheel` over a frame sends `wheel` to the element under the
+pointer in the frame's document (the page's runtime for a held frame,
+routed to the frame's realm; the frame page's runtime otherwise); when
+no listener on its path is non-passive the event waits until the scroll
+is done (`WheelDone`), as Chrome scrolls before such an event arrives.
+
+Names and new windows (`popup.html`): `window.name` is an accessor;
+setting it reports the name (`setWindowName`): a realm's goes to the page
+by `<iframe>` (`held_names`), a frame page's own to its parent, which
+tells its runtime (`FrameName`), so targets in Rust and in script
+(`frameName`, `window[name]`) use the navigable's name rather than the
+`<iframe name>`. A target no navigable has, and `_blank`, open a new
+top-level window: `chrominos_js::popup` keeps a process-wide registry
+of such windows (name, opener context, the context showing it now), the
+page returns `PopupRequest`s for its embedder to open, navigate or close
+tabs, and the opener's proxy (`remoteWindow('popup', id)`) and the
+popup's `opener` (`remoteWindow('opener', id)`) post messages as mail to
+the other side's context. A popup is never a realm of its opener's
+runtime, even same-origin (a gap: Chrome scripts it synchronously).
+
+A cross-origin frame's messages posted while it loaded are routed after
+its `<iframe>`'s `load` (`pmorder.html`): a frame on its own thread
+hands its load over whole, and in Chrome the frame's posted-message task
+reaches the parent after a quick frame's load. A frame on its own
+thread answers `document.referrer` with the `Referer` its request was
+sent with (the probe's frame finds its parent's origin there).
+
+**What remains:** the copy laid out for a frame has
+no image sizes but those script decoded; a frame's parser does not wait for the network (its
+external scripts are fetched when reached, one at a time); a form or
+`location` change in a blank frame's window navigates the tab or
+nothing; blank frames are not painted (phase 3); a frame that navigates
+across origins is not moved between sessions (phase 3); the incumbent
+window is the realm last entered, not the caller's.
+
 ## Consequences
 * Same-origin frames no longer run in parallel with their parent: a slow
   frame script delays the parent's, as in Chrome.
@@ -136,3 +325,6 @@ the captcha appearing still needs the live site.
 * Cross-origin frames are unchanged.
 * Same-origin access works on V8 only; QuickJS builds keep the old
   isolation until QuickJS is removed.
+* Each same-origin frame window costs a prelude boot (5–10 ms) when
+  script first reaches it; a page may hold 64 live realms, after which a
+  blank frame gets the step-1 stand-in.

@@ -1,0 +1,60 @@
+<!DOCTYPE html><title>popup</title><pre id=out></pre>
+<!-- window.open with _blank and with names no frame has opens a new
+     window (a tab here) and returns its WindowProxy, across origins the
+     proxy (popup-win.html on the other origin); `noopener`/`noreferrer`
+     return null and cut the opener (and the Referer); a frame's script
+     renaming its window renames its navigable for targets. -->
+<iframe name="orig" src="popup-frame.html"></iframe>
+<iframe src="{{X}}/popup-xframe.html"></iframe>
+<script>
+const log = [];
+const seen = (w) => w === null ? 'null' : typeof w + ' closed=' + w.closed + ' length=' + w.length + ' self=' + (w.self === w) + ' top=' + (w.top === w) + ' opener=' + (() => { try { return String(w.opener === window); } catch (e) { return e.name; } })() + ' document=' + (() => { try { return typeof w.document; } catch (e) { return e.name; } })();
+const wins = {};
+const waiters = [];
+const until = (f) => new Promise((r) => { const t = () => (f() ? r() : setTimeout(t, 20)); t(); });
+const said = new Set();
+addEventListener('message', (e) => {
+  const who = Object.keys(wins).find((k) => wins[k] === e.source) || (e.source === frames[0] ? 'frame0' : e.source === frames[1] ? 'frame1' : 'other');
+  log.push('message from ' + who + ' origin=' + e.origin.replace(/\d+$/, 'P') + ': ' + e.data);
+  said.add(String(e.data).split(' ')[0] + ' ' + String(e.data).split(' ')[1]);
+});
+const framesLoaded = Promise.all([...document.querySelectorAll('iframe')].map((f) => new Promise((r) => f.addEventListener('load', r, { once: true }))));
+addEventListener('load', async () => {
+  await framesLoaded;
+  await until(() => said.has('xrenamed to'));
+  log.push('frame0 name=' + frames[0].name + ' frames.renamed=' + (frames.renamed === frames[0]) + ' frames.orig=' + typeof frames.orig);
+  wins.w1 = open('{{X}}/popup-win.html?n=1', '_blank');
+  log.push('w1 ' + seen(wins.w1));
+  wins.w2 = open('{{X}}/popup-win.html?n=2', 'pname');
+  log.push('w2 ' + seen(wins.w2) + ' same as w1=' + (wins.w2 === wins.w1));
+  log.push('w4 noopener ' + seen(open('{{X}}/popup-win.html?n=4', '_blank', 'noopener')));
+  log.push('w5 noreferrer ' + seen(open('{{X}}/popup-win.html?n=5', 'other', 'noreferrer')));
+  await until(() => said.has('hello n=1') && said.has('hello n=2'));
+  wins.w1.postMessage('ping', '*');
+  wins.w2.postMessage('ping', '{{X}}');
+  wins.w2.postMessage('not for it', location.origin);
+  await until(() => said.has('pong n=1') && said.has('pong n=2'));
+  wins.w3 = open('{{X}}/popup-win.html?n=3', 'pname');
+  log.push('w3 same as w2=' + (wins.w3 === wins.w2));
+  await until(() => said.has('hello n=3'));
+  // Targets after the frames renamed themselves.
+  const fw = open('popup-frame.html?via=open', 'renamed');
+  log.push('open renamed is frame0=' + (fw === frames[0]));
+  await until(() => said.has('frame0 via=open'));
+  const xw = open('{{X}}/popup-xframe.html?via=open', 'xrenamed');
+  log.push('open xrenamed is frame1=' + (xw === frames[1]));
+  await until(() => said.has('xrenamed via=open'));
+  const ow = open('{{X}}/popup-win.html?n=6', 'orig');
+  log.push('open orig ' + seen(ow) + ' is frame0=' + (ow === frames[0]));
+  wins.w6 = ow;
+  await until(() => said.has('hello n=6'));
+  wins.w1.close();
+  log.push('w1 closed right after close()=' + wins.w1.closed);
+  await until(() => wins.w1.closed);
+  log.push('w1 closed later=' + wins.w1.closed + ' w2 closed=' + wins.w2.closed);
+  wins.w2.close();
+  wins.w6.close();
+  await until(() => wins.w2.closed && wins.w6.closed);
+  setTimeout(() => { document.getElementById('out').textContent = log.join('\n'); document.title = 'done'; }, 300);
+});
+</script>

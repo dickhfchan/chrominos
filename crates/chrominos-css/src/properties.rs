@@ -1039,9 +1039,8 @@ pub enum PropertyValue {
     /// `clip`: `None` for `auto`, else `rect()`'s top, right, bottom and
     /// left (`None` = `auto`).
     ClipRect(Option<[Option<Length>; 4]>),
-    /// `clip-path`: `None` for `none`, else `inset()`'s top, right, bottom
-    /// and left.
-    ClipInset(Option<[LengthPercentage; 4]>),
+    /// `clip-path` (CSS Masking 1 §5.1).
+    ClipPath(crate::shapes::ClipPathValue),
     /// `caption-side`: whether the caption is below the table (`bottom`).
     CaptionBottom(bool),
     /// `aspect-ratio`: whether `auto` is given (a replaced element's own
@@ -2226,32 +2225,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             "bottom" | "block-end" => true,
             _ => return None,
         }),
-        P::ClipPath => {
-            if p.keyword("none") {
-                V::ClipInset(None)
-            } else {
-                // `inset(<length-percentage>{1,4} [round …]?)`; the other
-                // shapes are not supported (the declaration is dropped).
-                let Token::Function(name) = p.next()? else { return None };
-                if !name.eq_ignore_ascii_case("inset") {
-                    return None;
-                }
-                let mut args = crate::values::Parser::new(p.function_args());
-                let mut given = Vec::new();
-                loop {
-                    args.skip_ws();
-                    if args.is_exhausted() || args.keyword("round") || given.len() == 4 {
-                        break;
-                    }
-                    given.push(crate::values::parse_length_percentage(&mut args)?);
-                }
-                let side = |i: usize| -> Option<LengthPercentage> {
-                    // As margins: top, right (= top), bottom (= top), left (= right).
-                    given.get(i).or_else(|| given.get(if i == 3 { 1 } else { 0 })).or_else(|| given.first()).cloned()
-                };
-                V::ClipInset(Some([side(0)?, side(1)?, side(2)?, side(3)?]))
-            }
-        }
+        P::ClipPath => V::ClipPath(crate::shapes::clip_path(p)?),
         P::Clip => {
             if p.keyword("auto") {
                 V::ClipRect(None)

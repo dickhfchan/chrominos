@@ -5,7 +5,7 @@
 //! the document updated, the frame navigated).
 
 use crate::{Backend, Job, dom, network, ws};
-use chrominos_engine::{Page, PageAction};
+use chrominos_engine::{EditKey, Page, PageAction};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -387,6 +387,9 @@ impl Session {
                 let left = params["button"].as_str().is_none_or(|b| b == "left" || b == "none");
                 let clicks = params["clickCount"].as_u64().and_then(|c| u8::try_from(c).ok()).unwrap_or(1);
                 let buttons = params["buttons"].as_u64().and_then(|b| u16::try_from(b).ok()).unwrap_or(0);
+                #[allow(clippy::cast_possible_truncation)]
+                let (dx, dy) = (params["deltaX"].as_f64().unwrap_or(0.0) as f32, params["deltaY"].as_f64().unwrap_or(0.0) as f32);
+                let modifiers = modifiers(&params);
                 self.on_page_action(id, move |p| {
                     let (sx, sy) = p.viewport_scroll();
                     let (x, y) = (x + sx, y + sy);
@@ -397,8 +400,68 @@ impl Session {
                         }
                         "mouseReleased" if left => p.pointer_up(x, y),
                         "mouseMoved" => p.pointer_move(x, y, buttons),
+                        // `wheel` at the element there, then (uncanceled)
+                        // the scroll; the reply comes once both are done.
+                        "mouseWheel" => p.wheel(x, y, dx, dy, modifiers),
                         _ => PageAction::Ignored,
                     };
+                    (Ok(json!({})), action)
+                });
+            }
+            // Keys as Chrome's automation sends them: a focused text field
+            // takes text (`keyDown`/`char` with `text`) and the editing
+            // keys (`keyDown`/`rawKeyDown`); elsewhere the keys that scroll
+            // scroll the viewport. `keyUp` is part of the `keyDown`.
+            "Input.dispatchKeyEvent" => {
+                let kind = params["type"].as_str().unwrap_or_default().to_owned();
+                let key = params["key"].as_str().unwrap_or_default().to_owned();
+                let text = params["text"].as_str().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)).map(str::to_owned);
+                let shift = modifiers(&params) & 8 != 0;
+                self.on_page_action(id, move |p| (Ok(json!({})), key_event(p, &kind, &key, text, shift)));
+            }
+            // Text as an IME commits it, into the focused field.
+            "Input.insertText" => {
+                let text = params["text"].as_str().unwrap_or_default().to_owned();
+                self.on_page_action(id, move |p| {
+                    let action = if p.focused_control().is_some() && !text.is_empty() { p.edit(EditKey::Text(text)) } else { PageAction::Ignored };
+                    (Ok(json!({})), action)
+                });
+            }
+            // A scroll gesture with the mouse wheel (Chrome's default
+            // source on the desktop): the distances are the content's
+            // movement, so the page scrolls the other way; `repeatCount`
+            // repeats it.
+            "Input.synthesizeScrollGesture" => {
+                #[allow(clippy::cast_possible_truncation)]
+                let (x, y) = (params["x"].as_f64().unwrap_or(0.0) as f32, params["y"].as_f64().unwrap_or(0.0) as f32);
+                #[allow(clippy::cast_possible_truncation)]
+                let (dx, dy) = (-params["xDistance"].as_f64().unwrap_or(0.0) as f32, -params["yDistance"].as_f64().unwrap_or(0.0) as f32);
+                let times = params["repeatCount"].as_u64().unwrap_or(0).min(100) + 1;
+                self.on_page_action(id, move |p| {
+                    let mut action = PageAction::Ignored;
+                    for _ in 0..times {
+                        let (sx, sy) = p.viewport_scroll();
+                        let a = p.wheel(x + sx, y + sy, dx, dy, 0);
+                        if !matches!(a, PageAction::Ignored) {
+                            action = a;
+                        }
+                    }
+                    (Ok(json!({})), action)
+                });
+            }
+            // A tap: a press and release there, `tapCount` times.
+            "Input.synthesizeTapGesture" => {
+                #[allow(clippy::cast_possible_truncation)]
+                let (x, y) = (params["x"].as_f64().unwrap_or(0.0) as f32, params["y"].as_f64().unwrap_or(0.0) as f32);
+                let taps = params["tapCount"].as_u64().and_then(|c| u8::try_from(c).ok()).unwrap_or(1).max(1);
+                self.on_page_action(id, move |p| {
+                    let mut action = PageAction::Ignored;
+                    for n in 1..=taps {
+                        let (sx, sy) = p.viewport_scroll();
+                        p.set_click_count(n);
+                        let _ = p.pointer_down(x + sx, y + sy);
+                        action = p.pointer_up(x + sx, y + sy);
+                    }
                     (Ok(json!({})), action)
                 });
             }
@@ -506,9 +569,71 @@ fn is_setting(m: &str) -> bool {
     name.starts_with("set")
         && matches!(
             domain,
-            "Emulation" | "Network" | "Page" | "Debugger" | "Overlay" | "Target" | "Audits" | "Autofill" | "Profiler" | "Runtime" | "DOMDebugger" | "Log" | "Storage"
+            "Emulation"
+                | "Network"
+                | "Page"
+                | "Debugger"
+                | "Overlay"
+                | "Target"
+                | "Audits"
+                | "Autofill"
+                | "Profiler"
+                | "Runtime"
+                | "DOMDebugger"
+                | "Log"
+                | "Storage"
+                | "Input"
         )
         || matches!(m, "Target.setAutoAttach" | "Page.startScreencast" | "Page.stopScreencast" | "Page.addScriptToEvaluateOnNewDocument" | "Network.clearAcceptedEncodingsOverride")
+}
+
+/// The `modifiers` of an Input event: Alt 1, Ctrl 2, Meta 4, Shift 8.
+fn modifiers(params: &Value) -> u8 {
+    params["modifiers"].as_u64().and_then(|m| u8::try_from(m & 15).ok()).unwrap_or(0)
+}
+
+/// One Input.dispatchKeyEvent on the page's thread.
+fn key_event(p: &mut Page, kind: &str, key: &str, text: Option<String>, shift: bool) -> PageAction {
+    if kind == "keyUp" {
+        return PageAction::Ignored;
+    }
+    if p.focused_control().is_some() {
+        let edit = match key {
+            "Backspace" => Some(EditKey::Backspace),
+            "Delete" => Some(EditKey::Delete),
+            "ArrowLeft" => Some(EditKey::Left),
+            "ArrowRight" => Some(EditKey::Right),
+            "Home" | "ArrowUp" => Some(EditKey::Home),
+            "End" | "ArrowDown" => Some(EditKey::End),
+            "Enter" if kind != "char" => Some(EditKey::Enter),
+            _ if kind != "rawKeyDown" => text.map(EditKey::Text),
+            _ => None,
+        };
+        return match edit {
+            Some(e) if shift => p.edit_extending(e),
+            Some(e) => p.edit(e),
+            None => PageAction::Ignored,
+        };
+    }
+    if kind == "char" {
+        return PageAction::Ignored;
+    }
+    // Chrome's page step: seven eighths of the viewport, or all of it
+    // less 40 px if that is more.
+    #[allow(clippy::cast_precision_loss)]
+    let h = p.viewport().height as f32;
+    let page = (h * 0.875).max(h - 40.0);
+    let (_, y) = p.viewport_scroll();
+    let to = match key {
+        "ArrowDown" => y + 40.0,
+        "ArrowUp" => y - 40.0,
+        "PageDown" | " " if !shift => y + page,
+        "PageUp" | " " => y - page,
+        "Home" => 0.0,
+        "End" => f32::MAX,
+        _ => return PageAction::Ignored,
+    };
+    if p.scroll_viewport_to(0.0, to) { PageAction::Repaint } else { PageAction::Ignored }
 }
 
 /// Tells the front-end about the nodes from the document down to `n`:

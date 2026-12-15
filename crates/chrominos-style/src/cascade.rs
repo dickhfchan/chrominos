@@ -1062,7 +1062,7 @@ fn shadow_tree_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
             let mut sheets: Vec<Arc<Stylesheet>> = doc
                 .descendants(r)
                 .filter(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "style"))
-                .map(|n| parsed_sheet(&doc.text_content(n)))
+                .map(|n| parsed_sheet(&doc.style_sheet_text(n)))
                 .collect();
             if let Some(texts) = doc.adopted_sheets.get(&r) {
                 sheets.extend(texts.iter().map(|t| parsed_sheet(t)));
@@ -1549,6 +1549,68 @@ impl Ctx<'_> {
 
     /// A position edge as an offset from the start: `right 10px` is
     /// `calc(100% - 10px)`.
+    /// The computed `clip-path` (CSS Masking 1 §5.1): lengths absolute,
+    /// positions as offsets from the top left, `xywh()` and `rect()` as
+    /// `inset()`.
+    fn clip_path(&self, v: &chrominos_css::shapes::ClipPathValue, fs: f32) -> Option<Arc<crate::computed::ClipPath>> {
+        use crate::computed::{BasicShape as B, ClipPath, ShapeRadius as R};
+        use chrominos_css::shapes::{BasicShape as S, ClipPathValue, GeometryBox, ShapeRadius};
+        let lp = |v: &values::LengthPercentage| self.lp(v, fs);
+        let radius = |r: &ShapeRadius| match r {
+            ShapeRadius::ClosestSide => R::ClosestSide,
+            ShapeRadius::FarthestSide => R::FarthestSide,
+            ShapeRadius::Length(l) => R::Length(self.non_negative_lp(l, fs)),
+        };
+        let radii = |r: &chrominos_css::shapes::ShapeRadii| r.clone().map(|(h, v)| (self.non_negative_lp(&h, fs), self.non_negative_lp(&v, fs)));
+        let at = |a: &Option<chrominos_css::background::BgPosition>| a.as_ref().map(|p| self.bg_position(p, fs));
+        // `100% - a - b`, the far inset of an edge `a + b` from the start.
+        let rest = |parts: &[LengthPercentage]| {
+            let (mut px, mut percent) = (0.0, 100.0);
+            for p in parts {
+                match *p {
+                    LengthPercentage::Px(v) => px -= v,
+                    LengthPercentage::Percent(v) => percent -= v,
+                    LengthPercentage::Calc { px: x, percent: q } => {
+                        px -= x;
+                        percent -= q;
+                    }
+                    LengthPercentage::Expr(e) => px -= e.resolve(0.0),
+                }
+            }
+            if px == 0.0 { LengthPercentage::Percent(percent) } else { LengthPercentage::Calc { px, percent } }
+        };
+        Some(Arc::new(match v {
+            ClipPathValue::None => return None,
+            ClipPathValue::Url(u) => ClipPath::Url(Arc::from(u.as_str())),
+            ClipPathValue::Shape { shape, reference } => {
+                let shape = shape.as_ref().map(|s| match s {
+                    S::Circle { radius: r, at: a } => B::Circle { radius: radius(r), at: at(a) },
+                    S::Ellipse { rx, ry, at: a } => B::Ellipse { rx: radius(rx), ry: radius(ry), at: at(a) },
+                    S::Polygon { evenodd, points } => {
+                        B::Polygon { evenodd: *evenodd, points: points.iter().map(|(x, y)| (lp(x), lp(y))).collect() }
+                    }
+                    S::Inset { sides, radii: r } => B::Inset { sides: sides.clone().map(|v| lp(&v)), radii: radii(r) },
+                    S::Xywh { rect, radii: r } => {
+                        let [x, y, w, h] = rect.clone().map(|v| lp(&v));
+                        B::Inset { sides: [y, rest(&[x, w]), rest(&[y, h]), x], radii: radii(r) }
+                    }
+                    S::Rect { edges, radii: r } => {
+                        let [t, rr, b, l] = edges.clone().map(|e| e.map(|v| lp(&v)));
+                        let start = |e: Option<LengthPercentage>| e.unwrap_or(LengthPercentage::Percent(0.0));
+                        let end = |e: Option<LengthPercentage>| e.map_or(LengthPercentage::Percent(0.0), |v| rest(&[v]));
+                        B::Inset { sides: [start(t), end(rr), end(b), start(l)], radii: radii(r) }
+                    }
+                    S::Path { evenodd, segments } => B::Path { evenodd: *evenodd, segments: segments.clone() },
+                });
+                let reference = match (shape.is_some(), reference) {
+                    (true, Some(GeometryBox::BorderBox)) => None,
+                    (_, r) => *r,
+                };
+                ClipPath::Shape { shape, reference }
+            }
+        }))
+    }
+
     fn bg_position(&self, p: &chrominos_css::background::BgPosition, fs: f32) -> (LengthPercentage, LengthPercentage) {
         let edge = |e: &chrominos_css::background::BgEdge| {
             let v = self.lp(&e.offset, fs);
@@ -2370,7 +2432,7 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::CounterReset, V::Counters(c)) => style.counter_reset.clone_from(c),
         (P::CounterIncrement, V::Counters(c)) => style.counter_increment.clone_from(c),
         (P::CounterSet, V::Counters(c)) => style.counter_set.clone_from(c),
-        (P::ClipPath, V::ClipInset(r)) => style.clip_path = r.as_ref().map(|r| [0, 1, 2, 3].map(|i| ctx.lp(&r[i], fs))),
+        (P::ClipPath, V::ClipPath(v)) => style.clip_path = ctx.clip_path(v, fs),
         (P::Clip, V::ClipRect(r)) => style.clip = r.as_ref().map(|r| r.clone().map(|l| l.map(|l| ctx.length(&l, fs)))),
         (P::FlexDirection, V::FlexDirection(d)) => style.flex_direction = *d,
         (P::FlexWrap, V::FlexWrap(w)) => style.flex_wrap = *w,
@@ -2535,7 +2597,7 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::Inset(s) => style.inset[s as usize] = from.inset[s as usize],
         P::ZIndex => style.z_index = from.z_index,
         P::Clip => style.clip = from.clip,
-        P::ClipPath => style.clip_path = from.clip_path,
+        P::ClipPath => style.clip_path.clone_from(&from.clip_path),
         P::CaptionSide => style.caption_bottom = from.caption_bottom,
         P::AspectRatio => style.aspect_ratio = from.aspect_ratio,
         P::ColumnWidth => {

@@ -210,6 +210,13 @@ pub struct FrameDocument {
     pub root: NodeId,
     /// The frame document's URL.
     pub url: String,
+    /// Its scripts are to run in a realm of the page's runtime (ADR-0070):
+    /// they have not run.
+    pub scripts: bool,
+    /// The document's source, when the realm is to parse it (its scripts
+    /// running as the parser reaches them): the held document is empty
+    /// until then.
+    pub source: Option<std::sync::Arc<str>>,
 }
 
 /// An HTML document: the arena that owns every node.
@@ -250,6 +257,11 @@ pub struct Document {
     /// `chrome.scripting.insertCSS`, ADR-0061): author sheets that cascade
     /// before the document's own and are not in `document.styleSheets`.
     pub injected_sheets: Vec<String>,
+    /// The rules of `<style>` elements' sheets that script changed through
+    /// the CSSOM (`insertRule`, `deleteRule`, `disabled`), as CSS text the
+    /// style system uses in place of the element's text, until the text
+    /// itself changes (CSSOM §6.1).
+    pub sheet_overrides: std::collections::HashMap<NodeId, String>,
     /// Decoded images of `<img>` elements that scripts loaded after the
     /// page's own image loading (premultiplied RGBA), for the engine to
     /// paint.
@@ -325,6 +337,7 @@ impl Document {
             open_popovers: std::collections::HashSet::new(),
             adopted_sheets: std::collections::HashMap::new(),
             injected_sheets: Vec::new(),
+            sheet_overrides: std::collections::HashMap::new(),
             frame_documents: std::collections::HashMap::new(),
             option_selectedness: std::collections::HashMap::new(),
             selects_without_selection: std::collections::HashSet::new(),
@@ -735,6 +748,13 @@ impl Document {
             }
         }
         copy
+    }
+
+    /// The CSS text of `<style>` element `n`'s sheet: its text, or the
+    /// rules script gave it through the CSSOM.
+    #[must_use]
+    pub fn style_sheet_text(&self, n: NodeId) -> String {
+        self.sheet_overrides.get(&n).cloned().unwrap_or_else(|| self.text_content(n))
     }
 
     /// Creates a detached element.

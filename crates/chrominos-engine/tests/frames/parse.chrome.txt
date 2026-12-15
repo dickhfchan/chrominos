@@ -1,0 +1,17 @@
+head: body=null state=loading scripts=1
+after a: p=1 next=null cur=a
+written ran: w=true b=false
+after write: w=true
+after external write: ext=undefined
+written external: p=2 cur=parse-ext.js
+next script: ext=yes last=
+after b: p=3 ids=a,w,b
+readystatechange interactive
+defer: p=4 state=interactive
+inline module: p=4 state=interactive this=undefined
+external module: dep p=4 cur=null
+DOMContentLoaded 4 p
+readystatechange complete
+frame load complete
+page load: complete 4 p, w=true, last=c
+page load: frame Array true, mod=dep, meta=parse-mod.js

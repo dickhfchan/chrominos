@@ -32,6 +32,7 @@ pub mod media;
 pub mod parser;
 pub mod properties;
 pub mod selectors;
+pub mod shapes;
 pub mod tokenizer;
 pub mod values;
 

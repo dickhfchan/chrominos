@@ -703,6 +703,28 @@ pub enum MaskSource {
     },
     /// A gradient filling the area.
     Gradient(Gradient),
+    /// An opaque, anti-aliased fill of a path (a `clip-path` shape).
+    Path {
+        /// The outline.
+        cmds: std::sync::Arc<[PathCmd]>,
+        /// The `evenodd` fill rule (else `nonzero`).
+        evenodd: bool,
+    },
+}
+
+/// One command of a [`MaskSource::Path`], in document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathCmd {
+    /// Starts a subpath.
+    Move(f32, f32),
+    /// A straight line.
+    Line(f32, f32),
+    /// A quadratic Bézier: control point, end point.
+    Quad(f32, f32, f32, f32),
+    /// A cubic Bézier: two control points, end point.
+    Cubic(f32, f32, f32, f32, f32, f32),
+    /// Closes the subpath.
+    Close,
 }
 
 /// Fills `area` of `target` (device px) with `bitmap` tiled from `tile`;
@@ -1798,6 +1820,39 @@ impl Canvas {
             match &l.source {
                 MaskSource::Image { tile, repeat, bitmap } => {
                     fill_tiles(&mut pixmap.as_mut(), area, shift(off(tile)), *repeat, bitmap, None)
+                }
+                MaskSource::Path { cmds, evenodd } => {
+                    let (ox, oy) = (dx * k - b.x, dy * k - b.y);
+                    let t = |x: f32, y: f32| (x * k + ox, y * k + oy);
+                    let mut pb = tiny_skia::PathBuilder::new();
+                    for c in cmds.iter() {
+                        match *c {
+                            PathCmd::Move(x, y) => {
+                                let (x, y) = t(x, y);
+                                pb.move_to(x, y);
+                            }
+                            PathCmd::Line(x, y) => {
+                                let (x, y) = t(x, y);
+                                pb.line_to(x, y);
+                            }
+                            PathCmd::Quad(x1, y1, x, y) => {
+                                let ((x1, y1), (x, y)) = (t(x1, y1), t(x, y));
+                                pb.quad_to(x1, y1, x, y);
+                            }
+                            PathCmd::Cubic(x1, y1, x2, y2, x, y) => {
+                                let ((x1, y1), (x2, y2), (x, y)) = (t(x1, y1), t(x2, y2), t(x, y));
+                                pb.cubic_to(x1, y1, x2, y2, x, y);
+                            }
+                            PathCmd::Close => pb.close(),
+                        }
+                    }
+                    if let Some(path) = pb.finish() {
+                        let mut paint = tiny_skia::Paint::default();
+                        paint.set_color_rgba8(0, 0, 0, 255);
+                        paint.anti_alias = true;
+                        let rule = if *evenodd { tiny_skia::FillRule::EvenOdd } else { tiny_skia::FillRule::Winding };
+                        pixmap.fill_path(&path, &paint, rule, tiny_skia::Transform::identity(), None);
+                    }
                 }
                 MaskSource::Gradient(g) => {
                     if let (Some(shader), Some(r)) =

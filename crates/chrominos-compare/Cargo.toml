@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 chrominos-engine.workspace = true
 chrominos-html.workspace = true
+chrominos-net.workspace = true
+chrominos-devtools.workspace = true
 chrominos-gfx.workspace = true
 chrominos-gpu.workspace = true
 chrominos-text.workspace = true

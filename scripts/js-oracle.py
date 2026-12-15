@@ -10,7 +10,7 @@ crates/chrominos-js/tests/SUITE.rs compares Chrominos against. Suites:
 recorded (the Rust side then uses `common::check_async`).
 
 Suites that need layout live in crates/chrominos-engine/tests/SUITE
-(`geometry` and `computed`, FR-JS-5): the engine's test runs them through a `Page`, and
+(`geometry` and `computed`, FR-JS-5; `wrap`, FR-LAYOUT-5): the engine's test runs them through a `Page`, and
 Chrome runs them with an 800×600 viewport, the one the test uses
 (headless Chrome's window size counts 87 px of browser frame).
 

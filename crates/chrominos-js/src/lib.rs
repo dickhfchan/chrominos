@@ -46,6 +46,7 @@ mod layout;
 mod mail;
 mod modules;
 mod net;
+pub mod popup;
 #[cfg(feature = "quickjs")]
 pub mod quickjs;
 mod idb;
@@ -122,7 +123,7 @@ pub(crate) fn device_scale() -> f64 {
 }
 pub(crate) mod worker;
 
-pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
+pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, SheetLoader, TransitionStart};
 pub use mail::{clock, set_mail_waker};
 pub use worker::WorkerInit;
 
@@ -156,6 +157,11 @@ pub struct ScriptOptions {
     pub framed: bool,
     /// `window.name`: in a frame, the `<iframe>`'s `name` attribute.
     pub window_name: String,
+    /// The window this document is in, when script or a link opened it
+    /// ([`popup`]): its name and opener come from there.
+    pub popup: Option<u64>,
+    /// `document.referrer` (the `Referer` its request was sent with).
+    pub referrer: Option<String>,
     /// In a frame: the embedding page's origin (serialised). When it is
     /// the frame's own origin, `parent` offers the standard built-ins;
     /// otherwise other members throw SecurityError, as across origins.
@@ -219,6 +225,8 @@ impl Default for ScriptOptions {
             framed: false,
             parent_origin: None,
             window_name: String::new(),
+            popup: None,
+            referrer: None,
             worker: None,
             time_zone: None,
             layout: None,
@@ -235,6 +243,11 @@ impl Default for ScriptOptions {
 pub struct ScriptReport {
     /// Scripts executed (parser-inserted and dynamically inserted).
     pub scripts_run: usize,
+    /// Windows script opened, navigated or closed during the load.
+    pub popups: Vec<popup::PopupRequest>,
+    /// `window.name` set by script during the load (see
+    /// [`InputOutcome::names`]).
+    pub names: Vec<(Option<NodeId>, String)>,
     /// Uncaught errors, formatted `Name: message (frame)`.
     pub errors: Vec<String>,
     /// Console output and uncaught errors, in order.
@@ -428,6 +441,26 @@ pub(crate) fn fetch(url: &Url) -> Result<String, String> {
     }
 }
 
+/// A script fetched as Chrome requests a worker's scripts: `Accept: */*`
+/// and the request metadata Chrome sends (Fetch §3.1.7, Fetch Metadata
+/// §2): `Sec-Fetch-Dest` (`worker`, `sharedworker` or `script`),
+/// `Sec-Fetch-Mode` and `Sec-Fetch-Site`, and `Referer` under the default
+/// policy (strict-origin-when-cross-origin) for `initiator`, the document
+/// or worker asking, through the HTTP cache as other subresources go (a
+/// cached response is used without a request). A server that checks
+/// these headers answers a navigation-style
+/// request with an error (here a `400`), and the worker never starts.
+/// Returns the response's MIME type and text; a status that is not ok
+/// fails, as in [`fetch`].
+pub(crate) fn fetch_script_as(url: &Url, dest: &str, mode: &str, initiator: Option<&Url>) -> Result<(String, String), String> {
+    let sub = chrominos_net::Subresource { dest: dest.to_owned(), mode: mode.to_owned(), initiator: initiator.cloned() };
+    match chrominos_net::fetch_subresource(url, sub) {
+        Ok(r) if r.status == 0 || (200..300).contains(&r.status) => Ok((r.mime_type.clone(), r.text())),
+        Ok(r) => Err(format!("the server responded with a status of {}", r.status)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Fetches slower than this are logged.
 const SLOW_FETCH: Duration = Duration::from_millis(1500);
 
@@ -541,6 +574,25 @@ pub enum Navigation {
     Download(Url, Option<String>),
     /// `window.print()`: the browser's print preview (ADR-0049).
     Print,
+    /// A same-origin frame's window navigated itself (its `location`):
+    /// the `<iframe>` and the URL (ADR-0070).
+    Frame(NodeId, Url),
+    /// A navigation of the navigable a target name chooses (HTML §7.3.1
+    /// "rules for choosing a navigable"): `window.open(url, name)`, a link
+    /// with a `target` (or `<base target>`). `from` is the `<iframe>` of
+    /// the same-origin frame window that asked (ADR-0070), `None` for
+    /// this page's own window.
+    Targeted {
+        /// The `<iframe>` whose window asked, if not the page's.
+        from: Option<NodeId>,
+        /// The target name (`_parent`, `_top`, a frame's name…).
+        target: String,
+        /// Where to.
+        url: Url,
+        /// The `<iframe>` of the window whose script asked (HTML's entry
+        /// settings object: the request's referrer), `None` for the page's.
+        by: Option<NodeId>,
+    },
 }
 
 /// A key for [`UserInput::KeyDown`] / [`UserInput::KeyUp`].
@@ -615,6 +667,36 @@ pub enum UserInput {
         /// Viewport y.
         y: f32,
     },
+    /// A wheel turn over `target` at document position `(x, y)` by
+    /// `(dx, dy)` CSS px (UI Events §5.2): a cancelable `wheel`; the
+    /// default action (scrolling) may run unless it was canceled.
+    Wheel {
+        /// The hit element.
+        target: NodeId,
+        /// Document x.
+        x: f32,
+        /// Document y.
+        y: f32,
+        /// `deltaX`.
+        dx: f32,
+        /// `deltaY`.
+        dy: f32,
+        /// The keys held, as DevTools' `modifiers` (Alt 1, Ctrl 2,
+        /// Meta 4, Shift 8).
+        modifiers: u8,
+    },
+    /// A frame on another thread named its window `name` (script set
+    /// `window.name`): `<iframe>` `frame`'s navigable has that name now.
+    FrameName {
+        /// The `<iframe>`.
+        frame: NodeId,
+        /// Its new name.
+        name: String,
+    },
+    /// The wheel turn sent as [`UserInput::Wheel`] has scrolled what it
+    /// scrolls: its `wheel`, if no listener on its path could cancel it,
+    /// fires now, as Chrome scrolls before such an event reaches the page.
+    WheelDone,
     /// `keydown` (and `keypress` for characters and Enter) at the focused
     /// element, or the body.
     KeyDown(Key),
@@ -646,6 +728,33 @@ pub enum UserInput {
     /// The document in `<iframe>` `target` finished loading (or failed):
     /// fires `load` at the element (HTML §4.8.5 "iframe load event steps").
     FrameLoaded {
+        /// The `<iframe>` element.
+        target: NodeId,
+    },
+    /// The embedder scrolled the viewport of the frame of `<iframe>`
+    /// `frame`, whose document the page holds (ADR-0070), to `(x, y)`.
+    FrameScroll {
+        /// The `<iframe>`.
+        frame: NodeId,
+        /// Horizontal offset (CSS px).
+        x: f32,
+        /// Vertical offset (CSS px).
+        y: f32,
+    },
+    /// A key went down (`down`) or up at `target`, the focused element of
+    /// a frame's document the page holds (ADR-0070).
+    KeyAt {
+        /// The focused element.
+        target: NodeId,
+        /// The key.
+        key: Key,
+        /// Down, else up.
+        down: bool,
+    },
+    /// The document in `<iframe>` `target`, held in the page's tree, has
+    /// arrived (ADR-0070): the frame's realm parses it, running its scripts
+    /// as the parser reaches them, before the frame's `load`.
+    FrameReady {
         /// The `<iframe>` element.
         target: NodeId,
     },
@@ -683,6 +792,14 @@ pub struct InputOutcome {
     pub default_allowed: bool,
     /// Navigation script requested, if any.
     pub navigation: Option<Navigation>,
+    /// Every navigation the task asked for, in order: frames' among them
+    /// each happen ([`InputOutcome::navigation`] is the last).
+    pub navigations: Vec<Navigation>,
+    /// Windows script opened, navigated or closed (`window.open`).
+    pub popups: Vec<popup::PopupRequest>,
+    /// `window.name` set by script: this window's (`None`) or a frame
+    /// realm's (by `<iframe>`), in order.
+    pub names: Vec<(Option<NodeId>, String)>,
     /// Focus moved by script: `Some(None)` blurred everything.
     pub focus: Option<Option<NodeId>>,
     /// Whether script changed the document (it must be re-rendered).
@@ -904,7 +1021,9 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     let sources = match (&opts.worker, &base) {
         (Some(WorkerInit { module: true, .. }), _) => vec![Source::Module],
         (Some(WorkerInit { source: Some(text), .. }), _) => vec![Source::Inline(text.clone())],
-        (Some(_), Some(url)) => vec![Source::External(url.clone(), fetch(url))],
+        (Some(w), Some(url)) => {
+            vec![Source::External(url.clone(), fetch_script_as(url, "worker", "same-origin", w.owner_url.as_ref()).map(|(_, text)| text))]
+        }
         (Some(_), None) => vec![Source::Inline(String::new())],
         (None, _) => fetch_all(&doc, &runnable, base.as_ref()),
     };
@@ -942,6 +1061,16 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     host.borrow_mut().framed = opts.framed;
     host.borrow_mut().parent_origin = opts.parent_origin.clone();
     host.borrow_mut().window_name.clone_from(&opts.window_name);
+    host.borrow_mut().referrer = opts.referrer.clone().unwrap_or_default();
+    if let Some(id) = opts.popup {
+        let origin = host.borrow().base.as_ref().map_or_else(|| "null".to_owned(), |b| b.origin().ascii_serialization());
+        if let Some((name, opener)) = popup::bind(id, ctx, &origin) {
+            let mut h = host.borrow_mut();
+            h.window_name = name;
+            h.popup = Some(id);
+            h.opener = opener;
+        }
+    }
     host.borrow_mut().time_zone.clone_from(&opts.time_zone);
     host.borrow_mut().layout.clone_from(&opts.layout);
     host.borrow_mut().media.clone_from(&opts.media);
@@ -1067,6 +1196,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         run.run_async(&mut prefetched);
         run.run_imports();
         run.inject(&injections, extensions::RunAt::DocumentIdle);
+        run.await_delaying_sheets();
         if let Some(layout) = run.opts.layout.clone() {
             layout.0.before_load(&run.host.borrow().doc);
         }
@@ -1095,8 +1225,11 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     {
         let mut h = host.borrow_mut();
         report.navigation = h.navigation.take();
+        h.navigations.clear();
+        report.popups = std::mem::take(&mut h.popups);
+        report.names = std::mem::take(&mut h.names);
         report.messages = std::mem::take(&mut h.outbox);
-        report.scrolls = std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect();
+        report.scrolls = h.take_scrolls();
         h.url_change = None;
         h.focus_request = None;
         h.dirty = false;
@@ -1302,13 +1435,16 @@ impl Runner {
         let outcome = InputOutcome {
             default_allowed: allowed,
             navigation: h.navigation.take(),
+            navigations: std::mem::take(&mut h.navigations),
+            popups: std::mem::take(&mut h.popups),
+            names: std::mem::take(&mut h.names),
             focus: h.focus_request.take(),
             dom_changed: std::mem::take(&mut h.dirty),
             url: h.url_change.take(),
             fragment_scroll: std::mem::take(&mut h.fragment_scroll),
             wake_in,
             messages: std::mem::take(&mut h.outbox),
-            scrolls: std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect(),
+            scrolls: h.take_scrolls(),
             devtools: std::mem::take(&mut h.devtools_out),
         };
         let h = &mut *h;
@@ -1355,6 +1491,15 @@ impl Runner {
                         self.host.borrow_mut().ext_queue.push_back(data);
                         "__extMail()".to_owned()
                     }
+                    mail::Mail::Window { data, origin, target_origin, kind, id, .. } => {
+                        let own = self.host.borrow().base.as_ref().map(Url::origin);
+                        let allowed = target_origin == "*"
+                            || Url::parse(&target_origin).is_ok_and(|t| own.as_ref().is_some_and(|o| *o == t.origin() && o.is_tuple()));
+                        if !allowed {
+                            continue;
+                        }
+                        format!("__message({}, {}, {}, {id})", js_string(&data), js_string(&origin), js_string(&kind))
+                    }
                 };
                 self.eval_hook(&hook);
             }
@@ -1399,9 +1544,28 @@ impl Runner {
             }
             UserInput::PointerDown { target, x, y } => ("down", Some(*target), format!("{{{}}}", at(*x, *y))),
             UserInput::PointerUp { target, x, y } => ("up", Some(*target), format!("{{{}}}", at(*x, *y))),
-            UserInput::KeyDown(k) | UserInput::KeyUp(k) => (
-                if matches!(input, UserInput::KeyDown(_)) { "keydown" } else { "keyup" },
-                None,
+            UserInput::WheelDone => ("wheeldone", None, "{}".to_owned()),
+            UserInput::Wheel { target, x, y, dx, dy, modifiers: m } => (
+                "wheel",
+                Some(*target),
+                format!(
+                    "{{{},deltaX:{dx},deltaY:{dy},altKey:{},ctrlKey:{},metaKey:{},shiftKey:{}}}",
+                    at(*x, *y),
+                    m & 1 != 0,
+                    m & 2 != 0,
+                    m & 4 != 0,
+                    m & 8 != 0
+                ),
+            ),
+            UserInput::KeyDown(k) | UserInput::KeyUp(k) | UserInput::KeyAt { key: k, .. } => (
+                match input {
+                    UserInput::KeyDown(_) | UserInput::KeyAt { down: true, .. } => "keydown",
+                    _ => "keyup",
+                },
+                match input {
+                    UserInput::KeyAt { target, .. } => Some(*target),
+                    _ => None,
+                },
                 format!(
                     "{{key:{},code:{},shiftKey:{},ctrlKey:{},altKey:{},metaKey:{}}}",
                     js_string(&k.key),
@@ -1423,12 +1587,24 @@ impl Runner {
                 self.eval_hook(&format!("__fragment({})", js_string(url)));
                 return true;
             }
+            UserInput::FrameName { frame, name } => {
+                self.host.borrow_mut().frame_names.insert(*frame, name.clone());
+                return true;
+            }
+            UserInput::FrameScroll { frame, x, y } => {
+                self.host.borrow_mut().frame_scrolled_by_user(*frame, *x, *y);
+                return true;
+            }
             UserInput::DevTools(message) => {
                 self.devtools(message);
                 return true;
             }
             UserInput::FrameLoaded { target } => {
-                self.eval_hook(&format!("__scriptDone({}, true)", target.index()));
+                self.eval_hook(&format!("__frameLoaded({})", target.index()));
+                return true;
+            }
+            UserInput::FrameReady { target } => {
+                self.eval_hook(&format!("__frameReady({})", target.index()));
                 return true;
             }
             UserInput::Submit { form, submitter } => {
@@ -2002,6 +2178,11 @@ impl Runner {
     /// §8.1.7.3): `resize` and `scroll` events for what the embedder
     /// changed since the last task (a resized window, a scroll).
     fn viewport_steps(&mut self) {
+        let frames = self.host.borrow_mut().take_frame_scroll_events();
+        if !frames.is_empty() {
+            let ids = frames.iter().map(|n| n.index().to_string()).collect::<Vec<_>>().join(",");
+            self.eval_hook(&format!("__framesScrolled([{ids}])"));
+        }
         let Some((resized, scrolled, elements)) = self.host.borrow_mut().viewport_changes() else { return };
         let ids = elements.iter().map(|n| n.index().to_string()).collect::<Vec<_>>().join(",");
         self.eval_hook(&format!("__viewportSteps({resized}, {scrolled}, [{ids}])"));
@@ -2015,6 +2196,40 @@ impl Runner {
         if self.host.borrow_mut().check_transitions(due) {
             self.eval_hook("__transitions()");
         }
+    }
+
+    /// Before the window's `load`: while stylesheets a script inserted
+    /// (and the sheets they import) are still loading, the event waits
+    /// (HTML §4.2.4 "delay the load event"), and the event loop runs
+    /// meanwhile: virtual time follows the wall clock, so the timers
+    /// that come due while the sheets load run before `load`, as in
+    /// Chrome. The wait shares the load's network cap
+    /// ([`LOAD_NETWORK_WAIT`]); what is left then is taken at `load`.
+    fn await_delaying_sheets(&mut self) {
+        if self.live_clock.is_some() || self.eval_hook("__loadDelayed()") != HostValue::Bool(true) {
+            return;
+        }
+        let num = |v: HostValue| if let HostValue::Number(n) = v { Some(n) } else { None };
+        let v0 = num(self.eval_hook("__vnow()")).unwrap_or(0.0);
+        let t = Instant::now();
+        while self.load_net_waited + t.elapsed() < LOAD_NETWORK_WAIT && !self.out_of_time() {
+            let now = v0 + t.elapsed().as_secs_f64() * 1000.0;
+            self.eval_hook(&format!("__setNow({now})"));
+            self.pump_workers();
+            self.deliver_mail();
+            self.run_imports();
+            while self.report.timers_run < self.opts.max_timer_runs
+                && !self.out_of_time()
+                && self.eval_hook(&format!("__runNextTimer({now})")) == HostValue::Bool(true)
+            {
+                self.report.timers_run += 1;
+            }
+            if self.eval_hook("__loadDelayed()") != HostValue::Bool(true) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.load_net_waited += t.elapsed();
     }
 
     fn run_timers_until(&mut self, limit: f64) {
@@ -3266,9 +3481,12 @@ document.getElementById('o').textContent = out.join(' | ');
             document.getElementById('out').textContent = out.join(' ');
           </script>");
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // A frame's window has its own platform functions (ADR-0070, V8);
+        // QuickJS gives it the page's as they were before its scripts ran.
+        let own_fetch = if same_origin_frames() { "false" } else { "true" };
         assert_eq!(
             doc.text_content(by_id(&doc, "out")),
-            "true true true true true true true true false true objectundefined true true [object Window] <html><head></head><body><div><b>x</b></div></body></html> about:blank about:blank 0  true"
+            format!("true true true true true true true true false true objectundefined true {own_fetch} [object Window] <html><head></head><body><div><b>x</b></div></body></html> about:blank about:blank 0  true")
         );
     }
 

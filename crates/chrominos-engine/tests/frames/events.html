@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<!-- ADR-0070 / FR-FRAME-*, FR-JS-*: events and errors across a page and
+     its same-origin frames: which window's onerror and
+     unhandledrejection a frame realm's errors reach, events made in one
+     realm and dispatched in another, MessageEvent sources and order,
+     MutationObserver on a frame's document, focus, Error stacks and
+     currentScript of frame scripts. Chrome's lines are events.chrome.txt. -->
+<html><head><title>events</title></head><body>
+<pre id="out"></pre>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(name + '=' + v); document.getElementById('out').textContent = out.join('\n'); };
+const onload = (el) => new Promise((resolve) => el.addEventListener('load', () => resolve(el), { once: true }));
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+const topErrors = [];
+window.onerror = (msg, src, line, col, err) => { topErrors.push(['onerror', msg, String(src).replace(/^.*\//, ''), err instanceof Error].join('|')); return true; };
+addEventListener('unhandledrejection', (e) => { topErrors.push(['unhandled', String(e.reason)].join('|')); e.preventDefault(); });
+const msgs = [];
+addEventListener('message', (e) => msgs.push([e.data, e.source === (f && f.contentWindow), e.origin.replace(/127\.0\.0\.1:\d+/, 'H'), e.isTrusted].join(':')));
+let f;
+addEventListener('load', async () => {
+  f = document.createElement('iframe');
+  f.src = 'ev-frame.html';
+  let loadEvent;
+  let loadTarget;
+  f.addEventListener('load', (e) => { loadEvent = e; loadTarget = e.target === f && e.currentTarget === f; });
+  document.body.appendChild(f);
+  await onload(f);
+  await later(50);
+  const w = f.contentWindow;
+  t('load.event', () => [loadEvent.isTrusted, loadEvent instanceof Event, loadTarget, loadEvent.bubbles, loadEvent.cancelable, String(loadEvent.view), loadEvent.eventPhase].join());
+  t('frame.errors', () => w.errors.join(' ; '));
+  t('top.errors', () => topErrors.join(' ; '));
+  topErrors.length = 0;
+  w.errors.length = 0;
+  // A callback of the parent's realm run by the frame's timer throws.
+  w.setTimeout(() => { throw new Error('parent fn in frame timer'); }, 0);
+  // A frame realm's function the parent's timer runs throws.
+  setTimeout(w.eval('() => { throw new w.Error("frame fn in top timer"); }'.replace('w.Error', 'Error')), 0);
+  w.eval('Promise.reject(new Error("frame eval rejection"))');
+  new w.Promise((_, reject) => reject('frame promise from parent'));
+  await later(50);
+  t('cross.frameErrors', () => w.errors.join(' ; '));
+  t('cross.topErrors', () => topErrors.join(' ; '));
+  // Stack and currentScript in the frame.
+  t('stack', () => w.stack.split('\n').map((l) => l.trim().replace(/127\.0\.0\.1:\d+/, 'H')).join(' / '));
+  t('current', () => [w.current, w.later() === null, document.currentScript === null].join());
+  t('evalStack', () => w.eval('new Error("e").stack').split('\n').slice(0, 2).map((l) => l.trim().replace(/127\.0\.0\.1:\d+/, 'H')).join(' / '));
+  // Events made in one realm, dispatched in another.
+  const d = w.document;
+  const seen = [];
+  d.body.addEventListener('x', (e) => seen.push(['frameBody', e instanceof w.CustomEvent, e instanceof CustomEvent, JSON.stringify(e.detail), e.target === d.body, e.currentTarget === d.body].join(':')));
+  d.addEventListener('x', (e) => seen.push('frameDoc:' + e.eventPhase));
+  w.addEventListener('x', (e) => seen.push('frameWin:' + e.eventPhase));
+  document.addEventListener('x', () => seen.push('topDoc'));
+  addEventListener('x', () => seen.push('topWin'));
+  d.body.dispatchEvent(new CustomEvent('x', { bubbles: true, detail: { a: 1 } }));
+  d.body.dispatchEvent(new w.CustomEvent('x', { bubbles: true, detail: { a: 2 } }));
+  t('dispatch', () => seen.join(' '));
+  seen.length = 0;
+  document.body.dispatchEvent(new w.Event('x', { bubbles: true }));
+  t('dispatch.top', () => seen.join(' '));
+  const click = new w.MouseEvent('click', { bubbles: true, view: w });
+  t('mouse.view', () => [click.view === w, new MouseEvent('click').view, new w.UIEvent('u', { view: window }).view === window].join());
+  t('mouse.badView', () => { try { new MouseEvent('click', { view: {} }); return 'ok'; } catch (e) { return e.name; } });
+  let clicked;
+  d.getElementById('p').addEventListener('click', (e) => { clicked = [e.isTrusted, e.view === w, e.target.id, e instanceof w.MouseEvent].join(); });
+  d.getElementById('p').click();
+  t('click()', () => clicked);
+  // Messages: both ways, in the order posted.
+  w.postMessage('a', '*');
+  w.postMessage('echo', '*');
+  window.postMessage('self', '*');
+  w.eval('parent.postMessage("fromFrame1", "*"); parent.postMessage("fromFrame2", "*")');
+  await later(50);
+  t('messages.top', () => msgs.join(' '));
+  t('messages.frame', () => w.msgs.join(' '));
+  const ch = new w.MessageChannel();
+  const got = new Promise((r) => { ch.port2.onmessage = (e) => r([e.data, e instanceof w.MessageEvent, e.target === ch.port2].join()); });
+  ch.port1.postMessage({ k: [1] });
+  const gotValue = String(await got);
+  t('channel', () => gotValue);
+  // A parent's observer on the frame's document.
+  const records = [];
+  const mo = new MutationObserver((rs) => rs.forEach((r) => records.push([r.type, r.target.nodeName, r.addedNodes.length, r instanceof MutationRecord].join(':'))));
+  mo.observe(d.body, { childList: true, attributes: true, subtree: true });
+  d.body.setAttribute('data-x', '1');
+  w.eval('document.body.appendChild(document.createElement("span"))');
+  const fmo = new w.MutationObserver((rs) => records.push('frameMO:' + rs.length + ':' + (rs[0] instanceof w.MutationRecord)));
+  fmo.observe(document.body, { attributes: true });
+  document.body.setAttribute('data-y', '1');
+  await later(0);
+  t('mutations', () => records.join(' '));
+  // Focus.
+  t('focus', () => [document.hasFocus(), d.hasFocus(), d.activeElement && d.activeElement.nodeName, document.activeElement && document.activeElement.nodeName].join());
+  const fev = [];
+  w.addEventListener('focus', () => fev.push('frameWinFocus'));
+  addEventListener('blur', () => fev.push('topWinBlur'));
+  const input = d.createElement('input');
+  d.body.appendChild(input);
+  input.addEventListener('focus', (e) => fev.push('input:' + e.isTrusted + ':' + (e.view === w)));
+  input.focus();
+  await later(20);
+  t('focus.after', () => [fev.join(' '), d.activeElement === input, document.activeElement === f, d.hasFocus()].join());
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+});
+</script>
+</body></html>

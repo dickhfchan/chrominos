@@ -462,6 +462,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.browser.background_hidden_tabs();
         let active = self.browser.active;
         if let Some(tab) = self.browser.tabs.get_mut(active) {
             tab.sync_url_from_page();

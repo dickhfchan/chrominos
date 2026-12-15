@@ -216,6 +216,8 @@ impl MediaQuery {
                 ("prefers-reduced-motion", Some(v)) => v == "no-preference",
                 ("hover", Some(v)) | ("any-hover", Some(v)) => v == "hover",
                 ("pointer", Some(v)) | ("any-pointer", Some(v)) => v == "fine",
+                // A page in a browser tab (Web App Manifest §7.1).
+                ("display-mode", Some(v)) => v == "browser",
                 ("color", None) | ("hover", None) | ("pointer", None) => true,
                 _ => false,
             },
@@ -261,6 +263,12 @@ mod tests {
         assert!(m("(width >= 800px)"));
         assert!(!m("(width > 800px)"));
         assert!(m("(orientation: landscape)"));
+    }
+
+    #[test]
+    fn display_mode_is_browser() {
+        assert!(m("(display-mode: browser)"));
+        assert!(!m("(display-mode: standalone)"));
     }
 
     #[test]

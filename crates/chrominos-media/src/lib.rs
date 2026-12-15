@@ -683,6 +683,14 @@ impl Media {
         .unwrap_or_else(|| Err("no media source".into()))
     }
 
+    /// The prepare append algorithm's coded frame eviction (MSE §3.5.4
+    /// step 5, §3.5.13): makes room for `size` more bytes in `buffer`;
+    /// `false` when it is still full and the append is to throw
+    /// `QuotaExceededError`.
+    pub fn source_prepare_append(&self, key: usize, buffer: usize, size: usize) -> bool {
+        self.source(key, |s, now| s.buffers.get_mut(buffer).is_none_or(|b| b.evict(size, now))).unwrap_or(true)
+    }
+
     /// `SourceBuffer.remove(start, end)`, seconds.
     pub fn source_remove(&self, key: usize, buffer: usize, start: f64, end: f64) {
         self.source(key, |s, _| {

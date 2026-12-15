@@ -237,6 +237,8 @@ pub struct Browser {
     next_id: u64,
     /// Where pages' threads send their events.
     sink: Sink,
+    /// The tab last shown ([`Browser::background_hidden_tabs`]).
+    shown: Option<u64>,
 }
 
 /// Chrome's zoom levels (`kPresetZoomFactors`).
@@ -246,13 +248,30 @@ impl Browser {
     /// Creates a browser with no tabs; call [`Browser::new_tab`].
     #[must_use]
     pub fn new(viewport: Viewport) -> Self {
-        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, default_zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink() }
+        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, default_zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink(), shown: None }
     }
 
     /// Sends pages' events (from their threads) to `sink`, for pages
     /// loaded from now on.
     pub fn set_sink(&mut self, sink: Sink) {
         self.sink = sink;
+    }
+
+    /// When another tab is shown, the one shown before goes to the
+    /// background: its page drops its decoded images and their scaled
+    /// copies, decoded again if it is shown again (ADR-0073, NFR-MEM-2), as
+    /// Chrome's renderers of background tabs do. Returns the tab sent to
+    /// the background, if any.
+    pub fn background_hidden_tabs(&mut self) -> Option<u64> {
+        let now = self.tabs.get(self.active).map(|t| t.id);
+        let before = std::mem::replace(&mut self.shown, now);
+        let hidden = before.filter(|b| Some(*b) != now)?;
+        let page = self.tabs.iter().find(|t| t.id == hidden)?.page.as_ref()?;
+        page.send(|p, _| {
+            p.discard_decoded_images();
+            PageAction::Ignored
+        });
+        Some(hidden)
     }
 
     /// The tab whose page is on host `id`.
@@ -928,6 +947,43 @@ mod tests {
         assert!(b.complete(r.tab_id, r.nav_id, Err("boom".into()), &r.url));
         let title = b.active_tab().page.as_ref().unwrap().view().title.clone();
         assert_eq!(title, "https://invalid.example/");
+    }
+
+    /// NFR-MEM-2: the tab sent to the background drops its decoded
+    /// images; the one shown keeps them.
+    #[test]
+    fn a_background_tab_drops_its_decoded_images() {
+        let image = "<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='50'%3E%3Crect width='50' height='50' fill='red'/%3E%3C/svg%3E\">";
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let decoded = |b: &Browser, i: usize| {
+            b.tabs[i].page.as_ref().unwrap().call(|p| {
+                let bitmaps: Vec<bool> = p
+                    .display_list()
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        chrominos_gfx::DisplayItem::Image { bitmap, .. } => Some(bitmap.is_discardable() && bitmap.is_decoded()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(bitmaps.len(), 1, "the page draws its image");
+                bitmaps[0]
+            })
+        };
+        for _ in 0..2 {
+            let r = b.new_tab(url("https://a.test/"));
+            let page = Page::from_html(image, Some(r.url.clone()), r.viewport);
+            assert!(b.complete(r.tab_id, r.nav_id, Ok(page), &r.url));
+        }
+        let (first, second) = (b.tabs[0].id, b.tabs[1].id);
+        assert_eq!(b.background_hidden_tabs(), None, "the first tab shown");
+        b.select(0);
+        assert_eq!(b.background_hidden_tabs(), Some(second));
+        assert_eq!(decoded(&b, 1), Some(false), "hidden");
+        assert_eq!(decoded(&b, 0), Some(true), "shown");
+        b.select(1);
+        assert_eq!(b.background_hidden_tabs(), Some(first));
+        assert_eq!(decoded(&b, 0), Some(false));
     }
 
     #[test]

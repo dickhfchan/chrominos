@@ -332,8 +332,8 @@ pub struct GpuRaster {
     glyphs: HashMap<glyph_cache::Key, [u32; 4]>,
     /// The atlas shelf being filled: x, y and height.
     shelf: (u32, u32, u32),
-    /// Image textures kept across frames, by the address of the pixels
-    /// they were made from (kept alive with them).
+    /// Image textures kept across frames, by the address of the bitmap or
+    /// scaled copy they were made from (kept alive with them).
     images: HashMap<usize, (ImageSource, wgpu::Texture, wgpu::TextureView, u64)>,
     frame_no: u64,
     stats: Stats,
@@ -441,6 +441,9 @@ struct Pipelines {
     erase: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
 }
+
+/// The most bytes of image textures kept across frames.
+const IMAGE_TEXTURE_BUDGET: u64 = 256 << 20;
 
 /// What an image texture was made from, kept alive while it is cached.
 #[allow(dead_code)]
@@ -1088,6 +1091,21 @@ impl GpuRaster {
         }
         let now = self.frame_no;
         self.images.retain(|_, (_, _, _, used)| now - *used < 120);
+        // And within a budget, least recently drawn first, as the decoded
+        // images they come from (ADR-0073).
+        let size = |t: &wgpu::Texture| u64::from(t.width()) * u64::from(t.height()) * 4;
+        let mut total: u64 = self.images.values().map(|(_, t, _, _)| size(t)).sum();
+        if total > IMAGE_TEXTURE_BUDGET {
+            let mut by_use: Vec<(u64, usize, u64)> = self.images.iter().map(|(k, (_, t, _, used))| (*used, *k, size(t))).collect();
+            by_use.sort_unstable();
+            for (used, key, bytes) in by_use {
+                if total <= IMAGE_TEXTURE_BUDGET || used == now {
+                    break;
+                }
+                self.images.remove(&key);
+                total -= bytes;
+            }
+        }
         self.patches.retain(|_, list| {
             list.retain(|p| now - p.used < 120);
             !list.is_empty()
@@ -1645,10 +1663,10 @@ impl Recorder<'_> {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let (w, h) = (snapped.w.round() as u32, snapped.h.round() as u32);
             let Some(scaled) = bitmap.scaled_to(w, h) else { return };
-            let index = self.texture(ImageSource::Scaled(Arc::clone(&scaled)), scaled.data(), w, h);
+            let index = self.texture(ImageSource::Scaled(scaled), w, h);
             (snapped, index, false)
         } else {
-            let index = self.texture(ImageSource::Bitmap(Arc::clone(bitmap)), bitmap.premultiplied(), bitmap.width(), bitmap.height());
+            let index = self.texture(ImageSource::Bitmap(Arc::clone(bitmap)), bitmap.width(), bitmap.height());
             (dst, index, !unscaled)
         };
         let r = [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h];
@@ -1706,14 +1724,22 @@ impl Recorder<'_> {
     }
 
     /// The frame's texture of an image, made or reused.
-    fn texture(&mut self, source: ImageSource, data: &[u8], w: u32, h: u32) -> usize {
-        let key = data.as_ptr() as usize;
+    fn texture(&mut self, source: ImageSource, w: u32, h: u32) -> usize {
+        let key = match &source {
+            ImageSource::Bitmap(b) => Arc::as_ptr(b) as usize,
+            ImageSource::Scaled(p) => Arc::as_ptr(p) as usize,
+        };
         let now = self.raster.frame_no;
         let view = if let Some(e) = self.raster.images.get_mut(&key) {
             e.3 = now;
             e.2.clone()
         } else {
-            let (t, v) = self.raster.upload(data, w, h);
+            // The pixels only for an upload: a texture kept does without
+            // the bitmap's decoded pixels.
+            let (t, v) = match &source {
+                ImageSource::Bitmap(b) => self.raster.upload(&b.premultiplied(), w, h),
+                ImageSource::Scaled(p) => self.raster.upload(p.data(), w, h),
+            };
             self.raster.images.insert(key, (source, t, v.clone(), now));
             v
         };

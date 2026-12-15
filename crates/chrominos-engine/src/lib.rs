@@ -323,6 +323,9 @@ pub struct Page {
     /// A same-origin frame's document whose scripts its parent's runtime
     /// is to run (ADR-0070): none ran here.
     scripts_for_parent: bool,
+    /// The window's `load` waits for the page's frames: fired once they
+    /// have loaded (HTML §4.8.5; see `poll_frames`).
+    window_load_pending: bool,
     /// The frame that has the keyboard focus.
     focused_frame: Option<NodeId>,
     /// The frame the pointer is over.
@@ -565,7 +568,7 @@ impl Page {
                 let _ = tx.send(d);
             }))
         });
-        let script::Ran { session, navigation: load_navigation, messages, scrolls, popups, names } = std::thread::scope(|scope| {
+        let script::Ran { session, navigation: load_navigation, messages, scrolls, popups, names, load_deferred } = std::thread::scope(|scope| {
             if has_scripts {
                 let _ = snapshots.send(document.clone());
                 let (base, memo, done) = (base_url.clone(), &*memo, &scripts_done);
@@ -626,6 +629,7 @@ impl Page {
         frames::trace(|| format!("load phase: subresources done after {} ms: {}", t0.elapsed().as_millis(), short()));
         let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session, media);
         page.scripts_for_parent = joins;
+        page.window_load_pending = load_deferred && page.script.is_some();
         page.source_for_parent = joins.then(|| std::sync::Arc::from(html));
         page.load_navigation = match load_navigation {
             Some(chrominos_js::Navigation::Url(u)) => Some(u),
@@ -727,6 +731,7 @@ impl Page {
             window_name_reported: true,
             held_names: HashMap::new(),
             scripts_for_parent: false,
+            window_load_pending: false,
             focused_frame: None,
             hovered_frame: None,
             pressed: None,
@@ -1223,6 +1228,28 @@ impl Page {
     #[must_use]
     pub fn display_list(&self) -> &DisplayList {
         &self.display_list
+    }
+
+    /// Drops the decoded pixels of the page's images, and of its frames'
+    /// (their encoded bytes stay), and the copies scaled to their drawn
+    /// size: what Chrome does for a tab sent to the background. Drawn
+    /// again, an image is decoded again (ADR-0073, NFR-MEM-2).
+    pub fn discard_decoded_images(&self) {
+        let i = &self.images;
+        for b in i.bitmaps.values().chain(i.posters.values()).chain(i.css.values().map(|c| &c.bitmap)) {
+            b.discard();
+        }
+        for item in &self.display_list.items {
+            match item {
+                chrominos_gfx::DisplayItem::Image { bitmap, .. } | chrominos_gfx::DisplayItem::ImageTiles { bitmap, .. } => bitmap.discard(),
+                _ => {}
+            }
+        }
+        for f in self.frames.values() {
+            if let frames::FrameState::Ready(p) = &f.state {
+                p.discard_decoded_images();
+            }
+        }
     }
 
     /// The painted display list, shared: the same `Arc` until the page
@@ -2316,8 +2343,9 @@ struct Images {
     sizes: ImageSizes,
     /// The canvas pixels each `<canvas>` bitmap in `bitmaps` was made from.
     canvas_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
-    /// The script-decoded pixels each scripted `<img>` bitmap was made from.
-    script_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
+    /// The script-decoded bitmap of each scripted `<img>` (the same
+    /// bitmap as in `bitmaps`).
+    script_pixels: HashMap<NodeId, Arc<Bitmap>>,
     /// The SVG document and pixel size each inline `<svg>` bitmap was
     /// rendered from.
     svg_sources: HashMap<NodeId, (String, u32, u32)>,
@@ -2395,11 +2423,13 @@ type Decoded = (Arc<Bitmap>, (f32, f32));
 fn decode_image(res: &chrominos_net::Resource) -> Option<Decoded> {
     let head = res.body.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
     let svg = res.mime_type.contains("svg") || head.starts_with(b"<svg") || head.starts_with(b"<?xml") || head.starts_with(b"<!--");
+    // Discardable (ADR-0073): the bytes are kept and the pixels left to
+    // the decoded-image cache, which drops them over its budget.
     if svg {
-        let (b, w, h) = Bitmap::from_svg_intrinsic(&res.body, 3.0).ok()?;
+        let (b, w, h) = Bitmap::from_svg_intrinsic_discardable(res.body.as_slice(), 3.0).ok()?;
         return Some((Arc::new(b), (w, h)));
     }
-    let b = Bitmap::decode(&res.body).ok()?;
+    let b = Bitmap::decode_discardable(res.body.as_slice()).ok()?;
     #[allow(clippy::cast_precision_loss)]
     let size = (b.width() as f32, b.height() as f32);
     Some((Arc::new(b), size))
@@ -2583,15 +2613,16 @@ impl Images {
             }
             keep
         });
-        for (node, px) in &doc.images {
-            if self.script_pixels.get(node).is_some_and(|old| Arc::ptr_eq(old, &px.rgba)) {
+        for (node, img) in &doc.images {
+            let Ok(b) = Arc::clone(&img.bitmap).downcast::<Bitmap>() else { continue };
+            if self.script_pixels.get(node).is_some_and(|old| Arc::ptr_eq(old, &b)) {
                 continue;
             }
-            if let Ok(b) = Bitmap::from_premultiplied(px.width, px.height, px.rgba.as_ref().clone()) {
-                self.sizes.insert(*node, px.natural);
-                self.bitmaps.insert(*node, Arc::new(b));
-                self.script_pixels.insert(*node, Arc::clone(&px.rgba));
-            }
+            // The script context's bitmap itself, not a copy: its pixels
+            // are the decoded-image cache's (ADR-0073).
+            self.sizes.insert(*node, img.natural);
+            self.bitmaps.insert(*node, Arc::clone(&b));
+            self.script_pixels.insert(*node, b);
         }
     }
 }

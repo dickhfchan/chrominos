@@ -220,6 +220,9 @@ pub(crate) struct Host {
     /// What a frame realm's `document.write` parser builds, before it is
     /// copied into the frame's document.
     realm_scratch: Option<Document>,
+    /// Where inline scripts the parser of a frame realm stopped at are in
+    /// their document's source (see `scriptPosition`).
+    script_positions: std::collections::HashMap<NodeId, (u32, u32)>,
 }
 
 /// Computed styles read from a layout, by element and property.
@@ -344,6 +347,7 @@ impl Host {
             realm: 0,
             doc_url: None,
             realm_scratch: None,
+            script_positions: std::collections::HashMap::new(),
             invalidated_by: None,
             inline_ready: Vec::new(),
             inline_run: 0,
@@ -924,12 +928,20 @@ impl Host {
     /// Realm `k`'s viewport: its `<iframe>`'s content box.
     fn frame_viewport_of(&mut self, k: usize) -> (f64, f64) {
         let Some(frame) = self.realms.get(k).and_then(|r| r.frame) else { return self.viewport };
-        if self.doc.is_connected(frame)
-            && let HostValue::Array(g) = self.geometry(Some(frame))
-            && let Some(HostValue::Array(client)) = g.get(3)
-            && let (Some(w), Some(h)) = (client.get(2).and_then(HostValue::as_number), client.get(3).and_then(HostValue::as_number))
-        {
-            return (w, h);
+        if self.doc.is_connected(frame) {
+            match self.geometry(Some(frame)) {
+                HostValue::Array(g) => {
+                    if let Some(HostValue::Array(client)) = g.get(3)
+                        && let (Some(w), Some(h)) = (client.get(2).and_then(HostValue::as_number), client.get(3).and_then(HostValue::as_number))
+                    {
+                        return (w, h);
+                    }
+                }
+                // Laid out, without a box (`display: none`): a frame
+                // without a viewport is 0×0 (CSSOM View §4).
+                HostValue::Null if self.layout.is_some() => return (0.0, 0.0),
+                _ => {}
+            }
         }
         let el = self.doc.node(frame).as_element();
         let dim = |a: &str, d: f64| el.and_then(|e| e.attr(a)).and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok()).unwrap_or(d);
@@ -1474,8 +1486,13 @@ impl Host {
                 for k in kids {
                     self.doc.detach(k);
                 }
-                self.realm_scratch = (self.realm > 0).then(Document::new);
-                self.parser = Some(chrominos_html::IncrementalParser::open(true));
+                // A frame realm's document (ADR-0070) is parsed where it
+                // is held, and its scripts run as the parser reaches them.
+                self.parser = Some(if self.realm > 0 {
+                    chrominos_html::IncrementalParser::open_with_root(true, root)
+                } else {
+                    chrominos_html::IncrementalParser::open(true)
+                });
                 self.parser_driven = false;
                 self.parser_pending = None;
                 HostValue::Bool(true)
@@ -1512,6 +1529,10 @@ impl Host {
                 match pause {
                     chrominos_html::Pause::Script(n) => {
                         self.started.insert(n);
+                        let text = self.doc.text_content(n);
+                        if let Some(at) = self.parser.as_ref().and_then(|p| p.script_position(&text)) {
+                            self.script_positions.insert(n, at);
+                        }
                         id(n)
                     }
                     _ => {
@@ -1534,6 +1555,12 @@ impl Host {
             }
             // An external script `document.write` added, which blocks the
             // parser: the realm runs it next.
+            // scriptPosition(script): [line, column] (0-based) of an inline
+            // script's text in its document's source, if the parser saw it.
+            "scriptPosition" => match self.node(arg(0)).and_then(|n| self.script_positions.get(&n)) {
+                Some(&(l, c)) => HostValue::Array(vec![HostValue::Number(f64::from(l)), HostValue::Number(f64::from(c))]),
+                None => HostValue::Null,
+            },
             "takeParserPending" => self.parser_pending.take().map_or(HostValue::Null, id),
             "parserFinished" => HostValue::Bool(self.parser.as_ref().is_none_or(chrominos_html::IncrementalParser::is_finished)),
             // Inline scripts an insertion made ready, for the prelude to
@@ -1870,6 +1897,14 @@ impl Host {
                     Ok(()) => HostValue::Null,
                     Err(e) => HostValue::String(e),
                 }
+            }
+            // msePrepare(el, buffer, size) → whether the buffer has room
+            // for `size` more bytes after evicting frames (MSE §3.5.13).
+            "msePrepare" => {
+                let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) else { return HostValue::Bool(true) };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let (buffer, size) = (arg(1).and_then(HostValue::as_number).unwrap_or(0.0) as usize, arg(2).and_then(HostValue::as_number).unwrap_or(0.0) as usize);
+                HostValue::Bool(m.source_prepare_append(n.index(), buffer, size))
             }
             "mseRemove" => {
                 if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {

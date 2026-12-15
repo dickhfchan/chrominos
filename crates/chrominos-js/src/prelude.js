@@ -118,10 +118,10 @@
       addTimer(() => {
         const el = wrap(id);
         const text = url === null ? null : hostCall('importScript', url);
-        if (text === null) { el.dispatchEvent(new Event('error')); return; }
+        if (text === null) { firePlatformEvent(el, 'error'); return; }
         const previous = hostCall('setCurrentScript', id);
         try { realmRun(g, text, url); } catch (e) { reportError(e); } finally { hostCall('setCurrentScript', previous); }
-        el.dispatchEvent(new Event('load'));
+        firePlatformEvent(el, 'load');
       }, 0, [], false);
     }
   }
@@ -208,8 +208,8 @@
       if (w === undefined) {
         cache.delete(id);
         // The node is gone for script: so are the registrations on it.
-        const regs = moByNode.get(id);
-        if (regs) { moCount -= regs.length; moByNode.delete(id); }
+        const regs = moShared.byNode.get(id);
+        if (regs) { moShared.count -= regs.length; moShared.byNode.delete(id); }
         continue;
       }
       if (m & 3) { if (weak) cache.set(id, w); continue; } // connected, or under a held node
@@ -453,10 +453,15 @@
       return n;
     }
   }
+  // The DOMException the platform throws (Web IDL §3.14.1), of this realm.
   function domError(name, msg) {
-    const e = new Error(msg);
-    e.name = name;
-    return e;
+    try {
+      return new DOMException(msg, name);
+    } catch (x) { // while booting, before the class is defined
+      const e = new Error(msg);
+      e.name = name;
+      return e;
+    }
   }
   // ---- MutationObserver (DOM §4.3) -------------------------------------------
   // Every DOM change made through this prelude queues a record for the
@@ -478,10 +483,13 @@
     const set = node && observedBy.get(node);
     if (set) set.delete(ob);
   }
-  const moByNode = new Map(); // node id -> [{ mo: WeakRef, node: WeakRef, o }]
-  let moCount = 0;
-  const moPending = new Set();
-  let moScheduled = false;
+  // The registrations, by node id (-> [{ mo: WeakRef, node: WeakRef, o }]),
+  // their count, and the observers with records to deliver: one set for
+  // all the page's realms (ADR-0070), since a frame's nodes are changed
+  // through any realm's methods and observed from any (DOM §4.3: one
+  // mutation observer microtask for the agent).
+  const newMoShared = () => ({ byNode: new Map(), count: 0, pending: new Set(), scheduled: false });
+  const moShared = world ? (world.mo || (world.mo = newMoShared())) : newMoShared();
   class MutationRecord {
     constructor(type, target, f, old) {
       const nl = (a) => nodeList(a || []);
@@ -499,7 +507,7 @@
   function moQueue(type, target, f) {
     const hit = new Map(); // observer -> wants the old value
     for (let n = target, self = true; n; n = n.parentNode, self = false) {
-      const regs = moByNode.get(nid(n));
+      const regs = moShared.byNode.get(nid(n));
       if (!regs) continue;
       for (const r of regs) {
         if (!self && !r.o.subtree) continue;
@@ -514,30 +522,42 @@
       }
     }
     for (const [mo, old] of hit) {
-      mo.__records.push(new MutationRecord(type, target, f, old));
-      moPending.add(mo);
+      mo.__records.push([type, target, f, old]);
+      moShared.pending.add(mo);
     }
-    if (hit.size && !moScheduled) {
-      moScheduled = true;
+    if (hit.size && !moShared.scheduled) {
+      moShared.scheduled = true;
       Promise.resolve().then(moDeliver);
     }
   }
   function moDeliver() {
-    moScheduled = false;
-    const list = [...moPending];
-    moPending.clear();
+    moShared.scheduled = false;
+    const list = [...moShared.pending];
+    moShared.pending.clear();
     for (const mo of list) {
-      const recs = mo.takeRecords();
+      const raw = mo.__records;
+      mo.__records = [];
+      // The records are objects of the callback's realm, as in Chrome.
+      const recs = mutationRecordsIn(mo.__cb, raw);
       if (recs.length) {
-        try { mo.__cb.call(mo, recs, mo); } catch (e) { reportError(e); }
+        try { mo.__cb.call(mo, recs, mo); } catch (e) { reportErrorOf(mo.__cb, e); }
       }
     }
+  }
+  // `raw` ([type, target, fields, old value]) as records of the realm
+  // whose function `cb` is.
+  function mutationRecordsIn(cb, raw) {
+    if (world && raw.length) {
+      const fp = Object.getPrototypeOf(cb);
+      for (const r of world.realms.values()) if (r.functionProto === fp && r.mutationRecords) return r.mutationRecords(raw);
+    }
+    return raw.map((a) => new MutationRecord(...a));
   }
   const moRemoval = (parent, child) =>
     moQueue('childList', parent, { removedNodes: [child], previousSibling: child.previousSibling, nextSibling: child.nextSibling });
   // Records a replacement of `node`'s children done by `change()`.
   function moReplaceChildren(node, change) {
-    if (!moCount) return change();
+    if (!moShared.count) return change();
     const removed = list(H('children', nid(node)));
     const r = change();
     const added = list(H('children', nid(node)));
@@ -562,27 +582,27 @@
       }
       if (o.attributeFilter) o.attributeFilter = [...o.attributeFilter].map((a) => String(a).toLowerCase());
       const id = nid(node);
-      let regs = moByNode.get(id);
-      if (!regs) moByNode.set(id, (regs = []));
+      let regs = moShared.byNode.get(id);
+      if (!regs) moShared.byNode.set(id, (regs = []));
       const r = regs.find((x) => x.mo === this.__weak);
       if (r) { r.o = o; return; }
       regs.push({ mo: this.__weak, node: mkWeak(node), o });
-      if (!moCount) H('moWatch');
-      moCount++;
+      if (!moShared.count) H('moWatch');
+      moShared.count++;
       this.__nodes.add(id);
       holdObserver(node, this);
     }
     disconnect() {
       for (const id of this.__nodes) {
-        const regs = moByNode.get(id);
+        const regs = moShared.byNode.get(id);
         if (!regs) continue;
         for (let i = regs.length - 1; i >= 0; i--) {
           if (regs[i].mo !== this.__weak) continue;
           releaseObserver(regs[i].node.deref(), this);
           regs.splice(i, 1);
-          moCount--;
+          moShared.count--;
         }
-        if (!regs.length) moByNode.delete(id);
+        if (!regs.length) moShared.byNode.delete(id);
       }
       this.__nodes.clear();
       this.__records = [];
@@ -590,7 +610,7 @@
     takeRecords() {
       const r = this.__records;
       this.__records = [];
-      return r;
+      return r.map((a) => new MutationRecord(...a));
     }
   }
 
@@ -598,7 +618,7 @@
     let added = null;
     idOf(child);
     const isFrag = nType(child) === 11;
-    if (moCount) {
+    if (moShared.count) {
       added = isFrag ? nKids(child) : [child];
       const old = isFrag ? null : nParent(child);
       if (old) moRemoval(old, child);
@@ -722,10 +742,22 @@
   readonly(CustomEvent, ['detail']);
   idl(CustomEvent);
   // UI Events: the classes user input is delivered with.
+  // Whether `v` is a window: this one, another realm's of the page, or
+  // the proxy of one on another thread (`remoteWindow`).
+  const isWindowLike = (v) => {
+    if (v === g || (typeof v !== 'object' && typeof v !== 'function') || v === null) return v === g;
+    if (world) for (const r of world.realms.values()) if (r.g === v) return true;
+    try { return Object.prototype.toString.call(v) === '[object Window]' || [...remoteWindows.values()].includes(v); } catch (e) { return true; }
+  };
   class UIEvent extends Event {
     constructor(type, init) {
       super(...arguments);
       const s = initFields(this, init, { view: null, detail: 0 });
+      // `view` is a `Window?` (UI Events §3.1): any window, this realm's
+      // or another's, else a TypeError.
+      if (s.view !== null && s.view !== undefined && !isWindowLike(s.view)) {
+        throw new TypeError(`Failed to construct '${new.target.name}': Failed to read the 'view' property from 'UIEventInit': Failed to convert value to 'Window'.`);
+      }
       s.detail = Number(s.detail) | 0;
       s.which = 0;
     }
@@ -1100,7 +1132,7 @@
   }
   // HTML §8.1.7.3: constructible, so feature detection (core-js keeps
   // the native Promise only when it exists) sees a Chrome-like browser.
-  // `unhandledrejection` itself is not dispatched yet.
+  // `unhandledrejection` is dispatched by `__rejection` (the hooks).
   class PromiseRejectionEvent extends Event {
     constructor(type, init) {
       needArgs('PromiseRejectionEvent', 2, arguments.length);
@@ -1129,6 +1161,8 @@
         let text;
         try { text = String(e); } catch (x) { text = Object.prototype.toString.call(e); }
         const pos = frames.length ? /\(?([^()\s]+?):(\d+)(?::(\d+))?\)?$/.exec(frames[0]) : null;
+        // Code `eval` ran has no URL of its own: the document's, as Blink
+        // reports it.
         const filename = pos && /^(https?|file|blob):/.test(pos[1]) ? pos[1] : location.href;
         const ev = new ErrorEvent('error', { message: 'Uncaught ' + text, filename, lineno: pos ? Number(pos[2]) : 1, colno: pos && pos[3] ? Number(pos[3]) : 1, error: e, cancelable: true });
         cancelled = !ET.dispatchEvent.call(g, ev);
@@ -1139,6 +1173,22 @@
       devtools.exception(e);
     }
   }
+  // An exception a callback threw is reported to the global of the
+  // callback's realm (HTML §8.1.4.6 "report an exception", Web IDL
+  // §3.11 "invoke a callback function"): a page's function a frame's
+  // timer or listener ran reaches the page's `onerror` (ADR-0070).
+  function reportErrorOf(fn, e) {
+    if (world && world.realms.size > 1 && fn && (typeof fn === 'function' || typeof fn === 'object')) {
+      let fp;
+      try { fp = Object.getPrototypeOf(typeof fn === 'function' ? fn : fn.handleEvent); } catch (x) { fp = null; }
+      if (fp && fp !== Function.prototype) {
+        for (const r of world.realms.values()) {
+          if (r.functionProto === fp && r.reportError) { if (!r.closed) r.reportError(e); return; }
+        }
+      }
+    }
+    reportError(e);
+  }
   // The event being dispatched (`window.event`, HTML §8.1.8.4).
   let currentEvent;
   // Listeners are kept per target and type as {fn, capture, once, passive}
@@ -1148,7 +1198,7 @@
   // first set (HTML §8.1.8.1 "activate an event handler"); `front` for a
   // handler from a parsed attribute, which precedes the page's listeners.
   function registerHandler(t, type, front) {
-    const l = t.__l || (t.__l = Object.create(null));
+    const l = listenersOf(t, true);
     const a = l[type] || (l[type] = []);
     if (a.some((x) => x.handler)) return;
     const entry = { handler: true, capture: false, once: false, passive: false, removed: false };
@@ -1158,7 +1208,7 @@
   // dispatch could see it (a parsed attribute, or an object's plain
   // `onload` property).
   function ensureHandler(t, type) {
-    const a = t.__l && t.__l[type];
+    const a = listenersOf(t) && listenersOf(t)[type];
     if (a && a.some((x) => x.handler)) return;
     let h;
     try { h = t['on' + type]; } catch (e) { return; }
@@ -1173,13 +1223,22 @@
   // Targets whose `on…` handlers are listeners of their own, in the order
   // they were first set (HTML §8.1.8.1), not called again after the rest.
   const attrHandled = new WeakSet();
+  // Each event target's listeners by type (DOM §2.7 "event listener
+  // list"), kept out of the page's sight; one map for all the windows of
+  // this runtime, whose realms dispatch at each other's targets.
+  const listenerMaps = world ? (world.listeners || (world.listeners = new WeakMap())) : new WeakMap();
+  function listenersOf(t, make) {
+    let l = listenerMaps.get(t);
+    if (!l && make) listenerMaps.set(t, (l = Object.create(null)));
+    return l;
+  }
   const ET = {
     addEventListener(type, fn, opts) {
       if (!fn) return;
       const o = typeof opts === 'object' && opts !== null ? opts : {};
       const capture = captureOf(opts);
       if (o.signal && o.signal.aborted) return;
-      const l = this.__l || (this.__l = Object.create(null));
+      const l = listenersOf(this, true);
       const a = l[type] || (l[type] = []);
       if (a.some((x) => x.fn === fn && x.capture === capture)) return;
       // Wheel and touch listeners on the window, the document, its root
@@ -1195,7 +1254,7 @@
       }
     },
     removeEventListener(type, fn, opts) {
-      const a = this.__l && this.__l[type];
+      const a = listenersOf(this) && listenersOf(this)[type];
       if (!a) return;
       const capture = captureOf(opts);
       const i = a.findIndex((x) => x.fn === fn && x.capture === capture);
@@ -1243,7 +1302,7 @@
         s.eventPhase = phase;
         s.target = retarget(original, t);
         if (!capturing) ensureHandler(t, s.type);
-        const a = t.__l && t.__l[s.type];
+        const a = listenersOf(t) && listenersOf(t)[s.type];
         if (a) {
           for (const x of a.slice()) {
             if (x.removed || x.capture !== capturing) continue;
@@ -1257,7 +1316,7 @@
             try {
               if (typeof x.fn === 'function') x.fn.call(t, ev);
               else if (x.fn && typeof x.fn.handleEvent === 'function') x.fn.handleEvent(ev);
-            } catch (e) { dispatchThrew = true; reportError(e); }
+            } catch (e) { dispatchThrew = true; reportErrorOf(x.fn, e); }
             s.passive = false;
             if (s.stopNow) return;
           }
@@ -1400,16 +1459,16 @@
     get nodeValue() { return this.nodeType === 3 || this.nodeType === 8 ? H('textContent', nid(this)) : null; }
     set nodeValue(v) {
       if (this.nodeType !== 3 && this.nodeType !== 8) return;
-      const old = moCount ? H('textContent', nid(this)) : null;
+      const old = moShared.count ? H('textContent', nid(this)) : null;
       H('setTextContent', nid(this), String(v));
-      if (moCount) moQueue('characterData', this, { oldValue: old });
+      if (moShared.count) moQueue('characterData', this, { oldValue: old });
     }
     hasChildNodes() { return H('firstChild', nid(this)) !== null; }
     appendChild(c) { return insert(this, c, null); }
     insertBefore(c, ref) { return insert(this, c, ref || null); }
     removeChild(c) {
       if (!c || typeof nid(c) !== 'number' || nParent(c) !== this) throw domError('NotFoundError', 'The node to be removed is not a child of this node.');
-      if (moCount) moRemoval(this, c);
+      if (moShared.count) moRemoval(this, c);
       const gone = ceDefs.size && this.isConnected ? ceWalk(c) : null;
       const slotHost = slotChangeBefore(this, c);
       H('remove', nid(c));
@@ -1792,10 +1851,10 @@
   const aHas = (el, n) => aGet(el, n) !== null;
   function aSet(el, n, v) {
     const ce = ceObserves(el, n);
-    const old = moCount || ce ? aGet(el, n) : null;
+    const old = moShared.count || ce ? aGet(el, n) : null;
     H('setAttr', idOf(el), String(n), String(v));
     if (ce) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, String(v), null]);
-    if (moCount) moQueue('attributes', el, { attributeName: String(n).toLowerCase(), oldValue: old });
+    if (moShared.count) moQueue('attributes', el, { attributeName: String(n).toLowerCase(), oldValue: old });
     if (/^(href|rel)$/i.test(n)) startLinkLoad(el);
     mediaAttr(el, n);
     handlerAttr(el, n, true);
@@ -1803,7 +1862,7 @@
   function aRemove(el, n) {
     const ce = ceObserves(el, n);
     const held = attrCache.get(el)?.has(String(n).toLowerCase());
-    const old = moCount || ce || held ? aGet(el, n) : null;
+    const old = moShared.count || ce || held ? aGet(el, n) : null;
     H('removeAttr', idOf(el), String(n));
     if (held && old !== null) attrDetach(el, String(n).toLowerCase(), old);
     if (ce && old !== null) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, null, null]);
@@ -2508,7 +2567,7 @@
     };
     const check = (el) => {
       if (!invalid(el)) return true;
-      el.dispatchEvent(new Event('invalid', { cancelable: true }));
+      firePlatformEvent(el, 'invalid', { cancelable: true });
       return false;
     };
     const controls = ['HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLFieldSetElement', 'HTMLOutputElement', 'HTMLObjectElement'];
@@ -2589,7 +2648,7 @@
       if (imgStates.get(el) !== st) return; // superseded by a new src
       if (r) { st.status = 'ok'; st.w = r[0]; st.h = r[1]; } else st.status = 'error';
       const waiters = st.waiters.splice(0);
-      el.dispatchEvent(new Event(r ? 'load' : 'error'));
+      firePlatformEvent(el, r ? 'load' : 'error');
       for (const w of waiters) w(st);
     };
     if (src === null) return st;
@@ -2637,7 +2696,7 @@
     if (!frames) return;
     const root = nRoot(parent, true);
     if (root !== document && !liveDocuments.has(root)) return;
-    for (const f of frames) if (blankFrame(f)) f.dispatchEvent(new Event('load'));
+    for (const f of frames) if (blankFrame(f)) firePlatformEvent(f, 'load');
   }
   const imgProto = g.HTMLImageElement.prototype;
   const imgNatural = (el, i) => { const st = imageState(el); return st.status === 'ok' ? (i ? st.h : st.w) : 0; };
@@ -2766,7 +2825,7 @@
       if (type === 'timeupdate') mediaLog.last = Date.now();
       H('log', 'info', `[media] event ${type} t=${el.currentTime} ready=${el.readyState}`);
     }
-    return el.dispatchEvent(new Event(type));
+    return firePlatformEvent(el, type);
   };
   // Opens the player for the source the load algorithm chose.
   function openPlayer(el, autoplay) {
@@ -3195,7 +3254,7 @@
     // HTML §4.10.21.3 reset: selects go back to their `selected` options.
     // (Inputs keep their values: they are their attributes here.)
     reset() {
-      if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return;
+      if (!firePlatformEvent(this, 'reset', { bubbles: true, cancelable: true })) return;
       for (const s of qsa(this, 'select')) H('resetSelect', nid(s));
     },
   });
@@ -3678,7 +3737,9 @@
     get head() { return wrap(H('head')); }
     get body() { return wrap(H('body')); }
     get currentScript() { return wrap(H('currentScript')); }
-    get defaultView() { return g; }
+    // A document whose window is gone (its frame removed, or its window
+    // taken over by the frame's next document) has none (HTML §3.1.1).
+    get defaultView() { return realmClosed ? null : g; }
     get fonts() { return fonts; }
     get URL() { return location.href; }
     get documentURI() { return location.href; }
@@ -3691,8 +3752,8 @@
     get compatMode() { return 'CSS1Compat'; }
     get characterSet() { return 'UTF-8'; }
     get charset() { return 'UTF-8'; }
-    get visibilityState() { return 'visible'; }
-    get hidden() { return false; }
+    get visibilityState() { return this === document && unloadingDoc ? 'hidden' : 'visible'; }
+    get hidden() { return this === document && unloadingDoc; }
     get referrer() { return this === document ? docReferrer() : ''; }
     get scrollingElement() { return this.documentElement; }
     get activeElement() { return active && active.isConnected ? active : this.body; }
@@ -3700,7 +3761,13 @@
     createRange() { return new Range(); }
     getElementById(id) { return wrap(H('byId', String(id))); }
     createElement(tag) {
-      const id = H('create', String(tag));
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'createElement' on 'Document': 1 argument required, but only 0 present.");
+      // DOM §4.5: a valid element local name, else InvalidCharacterError.
+      const n = String(tag);
+      if (!(/^[A-Za-z][^\t\n\f\r \0/>]*$/.test(n) || /^[:_\u0080-\u{10FFFF}][-.:_A-Za-z0-9\u0080-\u{10FFFF}]*$/u.test(n))) {
+        throw domError('InvalidCharacterError', `Failed to execute 'createElement' on 'Document': The tag name provided ('${n}') is not a valid name.`);
+      }
+      const id = H('create', n);
       if (id === null) throw domError('InvalidCharacterError', `'${tag}' is not a valid name.`);
       const el = wrap(id);
       // A media element's `muted` starts from its attribute at creation.
@@ -3750,13 +3817,33 @@
     write(...parts) { docWrite(this, parts.map(String).join('')); }
     writeln(...parts) { docWrite(this, parts.map(String).join('') + '\n'); }
     open() {
-      if (this === document && H('docOpen')) docState = 'loading';
+      if (this === document && H('docOpen')) {
+        docState = 'loading';
+        // HTML §8.4.1 step 12: the document takes the entry document's URL.
+        // Only its creator's scripts reach a frame's initial about:blank
+        // document, so that is its parent's.
+        if (joined && H('url') === 'about:blank') {
+          try { setDocumentUrl(String(joined.parent.location.href)); } catch (e) { /* closed parent */ }
+        }
+      }
       return this;
     }
     close() {
       if (this !== document) return;
       runWritten(H('docClose'));
-      if (H('parserFinished') && docState === 'loading') docState = 'complete';
+      if (!H('parserFinished') || docState !== 'loading') return;
+      // HTML §13.2.7 "the end", for the script-created parser: the
+      // document's DOMContentLoaded and load, and a frame's `load` at its
+      // element (HTML §4.8.5).
+      docState = 'interactive';
+      firePlatformEvent(document, 'readystatechange');
+      firePlatformEvent(document, 'DOMContentLoaded', { bubbles: true });
+      docState = 'complete';
+      firePlatformEvent(document, 'readystatechange');
+      firePlatformEvent(g, 'load');
+      if (joined && joined.frameElement && !realmClosed) {
+        try { joined.frameLoad(joined.frameElement); } catch (e) { reportError(e); }
+      }
     }
   }
   defineMixin(Document, parentNodeMixin);
@@ -3839,8 +3926,11 @@
       this.name = name === undefined ? 'Error' : String(name);
     }
     get code() {
-      return { IndexSizeError: 1, HierarchyRequestError: 3, NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11,
-        SyntaxError: 12, NetworkError: 19, AbortError: 20, TimeoutError: 23, DataCloneError: 25 }[this.name] || 0;
+      // Web IDL §3.14.1's legacy codes.
+      return { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5, NoModificationAllowedError: 7,
+        NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13,
+        NamespaceError: 14, InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20,
+        URLMismatchError: 21, QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25 }[this.name] || 0;
     }
   }
 
@@ -3967,14 +4057,21 @@
   // dropped unless `ignoreBOM`, and `{stream: true}` keeps a partial
   // sequence for the next call.
   const DEC = Symbol('decoder');
+  // Encoding §4.2's labels of the encodings decoded here.
+  const TEXT_LABELS = { __proto__: null };
+  for (const l of ['unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'utf-8', 'utf8', 'x-unicode20utf8']) TEXT_LABELS[l] = 'utf-8';
+  for (const l of ['unicodefffe', 'utf-16be']) TEXT_LABELS[l] = 'utf-16be';
+  for (const l of ['csunicode', 'iso-10646-ucs-2', 'ucs-2', 'unicode', 'unicodefeff', 'utf-16', 'utf-16le']) TEXT_LABELS[l] = 'utf-16le';
   class TextDecoder {
     constructor(label, options) {
-      const l = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();
-      if (l !== 'utf-8' && l !== 'utf8' && l !== 'unicode-1-1-utf-8') throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
+      // Encoding §4.2: labels are trimmed of ASCII whitespace only.
+      const l = String(label === undefined ? 'utf-8' : label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '').toLowerCase();
+      const enc = TEXT_LABELS[l];
+      if (!enc) throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${label}') is invalid.`);
       const o = options == null ? {} : options;
-      this[DEC] = { fatal: !!o.fatal, ignoreBOM: !!o.ignoreBOM, need: 0, seen: 0, cp: 0, lower: 0x80, upper: 0xbf, bomSeen: false };
+      this[DEC] = { enc, fatal: !!o.fatal, ignoreBOM: !!o.ignoreBOM, need: 0, seen: 0, cp: 0, lower: 0x80, upper: 0xbf, bomSeen: false, lead: -1, surrogate: -1 };
     }
-    get encoding() { return 'utf-8'; }
+    get encoding() { return this[DEC].enc; }
     get fatal() { return this[DEC].fatal; }
     get ignoreBOM() { return this[DEC].ignoreBOM; }
     decode(buf, options) {
@@ -4001,6 +4098,35 @@
         if (d.fatal) { d.bomSeen = false; throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); }
         emit(0xfffd);
       };
+      if (d.enc !== 'utf-8') {
+        // The UTF-16 decoder (Encoding §14.2.1): code units from byte
+        // pairs; a lone surrogate or a trailing odd byte is an error.
+        const be = d.enc === 'utf-16be';
+        const bad = () => {
+          if (d.fatal) { d.lead = -1; d.surrogate = -1; d.bomSeen = false; throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); }
+          emit(0xfffd);
+        };
+        for (let i = 0; i < b.length; i++) {
+          if (d.lead < 0) { d.lead = b[i]; continue; }
+          const unit = be ? (d.lead << 8) | b[i] : (b[i] << 8) | d.lead;
+          d.lead = -1;
+          if (d.surrogate >= 0) {
+            const lead = d.surrogate;
+            d.surrogate = -1;
+            if (unit >= 0xdc00 && unit <= 0xdfff) { emit(0x10000 + ((lead - 0xd800) << 10) + (unit - 0xdc00)); continue; }
+            bad();
+          }
+          if (unit >= 0xd800 && unit <= 0xdbff) d.surrogate = unit;
+          else if (unit >= 0xdc00 && unit <= 0xdfff) bad();
+          else emit(unit);
+        }
+        if (!stream) {
+          if (d.lead >= 0 || d.surrogate >= 0) { d.lead = -1; d.surrogate = -1; bad(); }
+          d.bomSeen = false;
+        }
+        flush();
+        return out;
+      }
       for (let i = 0; i < b.length; i++) {
         const c = b[i];
         if (d.need === 0) {
@@ -4042,7 +4168,7 @@
       if (this.aborted) return;
       this.aborted = true;
       this.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
-      this.dispatchEvent(new Event('abort'));
+      firePlatformEvent(this, 'abort');
     }
     static abort(reason) { const s = new AbortSignal(); s.__abort(reason); return s; }
     static timeout(ms) {
@@ -4805,7 +4931,7 @@
         H('touch'); // the sheet can now apply: restyle
         if (ok) linkSheets.set(el, { url: r[2], text: r[4] });
         else linkSheets.delete(el);
-        const fire = () => el.dispatchEvent(new Event(ok ? 'load' : 'error'));
+        const fire = () => firePlatformEvent(el, ok ? 'load' : 'error');
         if (immediate) addTimer(fire, 0, [], false); else fire();
       };
       // The sheets it `@import`s load first: the link's `load`, and the
@@ -5545,7 +5671,7 @@
     }
     // readystatechange is a plain Event; the others are ProgressEvents.
     __event(type) {
-      if (type === 'readystatechange') { this.dispatchEvent(new Event(type)); return; }
+      if (type === 'readystatechange') { firePlatformEvent(this, type); return; }
       const total = this.__total || 0;
       this.dispatchEvent(new ProgressEvent(type, { loaded: this.__loaded || 0, total, lengthComputable: total > 0 }));
     }
@@ -5833,6 +5959,12 @@
   const part = (k, d) => (url ? url[k] : d);
   // An about:blank frame's origin is its creator's (HTML §7.3.1).
   const inheritedOrigin = joined ? H('inheritedOrigin') : null;
+  // The document's origin, serialized: an about:blank or about:srcdoc
+  // frame's is its creator's.
+  function docOrigin() {
+    if (location.protocol === 'about:' && inheritedOrigin) return inheritedOrigin;
+    return location.origin;
+  }
   // `document.referrer` (HTML §3.1.2): a frame loaded from its <iframe>'s
   // `src` was requested with its parent's URL as the referrer, cut down
   // by the referrer policy (Referrer Policy §8.3; the default,
@@ -5885,7 +6017,9 @@
     get href() { return href; },
     set href(v) { navigate(v); },
     // Chrome reports "file://" for file: documents (an opaque origin elsewhere).
-    get origin() { return this.protocol === 'file:' ? 'file://' : (this.protocol === 'about:' && inheritedOrigin) || part('origin', 'null'); },
+    // An about: URL's origin is opaque ("null"), though the document's
+    // (`window.origin`, `docOrigin`) is its creator's (HTML §7.3.1).
+    get origin() { return this.protocol === 'file:' ? 'file://' : part('origin', 'null'); },
     get protocol() { return part('protocol', 'about:'); },
     get host() { return part('host', ''); },
     get hostname() { return part('hostname', ''); },
@@ -5921,12 +6055,14 @@
   const stateUrl = (u, method) => {
     if (u === undefined || u === null) return href;
     const r = H('resolve', String(u));
-    if (r === null || !sameOrigin(r)) throw domError('SecurityError', `Failed to execute '${method}' on 'History': A history state object with URL '${r === null ? u : r}' cannot be created in a document with origin '${location.origin}' and URL '${href}'.`);
+    if (r === null || !sameOrigin(r)) throw domError('SecurityError', `Failed to execute '${method}' on 'History': A history state object with URL '${r === null ? u : r}' cannot be created in a document with origin '${docOrigin()}' and URL '${href}'.`);
     return r;
   };
   let scrollRestoration = 'auto';
   const historyMembers = {
-    get length() { return historyEntries.length; },
+    // The joint session history (HTML §7.4.1.1): frames' navigations
+    // count too.
+    get length() { return historyEntries.length + (world ? world.frameNavs || 0 : 0); },
     get state() { return historyEntries[historyIndex].state; },
     get scrollRestoration() { return scrollRestoration; },
     set scrollRestoration(v) { v = String(v); if (v === 'auto' || v === 'manual') scrollRestoration = v; },
@@ -6070,7 +6206,7 @@
     allowsFeature(feature) { return policyAllows(String(feature)); }
     features() { return policyFeatures.slice(); }
     allowedFeatures() { return policyFeatures.filter(policyAllows); }
-    getAllowlistForFeature(feature) { return policyAllows(String(feature)) && location.origin !== 'null' ? [location.origin] : []; }
+    getAllowlistForFeature(feature) { return policyAllows(String(feature)) && docOrigin() !== 'null' ? [docOrigin()] : []; }
   }
   Object.defineProperty(PermissionsPolicy.prototype, Symbol.toStringTag, { value: 'PermissionsPolicy', configurable: true });
   const policies = new WeakMap();
@@ -6373,25 +6509,81 @@
     delete(k) { const had = super.delete(k); if (had && this.origin) H('storageRemove', this.origin, k); return had; }
     clear() { super.clear(); if (this.origin) H('storageClear', this.origin); }
   }
+  // Which area a storage object is (`local`/`session`), for its events.
+  const storageKind = new WeakMap();
+  // A change to an area reaches the other windows of the page that share
+  // it as a `storage` event, queued as a task in each (HTML §12.2.1
+  // "broadcast"): same-origin frames' windows (ADR-0070). The writer's
+  // own window gets none.
+  const broadcastStorage = (area, key, oldValue, newValue) => {
+    if (!world) return;
+    const kind = storageKind.get(area);
+    const url = location.href;
+    for (const r of world.realms.values()) {
+      if (r.key === realmKey || r.closed || !r.storageEvent) continue;
+      r.storageEvent(kind, storageData.get(area), key, oldValue, newValue, url);
+    }
+  };
   class Storage {
     get length() { return storageData.get(this).size; }
     key(i) { const k = [...storageData.get(this).keys()][i]; return k === undefined ? null : k; }
     getItem(k) { const v = storageData.get(this).get(String(k)); return v === undefined ? null : v; }
-    setItem(k, v) { storageData.get(this).set(String(k), String(v)); }
-    removeItem(k) { storageData.get(this).delete(String(k)); }
-    clear() { storageData.get(this).clear(); }
+    setItem(k, v) {
+      const map = storageData.get(this), key = String(k), value = String(v);
+      const old = map.has(key) ? map.get(key) : null;
+      map.set(key, value);
+      if (old !== value) broadcastStorage(this, key, old, value);
+    }
+    removeItem(k) {
+      const map = storageData.get(this), key = String(k);
+      if (!map.has(key)) return;
+      const old = map.get(key);
+      map.delete(key);
+      broadcastStorage(this, key, old, null);
+    }
+    clear() {
+      const map = storageData.get(this);
+      if (map.size === 0) return;
+      map.clear();
+      broadcastStorage(this, null, null, null);
+    }
   }
-  const makeStorage = (origin) => {
+  // The origin a document's storage belongs to: its own, or for a blank
+  // frame (about:blank, srcdoc) its creator's (HTML §7.3.1).
+  const storageOrigin = () => {
+    if (/^https?:/.test(location.protocol)) return location.origin;
+    return inheritedOrigin && /^https?:/.test(inheritedOrigin) ? inheritedOrigin : null;
+  };
+  // Same-origin windows of a page share an area's items: one map for the
+  // origin in the realms' world (ADR-0070), not a copy each.
+  const sharedArea = (kind, origin) => {
+    if (!world || !origin) return kind === 'local' ? new StorageMap(origin) : new StorageMap();
+    const key = kind + ' ' + origin;
+    if (!world.areas) world.areas = new Map();
+    let map = world.areas.get(key);
+    if (!map) {
+      map = kind === 'local' ? new StorageMap(origin) : new StorageMap();
+      world.areas.set(key, map);
+    }
+    return map;
+  };
+  const makeStorage = (kind) => {
+    const origin = storageOrigin();
     const target = Object.create(Storage.prototype);
-    const map = new StorageMap(origin);
+    const map = sharedArea(kind, origin);
+    const set = (k, v) => {
+      const old = map.has(k) ? map.get(k) : null;
+      map.set(k, v);
+      if (old !== v) broadcastStorage(proxy, k, old, v);
+    };
     const proxy = new Proxy(target, {
       get(t, k, r) {
         if (typeof k === 'symbol' || k in Storage.prototype) return Reflect.get(t, k, proxy);
         return map.has(k) ? map.get(k) : undefined;
       },
-      set(t, k, v) { if (typeof k === 'symbol') return Reflect.set(t, k, v); map.set(k, String(v)); return true; },
+      set(t, k, v) { if (typeof k === 'symbol') return Reflect.set(t, k, v); set(k, String(v)); return true; },
       has(t, k) { return typeof k === 'string' ? map.has(k) || k in Storage.prototype : k in t; },
-      deleteProperty(t, k) { map.delete(String(k)); return true; },
+      deleteProperty(t, k) { Storage.prototype.removeItem.call(proxy, k); return true; },
       ownKeys() { return [...map.keys()]; },
       getOwnPropertyDescriptor(t, k) {
         return map.has(k) ? { value: map.get(k), writable: true, enumerable: true, configurable: true } : undefined;
@@ -6399,10 +6591,12 @@
     });
     storageData.set(proxy, map);
     storageData.set(target, map);
+    storageKind.set(proxy, kind);
+    storageKind.set(target, kind);
     return proxy;
   };
-  const localStorage = makeStorage(/^https?:/.test(location.protocol) ? location.origin : null);
-  const sessionStorage = makeStorage();
+  const localStorage = makeStorage('local');
+  const sessionStorage = makeStorage('session');
 
   // Chrome's fixed plugin list (the built-in PDF viewer under five names)
   // and its two MIME types (HTML §8.9.1.6 "PDF viewing support").
@@ -6867,6 +7061,7 @@
   let vnow = joined ? world.now() : 0;
   let seq = 0;
   let realmClosed = false; // a frame realm whose frame was removed (ADR-0070)
+  let unloadingDoc = false; // its document is being unloaded (see `api.unload`)
   let nesting = 0;
   const timers = new Map();
   function addTimer(fn, delay, args, repeat) {
@@ -6888,7 +7083,7 @@
     vnow = Math.max(vnow, best.due);
     if (best.repeat) { best.due = vnow + Math.max(best.delay, 1); best.order = ++seq; } else timers.delete(best.id);
     nesting = best.nest;
-    try { best.fn.apply(g, best.args); } catch (e) { reportError(e); } finally { nesting = 0; }
+    try { best.fn.apply(g, best.args); } catch (e) { reportErrorOf(best.fn, e); } finally { nesting = 0; }
     return true;
   }
   // Structured clone (HTML §2.7) for plain data: primitives, arrays,
@@ -7046,6 +7241,47 @@
   readonly(MessageEvent, ['data', 'origin', 'lastEventId', 'source', 'ports']);
   idl(MessageEvent);
   // MessageChannel (HTML §9.5): two entangled ports in this window.
+  // BroadcastChannel (HTML §9.5): a message goes to every other channel
+  // of the same name whose window has the same origin, among the windows
+  // of this runtime (the page and its same-origin frames, ADR-0070), as a
+  // task in each.
+  const bcShared = world ? (world.bc || (world.bc = new Set())) : new Set();
+  class BroadcastChannel extends EventTarget {
+    #name;
+    #closed = false;
+    constructor(name) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
+      super();
+      this.#name = String(name);
+      this.onmessage = null;
+      this.onmessageerror = null;
+      const channel = this;
+      bcShared.add({
+        channel,
+        name: this.#name,
+        origin: storageOrigin(),
+        open: () => !channel.#closed && !realmClosed,
+        deliver: (data, origin) => addTimer(() => {
+          if (!channel.#closed) ET.dispatchEvent.call(channel, trustedMessageEvent('message', { data: clone(data), origin }));
+        }, 0, [], false),
+      });
+    }
+    get name() { return this.#name; }
+    postMessage(data) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
+      if (this.#closed) throw domError('InvalidStateError', "Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed");
+      const copy = clone(data);
+      const origin = storageOrigin();
+      for (const e of [...bcShared]) {
+        if (!e.open()) { if (e.channel !== this) bcShared.delete(e); continue; }
+        if (e.channel !== this && e.name === this.#name && e.origin === origin) e.deliver(copy, docOrigin());
+      }
+    }
+    close() {
+      this.#closed = true;
+      for (const e of bcShared) if (e.channel === this) bcShared.delete(e);
+    }
+  }
   class MessagePort extends EventTarget {
     constructor() {
       super();
@@ -7067,7 +7303,7 @@
       const q = this.__queue;
       this.__queue = [];
       for (const [data, ports] of q) {
-        addTimer(() => { if (!this.__closed) ET.dispatchEvent.call(this, new MessageEvent('message', { data, ports })); }, 0, [], false);
+        addTimer(() => { if (!this.__closed) ET.dispatchEvent.call(this, trustedMessageEvent('message', { data, ports })); }, 0, [], false);
       }
     }
     postMessage(data, transfer) {
@@ -7266,10 +7502,10 @@
   function postToSelf(data, targetOrigin, transfer) {
     const copy = clone(data);
     const source = incumbent();
-    let origin = location.origin;
+    let origin = docOrigin();
     try { origin = source.origin; } catch (e) { /* this window's */ }
     const ports = transferredPorts(transfer !== undefined ? transfer : targetOrigin);
-    addTimer(() => ET.dispatchEvent.call(g, new MessageEvent('message', { data: copy, origin, source, ports })), 0, [], false);
+    addTimer(() => ET.dispatchEvent.call(g, trustedMessageEvent('message', { data: copy, origin, source, ports })), 0, [], false);
   }
   // A blank frame (no `src`, or about:blank) is same-origin and its window
   // is reachable at once (HTML §7.3.1). With V8 it is a window of its own
@@ -7314,7 +7550,7 @@
       name: aGet(el, 'name') || '', event: undefined,
       postMessage(data) {
         const copy = clone(data);
-        addTimer(() => ET.dispatchEvent.call(w, new MessageEvent('message', { data: copy, origin: g.location.origin, source: g })), 0, [], false);
+        addTimer(() => ET.dispatchEvent.call(w, trustedMessageEvent('message', { data: copy, origin: docOrigin(), source: g })), 0, [], false);
       },
     };
     for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) own[k] = (...a) => ET[k].apply(w, a);
@@ -7356,40 +7592,85 @@
       return null;
     }
     const adopted = adoptedFrame(el);
-    const key = adopted ? adopted[0] : blankFrame(el) ? 'blank' : null;
+    // A frame loading a document of this origin shows its initial
+    // about:blank document until the response arrives (HTML §7.3.1
+    // "create a new child navigable"), not another origin's proxy.
+    const key = adopted ? adopted[0] : blankFrame(el) ? 'blank' : loadingSameOrigin(el) ? 'initial' : null;
     if (known && !known.closed && known.docKey === key) return known.g;
-    if (known) closeRealm(el, known);
-    if (key === null) return remoteWindow('frame', nid(el));
-    const r = startRealm(el, adopted, false);
-    if (!r) return key === 'blank' ? blankWindow(el) : remoteWindow('frame', nid(el));
+    if (key === null) {
+      if (known) closeRealm(el, known);
+      return remoteWindow('frame', nid(el));
+    }
+    const r = startRealm(el, adopted, false, known && !known.closed ? known : null);
+    if (!r) {
+      if (known) closeRealm(el, known);
+      return key === 'blank' ? blankWindow(el) : remoteWindow('frame', nid(el));
+    }
     r.docKey = key;
     return r.g;
+  }
+  // Frames whose document turned out not to be this runtime's (another
+  // origin, or a page on a thread of its own): their window is the proxy.
+  const remoteFrames = new WeakSet();
+  // Whether `el` is a frame whose `src` (or `srcdoc`) is this origin's,
+  // whose document has not arrived yet.
+  function loadingSameOrigin(el) {
+    if (remoteFrames.has(el)) return false;
+    if (aHas(el, 'srcdoc')) return true;
+    const src = (aGet(el, 'src') || '').trim();
+    if (!src || g.origin === 'null') return false;
+    try { return new URL(String(H('resolve', src) || src)).origin === g.origin; } catch (e) { return false; }
   }
   // Boots a realm for `el`'s window; `adopted` is [document, URL] for a
   // held document, else the realm gets a blank one. With `scripts`, the
   // realm runs the document's scripts and its load (see `__realmLoad`).
-  function startRealm(el, adopted, scripts) {
-    const w = newRealm && newRealm();
+  // `replacing`: the realm of the frame's previous document, whose window
+  // (the same `WindowProxy`, HTML §7.2.3) the new realm takes over.
+  function startRealm(el, adopted, scripts, replacing) {
+    // The first document of this origin after the initial about:blank one
+    // keeps its Window (HTML §7.4.6 "initialize the document object" step
+    // 6.3): what script set on that window is still there.
+    const carried = replacing && replacing.docKey === 'initial' && adopted ? replacing.userProps() : null;
+    // A frame navigated, after its load, to another URL: a new entry in
+    // the joint session history (a reload, or a navigation during the
+    // load, replaces the current one; HTML §7.4.2.2 step 12).
+    if (replacing && adopted && replacing.docKey !== 'initial' && replacing.docKey !== 'blank' && !replacing.loadPending) {
+      let was = null;
+      try { was = String(replacing.g.location.href); } catch (e) { /* closed */ }
+      if (was !== null && was !== String(adopted[1])) world.frameNavs = (world.frameNavs || 0) + 1;
+    }
+    // The old document unloads while its window is still its own.
+    if (replacing && replacing.docKey !== 'initial' && replacing.docKey !== 'blank') {
+      try { replacing.unload(true); } catch (e) { reportError(e); }
+    }
+    const w = newRealm && newRealm(replacing ? replacing.g : undefined);
     if (!w) return null;
+    if (replacing) closeRealm(el, replacing, true);
     const made = H('realmNew', nid(el), adopted ? adopted[0] : null, adopted ? adopted[1] : 'about:blank');
     if (!made) return null;
     try {
-      bootRealm(w, made[0], { world, key: made[0], parent: g, frameElement: el, scripts });
+      bootRealm(w, made[0], { world, key: made[0], parent: g, frameElement: el, scripts, frameLoad: (f) => firePlatformEvent(f, 'load') });
     } catch (e) {
       reportError(e);
       return null;
     }
     const r = world.realms.get(made[0]);
     if (!r) return null;
+    if (carried) for (const [k, d] of carried) { try { Object.defineProperty(r.g, k, d); } catch (e) { /* not configurable */ } }
     frameRealms.set(el, r);
     childRealms.add(r);
     liveDocuments.add(r.g.document);
     return r;
   }
-  function closeRealm(el, r) {
+  // `reused`: the window lives on with the frame's next document.
+  function closeRealm(el, r, reused) {
     frameRealms.delete(el); // a frame put back in gets a new window
     childRealms.delete(r);
-    r.close();
+    // The initial about:blank document unloads without a word.
+    if (r.docKey !== 'initial' && r.docKey !== 'blank') {
+      try { r.unload(reused); } catch (e) { reportError(e); }
+    }
+    r.close(reused);
   }
   // After a change to the tree: the windows of frames no longer in a
   // live document are closed (HTML §7.3.3 "destroy a child navigable").
@@ -7625,7 +7906,7 @@
   const blobUrls = new Map();
   URL.createObjectURL = function createObjectURL(blob) {
     if (!(blob instanceof Blob) && !(blob instanceof MediaSource)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
-    const u = `blob:${location.origin}/${crypto.randomUUID()}`;
+    const u = `blob:${docOrigin()}/${crypto.randomUUID()}`;
     blobUrls.set(u, blob);
     return u;
   };
@@ -7679,7 +7960,7 @@
     // that checks them for a TV, starting it in H.264 (ADR-0039).
     return { video };
   }
-  const queueEvent = (target, type) => addTimer(() => target.dispatchEvent(new Event(type)), 0, [], false);
+  const queueEvent = (target, type) => addTimer(() => firePlatformEvent(target, type), 0, [], false);
   class SourceBufferList extends EventTarget {
     constructor() { super(); this.__list = []; this.onaddsourcebuffer = null; this.onremovesourcebuffer = null; }
     get length() { return this.__list.length; }
@@ -7726,13 +8007,13 @@
         if (error) {
           // The append error algorithm (§3.5.3).
           console.warn('SourceBuffer: ' + error);
-          this.dispatchEvent(new Event('error'));
-          this.dispatchEvent(new Event('updateend'));
+          firePlatformEvent(this, 'error');
+          firePlatformEvent(this, 'updateend');
           if (this.__source) this.__source.endOfStream('decode');
           return;
         }
-        this.dispatchEvent(new Event('update'));
-        this.dispatchEvent(new Event('updateend'));
+        firePlatformEvent(this, 'update');
+        firePlatformEvent(this, 'updateend');
       }, 0, [], false);
     }
     appendBuffer(data) {
@@ -7740,6 +8021,9 @@
       if (!u8) throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': parameter 1 is not of type 'ArrayBuffer'.");
       this.__check('appendBuffer');
       const el = this.__source.__el;
+      // The prepare append algorithm (§3.5.4): coded frame eviction, and
+      // QuotaExceededError if the buffer is still full.
+      if (H('msePrepare', nid(el), this.__id, u8.length) === false) throw domError('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
       const bytes = bytesToStr(u8);
       this.__run(() => {
         const e = H('mseAppend', nid(el), this.__id, bytes, this.__offset);
@@ -7947,8 +8231,8 @@
         throw domError('SyntaxError', `Failed to construct 'Worker': The URL '${scriptURL}' is invalid.`);
       }
       let source = scriptText(u);
-      if (source === null && u.origin !== location.origin) {
-        throw domError('SecurityError', `Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${location.origin}'.`);
+      if (source === null && u.origin !== docOrigin()) {
+        throw domError('SecurityError', `Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${docOrigin()}'.`);
       }
       this.onmessage = null;
       this.onmessageerror = null;
@@ -7993,7 +8277,7 @@
   function wsClosed(ws, st, code, reason, clean, failed) {
     if (st.readyState === 3) return;
     st.readyState = 3;
-    if (failed) ws.dispatchEvent(new Event('error'));
+    if (failed) firePlatformEvent(ws, 'error');
     ws.dispatchEvent(new CloseEvent('close', { wasClean: clean, code, reason }));
   }
   function wsPoll(ws, st) {
@@ -8009,7 +8293,7 @@
           st.readyState = 1;
           st.protocol = ev[1];
           st.extensions = ev[2];
-          ws.dispatchEvent(new Event('open'));
+          firePlatformEvent(ws, 'open');
           break;
         case 'text':
         case 'binary': {
@@ -8019,7 +8303,7 @@
             const bytes = bytesOfBin(ev[1]);
             data = st.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]);
           }
-          ws.dispatchEvent(new MessageEvent('message', { data, origin: st.origin }));
+          ws.dispatchEvent(trustedMessageEvent('message', { data, origin: st.origin }));
           break;
         }
         case 'sent':
@@ -8127,7 +8411,7 @@
           const h = typeof f === 'function' || (typeof f === 'object' && f !== null) ? f : null;
           stateOf(this).handlers[n] = h;
           if (h) registerHandler(this, n, false);
-          else if (this.__l && this.__l[n]) this.__l[n] = this.__l[n].filter((x) => !x.handler);
+          else if (listenersOf(this) && listenersOf(this)[n]) listenersOf(this)[n] = listenersOf(this)[n].filter((x) => !x.handler);
         },
         enumerable: true, configurable: true,
       });
@@ -8146,14 +8430,14 @@
   function esReconnect(es, st) {
     if (st.readyState === 2) return;
     st.readyState = 0;
-    es.dispatchEvent(new Event('error'));
+    firePlatformEvent(es, 'error');
     addTimer(() => { if (st.readyState === 0) esConnect(es, st); }, st.retry, [], false);
   }
   // HTML §9.2.3 "fail the connection".
   function esFail(es, st) {
     if (st.readyState === 2) return;
     st.readyState = 2;
-    es.dispatchEvent(new Event('error'));
+    firePlatformEvent(es, 'error');
   }
   function esConnect(es, st) {
     const ctrl = new AbortController();
@@ -8165,7 +8449,7 @@
       const type = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       if (resp.status !== 200 || type !== 'text/event-stream') { esFail(es, st); return; }
       st.readyState = 1;
-      es.dispatchEvent(new Event('open'));
+      firePlatformEvent(es, 'open');
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = '', first = true, data = '', type_ = '', idBuf = st.lastEventId;
@@ -8174,7 +8458,7 @@
           st.lastEventId = idBuf;
           if (data === '') { type_ = ''; return; }
           if (data.endsWith('\n')) data = data.slice(0, -1);
-          const e = new MessageEvent(type_ || 'message', { data, origin: st.origin, lastEventId: st.lastEventId });
+          const e = trustedMessageEvent(type_ || 'message', { data, origin: st.origin, lastEventId: st.lastEventId });
           data = '';
           type_ = '';
           if (st.readyState !== 2) es.dispatchEvent(e);
@@ -8924,7 +9208,7 @@
   function slotChangeAfter(rec) {
     if (!rec) return;
     const changed = rec.slots.filter((s, i) => H('assignedNodes', nid(s)).join() !== rec.before[i]);
-    if (changed.length) queueMicrotask(() => { for (const s of changed) s.dispatchEvent(new Event('slotchange', { bubbles: true })); });
+    if (changed.length) queueMicrotask(() => { for (const s of changed) firePlatformEvent(s, 'slotchange', { bubbles: true }); });
   }
   // Templates: `content` is the template's own fragment (HTML §4.12.3).
   const templateContents = new WeakSet();
@@ -9328,6 +9612,28 @@
     return [t, r, b, l];
   }
   const marginText = (m) => m.map((v) => v.n + (v.pct ? '%' : 'px')).join(' ');
+  // `box`, in this frame's viewport coordinates, cut down to what the
+  // viewports of the windows above show of it.
+  function clipByAncestors(box) {
+    let x0 = box.left, y0 = box.top, x1 = box.right, y1 = box.bottom;
+    let ox = 0, oy = 0; // this viewport's origin in the window above's
+    for (let w = g, j = joined; j && j.frameElement; w = j.parent, j = joinedOf(w)) {
+      let r, pw, ph;
+      try {
+        const fe = j.frameElement;
+        r = fe.getBoundingClientRect();
+        ox += r.left + fe.clientLeft;
+        oy += r.top + fe.clientTop;
+        pw = j.parent.innerWidth;
+        ph = j.parent.innerHeight;
+      } catch (e) { break; }
+      x0 = Math.max(x0, -ox); y0 = Math.max(y0, -oy);
+      x1 = Math.min(x1, pw - ox); y1 = Math.min(y1, ph - oy);
+      if (!world || !world.focus) break;
+    }
+    if (x1 < x0 || y1 < y0) return new DOMRectReadOnly(x0, y0, -1, -1);
+    return new DOMRectReadOnly(x0, y0, x1 - x0, y1 - y0);
+  }
   class IntersectionObserver {
     constructor(callback, options = {}) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'IntersectionObserverCallback'.");
@@ -9349,7 +9655,11 @@
     takeRecords() { return []; }
     __check() {
       // A Document root (or none) means that document's viewport (IntersectionObserver §2.2).
-      const box = this.root && this.root.nodeType === 1 ? this.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, g.innerWidth, g.innerHeight);
+      let box = this.root && this.root.nodeType === 1 ? this.root.getBoundingClientRect() : new DOMRectReadOnly(0, 0, g.innerWidth, g.innerHeight);
+      // The implicit root is the top-level viewport (§2.2): a frame's
+      // viewport is clipped by those of the windows it is in.
+      if (!this.root && joined) box = clipByAncestors(box);
+      const hidden = box.width < 0;
       // The root intersection rectangle grows (or shrinks) by the margin;
       // percentages are of the root's width (left, right) or height.
       const [mt, mr, mb, ml] = this.__margin.map((v, i) => (v.pct ? (v.n / 100) * (i % 2 ? box.width : box.height) : v.n));
@@ -9360,7 +9670,8 @@
         const b = t.getBoundingClientRect();
         const x0 = Math.max(b.left, root.left), y0 = Math.max(b.top, root.top);
         const x1 = Math.min(b.right, root.right), y1 = Math.min(b.bottom, root.bottom);
-        const isIntersecting = t.isConnected && x1 >= x0 && y1 >= y0;
+        // A target not being rendered (no box) does not intersect (§3.2.8).
+        const isIntersecting = t.isConnected && !hidden && x1 >= x0 && y1 >= y0 && t.getClientRects().length > 0;
         const area = b.width * b.height;
         const inter = isIntersecting ? (x1 - x0) * (y1 - y0) : 0;
         const ratio = area > 0 ? inter / area : isIntersecting ? 1 : 0;
@@ -9410,7 +9721,7 @@
   // Transactions run here: requests execute in order, one per task, with
   // the transaction active while their events are dispatched and until the
   // next task; writes keep an undo log for abort.
-  const idbOrigin = () => { try { return String(g.location.origin); } catch (e) { return 'null'; } };
+  const idbOrigin = () => { try { return String(docOrigin()); } catch (e) { return 'null'; } };
   const IDBH = (op, db, ...a) => H(op, idbOrigin(), db, ...a);
   const idbF64 = new DataView(new ArrayBuffer(8));
   const idbHex8 = (n) => (n >>> 0).toString(16).padStart(8, '0');
@@ -10501,7 +10812,7 @@
   const props = {
     crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, NodeList, RadioNodeList, HTMLCollection, HTMLFormControlsCollection, WebSocket, CloseEvent, EventSource, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
     window: g, self: g, top: joined ? parentWindow.top : framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
-    MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
+    MessageChannel, MessagePort, BroadcastChannel, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,
     indexedDB, IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
     customElements, CustomElementRegistry, HTMLUnknownElement, HTMLAllCollection, CDATASection, ProcessingInstruction,
@@ -10537,7 +10848,7 @@
     cancelIdleCallback: (id) => { timers.delete(id); },
     queueMicrotask: (fn) => {
       if (typeof fn !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.");
-      nativeThen.call(resolvedPromise, () => { try { fn(); } catch (e) { reportError(e); } });
+      nativeThen.call(resolvedPromise, () => { try { fn(); } catch (e) { reportErrorOf(fn, e); } });
     },
     Image: function Image(w, h) {
       const img = document.createElement('img');
@@ -10602,10 +10913,15 @@
     }
   }
 
-  for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
-    const f = { [k](...a) { return ET[k].apply(g, a); } }[k];
-    Object.defineProperty(f, 'length', { value: ET[k].length, configurable: true });
-    Object.defineProperty(g, k, { value: f, writable: true, configurable: true });
+  // Under V8 the window has them from EventTarget.prototype, as in Chrome
+  // (which calls them on the window when called on nothing); QuickJS's
+  // global object needs its own.
+  if (!newNamedProperties) {
+    for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
+      const f = { [k](...a) { return ET[k].apply(g, a); } }[k];
+      Object.defineProperty(f, 'length', { value: ET[k].length, configurable: true });
+      Object.defineProperty(g, k, { value: f, writable: true, configurable: true });
+    }
   }
   // Window's named properties object (Web IDL §3.7.4, HTML §7.2.2.3): the
   // document's elements with an id, and embed, form, img and object
@@ -10832,7 +11148,8 @@
   Object.defineProperty(Window, Symbol.hasInstance, { value: (o) => o === g });
   Object.defineProperty(Window.prototype, Symbol.toStringTag, { value: 'Window', configurable: true });
   // QuickJS tags its global object "global"; Chrome's window says Window.
-  if (!isWorker) Object.defineProperty(g, Symbol.toStringTag, { value: 'Window', configurable: true });
+  // (V8's global inherits Window.prototype's.)
+  if (!isWorker && !newNamedProperties) Object.defineProperty(g, Symbol.toStringTag, { value: 'Window', configurable: true });
   class VisualViewport extends EventTarget {
     get width() { return g.innerWidth; }
     get height() { return g.innerHeight; }
@@ -10908,7 +11225,7 @@
     isSecureContext: secure,
     // An opaque origin serializes as "null" (file: URLs are opaque in Chrome,
     // although location.origin says "file://").
-    origin: location.protocol === 'file:' || !location.origin ? 'null' : location.origin,
+    origin: location.protocol === 'file:' || !docOrigin() ? 'null' : docOrigin(),
     crossOriginIsolated: false, originAgentCluster: false,
     reportError: function reportError(e) {
       if (arguments.length === 0) throw new TypeError(`Failed to execute 'reportError' on '${isWorker ? 'DedicatedWorkerGlobalScope' : 'Window'}': 1 argument required, but only 0 present.`);
@@ -11044,6 +11361,22 @@
   // counting.
   const ptr = { over: null, x: null, y: null, down: null, downOk: true, clicks: 0, downAt: -Infinity, downX: 0, downY: 0 };
   // Dispatches a trusted event: page coordinates include the scroll.
+  // An event the platform fires (a load, an error, `readystatechange`…):
+  // trusted (DOM §2.2 `isTrusted`), and dispatched with the platform's
+  // own `dispatchEvent`, whatever the page put on the target. Returns
+  // whether no listener canceled it.
+  function firePlatformEvent(target, type, init) {
+    const e = new Event(type, init);
+    e[EV].trusted = true;
+    return ET.dispatchEvent.call(target, e);
+  }
+  // A message the platform delivers (postMessage, ports, workers,
+  // sockets, event streams) is a trusted event (HTML §9.4.3).
+  function trustedMessageEvent(type, init) {
+    const e = new MessageEvent(type, init);
+    e[EV].trusted = true;
+    return e;
+  }
   function trustedEvent(cls, type, target, init) {
     const e = new cls(type, init);
     e[EV].trusted = true;
@@ -11139,19 +11472,19 @@
       if (type === 'interactive' || (type === 'DOMContentLoaded' && docState === 'loading')) {
         startParserMedia();
         docState = 'interactive';
-        document.dispatchEvent(new Event('readystatechange'));
+        firePlatformEvent(document, 'readystatechange');
       }
       if (type === 'DOMContentLoaded') {
-        document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
+        firePlatformEvent(document, 'DOMContentLoaded', { bubbles: true });
       } else if (type === 'load') {
         // The parser's stylesheets have loaded before the window has, and
         // so have those script inserted that are still connected.
         startLinkLoads(document, true);
         for (const [el, finish] of [...linkPending]) if (linkHref(el) !== null) finish();
         docState = 'complete';
-        document.dispatchEvent(new Event('readystatechange'));
-        ET.dispatchEvent.call(g, new Event('load'));
-        g.dispatchEvent(new Event('pageshow'));
+        firePlatformEvent(document, 'readystatechange');
+        firePlatformEvent(g, 'load');
+        firePlatformEvent(g, 'pageshow');
       }
     },
     // Whether a stylesheet a script inserted still delays the window's
@@ -11193,7 +11526,7 @@
         case 'wheel': {
           // UI Events §5.2, pixels. Chrome makes it cancelable only when a
           // listener on its path is not passive (it waits for none other).
-          const blocking = (n) => { const a = n.__l && n.__l.wheel; return !!a && a.some((x) => !x.removed && !x.passive); };
+          const blocking = (n) => { const a = listenersOf(n) && listenersOf(n).wheel; return !!a && a.some((x) => !x.removed && !x.passive); };
           let cancelable = blocking(g);
           for (let n = t; n && !cancelable; n = n.parentNode || (n instanceof ShadowRoot ? n.host : null)) cancelable = blocking(n);
           if (cancelable) return fire(WheelEvent, 'wheel', { composed: true, deltaMode: 0, cancelable });
@@ -11280,7 +11613,7 @@
     // order): each insertion is a `childList` record, as in Chrome (DOM
     // §4.2.3 "insert" runs for parser insertions too).
     __parserAdded(flat) {
-      if (!moCount) return;
+      if (!moShared.count) return;
       for (let i = 0; i + 1 < flat.length; i += 2) {
         const parent = wrap(flat[i]), child = wrap(flat[i + 1]);
         if (!parent || !child) continue;
@@ -11294,14 +11627,14 @@
     // not bubbling).
     __viewportSteps(resized, scrolled, elements) {
       if (isWorker) return;
-      if (resized) g.dispatchEvent(new Event('resize'));
+      if (resized) firePlatformEvent(g, 'resize');
       if (scrolled) {
         H('msgTrace', `scroll y=${Math.round(g.scrollY)} of ${document.documentElement.scrollHeight}`);
-        document.dispatchEvent(new Event('scroll', { bubbles: true }));
+        firePlatformEvent(document, 'scroll', { bubbles: true });
       }
       for (const id of elements) {
         const el = wrap(id);
-        if (el && el.isConnected) el.dispatchEvent(new Event('scroll'));
+        if (el && el.isConnected) firePlatformEvent(el, 'scroll');
       }
     },
     // A message from another window (see remoteWindow).
@@ -11310,7 +11643,7 @@
       try { m = decodeMessage(json); } catch (e) { return; }
       if (workerClosed) return;
       const source = kind === 'owner' ? null : kind === 'parent' ? parentWindow : remoteWindow(kind, id);
-      ET.dispatchEvent.call(g, new MessageEvent('message', { data: m.data, origin, source, ports: m.ports }));
+      ET.dispatchEvent.call(g, trustedMessageEvent('message', { data: m.data, origin, source, ports: m.ports }));
     },
     // From a worker this context started.
     __workerMessage(id, json) {
@@ -11318,7 +11651,7 @@
       if (!w) return;
       let m;
       try { m = decodeMessage(json); } catch (e) { return; }
-      ET.dispatchEvent.call(w, new MessageEvent('message', { data: m.data, ports: m.ports }));
+      ET.dispatchEvent.call(w, trustedMessageEvent('message', { data: m.data, ports: m.ports }));
     },
     __workerError(id, msg) {
       const w = workers.get(id);
@@ -11330,7 +11663,7 @@
       if (!p || p.__closed) { H('msgTrace', `port ${ch}:${end} message dropped: ${p ? 'port closed' : 'no such port here'}`); return; }
       let m;
       try { m = decodeMessage(json); } catch (e) { H('msgTrace', `port ${ch}:${end} message undecodable: ${e}`); return; }
-      const n = (p.__l && p.__l.message ? p.__l.message.length : 0) + (p.__onmessage ? 1 : 0);
+      const n = (listenersOf(p) && listenersOf(p).message ? listenersOf(p).message.length : 0) + (p.__onmessage ? 1 : 0);
       H('msgTrace', `port ${ch}:${end} message to ${n} listener(s)${p.__started ? '' : ', port not started (queued)'}`);
       p.__queue.push([m.data, m.ports]);
       p.__flush();
@@ -11338,7 +11671,7 @@
     // A user submission of form `id` (submitter `sub` or null).
     __submit(id, sub) { submitSteps(wrap(id), sub === null ? null : wrap(sub)); },
     // Fires `load` / `error` on a script element after it ran or failed.
-    __scriptDone(id, ok) { wrap(id).dispatchEvent(new Event(ok ? 'load' : 'error')); },
+    __scriptDone(id, ok) { firePlatformEvent(wrap(id), ok ? 'load' : 'error'); },
     // A frame finished loading: `load` at its <iframe>. A same-origin
     // frame whose scripts are this runtime's to run (ADR-0070) first gets
     // its window, which runs them and its own load.
@@ -11365,10 +11698,13 @@
       const a = adoptedFrame(el);
       if (!a || !a[2] || world.ran.has(a[0])) return;
       world.ran.add(a[0]);
+      remoteFrames.delete(el);
       const known = frameRealms.get(el);
-      if (known) closeRealm(el, known);
-      const r = startRealm(el, a, true);
-      if (!r) return;
+      const r = startRealm(el, a, true, known && !known.closed ? known : null);
+      if (!r) {
+        if (known) closeRealm(el, known);
+        return;
+      }
       r.docKey = a[0];
       r.loadPending = true;
       r.parse();
@@ -11389,20 +11725,24 @@
       if (world) {
         const a = adoptedFrame(el);
         const known = frameRealms.get(el);
+        if (a) remoteFrames.delete(el);
+        else if (!blankFrame(el) && !aHas(el, 'srcdoc')) {
+          remoteFrames.add(el);
+          if (known && known.docKey === 'initial') closeRealm(el, known);
+        }
         if (a && a[2] && !world.ran.has(a[0])) {
           world.ran.add(a[0]);
-          if (known) closeRealm(el, known);
-          const r = startRealm(el, a, true);
+          const r = startRealm(el, a, true, known && !known.closed ? known : null);
           if (r) {
             r.docKey = a[0];
             r.load();
-          }
+          } else if (known) closeRealm(el, known);
         } else if (known && known.loadPending && !known.closed) {
           known.loadPending = false;
           known.finishLoad();
         }
       }
-      el.dispatchEvent(new Event('load'));
+      firePlatformEvent(el, 'load');
     },
     // A module script's evaluation promise (ADR-0068): its rejection is
     // reported as an uncaught error (HTML §8.1.4.2 "run a module script").
@@ -11410,6 +11750,21 @@
       const p = g.__chrominosModule;
       delete g.__chrominosModule;
       if (p && typeof p === 'object') nativeThen.call(p, undefined, (e) => reportError(e));
+    },
+    // A promise of this realm rejected with no handler by the end of a
+    // microtask checkpoint (HTML §8.1.7.4 "notify about rejected
+    // promises"): `unhandledrejection` at this window, cancelable, as a
+    // task; what no listener cancels is logged. Returns true: the
+    // rejection is this realm's to report.
+    __rejection(promise, reason, text) {
+      if (realmClosed) return true;
+      // As a task, after the tasks already queued (Chrome posts it).
+      addTimer(() => {
+        const e = new PromiseRejectionEvent('unhandledrejection', { promise, reason, cancelable: true });
+        e[EV].trusted = true;
+        if (ET.dispatchEvent.call(g, e)) H('log', 'error', 'Uncaught (in promise) ' + String(text).replace(/^Uncaught /, ''), true);
+      }, 0, [], false);
+      return true;
     },
     // An error the host found ("Name: message"), reported as uncaught.
     __reportErrorText(text) {
@@ -11966,7 +12321,8 @@
         getElementsByTagNameNS: method(function getElementsByTagNameNS(_, n) { return this.getElementsByTagName(n); }),
         dir: accessor(function () { const h = this.documentElement; const v = h && (aGet(h, 'dir') || '').toLowerCase(); return v === 'ltr' || v === 'rtl' || v === 'auto' ? v : ''; },
           function (v) { if (this.documentElement) aSet(this.documentElement, 'dir', String(v)); }),
-        domain: accessor(function () { return location.hostname; }, function () {}),
+        // The host of the document's origin (HTML §7.5.2).
+        domain: accessor(function () { try { return new URL(docOrigin()).hostname; } catch (e) { return ''; } }, function () {}),
         designMode: accessor(function () { return designMode; }, function (v) { designMode = String(v).toLowerCase() === 'on' ? 'on' : 'off'; }),
         lastModified: accessor(function () {
           const d = new Date(), p = (x) => String(x).padStart(2, '0');
@@ -12224,6 +12580,9 @@
       else { record(d.get, 'get ' + name); record(d.set, 'set ' + name); }
     }
   };
+  // Other windows (`parent`, `top`, `opener`) are not this realm's
+  // platform: their globals include the page's own functions.
+  const isWindowObject = (v) => { try { return v.window === v; } catch (e) { return true; } };
   // Accessors are not called: some install their interface on first use.
   recordNative = (o, k) => {
     const d = Object.getOwnPropertyDescriptor(o, k);
@@ -12233,7 +12592,7 @@
       record(v, v.name || k);
       recordMembers(v);
       if (v.prototype && typeof v.prototype === 'object') recordMembers(v.prototype);
-    } else if (v && typeof v === 'object' && v !== g) {
+    } else if (v && typeof v === 'object' && v !== g && !isWindowObject(v)) {
       for (let p = v, n = 0; p && p !== Object.prototype && n < 6; p = Object.getPrototypeOf(p), n++) recordMembers(p);
     }
   };
@@ -12249,31 +12608,139 @@
   };
   Function.prototype.toString = nativeToString(Function.prototype.toString);
 
+  // Web IDL's shapes (§3.7): interface objects are not enumerable on the
+  // global; a prototype's operations and attributes are, its accessors
+  // are named `get x`/`set x`, its constants are read-only; the window's
+  // attributes are accessors ([LegacyUnforgeable] ones not configurable,
+  // [Replaceable] ones replaced by what script sets).
+  if (!isWorker) {
+    const seen = new Set();
+    const shapeMembers = (o) => {
+      if (!o || seen.has(o)) return;
+      seen.add(o);
+      for (const k of Object.getOwnPropertyNames(o)) {
+        if (k === 'constructor' || k === 'prototype' || k.startsWith('_')) continue;
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        if (!d || !d.configurable) continue;
+        if ('value' in d) {
+          if (typeof d.value === 'number' && /^[A-Z][A-Z0-9_]+$/.test(k)) Object.defineProperty(o, k, { value: d.value, writable: false, enumerable: true, configurable: false });
+          else if (typeof d.value === 'function' && !d.enumerable && natives.has(d.value)) Object.defineProperty(o, k, { ...d, enumerable: true });
+          continue;
+        }
+        for (const [part, f] of [['get', d.get], ['set', d.set]]) {
+          if (typeof f === 'function' && f.name !== part + ' ' + k) {
+            try { Object.defineProperty(f, 'name', { value: part + ' ' + k, configurable: true }); } catch (e) { /* frozen */ }
+            natives.set(f, part + ' ' + k);
+          }
+        }
+        if (!d.enumerable) Object.defineProperty(o, k, { ...d, enumerable: true });
+      }
+    };
+    for (const k of Object.getOwnPropertyNames(g)) {
+      const d = Object.getOwnPropertyDescriptor(g, k);
+      if (!d || !('value' in d) || typeof d.value !== 'function' || !/^[A-Z]/.test(k) || !natives.has(d.value)) continue;
+      const C = d.value;
+      if (!C.prototype || typeof C.prototype !== 'object' || /^(Object|Function|Array|Number|Boolean|String|Symbol|BigInt|Date|RegExp|Error|Promise|Map|Set|WeakMap|WeakSet|WeakRef|Proxy|Reflect|JSON|Math|Intl|Atomics|ArrayBuffer|SharedArrayBuffer|DataView|FinalizationRegistry|Iterator|AsyncIterator|\w*Error|\w*Array)$/.test(k)) continue;
+      if (d.enumerable && d.configurable) Object.defineProperty(g, k, { ...d, enumerable: false });
+      shapeMembers(C.prototype);
+      for (const c of Object.getOwnPropertyNames(C)) {
+        const cd = Object.getOwnPropertyDescriptor(C, c);
+        if (cd && cd.configurable && typeof cd.value === 'number' && /^[A-Z][A-Z0-9_]+$/.test(c)) Object.defineProperty(C, c, { value: cd.value, writable: false, enumerable: true, configurable: false });
+      }
+    }
+    const accessor = (k, setter, configurable) => {
+      const d = Object.getOwnPropertyDescriptor(g, k);
+      if (!d || !d.configurable) return;
+      let get = d.get;
+      let set = d.set;
+      if ('value' in d) {
+        const v = d.value;
+        get = Object.getOwnPropertyDescriptor({ get [k]() { return v; } }, k).get;
+        set = undefined;
+      }
+      if (setter && !set) set = Object.getOwnPropertyDescriptor({ set [k](x) { Object.defineProperty(g, k, { value: x, writable: true, enumerable: true, configurable: true }); } }, k).set;
+      if (!setter) set = undefined;
+      for (const [part, f] of [['get', get], ['set', set]]) {
+        if (typeof f !== 'function') continue;
+        try { Object.defineProperty(f, 'name', { value: part + ' ' + k, configurable: true }); } catch (e) { /* frozen */ }
+        natives.set(f, part + ' ' + k);
+      }
+      Object.defineProperty(g, k, { get, set, enumerable: true, configurable });
+    };
+    // Operations' lengths: their required arguments (Web IDL §3.7.6).
+    const lengths = { setTimeout: 1, setInterval: 1, clearTimeout: 0, clearInterval: 0, requestAnimationFrame: 1, cancelAnimationFrame: 1,
+      requestIdleCallback: 1, cancelIdleCallback: 1, queueMicrotask: 1, structuredClone: 1, postMessage: 1, fetch: 1, getComputedStyle: 1,
+      matchMedia: 1, atob: 1, btoa: 1, alert: 0, confirm: 0, prompt: 0, open: 0, close: 0, focus: 0, blur: 0, print: 0, stop: 0,
+      scrollTo: 0, scroll: 0, scrollBy: 0, getSelection: 0, reportError: 1, createImageBitmap: 1 };
+    const setLength = (o, k, n) => {
+      const d = Object.getOwnPropertyDescriptor(o, k);
+      if (d && typeof d.value === 'function' && d.value.length !== n) {
+        try { Object.defineProperty(d.value, 'length', { value: n, configurable: true }); } catch (e) { /* frozen */ }
+      }
+    };
+    for (const [k, n] of Object.entries(lengths)) setLength(g, k, n);
+    for (const [k, n] of [['addEventListener', 2], ['removeEventListener', 2], ['dispatchEvent', 1]]) { setLength(EventTarget.prototype, k, n); setLength(g, k, n); }
+    for (const k of ['window', 'document', 'top']) accessor(k, false, false);
+    for (const k of ['closed', 'customElements', 'history', 'frameElement', 'navigator', 'isSecureContext', 'crossOriginIsolated', 'crypto', 'indexedDB',
+      'localStorage', 'sessionStorage', 'originAgentCluster', 'trustedTypes']) accessor(k, false, true);
+    for (const k of ['self', 'frames', 'parent', 'opener', 'name', 'origin', 'locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar',
+      'status', 'external', 'visualViewport', 'screenX', 'screenY', 'devicePixelRatio', 'clientInformation', 'screenLeft', 'screenTop', 'scheduler',
+      'performance', 'length', 'event', 'screen', 'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset']) {
+      accessor(k, true, true);
+    }
+  }
+
   // This window among the page's realms (ADR-0070): what the others use
   // to wrap its nodes, read their ids, run its timers and close it.
   if (world) {
+    const bootKeys = new Set(Reflect.ownKeys(g));
     const api = {
       key: realmKey, g, frameElement: joined ? joined.frameElement : null, closed: false, docKey: null,
+      // The window's properties script added (see `startRealm`).
+      userProps: () => Reflect.ownKeys(g).filter((k) => !bootKeys.has(k)).map((k) => [k, Object.getOwnPropertyDescriptor(g, k)]),
       window: g, history, document, pristine,
       make: makeWrapper, nidOwn, nid: nidOwn, runInline,
       frameLoaded: (id) => hooks.__frameLoaded(id),
       frameReady: (id) => hooks.__frameReady(id),
       user: (kind, id, init) => hooks.__user(kind, id, init),
       scrolled: () => trustedEvent(Event, 'scroll', document, { bubbles: true }),
+      functionProto: Function.prototype,
+      reportError: (e) => reportError(e),
+      mutationRecords: (raw) => raw.map((a) => new MutationRecord(...a)),
+      // Another window changed a storage area this one shares: a
+      // `storage` event at this window, as a task (HTML §12.2.1).
+      storageEvent(kind, map, key, oldValue, newValue, url) {
+        const area = kind === 'local' ? localStorage : sessionStorage;
+        if (storageData.get(area) !== map) return;
+        addTimer(() => trustedEvent(StorageEvent, 'storage', g, { key, oldValue, newValue, url, storageArea: area }), 0, [], false);
+      },
       framesScrolled: (ids) => hooks.__framesScrolled(ids),
       nextDue: ownNextDue,
       runNext: runNextTimer,
       setNow: (t) => { if (t > vnow) vnow = t; },
       now: () => vnow,
-      close() {
+      // HTML §7.4.2.5 "unload a document": `pagehide` (not persisted,
+      // there is no back/forward cache here) and `visibilitychange` to
+      // hidden; a navigation away first asks `beforeunload` (§7.4.2.4).
+      unload(navigating) {
+        if (api.closed || unloadingDoc) return;
+        if (navigating) trustedEvent(BeforeUnloadEvent, 'beforeunload', g, { cancelable: true });
+        unloadingDoc = true;
+        trustedEvent(PageTransitionEvent, 'pagehide', g, { persisted: false });
+        firePlatformEvent(document, 'visibilitychange', { bubbles: true });
+      },
+      close(reused) {
         if (api.closed) return;
+        // The window's next document starts without this one's listeners,
+        // but for the initial about:blank one's (its Window is kept).
+        if (api.docKey !== 'initial') listenerMaps.delete(g);
         api.closed = true;
         realmClosed = true;
         timers.clear();
         for (const r of childRealms) r.close();
         childRealms.clear();
         H('realmClose', realmKey);
-        if (dropRealm) dropRealm(g);
+        if (dropRealm && !reused) dropRealm(g);
       },
     };
     // A frame's document whose scripts are this realm's to run: they run
@@ -12292,16 +12759,17 @@
       if (moduleType(el)) {
         const url = external ? el.src : location.href;
         const ok = realmModule ? realmModule(g, external ? null : el.textContent, url) : false;
-        if (ok === false) { if (external) el.dispatchEvent(new Event('error')); return; }
-        if (ok && typeof ok === 'object') nativeThen.call(ok, () => { if (external) el.dispatchEvent(new Event('load')); }, (e) => reportError(e));
+        if (ok === false) { if (external) firePlatformEvent(el, 'error'); return; }
+        if (ok && typeof ok === 'object') nativeThen.call(ok, () => { if (external) firePlatformEvent(el, 'load'); }, (e) => reportError(e));
         return;
       }
       const url = external ? el.src : location.href;
       const text = external ? (url ? H('importScript', url) : null) : el.textContent;
-      if (text === null) { el.dispatchEvent(new Event('error')); return; }
+      if (text === null) { firePlatformEvent(el, 'error'); return; }
       const previous = H('setCurrentScript', nid(el));
-      try { realmRun(g, text, url); } catch (e) { reportError(e); } finally { H('setCurrentScript', previous); }
-      if (external) el.dispatchEvent(new Event('load'));
+      const at = external ? null : H('scriptPosition', nid(el));
+      try { realmRun(g, text, url, at ? at[0] : 0, at ? at[1] : 0); } catch (e) { reportError(e); } finally { H('setCurrentScript', previous); }
+      if (external) firePlatformEvent(el, 'load');
     };
     // A frame's document whose scripts are this realm's to run: parsed
     // here from its source when the host has it, each script run as the
@@ -12346,6 +12814,18 @@
     };
     world.realms.set(realmKey, api);
     if (realmKey === 0) world.now = () => vnow;
-    if (joined) Object.defineProperty(g, 'closed', { get() { return realmClosed; }, set(v) { void v; }, enumerable: true, configurable: true });
+    if (joined) {
+      const get = Object.getOwnPropertyDescriptor({ get closed() { return realmClosed; } }, 'closed').get;
+      natives.set(get, 'get closed');
+      Object.defineProperty(g, 'closed', { get, enumerable: true, configurable: true });
+      // A removed frame's window has no frame element (HTML §7.2.2.2).
+      const fe = Object.getOwnPropertyDescriptor(g, 'frameElement');
+      if (fe && fe.get && fe.configurable) {
+        const inner = fe.get;
+        const getFe = Object.getOwnPropertyDescriptor({ get frameElement() { return realmClosed ? null : inner.call(g); } }, 'frameElement').get;
+        natives.set(getFe, 'get frameElement');
+        Object.defineProperty(g, 'frameElement', { ...fe, get: getFe });
+      }
+    }
   }
 })(globalThis);

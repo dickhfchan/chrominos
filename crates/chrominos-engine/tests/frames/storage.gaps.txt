@@ -1,0 +1,4 @@
+mq=101111110
+mq.top=0110
+nav.selfRequest=GET /headers?via=frameSelfNav  ; referer: http://H/storage.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: navigate ; sec-fetch-dest: iframe ; sec-fetch-user: ?1 ; cookie: fromTop=1; fromFrame=2
+form.target=POST /headers?via=form a=1 ; referer: http://H/storage.html ; origin: http://H ; sec-fetch-site: same-origin ; sec-fetch-mode: navigate ; sec-fetch-dest: iframe ; sec-fetch-user: ?1 ; cookie: fromTop=1; fromFrame=2

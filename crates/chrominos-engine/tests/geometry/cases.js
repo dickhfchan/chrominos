@@ -77,4 +77,9 @@ const CASES = [
   "(() => { const d = document.createElement('div'); d.style.cssText = 'width:33px;height:44px'; $('fx').appendChild(d); const r = R(d.getBoundingClientRect()); d.remove(); return r + '|' + d.offsetWidth; })()",
   "(() => { const s = document.createElement('style'); s.textContent = '#a { height: 80px }'; document.head.appendChild(s); const h = $('a').offsetHeight; s.remove(); return h + ',' + $('a').offsetHeight; })()",
   "(() => { $('a').classList.add('hide'); const w = $('a').offsetWidth; $('a').classList.remove('hide'); return w; })()",
+  // 3-D transform functions on a flat element without perspective
+  // (CSS Transforms 2 §13): translateZ(0) is a common way to ask for a
+  // layer, and the rest project onto the screen.
+  "(() => { const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:100px;top:100px;width:100px;height:60px'; document.body.appendChild(d); const out = ['translateX(-40px) translateZ(0)', 'translate3d(12px, 5px, 30px)', 'translateZ(5px) scale(2)', 'rotateX(60deg)', 'rotateY(60deg)', 'rotate3d(0, 0, 1, 90deg)', 'rotate3d(1, 0, 0, 180deg)', 'matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 7,9,3,1)', 'scaleZ(3) translateX(4px)', 'perspective(none) translateX(3px)'].map((t) => { d.style.transform = ''; d.style.transform = t; const r = d.getBoundingClientRect(); return t + ' => ' + (d.style.transform ? [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)].join() : 'invalid'); }); d.remove(); return out.join(' | '); })()",
+  "(() => { const d = document.createElement('div'); document.body.appendChild(d); const out = ['translateX(5px) translateZ(0)', 'translateZ(0)', 'matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 7,9,0,1)'].map((t) => { d.style.transform = t; return getComputedStyle(d).transform; }); d.remove(); return out.join(' | '); })()",
 ];

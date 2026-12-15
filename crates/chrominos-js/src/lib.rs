@@ -198,6 +198,25 @@ pub struct ScriptOptions {
     /// preload scanner). Without it, the parsed document is revealed
     /// script by script instead.
     pub source: Option<std::sync::Arc<str>>,
+    /// The embedder loads the document's frames once the session has run
+    /// (`<iframe src>` of `http`, `https`, `data` and `file` URLs): the
+    /// window's `load` then waits for them (HTML §4.8.5: a frame's load
+    /// delays its parent's), and the embedder fires it with
+    /// [`UserInput::WindowLoad`] once they have loaded
+    /// ([`ScriptReport::load_deferred`]).
+    pub frames_delay_load: bool,
+}
+
+/// Whether `doc` has `<iframe>`s whose documents the embedder loads (a
+/// `src` of an `http`, `https`, `data` or `file` URL), which delay the
+/// window's `load`.
+fn loading_frames(doc: &Document, base: Option<&Url>) -> bool {
+    doc.descendants(doc.root()).any(|n| {
+        let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "iframe") else { return false };
+        let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else { return false };
+        let url = base.map_or_else(|| Url::parse(src), |b| b.join(src));
+        url.is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "data" | "file"))
+    })
 }
 
 /// A callback for [`ScriptOptions::progress`].
@@ -234,6 +253,7 @@ impl Default for ScriptOptions {
             worker_budgets: None,
             progress: None,
             source: None,
+            frames_delay_load: false,
         }
     }
 }
@@ -243,6 +263,9 @@ impl Default for ScriptOptions {
 pub struct ScriptReport {
     /// Scripts executed (parser-inserted and dynamically inserted).
     pub scripts_run: usize,
+    /// The window's `load` was not fired: it waits for the document's
+    /// frames ([`ScriptOptions::frames_delay_load`]).
+    pub load_deferred: bool,
     /// Windows script opened, navigated or closed during the load.
     pub popups: Vec<popup::PopupRequest>,
     /// `window.name` set by script during the load (see
@@ -725,6 +748,9 @@ pub enum UserInput {
         /// The control.
         target: NodeId,
     },
+    /// The document's frames have loaded: the window's `load`, which the
+    /// session left for them ([`ScriptReport::load_deferred`]).
+    WindowLoad,
     /// The document in `<iframe>` `target` finished loading (or failed):
     /// fires `load` at the element (HTML §4.8.5 "iframe load event steps").
     FrameLoaded {
@@ -1200,7 +1226,11 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         if let Some(layout) = run.opts.layout.clone() {
             layout.0.before_load(&run.host.borrow().doc);
         }
-        run.eval_hook("__fire('load')");
+        if run.opts.frames_delay_load && loading_frames(&run.host.borrow().doc, run.host.borrow().base.as_ref()) {
+            run.report.load_deferred = true;
+        } else {
+            run.eval_hook("__fire('load')");
+        }
         run.run_timers();
         // Debugging aid, like a DevTools console: `CHROMINOS_JS_PROBE`
         // runs after the page settles and its value is logged.
@@ -1601,6 +1631,10 @@ impl Runner {
             }
             UserInput::FrameLoaded { target } => {
                 self.eval_hook(&format!("__frameLoaded({})", target.index()));
+                return true;
+            }
+            UserInput::WindowLoad => {
+                self.eval_hook("__fire('load')");
                 return true;
             }
             UserInput::FrameReady { target } => {

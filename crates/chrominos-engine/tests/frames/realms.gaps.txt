@@ -1,0 +1,155 @@
+top.keysFirst=console createImageBitmap crypto atob btoa window self top
+top.namesFirst=Object Function Array Number parseFloat parseInt Infinity NaN
+m.missing=
+m.nameCount=1
+m.keysCount=1
+m.keysFirst=console createImageBitmap crypto atob btoa window self top
+m.fromParent.crossGetter=false
+m.fromParent.setProto=set
+c.missing=
+c.nameCount=1
+c.keysCount=1
+c.keysFirst=console createImageBitmap crypto atob btoa window self top
+s.atParse=undefined
+s.docURL=about:blank
+s.missing=
+s.extra=
+s.nameCount=-1
+s.keysCount=-1
+s.keysFirst=console createImageBitmap crypto atob btoa window self top
+b.missing=
+b.nameCount=-1
+b.keysCount=-1
+b.keysFirst=console createImageBitmap crypto atob btoa window self top
+a.missing=
+a.nameCount=-1
+a.keysCount=-1
+a.keysFirst=console createImageBitmap crypto atob btoa window self top
+j.doc=null
+(missing) j.self
+(missing) j.topParent
+(missing) j.opener
+(missing) j.tag
+(missing) j.protoChain
+(missing) j.protoIsWindow
+(missing) j.docChain
+(missing) j.divChain
+(missing) j.desc.document
+(missing) j.desc.location
+(missing) j.desc.top
+(missing) j.desc.window
+(missing) j.desc.self
+(missing) j.desc.frames
+(missing) j.desc.parent
+(missing) j.desc.length
+(missing) j.desc.opener
+(missing) j.desc.frameElement
+(missing) j.desc.name
+(missing) j.desc.navigator
+(missing) j.desc.closed
+(missing) j.desc.setTimeout
+(missing) j.desc.postMessage
+(missing) j.desc.Window
+(missing) j.desc.Array
+(missing) j.desc.globalThis
+(missing) j.desc.eval
+(missing) j.desc.Infinity
+(missing) j.desc.undefined
+(missing) j.desc.onload
+(missing) j.desc.localStorage
+(missing) j.desc.chrome
+(missing) j.desc.customElements
+(missing) j.desc.event
+(missing) j.desc.origin
+(missing) j.desc.document.location
+(missing) j.desc.Document.proto.location
+(missing) j.desc.Window.proto.document
+(missing) j.desc.Window.proto.setTimeout
+(missing) j.desc.Node.proto.firstChild
+(missing) j.desc.Element.proto.id
+(missing) j.desc.div.id
+(missing) j.desc.EventTarget.proto.addEventListener
+(missing) j.desc.Event.proto.isTrusted
+(missing) j.desc.event.isTrusted
+(missing) j.desc.HTMLElement.prototype
+(missing) j.desc.Node.ELEMENT_NODE
+(missing) j.getter.document
+(missing) j.getter.location
+(missing) j.setter.location
+(missing) j.getter.firstChild
+(missing) j.setter.id
+(missing) j.getter.navigator
+(missing) j.getter.name.len
+(missing) j.native.Array
+(missing) j.native.HTMLElement
+(missing) j.native.createElement
+(missing) j.native.appendChild
+(missing) j.native.addEventListener
+(missing) j.native.fetch
+(missing) j.native.setTimeout
+(missing) j.native.console.log
+(missing) j.native.JSON.stringify
+(missing) j.native.toString
+(missing) j.native.bound
+(missing) j.native.Promise
+(missing) j.native.querySelector
+(missing) j.native.getAttribute
+(missing) j.native.Window
+(missing) j.native.Event
+(missing) j.native.MutationObserver
+(missing) j.native.requestAnimationFrame
+(missing) j.native.getComputedStyle
+(missing) j.native.matchMedia
+(missing) j.native.structuredClone
+(missing) j.native.atob
+(missing) j.native.queueMicrotask
+(missing) j.native.crypto.getRandomValues
+(missing) j.native.getRandomValues.name
+(missing) j.native.createElement.length
+(missing) j.native.addEventListener.length
+(missing) j.native.setTimeout.length
+(missing) j.fnHasPrototype
+(missing) j.illegalConstructor
+(missing) j.newWindow
+(missing) j.crossInstanceof
+(missing) j.newFunction
+(missing) j.otherFunction
+(missing) j.errRealm
+(missing) j.domErrRealm
+(missing) j.domErrOtherRealm
+(missing) j.domain
+(missing) j.origin
+(missing) j.docURL
+(missing) j.baseURI
+(missing) j.missing
+(missing) j.extra
+(missing) j.typeofDiff
+(missing) j.sameCtor
+(missing) j.descDiff
+(missing) j.protoDiff
+(missing) j.nameCount
+(missing) j.keysCount
+(missing) j.keysFirst
+(missing) j.namesFirst
+(missing) j.symbols
+(missing) j.ctorName
+(missing) j.ctorRealm
+(missing) j.clone
+(missing) j.otherClone
+(missing) j.typedRealm
+(missing) j.textEncoder
+(missing) j.intl
+(missing) j.wasm
+(missing) j.subtle
+d.keys=postMessage,closed,length,focus,blur,close,location,document,self,window,top,parent,frames
+d.names=blur,close,closed,document,focus,frames,length,location,parent,postMessage,self,top,window
+d.proto=[object Object]
+d.desc.location=true,true,true,true
+d.desc.postMessage=function,true,true,true
+reload.missing=
+reload.nameCount=1
+reload.keysCount=1
+reload.keysFirst=console createImageBitmap crypto atob btoa window self top
+removed=,true,[object Window],[object Window],,0,object
+frames.order=m,s,b,a,x,x,c
+j=throws SecurityError

@@ -1,0 +1,4 @@
+frame.errors=onerror|Uncaught TypeError: frame timer|ev-frame.html|16|26|true|false ; unhandled|frame rejection|true|true
+cross.frameErrors=onerror|Uncaught Error: frame fn in top timer|ev-frame.html|1|15|true|false ; unhandled|Error: frame eval rejection|true|true ; unhandled|frame promise from parent|true|true
+stack=Error: x / at named (http://H/ev-frame.html:7:43) / at http://H/ev-frame.html:7:67 / at runScript (chrominos:prelude.js) / at api.parse (chrominos:prelude.js) / at __frameReady (chrominos:prelude.js) / at chrominos:hook:1:1
+messages.top=self:false:http://H:true fromFrame1:false:http://H:true fromFrame2:false:http://H:true echoed:true:http://H:true

@@ -123,6 +123,12 @@ const CASES = [
   "(() => { const d = new TextDecoder(); return d.decode(new Uint8Array([0xe2, 0x82]), {stream: true}) + '/' + d.decode(new Uint8Array([0xac])) + '/' + d.decode(new Uint8Array([0xe2]), {stream: true}).length + d.decode().length; })()",
   "(() => { try { new TextDecoder('utf-8', {fatal: true}).decode(new Uint8Array([0xff])); return 'no'; } catch (e) { return e.name; } })()",
   "(() => { const d = new TextDecoder('utf-8', {ignoreBOM: true}); return [d.fatal, d.ignoreBOM, d.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])).length, new TextDecoder().fatal].join(); })()",
+  // ---- TextDecoder's UTF-16 decoders (Encoding §14.2) and labels (§4.2)
+  "(() => ['utf-16', 'UTF-16LE', ' unicode ', 'ucs-2', 'csunicode', 'unicodefeff', 'utf-16be', 'unicodefffe', 'utf8', 'unicode20utf8', '\\vutf-8', 'utf-32', 'latin1x'].map((l) => { try { return new TextDecoder(l).encoding; } catch (e) { return e.name; } }).join())()",
+  "(() => { const cps = (s) => [...s].map((c) => c.codePointAt(0).toString(16)).join(' '); const le = new TextDecoder('utf-16le'), be = new TextDecoder('utf-16be'); return [cps(le.decode(new Uint8Array([0xff, 0xfe, 0x41, 0x00, 0x3d, 0xd8, 0x00, 0xde]))), cps(be.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x41, 0xd8, 0x3d, 0xde, 0x00]))), cps(le.decode(new Uint8Array([0x00, 0xdc, 0x41, 0x00]))), cps(le.decode(new Uint8Array([0x3d, 0xd8, 0x41, 0x00]))), cps(le.decode(new Uint8Array([0x41, 0x00, 0x42]))), cps(new TextDecoder('utf-16le', {ignoreBOM: true}).decode(new Uint8Array([0xff, 0xfe, 0x41, 0x00]))), cps(be.decode(new Uint8Array([0xff, 0xfe])))].join('|'); })()",
+  "(() => { const d = new TextDecoder('utf-16le'); const parts = [[0x3d], [0xd8, 0x00], [0xde, 0x41], [0x00]].map((b) => d.decode(new Uint8Array(b), {stream: true})); return parts.map((p) => p.length).join() + '/' + parts.join('').codePointAt(0).toString(16) + '/' + d.decode(new Uint8Array([0x3d]), {stream: true}).length + '/' + [...d.decode()].map((c) => c.codePointAt(0).toString(16)).join(' '); })()",
+  "(() => { try { new TextDecoder('utf-16le', {fatal: true}).decode(new Uint8Array([0x00, 0xdc])); return 'no'; } catch (e) { return e.name; } })()",
+  "inWorker(\"new TextDecoder('utf-16le').encoding + ' ' + new TextDecoder('utf-16le').decode(new Uint8Array([0x68, 0, 0x69, 0]))\")",
 
   // ---- Web Crypto
   "Object.prototype.toString.call(crypto)", "crypto instanceof Crypto", "own(Crypto.prototype)", "own(SubtleCrypto.prototype)", "own(CryptoKey.prototype)",

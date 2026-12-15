@@ -106,6 +106,10 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
         media: Some(media),
         progress,
         source: source.map(std::sync::Arc::from),
+        // The tab's page loads its frames after the session has run: its
+        // `load` waits for them. (A frame's page still fires its own at
+        // once; its parent's `load` waits for that.)
+        frames_delay_load: FRAME_DEPTH.with(std::cell::Cell::get) == 0,
         worker_budgets: interactive.then_some(WINDOW_WORKER_BUDGETS),
         ..chrominos_js::ScriptOptions::default()
     };
@@ -113,7 +117,15 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
     if opts.echo_console {
         eprintln!("[js] {}", report.summary());
     }
-    Ran { session, navigation: report.navigation, messages: report.messages, scrolls: report.scrolls, popups: report.popups, names: report.names }
+    Ran {
+        session,
+        navigation: report.navigation,
+        messages: report.messages,
+        scrolls: report.scrolls,
+        popups: report.popups,
+        names: report.names,
+        load_deferred: report.load_deferred,
+    }
 }
 
 /// What running a document's scripts left for the page.
@@ -129,6 +141,8 @@ pub struct Ran {
     pub scrolls: Vec<(chrominos_dom::NodeId, f32, f32)>,
     /// Windows script opened, navigated or closed during the load.
     pub popups: Vec<chrominos_js::popup::PopupRequest>,
+    /// The window's `load` waits for the page's frames.
+    pub load_deferred: bool,
     /// `window.name` set by script during the load.
     pub names: Vec<(Option<chrominos_dom::NodeId>, String)>,
 }

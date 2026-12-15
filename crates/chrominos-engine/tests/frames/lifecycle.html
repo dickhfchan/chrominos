@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<!-- ADR-0070 / FR-FRAME-*: the lifecycle of same-origin frames as their
+     parent sees it: the order of the documents' events, the initial
+     about:blank document and its replacement, document.open/write/close
+     into a blank frame, unload events, timers and promises of removed
+     frames, rAF and visibility in hidden frames, performance per frame.
+     Chrome's lines are lifecycle.chrome.txt. -->
+<html><head><title>lifecycle</title></head><body>
+<script>
+window.log = [];
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(name + '=' + v); };
+document.addEventListener('readystatechange', () => log.push('top:rsc:' + document.readyState));
+document.addEventListener('DOMContentLoaded', () => log.push('top:dcl'));
+addEventListener('load', () => log.push('top:load:' + document.readyState));
+</script>
+<iframe id=m src="life-frame.html?m" onload="log.push('top:iframe.onload:' + this.contentDocument.readyState)"></iframe>
+<pre id="out"></pre>
+<script>
+const m = document.getElementById('m');
+t('parse.contentWindow', () => Object.prototype.toString.call(m.contentWindow));
+t('parse.contentDocument', () => { const d = m.contentDocument; return d ? [d.URL, d.readyState, d.body && d.body.outerHTML, d.documentElement && d.documentElement.outerHTML].join(' ') : 'null'; });
+t('parse.frames', () => [frames.length, frames[0] === m.contentWindow].join());
+const early = m.contentWindow;
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+const onload = (el) => new Promise((resolve) => el.addEventListener('load', () => resolve(el), { once: true }));
+addEventListener('load', async () => {
+  t('order', () => log.join(' '));
+  t('load.sameWindow', () => early === m.contentWindow);
+  t('load.timeOrigin', () => [m.contentWindow.timeOrigin > performance.timeOrigin, m.contentWindow.performance.now() < performance.now()].join());
+  t('load.nav', () => { const e = m.contentWindow.performance.getEntriesByType('navigation')[0]; return e ? [e.name.replace(/127\.0\.0\.1:\d+/, 'H'), e.type, e.entryType, e.initiatorType].join() : 'none'; });
+  t('load.history', () => [history.length, m.contentWindow.history.length].join());
+  log.length = 0;
+  // A frame made by script: about:blank at once, then its src.
+  const c = document.createElement('iframe');
+  c.src = 'life-frame.html?c';
+  let cLoads = 0;
+  c.onload = () => { cLoads++; log.push('top:c.onload:' + (c.contentDocument && c.contentDocument.URL.replace(/^.*\//, ''))); };
+  document.body.appendChild(c);
+  const blankDoc = c.contentDocument, blankWin = c.contentWindow;
+  t('c.initial', () => [blankDoc && blankDoc.URL, blankDoc && blankDoc.readyState, cLoads, Object.prototype.toString.call(blankWin)].join());
+  blankWin.marker = 1;
+  await onload(c);
+  t('c.loaded', () => [c.contentDocument !== blankDoc, c.contentWindow === blankWin, String(c.contentWindow.marker), cLoads, blankDoc.defaultView].join());
+  t('c.order', () => log.join(' '));
+  t('c.history', () => history.length);
+  log.length = 0;
+  // document.open/write/close into a blank frame (hidden frames' way).
+  const w = document.createElement('iframe');
+  w.style.display = 'none';
+  let wLoads = 0;
+  w.onload = () => { wLoads++; log.push('top:w.onload'); };
+  document.body.appendChild(w);
+  t('w.afterAppend', () => [wLoads, w.contentDocument.readyState, w.contentDocument.URL].join());
+  const wd = w.contentDocument;
+  const wwin = w.contentWindow;
+  const opened = wd.open();
+  t('w.open', () => [opened === wd, wd.readyState, wd.URL.replace(/127\.0\.0\.1:\d+/, 'H'), wd.documentElement, w.contentWindow === wwin].join());
+  wd.write('<!doctype html><title>written</title><body><p id=x>written</p><script>parent.log.push("w:script:" + document.readyState + ":" + document.currentScript.tagName); window.inWritten = 1; document.addEventListener("DOMContentLoaded", () => parent.log.push("w:dcl")); addEventListener("load", () => parent.log.push("w:load"));<\/script></body>');
+  t('w.written', () => [wd.getElementById('x') && wd.getElementById('x').textContent, wd.readyState, wd.title, wwin.inWritten, wLoads].join());
+  wd.close();
+  t('w.closed', () => [wd.readyState, wLoads, wd.compatMode, wd.URL.replace(/127\.0\.0\.1:\d+/, 'H')].join());
+  await later(50);
+  t('w.after', () => [wd.readyState, wLoads, w.contentDocument === wd, w.contentWindow === wwin, wd.baseURI.replace(/127\.0\.0\.1:\d+/, 'H')].join());
+  t('w.order', () => log.join(' '));
+  t('w.visibility', () => [wd.visibilityState, wd.hidden, wd.hasFocus()].join());
+  t('w.size', () => [wwin.innerWidth, wwin.innerHeight].join());
+  t('w.history', () => history.length);
+  log.length = 0;
+  // Microtasks of every realm share one queue, in order.
+  const mw = m.contentWindow;
+  Promise.resolve().then(() => log.push('p1'));
+  mw.Promise.resolve().then(() => log.push('p2'));
+  queueMicrotask(() => log.push('p3'));
+  mw.queueMicrotask(() => log.push('p4'));
+  mw.eval('Promise.resolve().then(() => parent.log.push("p5"))');
+  setTimeout(() => log.push('t1'), 0);
+  mw.setTimeout(() => log.push('t2'), 0);
+  await later(30);
+  t('microtasks', () => log.join(' '));
+  log.length = 0;
+  // Removing a frame: its unload events, then its timers stop.
+  const r = document.createElement('iframe');
+  r.src = 'life-frame.html?r';
+  document.body.appendChild(r);
+  await onload(r);
+  await later(50);
+  const rw = r.contentWindow;
+  t('r.ticking', () => rw.ticks > 0);
+  log.length = 0;
+  const RPromise = rw.Promise;
+  r.remove();
+  t('r.removedEvents', () => log.join(' '));
+  const ticksAtRemove = rw.ticks;
+  let lateTimer = 'not run';
+  rw.setTimeout(() => { lateTimer = 'ran'; }, 0);
+  let promiseRan = 'not run';
+  RPromise.resolve().then(() => { promiseRan = 'ran'; });
+  let parentThen = 'not run';
+  Promise.resolve().then(() => { parentThen = 'ran'; });
+  await later(80);
+  t('r.ticksStopped', () => rw.ticks === ticksAtRemove);
+  t('r.lateTimer', () => lateTimer);
+  t('r.promise', () => promiseRan);
+  t('r.parentThen', () => parentThen);
+  t('r.closed', () => [rw.closed, rw.document.readyState, String(rw.frameElement)].join());
+  log.length = 0;
+  // Navigating a frame: the old document's unload events, the new one's.
+  const nav = onload(m);
+  mw.location.href = 'life-frame.html?n';
+  await nav;
+  t('nav.order', () => log.join(' '));
+  t('nav.history', () => [history.length, mw.history.length].join());
+  log.length = 0;
+  // Hidden frames: display:none, 0x0, offscreen. rAF and visibility.
+  const hidden = {};
+  for (const [id, style] of [['none', 'display:none'], ['zero', 'width:0;height:0;border:0'], ['off', 'position:absolute;left:-9999px;top:-9999px'], ['vis', '']]) {
+    const h = document.createElement('iframe');
+    h.setAttribute('style', style);
+    document.body.appendChild(h);
+    const hw = h.contentWindow;
+    hidden[id] = { h, hw, raf: 0 };
+    const tick = () => { hidden[id].raf++; hw.requestAnimationFrame(tick); };
+    hw.requestAnimationFrame(tick);
+    const el = hw.document.createElement('div');
+    el.style.cssText = 'width:10px;height:10px';
+    hw.document.body.appendChild(el);
+    hidden[id].io = 'none';
+    new hw.IntersectionObserver((es) => { hidden[id].io = es.map((e) => e.isIntersecting + ':' + e.intersectionRatio).join(); }).observe(el);
+    hidden[id].topIo = 'none';
+    new IntersectionObserver((es) => { hidden[id].topIo = es.map((e) => e.isIntersecting).join(); }).observe(h);
+  }
+  await later(300);
+  for (const id of Object.keys(hidden)) {
+    const { hw, raf, io, topIo } = hidden[id];
+    t('hidden.' + id, () => [raf > 0, hw.document.visibilityState, hw.document.hidden, hw.innerWidth, hw.innerHeight, io, topIo, hw.matchMedia('(min-width: 1px)').matches].join());
+  }
+  t('hidden.order', () => log.join(' '));
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+});
+</script>
+</body></html>

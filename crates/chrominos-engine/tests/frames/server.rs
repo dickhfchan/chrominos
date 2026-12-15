@@ -3,7 +3,10 @@
 //! fixtures over HTTP on two ports of 127.0.0.1 (two origins; `{{X}}` in a
 //! page is the second's origin), `/echo` answering with the request, and
 //! a log of the requests, which the probes' `<probe>.requests.txt` holds
-//! as Chrome made them.
+//! as Chrome made them. `/headers` answers with the request's
+//! `Referer`, `Origin`, `Sec-Fetch-*` and `Cookie` headers, one a line
+//! (`name: value`, `-` when absent), in a page's `<pre id=h>`, and lets
+//! any origin read it (`Access-Control-Allow-Origin`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -58,10 +61,12 @@ fn answer(stream: &std::net::TcpStream, dir: &std::path::Path, log: &Mutex<Vec<S
         return;
     }
     let (mut length, mut ty, mut origin, mut referer) = (0usize, None, None, None);
+    let mut seen: Vec<(String, String)> = Vec::new();
     let mut header = String::new();
     while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
         if let Some((k, v)) = header.split_once(':') {
             let v = v.trim().to_owned();
+            seen.push((k.trim().to_ascii_lowercase(), v.clone()));
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => length = v.parse().unwrap_or(0),
                 "content-type" => ty = Some(v),
@@ -90,7 +95,14 @@ fn answer(stream: &std::net::TcpStream, dir: &std::path::Path, log: &Mutex<Vec<S
             or(referer)
         ));
     }
-    let page = if path == "/echo" {
+    let page = if path == "/headers" {
+        let lines: Vec<String> = ["referer", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "cookie"]
+            .iter()
+            .map(|h| format!("{h}: {}", seen.iter().find(|(k, _)| k == h).map_or("-", |(_, v)| v.as_str())))
+            .collect();
+        let text = format!("{method} {target} {body}\n{}", lines.join("\n")).replace('&', "&amp;").replace('<', "&lt;");
+        Some(format!("<!DOCTYPE html><title>headers</title><pre id=h>{text}</pre>").into_bytes())
+    } else if path == "/echo" {
         let text = format!("{method} {target} {body}").replace('&', "&amp;").replace('<', "&lt;");
         Some(format!("<!DOCTYPE html><title>done</title><pre id=out>{text}</pre>").into_bytes())
     } else {
@@ -103,7 +115,8 @@ fn answer(stream: &std::net::TcpStream, dir: &std::path::Path, log: &Mutex<Vec<S
         Some(page) => {
             let _ = write!(
                 out,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                if path == "/headers" { "Access-Control-Allow-Origin: *\r\n" } else { "" },
                 page.len()
             );
             let _ = out.write_all(&page);

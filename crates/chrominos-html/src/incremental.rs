@@ -72,6 +72,32 @@ impl IncrementalParser {
         p
     }
 
+    /// A script-created parser (see [`IncrementalParser::open`]) that
+    /// builds under `root` (see [`IncrementalParser::with_root`]).
+    #[must_use]
+    pub fn open_with_root(scripting: bool, root: NodeId) -> Self {
+        let mut p = Self::open(scripting);
+        p.builder.set_root(root);
+        p
+    }
+
+    /// Where in the source the text of the script the parser just stopped
+    /// after (`text`, ending at its end tag) begins: its line and column
+    /// (0-based, the column in UTF-16 code units), as a script's location
+    /// in its document for its errors and stacks (HTML §8.1.3.4 "create a
+    /// classic script" with the element's position). `None` if the text is
+    /// not there as is.
+    #[must_use]
+    pub fn script_position(&self, text: &str) -> Option<(u32, u32)> {
+        let before = self.src.get(..self.tokenizer.pos)?;
+        let end = before.rfind("</")?;
+        let start = end.checked_sub(text.len()).filter(|&s| before.get(s..end) == Some(text))?;
+        let head = &before[..start];
+        let line = head.bytes().filter(|&b| b == b'\n').count();
+        let col = head.rfind('\n').map_or(head, |i| &head[i + 1..]).encode_utf16().count();
+        Some((u32::try_from(line).ok()?, u32::try_from(col).ok()?))
+    }
+
     /// Whether the parser builds under a node of its own (see
     /// [`IncrementalParser::with_root`]).
     #[must_use]

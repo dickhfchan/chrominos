@@ -149,7 +149,7 @@ pub(crate) fn load_posters(doc: &Document, base: Option<&Url>) -> std::collectio
             .iter()
             .map(|(n, u)| {
                 scope.spawn(chrominos_net::observe::carry(move || {
-                    Some((*n, Arc::new(Bitmap::decode(&chrominos_net::fetch(u).ok()?.body).ok()?)))
+                    Some((*n, Arc::new(Bitmap::decode_discardable(chrominos_net::fetch(u).ok()?.body.as_slice()).ok()?)))
                 }))
             })
             .collect();

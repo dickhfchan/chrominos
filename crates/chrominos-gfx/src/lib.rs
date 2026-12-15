@@ -14,6 +14,7 @@
 //! [tiny-skia]: https://github.com/linebender/tiny-skia
 
 pub mod glyph_cache;
+pub mod image_cache;
 #[cfg(target_os = "macos")]
 mod imageio;
 
@@ -754,8 +755,9 @@ fn fill_tiles(
     let unscaled = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4;
     let quality = if unscaled { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
     let spread = if repeat.0 || repeat.1 { tiny_skia::SpreadMode::Repeat } else { tiny_skia::SpreadMode::Pad };
+    let pixels = bitmap.pixels();
     let pattern = tiny_skia::Pattern::new(
-        bitmap.pixmap.as_ref(),
+        pixels.pixmap().as_ref(),
         spread,
         quality,
         1.0,
@@ -2167,7 +2169,7 @@ impl Canvas {
                     && once.w * once.h >= FAST_SCALE_AREA
                     && mask.is_none_or(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height())
                 {
-                    scale_into(&mut self.pixmap, once, tile, bitmap.pixmap.as_ref(), mask);
+                    scale_into(&mut self.pixmap, once, tile, bitmap.pixels().pixmap().as_ref(), mask);
                     return;
                 }
                 fill_tiles(&mut self.pixmap.as_mut(), area, tile, *repeat, bitmap, mask);
@@ -2198,14 +2200,6 @@ impl Canvas {
         // scaled ones (bilinear here; Skia uses mipmapped "medium" quality).
         let unscaled = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4;
         let quality = if unscaled { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
-        let pattern = tiny_skia::Pattern::new(
-            bitmap.pixmap.as_ref(),
-            tiny_skia::SpreadMode::Pad,
-            quality,
-            1.0,
-            tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, dst.x, dst.y),
-        );
-        let paint = tiny_skia::Paint { shader: pattern, anti_alias: false, ..tiny_skia::Paint::default() };
         let use_mask = self.prepare_mask(Some(dst));
         // Snapped to whole device pixels, as Blink paints images
         // (`PixelSnappedIntRect`): the scaled copy, kept for the next frame.
@@ -2230,10 +2224,21 @@ impl Canvas {
                 cached_mask(&self.mask_cache, use_mask).filter(|m| m.width() == self.pixmap.width() && m.height() == self.pixmap.height());
             if mask.is_some() || !use_mask {
                 let clip = self.clip();
-                scale_into(&mut self.pixmap, clip, dst, bitmap.pixmap.as_ref(), mask);
+                scale_into(&mut self.pixmap, clip, dst, bitmap.pixels().pixmap().as_ref(), mask);
                 return;
             }
         }
+        // The full-size pixels only now: a scaled copy in the cache does
+        // without them (and without decoding them again).
+        let pixels = bitmap.pixels();
+        let pattern = tiny_skia::Pattern::new(
+            pixels.pixmap().as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            quality,
+            1.0,
+            tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, dst.x, dst.y),
+        );
+        let paint = tiny_skia::Paint { shader: pattern, anti_alias: false, ..tiny_skia::Paint::default() };
         if let Some(r) = tiny_skia::Rect::from_xywh(dst.x, dst.y, dst.w, dst.h) {
             self.pixmap.fill_rect(r, &paint, tiny_skia::Transform::identity(), cached_mask(&self.mask_cache, use_mask));
         }
@@ -2308,12 +2313,78 @@ impl Canvas {
 /// A decoded web image (PNG, JPEG, GIF first frame, WebP, BMP), stored
 /// premultiplied and ready to draw — the role of Blink's `ImageResource`
 /// + Skia's decoded `SkImage`.
+///
+/// A bitmap made by [`Bitmap::decode_discardable`] keeps its encoded bytes
+/// and leaves its pixels to the decoded-image cache ([`image_cache`],
+/// ADR-0073), which drops them when over its budget; they are decoded
+/// again when next drawn, as Chrome's `PaintImage` with its lazy
+/// generator. Other bitmaps (canvases, frames, rendered SVG documents)
+/// own their pixels. Either way the copy scaled to the drawn size is the
+/// cache's.
 pub struct Bitmap {
-    pixmap: tiny_skia::Pixmap,
-    /// The bitmap scaled to the size it was last drawn at (device px), as
-    /// Chrome keeps decoded images at their drawn size: a page redrawn
-    /// while it scrolls does not resample its images every frame.
-    scaled: std::sync::Mutex<Option<std::sync::Arc<tiny_skia::Pixmap>>>,
+    width: u32,
+    height: u32,
+    /// Its entries' key in the cache.
+    id: u64,
+    store: Store,
+}
+
+enum Store {
+    Pixels(tiny_skia::Pixmap),
+    Encoded {
+        bytes: std::sync::Arc<[u8]>,
+        /// An SVG document drawn this many times its intrinsic size; else
+        /// a raster format.
+        svg: Option<f32>,
+        /// Held while decoding, so threads drawing it at once decode it
+        /// once.
+        decoding: std::sync::Mutex<()>,
+    },
+}
+
+/// A bitmap's pixels, borrowed or (for a discardable bitmap) shared with
+/// the decoded-image cache while in use: premultiplied RGBA rows, top to
+/// bottom.
+pub struct Pixels<'a>(PixelsRef<'a>);
+
+enum PixelsRef<'a> {
+    Borrowed(&'a tiny_skia::Pixmap),
+    Shared(std::sync::Arc<tiny_skia::Pixmap>),
+}
+
+impl Pixels<'_> {
+    /// The pixels as a pixmap.
+    #[must_use]
+    pub fn pixmap(&self) -> &tiny_skia::Pixmap {
+        match &self.0 {
+            PixelsRef::Borrowed(p) => p,
+            PixelsRef::Shared(p) => p,
+        }
+    }
+}
+
+impl Pixels<'_> {
+    /// The pixels as a shared pixmap: the cache's for a discardable
+    /// bitmap, else a copy.
+    #[must_use]
+    pub fn into_shared(self) -> std::sync::Arc<tiny_skia::Pixmap> {
+        match self.0 {
+            PixelsRef::Borrowed(p) => std::sync::Arc::new(p.clone()),
+            PixelsRef::Shared(p) => p,
+        }
+    }
+}
+
+impl std::ops::Deref for Pixels<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.pixmap().data()
+    }
+}
+
+fn next_bitmap_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl std::fmt::Debug for Bitmap {
@@ -2330,29 +2401,163 @@ impl PartialEq for Bitmap {
 
 impl Eq for Bitmap {}
 
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        image_cache::remove(self.id);
+    }
+}
+
+/// Decodes a raster image's bytes to premultiplied pixels.
+fn decode_pixmap(bytes: &[u8]) -> Result<tiny_skia::Pixmap, GfxError> {
+    // AVIF and HEIC (ISO media files) are the system's to decode on
+    // macOS; elsewhere `image` decodes AVIF with dav1d.
+    #[cfg(target_os = "macos")]
+    if bytes.get(4..8) == Some(b"ftyp")
+        && let Some((width, height, rgba)) = imageio::decode(bytes)
+    {
+        return pixmap_from_premultiplied(width, height, rgba);
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| GfxError::Png(e.to_string()))?;
+    pixmap_from_rgba(img.width(), img.height(), img.into_rgba8().into_raw())
+}
+
+fn pixmap_from_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Result<tiny_skia::Pixmap, GfxError> {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        if a < 255 {
+            for c in &mut px[..3] {
+                *c = u8::try_from((u16::from(*c) * a + 127) / 255).unwrap_or(255);
+            }
+        }
+    }
+    pixmap_from_premultiplied(width, height, rgba)
+}
+
+fn pixmap_from_premultiplied(width: u32, height: u32, rgba: Vec<u8>) -> Result<tiny_skia::Pixmap, GfxError> {
+    let size = tiny_skia::IntSize::from_wh(width, height).ok_or(GfxError::InvalidSize)?;
+    tiny_skia::Pixmap::from_vec(rgba, size).ok_or(GfxError::InvalidSize)
+}
+
+/// Rasterizes an SVG image file `oversample` times its intrinsic size (at
+/// most 1024 px a side): the pixels and the intrinsic size.
+fn render_svg_intrinsic(svg: &[u8], oversample: f32) -> Result<(tiny_skia::Pixmap, f32, f32), GfxError> {
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).map_err(|_| GfxError::InvalidSize)?;
+    let size = tree.size();
+    let (w, h) = (size.width(), size.height());
+    let k = oversample.min(1024.0 / w.max(h).max(1.0));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut pixmap =
+        tiny_skia::Pixmap::new((w * k).ceil().max(1.0) as u32, (h * k).ceil().max(1.0) as u32).ok_or(GfxError::InvalidSize)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
+    Ok((pixmap, w, h))
+}
+
 impl Bitmap {
+    fn owned(pixmap: tiny_skia::Pixmap) -> Self {
+        Self { width: pixmap.width(), height: pixmap.height(), id: next_bitmap_id(), store: Store::Pixels(pixmap) }
+    }
+
+    /// A discardable bitmap of `bytes` whose pixels, just decoded, go into
+    /// the cache.
+    fn encoded(pixmap: tiny_skia::Pixmap, bytes: std::sync::Arc<[u8]>, svg: Option<f32>) -> Self {
+        let b = Self {
+            width: pixmap.width(),
+            height: pixmap.height(),
+            id: next_bitmap_id(),
+            store: Store::Encoded { bytes, svg, decoding: std::sync::Mutex::new(()) },
+        };
+        image_cache::put(b.id, image_cache::Kind::Decoded, std::sync::Arc::new(pixmap), true);
+        b
+    }
+
     /// The bitmap scaled to `w`×`h` device px, as it is drawn there: kept
-    /// until it is drawn at another size.
+    /// in the decoded-image cache until it is drawn at another size or
+    /// evicted.
     #[must_use]
     pub fn scaled_to(&self, w: u32, h: u32) -> Option<std::sync::Arc<tiny_skia::Pixmap>> {
-        let mut slot = self.scaled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match slot.as_ref() {
-            Some(p) if p.width() == w && p.height() == h => Some(std::sync::Arc::clone(p)),
-            _ => tiny_skia::Pixmap::new(w, h).map(|mut p| {
-                #[allow(clippy::cast_precision_loss)]
-                let full = RectF::new(0.0, 0.0, w as f32, h as f32);
-                scale_into(&mut p, full, full, self.pixmap.as_ref(), None);
+        use image_cache::Kind;
+        if let Some(p) = image_cache::get(self.id, Kind::Scaled).filter(|p| p.width() == w && p.height() == h) {
+            return Some(p);
+        }
+        let mut p = tiny_skia::Pixmap::new(w, h)?;
+        #[allow(clippy::cast_precision_loss)]
+        let full = RectF::new(0.0, 0.0, w as f32, h as f32);
+        scale_into(&mut p, full, full, self.pixels().pixmap().as_ref(), None);
+        let p = std::sync::Arc::new(p);
+        image_cache::put(self.id, Kind::Scaled, std::sync::Arc::clone(&p), false);
+        Some(p)
+    }
+
+    /// The pixels: premultiplied RGBA rows, top to bottom. A discardable
+    /// bitmap whose pixels the cache dropped is decoded again.
+    #[must_use]
+    pub fn pixels(&self) -> Pixels<'_> {
+        match &self.store {
+            Store::Pixels(p) => Pixels(PixelsRef::Borrowed(p)),
+            Store::Encoded { bytes, svg, decoding } => {
+                use image_cache::Kind;
+                if let Some(p) = image_cache::get(self.id, Kind::Decoded) {
+                    return Pixels(PixelsRef::Shared(p));
+                }
+                let _one = decoding.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(p) = image_cache::get(self.id, Kind::Decoded) {
+                    return Pixels(PixelsRef::Shared(p));
+                }
+                let decoded = match svg {
+                    Some(k) => render_svg_intrinsic(bytes, *k).map(|(p, _, _)| p),
+                    None => decode_pixmap(bytes),
+                };
+                // Decoded once already, so this does not fail but for
+                // memory; transparent then.
+                let p = decoded
+                    .ok()
+                    .filter(|p| p.width() == self.width && p.height() == self.height)
+                    .or_else(|| tiny_skia::Pixmap::new(self.width, self.height))
+                    .unwrap_or_else(|| tiny_skia::Pixmap::new(1, 1).expect("1 by 1 pixmap"));
                 let p = std::sync::Arc::new(p);
-                *slot = Some(std::sync::Arc::clone(&p));
-                p
-            }),
+                image_cache::put(self.id, Kind::Decoded, std::sync::Arc::clone(&p), true);
+                Pixels(PixelsRef::Shared(p))
+            }
         }
     }
 
     /// Premultiplied RGBA pixels, row-major, as drawn.
     #[must_use]
-    pub fn premultiplied(&self) -> &[u8] {
-        self.pixmap.data()
+    pub fn premultiplied(&self) -> Pixels<'_> {
+        self.pixels()
+    }
+
+    /// Whether the bitmap's pixels can be dropped and decoded again.
+    #[must_use]
+    pub fn is_discardable(&self) -> bool {
+        matches!(self.store, Store::Encoded { .. })
+    }
+
+    /// Whether the cache holds the bitmap's decoded pixels now (always,
+    /// for a bitmap that owns them).
+    #[must_use]
+    pub fn is_decoded(&self) -> bool {
+        !self.is_discardable() || image_cache::get(self.id, image_cache::Kind::Decoded).is_some()
+    }
+
+    /// Drops what the cache holds of the bitmap (its decoded pixels, if
+    /// discardable, and its scaled copy), as Chrome drops a hidden tab's
+    /// decoded images: drawn again, it is decoded again.
+    pub fn discard(&self) {
+        if self.is_discardable() {
+            image_cache::remove(self.id);
+        } else {
+            image_cache::remove_kind(self.id, image_cache::Kind::Scaled);
+        }
+    }
+
+    /// The encoded bytes of a discardable bitmap.
+    #[must_use]
+    pub fn encoded_bytes(&self) -> Option<&std::sync::Arc<[u8]>> {
+        match &self.store {
+            Store::Encoded { bytes, .. } => Some(bytes),
+            Store::Pixels(_) => None,
+        }
     }
 
     /// Decodes an encoded image, sniffing the format from its bytes.
@@ -2360,16 +2565,19 @@ impl Bitmap {
     /// # Errors
     /// Fails for unsupported formats, corrupt data, or zero-sized images.
     pub fn decode(bytes: &[u8]) -> Result<Self, GfxError> {
-        // AVIF and HEIC (ISO media files) are the system's to decode on
-        // macOS; elsewhere `image` decodes AVIF with dav1d.
-        #[cfg(target_os = "macos")]
-        if bytes.get(4..8) == Some(b"ftyp")
-            && let Some((width, height, rgba)) = imageio::decode(bytes)
-        {
-            return Self::from_premultiplied(width, height, rgba);
-        }
-        let img = image::load_from_memory(bytes).map_err(|e| GfxError::Png(e.to_string()))?;
-        Self::from_rgba(img.width(), img.height(), img.into_rgba8().into_raw())
+        decode_pixmap(bytes).map(Self::owned)
+    }
+
+    /// Decodes an encoded web image as [`Bitmap::decode`] does, keeping
+    /// the bytes and leaving the pixels to the decoded-image cache, which
+    /// may drop them and have them decoded again (ADR-0073).
+    ///
+    /// # Errors
+    /// As [`Bitmap::decode`].
+    pub fn decode_discardable(bytes: impl Into<std::sync::Arc<[u8]>>) -> Result<Self, GfxError> {
+        let bytes = bytes.into();
+        let pixmap = decode_pixmap(&bytes)?;
+        Ok(Self::encoded(pixmap, bytes, None))
     }
 
     /// Decodes an icon (ICO, PNG, …) no larger than `size`×`size`: an
@@ -2389,18 +2597,8 @@ impl Bitmap {
     ///
     /// # Errors
     /// Fails if the buffer does not match the size or the size is zero.
-    pub fn from_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Result<Self, GfxError> {
-        for px in rgba.as_chunks_mut::<4>().0 {
-            let a = u16::from(px[3]);
-            if a < 255 {
-                for c in &mut px[..3] {
-                    *c = u8::try_from((u16::from(*c) * a + 127) / 255).unwrap_or(255);
-                }
-            }
-        }
-        let size = tiny_skia::IntSize::from_wh(width, height).ok_or(GfxError::InvalidSize)?;
-        let pixmap = tiny_skia::Pixmap::from_vec(rgba, size).ok_or(GfxError::InvalidSize)?;
-        Ok(Self { pixmap, scaled: std::sync::Mutex::new(None) })
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, GfxError> {
+        pixmap_from_rgba(width, height, rgba).map(Self::owned)
     }
 
     /// Creates a bitmap from premultiplied RGBA pixels (a canvas's).
@@ -2408,9 +2606,7 @@ impl Bitmap {
     /// # Errors
     /// Fails if the buffer does not match the size or the size is zero.
     pub fn from_premultiplied(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, GfxError> {
-        let size = tiny_skia::IntSize::from_wh(width, height).ok_or(GfxError::InvalidSize)?;
-        let pixmap = tiny_skia::Pixmap::from_vec(rgba, size).ok_or(GfxError::InvalidSize)?;
-        Ok(Self { pixmap, scaled: std::sync::Mutex::new(None) })
+        pixmap_from_premultiplied(width, height, rgba).map(Self::owned)
     }
 
     /// Renders an SVG document (SVG 1.1/2 as `resvg` supports it, without
@@ -2426,34 +2622,35 @@ impl Bitmap {
         #[allow(clippy::cast_precision_loss)]
         let scale = tiny_skia::Transform::from_scale(width as f32 / size.width(), height as f32 / size.height());
         resvg::render(&tree, scale, &mut pixmap.as_mut());
-        Ok(Self { pixmap, scaled: std::sync::Mutex::new(None) })
+        Ok(Self::owned(pixmap))
     }
 
     /// Rasterizes an SVG image file `oversample` times its intrinsic size
     /// (at most 1024 px a side), for drawing scaled; returns the bitmap and
     /// the intrinsic size in CSS px.
+    ///
+    /// # Errors
+    /// The document doesn't parse.
     pub fn from_svg_intrinsic(svg: &[u8], oversample: f32) -> Result<(Self, f32, f32), GfxError> {
-        let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).map_err(|_| GfxError::InvalidSize)?;
-        let size = tree.size();
-        let (w, h) = (size.width(), size.height());
-        let k = oversample.min(1024.0 / w.max(h).max(1.0));
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let mut pixmap =
-            tiny_skia::Pixmap::new((w * k).ceil().max(1.0) as u32, (h * k).ceil().max(1.0) as u32).ok_or(GfxError::InvalidSize)?;
-        resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
-        Ok((Self { pixmap, scaled: std::sync::Mutex::new(None) }, w, h))
+        render_svg_intrinsic(svg, oversample).map(|(p, w, h)| (Self::owned(p), w, h))
     }
 
-    /// The pixels: premultiplied RGBA rows, top to bottom.
-    #[must_use]
-    pub fn pixels(&self) -> &[u8] {
-        self.pixmap.data()
+    /// [`Bitmap::from_svg_intrinsic`] as a discardable bitmap of the
+    /// document's bytes, rendered again when the cache dropped it.
+    ///
+    /// # Errors
+    /// The document doesn't parse.
+    pub fn from_svg_intrinsic_discardable(svg: impl Into<std::sync::Arc<[u8]>>, oversample: f32) -> Result<(Self, f32, f32), GfxError> {
+        let bytes = svg.into();
+        let (p, w, h) = render_svg_intrinsic(&bytes, oversample)?;
+        Ok((Self::encoded(p, bytes, Some(oversample)), w, h))
     }
 
     /// The pixels as straight (not premultiplied) RGBA rows, top to bottom.
     #[must_use]
     pub fn to_rgba(&self) -> Vec<u8> {
-        self.pixmap
+        self.pixels()
+            .pixmap()
             .pixels()
             .iter()
             .flat_map(|p| {
@@ -2468,19 +2665,19 @@ impl Bitmap {
     /// # Errors
     /// Fails on encoding errors.
     pub fn png(&self) -> Result<Vec<u8>, GfxError> {
-        self.pixmap.encode_png().map_err(|e| GfxError::Png(e.to_string()))
+        self.pixels().pixmap().encode_png().map_err(|e| GfxError::Png(e.to_string()))
     }
 
     /// Natural width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {
-        self.pixmap.width()
+        self.width
     }
 
     /// Natural height in pixels.
     #[must_use]
     pub fn height(&self) -> u32 {
-        self.pixmap.height()
+        self.height
     }
 }
 
@@ -2618,7 +2815,7 @@ mod svg_tests {
     fn svg_renders_through_resvg() {
         let b = Bitmap::from_svg(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960" width="24" height="24"><path fill="rgb(255,0,0)" d="M0 -960h960v960H0z"/></svg>"#, 48, 48).unwrap();
         assert_eq!((b.width(), b.height()), (48, 48));
-        let px = b.pixmap.pixel(24, 24).unwrap();
+        let px = b.pixels().pixmap().pixel(24, 24).unwrap();
         assert_eq!((px.red(), px.green(), px.blue(), px.alpha()), (255, 0, 0, 255));
     }
 }

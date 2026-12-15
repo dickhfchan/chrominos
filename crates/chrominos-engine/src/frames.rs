@@ -302,12 +302,23 @@ impl Page {
         if self.route_messages() {
             changed = true;
         }
+        // The window's `load`, once every frame has loaded and fired its
+        // own (HTML §4.8.5: a frame's document delays its parent's load).
+        if self.window_load_pending && self.children_settled() {
+            self.window_load_pending = false;
+            if self.script.is_some()
+                && let Some(action) = self.script_input(chrominos_js::UserInput::WindowLoad).action
+            {
+                self.defer_action(action);
+            }
+            changed = true;
+        }
         changed
     }
 
     /// The earliest time a frame needs polling.
     pub(crate) fn frames_wake(&self) -> Option<Instant> {
-        let waiting = (!self.load_waiting.is_empty()).then(|| Instant::now() + LOAD_POLL);
+        let waiting = (!self.load_waiting.is_empty() || self.window_load_pending).then(|| Instant::now() + LOAD_POLL);
         self.frames
             .values()
             .filter_map(|f| match &f.state {
@@ -970,6 +981,12 @@ impl Page {
     /// Whether this page and its frames have all loaded, their `load`
     /// events fired.
     fn frames_settled(&self) -> bool {
+        !self.window_load_pending && self.children_settled()
+    }
+
+    /// Whether this page's frames have all loaded, their `load` events
+    /// fired (this page's own `load` aside).
+    fn children_settled(&self) -> bool {
         self.load_waiting.is_empty()
             && self.frames.values().all(|f| match &f.state {
                 FrameState::Loading(_) => false,
@@ -1289,17 +1306,19 @@ impl Page {
     /// it when there is none.
     fn navigate_named(&mut self, name: &str, load: &mut Option<Load>) {
         let doc = &self.document;
-        let iframes: Vec<NodeId> = doc
+        // Every frame is a navigable, one without a `src` (its initial
+        // about:blank document) too (HTML §7.3.1).
+        let all: Vec<NodeId> = doc
             .descendants(doc.root())
             .filter(|&n| doc.node(n).as_element().is_some_and(|e| matches!(e.local_name.as_str(), "iframe" | "frame")))
-            .filter(|n| self.frames.contains_key(n))
             .collect();
-        if let Some(&n) = iframes.iter().find(|&&n| self.frame_name(n) == name)
+        if let Some(&n) = all.iter().find(|&&n| self.frame_name(n) == name)
             && let Some(l) = load.take()
         {
             self.navigate_frame_load(n, l);
             return;
         }
+        let iframes: Vec<NodeId> = all.into_iter().filter(|n| self.frames.contains_key(n)).collect();
         for n in iframes {
             if load.is_none() {
                 return;

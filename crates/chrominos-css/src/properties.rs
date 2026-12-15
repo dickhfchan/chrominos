@@ -2493,8 +2493,9 @@ fn comma_args<T>(args: &[Token], mut item: impl FnMut(&mut Parser<'_>) -> Option
     Some(out)
 }
 
-/// `<transform-list>` (2-D functions; 3-D translate/scale/rotateZ forms
-/// are reduced to 2-D).
+/// `<transform-list>` (2-D functions; 3-D functions are flattened to the
+/// 2-D transform they give a flat element seen without perspective, as
+/// `transform-style: flat` projects it: the 4×4 matrix's x/y parts.)
 fn transform_list(p: &mut Parser<'_>) -> Option<Vec<TransformFunction>> {
     use TransformFunction as F;
     let zero = LengthPercentage::Length(Length::Px(0.0));
@@ -2529,11 +2530,74 @@ fn transform_list(p: &mut Parser<'_>) -> Option<Vec<TransformFunction>> {
             }
             "skewx" => F::Skew(*comma_args(args, angle)?.first()?, 0.0),
             "skewy" => F::Skew(0.0, *comma_args(args, angle)?.first()?),
+            // CSS Transforms 2 §13: the z-only functions move or scale
+            // along the axis the screen projects away.
+            "translatez" => {
+                let v = comma_args(args, parse_length_percentage)?;
+                if v.len() != 1 || matches!(v[0], LengthPercentage::Percent(_)) {
+                    return None;
+                }
+                F::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "scalez" => {
+                comma_args(args, number)?.first()?;
+                F::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "perspective" => {
+                // `none` or a non-negative length; without a z offset in
+                // the list it projects a flat element onto itself.
+                let none = { let mut q = Parser::new(args); q.keyword("none") && q.is_exhausted() };
+                let length = comma_args(args, parse_length_percentage).is_some_and(|v| v.len() == 1 && !matches!(v[0], LengthPercentage::Percent(_)));
+                if !(none || length) {
+                    return None;
+                }
+                F::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "rotatex" => {
+                let a = *comma_args(args, angle)?.first()?;
+                F::Matrix([1.0, 0.0, 0.0, a.cos(), 0.0, 0.0])
+            }
+            "rotatey" => {
+                let a = *comma_args(args, angle)?.first()?;
+                F::Matrix([a.cos(), 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "rotate3d" => {
+                let mut i = 0;
+                let v = comma_args(args, |q| {
+                    i += 1;
+                    if i == 4 { angle(q) } else { number(q) }
+                })?;
+                let [x, y, z, a]: [f32; 4] = v.try_into().ok()?;
+                F::Matrix(rotate3d_flat(x, y, z, a))
+            }
+            "matrix3d" => {
+                let m: [f32; 16] = comma_args(args, number)?.try_into().ok()?;
+                // Column-major: x' = m0·x + m4·y + m12, y' = m1·x + m5·y + m13.
+                F::Matrix([m[0], m[1], m[4], m[5], m[12], m[13]])
+            }
             _ => return None,
         };
         out.push(f);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// The x/y part of `rotate3d(x, y, z, a)` (CSS Transforms 2 §13.1's
+/// matrix; a zero axis is no rotation).
+fn rotate3d_flat(x: f32, y: f32, z: f32, a: f32) -> [f32; 6] {
+    let len = (x * x + y * y + z * z).sqrt();
+    if len == 0.0 {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let (x, y, z) = (x / len, y / len, z / len);
+    let s = (a / 2.0).sin();
+    let sc = s * (a / 2.0).cos();
+    let sq = s * s;
+    let m11 = 1.0 - 2.0 * (y * y + z * z) * sq;
+    let m12 = 2.0 * (x * y * sq + z * sc);
+    let m21 = 2.0 * (x * y * sq - z * sc);
+    let m22 = 1.0 - 2.0 * (x * x + z * z) * sq;
+    [m11, m12, m21, m22, 0.0, 0.0]
 }
 
 /// `transform-origin: <x> <y>?` with keywords (the z component is ignored).

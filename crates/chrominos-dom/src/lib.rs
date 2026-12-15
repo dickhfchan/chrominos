@@ -193,6 +193,25 @@ pub struct CanvasPixels {
     pub natural: (f32, f32),
 }
 
+/// The decoded image of an `<img>` element that script loaded: the
+/// renderer's bitmap (a `chrominos_gfx::Bitmap`, whose pixels the
+/// decoded-image cache may drop and decode again, ADR-0073), shared with
+/// the script context and every copy of the document.
+#[derive(Clone)]
+pub struct ScriptImage {
+    /// The bitmap, as the renderer's type.
+    pub bitmap: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// Its natural size in CSS px (an SVG's own size; its bitmap is drawn
+    /// larger).
+    pub natural: (f32, f32),
+}
+
+impl std::fmt::Debug for ScriptImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ScriptImage({:?})", self.natural)
+    }
+}
+
 /// Local name of the element nodes that stand for document fragments.
 pub const FRAGMENT: &str = "#document-fragment";
 /// Local name of the element nodes that stand for shadow roots.
@@ -263,9 +282,8 @@ pub struct Document {
     /// itself changes (CSSOM §6.1).
     pub sheet_overrides: std::collections::HashMap<NodeId, String>,
     /// Decoded images of `<img>` elements that scripts loaded after the
-    /// page's own image loading (premultiplied RGBA), for the engine to
-    /// paint.
-    pub images: std::collections::HashMap<NodeId, CanvasPixels>,
+    /// page's own image loading, for the engine to paint.
+    pub images: std::collections::HashMap<NodeId, ScriptImage>,
     /// Same-origin frames whose documents the page's scripts reach
     /// (ADR-0070, FR-FRAME-2), by `<iframe>` element: the frame's document
     /// is held in this tree as an inert document, and the frame is drawn

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<!-- ADR-0070 / FR-FRAME-*: what same-origin frames share with their
+     parent (cookies, storage, IndexedDB, BroadcastChannel), what their
+     navigator, screen and media queries say, and the headers of the
+     requests they make: the frame's own navigation, fetch and XHR from
+     its realm, a form targeting it. The server's /headers page shows
+     the request's headers. Chrome's lines are storage.chrome.txt. -->
+<html><head><title>storage</title></head><body>
+<pre id="out"></pre>
+<iframe name=target id=target></iframe>
+<form id=form method=POST action="/headers?via=form" target=target><input name=a value=1></form>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(name + '=' + v); document.getElementById('out').textContent = out.join('\n'); };
+const onload = (el) => new Promise((resolve) => el.addEventListener('load', () => resolve(el), { once: true }));
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+const add = (src) => { const el = document.createElement('iframe'); el.src = src; const p = onload(el); document.body.appendChild(el); return p; };
+const ta = async (name, f) => { let v; try { v = await f(); } catch (e) { v = 'throws ' + e.name; } t(name, () => v); };
+// Only this probe's cookies (other pages of the host set theirs).
+const mine = (c) => c.split('; ').filter((x) => x.startsWith('from')).sort();
+const headers = (text) => text.replace(/127\.0\.0\.1:\d+/g, 'H').replace(/^cookie: ([^\n<]*)/m, (m, c) => 'cookie: ' + (c.trim() === '-' ? c : c.split('; ').filter((x) => x.startsWith('from')).join('; '))).replace(/\n/g, ' ; ');
+document.cookie = 'fromTop=1; path=/';
+localStorage.clear();
+sessionStorage.clear();
+localStorage.setItem('topKey', 't');
+sessionStorage.setItem('topSession', 'ts');
+const events = [];
+addEventListener('storage', (e) => events.push('top:' + e.key + ':' + (e.storageArea === localStorage)));
+addEventListener('load', async () => {
+  const f = await add('store-frame.html');
+  const w = f.contentWindow;
+  t('frame.atParse', () => w.atParse);
+  t('cookie.top', () => mine(document.cookie).join('&'));
+  t('cookie.frame', () => mine(w.document.cookie).join('&'));
+  t('local.shared', () => [localStorage.getItem('frameKey'), w.localStorage.getItem('topKey'), w.localStorage.length, localStorage.length].join());
+  t('local.sameObject', () => [w.localStorage === localStorage, w.localStorage instanceof w.Storage, w.localStorage instanceof Storage].join());
+  t('session.shared', () => [sessionStorage.getItem('frameSession'), w.sessionStorage.getItem('topSession')].join());
+  // A storage event reaches the other windows of the origin, not the writer.
+  w.addEventListener('storage', (e) => events.push('frame:' + e.key + ':' + (e.storageArea === w.localStorage) + ':' + (e instanceof w.StorageEvent)));
+  w.localStorage.setItem('k1', 'v');
+  localStorage.setItem('k2', 'v');
+  await later(100);
+  t('storage.events', () => events.sort().join(' '));
+  // IndexedDB: one database for the origin.
+  const idb = await new Promise((resolve) => {
+    const req = indexedDB.open('frames-probe-' + Date.now(), 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('s');
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('s', 'readwrite');
+      tx.objectStore('s').put('top-value', 'k');
+      tx.oncomplete = () => {
+        const name = db.name;
+        db.close();
+        const r2 = w.indexedDB.open(name);
+        r2.onsuccess = () => {
+          const g = r2.result.transaction('s').objectStore('s').get('k');
+          g.onsuccess = () => { resolve([g.result, r2.result instanceof w.IDBDatabase, r2.result instanceof IDBDatabase].join()); r2.result.close(); w.indexedDB.deleteDatabase(name); };
+          g.onerror = () => resolve('get error');
+        };
+        r2.onerror = () => resolve('open error');
+      };
+    };
+    req.onerror = () => resolve('error');
+  });
+  t('idb.shared', () => idb);
+  // BroadcastChannel between the realms.
+  const bc = typeof BroadcastChannel !== 'function' ? 'no BroadcastChannel' : await new Promise((resolve) => {
+    const a = new BroadcastChannel('frames-probe');
+    const b = new w.BroadcastChannel('frames-probe');
+    b.onmessage = (e) => { resolve([e.data, e instanceof w.MessageEvent, e.origin.replace(/127\.0\.0\.1:\d+/, 'H')].join()); a.close(); b.close(); };
+    a.postMessage('hello');
+    setTimeout(() => resolve('none'), 500);
+  });
+  t('broadcast', () => bc);
+  // navigator, screen and media queries: the top's values.
+  const n = navigator, fn = w.navigator;
+  for (const k of ['userAgent', 'appVersion', 'platform', 'vendor', 'language', 'hardwareConcurrency', 'deviceMemory', 'maxTouchPoints', 'cookieEnabled', 'webdriver', 'onLine', 'pdfViewerEnabled', 'doNotTrack', 'product', 'productSub', 'appName', 'appCodeName'])
+    t('nav.' + k, () => fn[k] === n[k] ? 'same' : JSON.stringify([n[k], fn[k]]));
+  t('nav.languages', () => JSON.stringify(fn.languages) === JSON.stringify(n.languages) && fn.languages !== n.languages);
+  t('nav.plugins', () => [fn.plugins.length === n.plugins.length, fn.plugins !== n.plugins, fn.plugins instanceof w.PluginArray, fn.mimeTypes.length === n.mimeTypes.length].join());
+  t('nav.uaData', () => n.userAgentData ? [JSON.stringify(fn.userAgentData.brands) === JSON.stringify(n.userAgentData.brands), fn.userAgentData.mobile === n.userAgentData.mobile, fn.userAgentData.platform === n.userAgentData.platform, fn.userAgentData !== n.userAgentData].join() : 'none');
+  t('nav.connection', () => typeof fn.connection + ',' + (fn.connection && fn.connection.effectiveType === n.connection.effectiveType));
+  t('nav.instanceof', () => [fn instanceof w.Navigator, fn instanceof Navigator, Object.getPrototypeOf(fn) === w.Navigator.prototype].join());
+  for (const k of ['width', 'height', 'availWidth', 'availHeight', 'colorDepth', 'pixelDepth', 'availLeft', 'availTop', 'isExtended'])
+    t('screen.' + k, () => w.screen[k] === screen[k] ? 'same' : JSON.stringify([screen[k], w.screen[k]]));
+  t('screen.orientation', () => [w.screen.orientation.type === screen.orientation.type, w.screen instanceof w.Screen].join());
+  t('dpr', () => [w.devicePixelRatio === devicePixelRatio, w.outerWidth === outerWidth, w.outerHeight === outerHeight, w.screenX === screenX, w.screenY === screenY].join());
+  t('size', () => [w.innerWidth, w.innerHeight, w.document.documentElement.clientWidth, w.document.documentElement.clientHeight, w.visualViewport.width, w.visualViewport.height].join());
+  t('mq', () => ['(max-width: 300px)', '(min-width: 301px)', '(height: 150px)', '(orientation: landscape)', '(prefers-color-scheme: light)', '(hover: hover)', '(pointer: fine)', '(display-mode: browser)', '(resolution: 1dppx)'].map((q) => w.matchMedia(q).matches ? 1 : 0).join(''));
+  t('mq.top', () => ['(max-width: 300px)', '(min-width: 301px)', '(display-mode: browser)', '(resolution: 1dppx)'].map((q) => matchMedia(q).matches ? 1 : 0).join(''));
+  t('time', () => [w.Intl.DateTimeFormat().resolvedOptions().timeZone === Intl.DateTimeFormat().resolvedOptions().timeZone, new w.Date(0).getTimezoneOffset() === new Date(0).getTimezoneOffset()].join());
+  // Requests from the frame's realm.
+  await ta('fetch.frame', async () => headers(await (await w.fetch('/headers?via=frameFetch')).text()).replace(/<[^>]*>/g, ''));
+  await ta('fetch.frameCredentials', async () => headers(await (await w.fetch('/headers?via=frameOmit', { credentials: 'omit' })).text()).replace(/<[^>]*>/g, ''));
+  await ta('fetch.framePost', async () => headers(await (await w.fetch('/headers?via=framePost', { method: 'POST', body: 'x=1' })).text()).replace(/<[^>]*>/g, ''));
+  await ta('fetch.frameCross', async () => headers(await (await w.fetch('{{X}}/headers?via=frameCross')).text()).replace(/<[^>]*>/g, ''));
+  await ta('fetch.relative', async () => headers(await (await w.fetch('headers?via=relative')).text()).replace(/<[^>]*>/g, ''));
+  await ta('fetch.parentFetch', async () => headers(await (await fetch('/headers?via=parentFetch')).text()).replace(/<[^>]*>/g, ''));
+  const xhr = await new Promise((resolve) => {
+    const x = new w.XMLHttpRequest();
+    x.open('GET', '/headers?via=frameXhr');
+    x.onload = () => resolve(headers(x.responseText).replace(/<[^>]*>/g, ''));
+    x.onerror = () => resolve('error');
+    x.send();
+  });
+  t('xhr.frame', () => xhr);
+  // The frame's own navigation request.
+  const h = await add('/headers?via=frameNav');
+  t('nav.request', () => headers(h.contentDocument.getElementById('h').textContent));
+  const h2 = onload(h);
+  h.contentWindow.location.href = '/headers?via=frameSelfNav';
+  await h2;
+  t('nav.selfRequest', () => headers(h.contentDocument.getElementById('h').textContent));
+  const h3 = onload(h);
+  h.src = '/headers?via=srcChange';
+  await h3;
+  t('nav.srcChange', () => headers(h.contentDocument.getElementById('h').textContent));
+  // A form targeting a frame.
+  const target = document.getElementById('target');
+  const fl = onload(target);
+  document.getElementById('form').submit();
+  await fl;
+  t('form.target', () => headers(target.contentDocument.getElementById('h').textContent));
+  t('form.name', () => [target.contentWindow.name, frames.target === target.contentWindow].join());
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+});
+</script>
+</body></html>

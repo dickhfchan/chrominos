@@ -119,27 +119,84 @@ fn probe_output(dir: PathBuf, page: &str) -> String {
 }
 
 /// Compares `<probe>.html`'s lines with Chrome's in `<probe>.chrome.txt`,
-/// allowing the lines in `gaps` (each must still be ours).
+/// allowing the lines in `gaps` and in `<probe>.gaps.txt` (ours where we
+/// still differ, ADR-0070 "what remains"; each must still be ours).
 fn check_probe(probe: &str, gaps: &[&str]) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
     let expected = std::fs::read_to_string(dir.join(format!("{probe}.chrome.txt"))).unwrap();
-    let got = probe_output(dir, &format!("{probe}.html"));
-    let mut diffs = Vec::new();
-    let ours: Vec<&str> = got.lines().collect();
-    for (i, want) in expected.lines().enumerate() {
-        let have = ours.get(i).copied().unwrap_or("(missing)");
-        if have != want && !gaps.contains(&have) {
-            diffs.push(format!("Chrome: {want}\n  ours: {have}"));
-        }
+    let got = probe_output(dir.clone(), &format!("{probe}.html"));
+    let file = std::fs::read_to_string(dir.join(format!("{probe}.gaps.txt"))).unwrap_or_default();
+    let gaps: Vec<&str> = gaps.iter().copied().chain(file.lines().filter(|l| !l.is_empty())).collect();
+    compare_probe(probe, &expected, &got, &gaps);
+}
+
+/// The comparison of [`check_probe`]: line by line.
+fn compare_probe(probe: &str, expected: &str, got: &str, gaps: &[&str]) {
+    // `CHROMINOS_PROBE_OUT=<dir>`: our lines go to `<dir>/<probe>.txt`.
+    if let Some(to) = std::env::var_os("CHROMINOS_PROBE_OUT") {
+        let _ = std::fs::write(Path::new(&to).join(format!("{probe}.txt")), got);
     }
+    // Our own frames in a stack (a known gap) without their lines, which
+    // move with every change to the prelude.
+    let got = without_prelude_lines(got);
+    let ours: Vec<&str> = got.lines().collect();
+    let want: Vec<&str> = expected.lines().collect();
+    // Lines named `key=value`, each key once: matched by key, so a section
+    // with fewer lines does not shift the rest; else line by line.
+    let key = |l: &str| l.split_once('=').map(|(k, _)| k.to_owned());
+    let keys: Vec<Option<String>> = want.iter().map(|l| key(l)).collect();
+    let keyed = keys.iter().all(Option::is_some) && keys.iter().collect::<std::collections::HashSet<_>>().len() == keys.len();
+    let mine: std::collections::HashMap<String, &str> = if keyed { ours.iter().rev().filter_map(|l| Some((key(l)?, *l))).collect() } else { Default::default() };
+    let pairs: Vec<(&str, String)> = want
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let have = if keyed {
+                let k = keys[i].clone().unwrap_or_default();
+                mine.get(&k).map_or_else(|| format!("(missing) {k}"), |h| (*h).to_owned())
+            } else {
+                ours.get(i).map_or_else(|| "(missing)".to_owned(), |h| (*h).to_owned())
+            };
+            (*w, have)
+        })
+        .collect();
+    let extra: Vec<&str> = if keyed {
+        let known: std::collections::HashSet<&String> = keys.iter().flatten().collect();
+        ours.iter().copied().filter(|l| key(l).is_none_or(|k| !known.contains(&k))).collect()
+    } else {
+        ours.get(want.len()..).map(<[&str]>::to_vec).unwrap_or_default()
+    };
+    // `CHROMINOS_PROBE_GAPS=1`: the lines that differ go to the gaps file.
+    if std::env::var_os("CHROMINOS_PROBE_GAPS").is_some() {
+        let differing: Vec<&str> = pairs.iter().filter(|(w, h)| w != h).map(|(_, h)| h.as_str()).chain(extra.iter().copied()).collect();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+        let file = dir.join(format!("{probe}.gaps.txt"));
+        let _ = if differing.is_empty() { std::fs::remove_file(file) } else { std::fs::write(file, differing.join("\n") + "\n") };
+    }
+    let mut diffs: Vec<String> = pairs
+        .iter()
+        .filter(|(w, h)| w != h && !gaps.contains(&h.as_str()))
+        .map(|(w, h)| format!("Chrome: {w}\n  ours: {h}"))
+        .collect();
+    diffs.extend(extra.iter().filter(|l| !gaps.contains(l)).map(|l| format!("extra line: {l}")));
     // A gap closed: its line leaves the list.
     for gap in gaps {
-        assert!(ours.contains(gap), "{gap:?} is no longer ours: take it off the known gaps");
-    }
-    if ours.len() > expected.lines().count() {
-        diffs.push(format!("extra lines: {:?}", &ours[expected.lines().count()..]));
+        assert!(pairs.iter().any(|(_, h)| h == gap) || extra.contains(gap), "{gap:?} is no longer ours: take it off the known gaps");
     }
     assert!(diffs.is_empty(), "{probe}: {} differences from Chrome:\n{}", diffs.len(), diffs.join("\n"));
+}
+
+/// `text` with `chrominos:prelude.js:L:C` read as `chrominos:prelude.js`.
+fn without_prelude_lines(text: &str) -> String {
+    const AT: &str = "chrominos:prelude.js";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(AT) {
+        out.push_str(&rest[..i + AT.len()]);
+        rest = rest[i + AT.len()..].trim_start_matches(|c: char| c == ':' || c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Where Chrominos still differs from Chrome's lines (ADR-0070, "what
@@ -547,4 +604,88 @@ fn frames_forms_replace_the_page_as_chromes() {
     }
     check_nav_probe("navtop");
     check_nav_probe("navparent");
+}
+
+/// Same-origin frames' windows made each way a page makes them
+/// (`realms.html`, its battery `realms-battery.js`): markup, script,
+/// `srcdoc`, `about:blank`, a `javascript:` URL and a `data:` frame (an
+/// opaque origin), then reloaded and navigated. Identity, prototype
+/// chains, Web IDL property shapes, natives' source text, the globals
+/// each realm has, errors' realms and clones, as Chrome's
+/// (`realms.chrome.txt`).
+#[test]
+fn frame_realms_are_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("realms", &[]);
+}
+
+/// [`check_probe`] for a probe served by the navigation probes' server
+/// (`frames/server.rs`: two origins, `/headers`), its lines in order.
+fn check_site_probe(probe: &str, gaps: &[&str]) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let url = Url::parse(&format!("http://127.0.0.1:{}/{probe}.html", site.port)).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while page.title() != "done" && Instant::now() < end {
+        page.poll_scripts();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    let got = site.normalize(&doc.text_content(out));
+    if let Some(to) = std::env::var_os("CHROMINOS_PROBE_OUT") {
+        let _ = std::fs::write(Path::new(&to).join(format!("{probe}.txt")), &got);
+    }
+    let expected = std::fs::read_to_string(dir.join(format!("{probe}.chrome.txt"))).unwrap();
+    let file = std::fs::read_to_string(dir.join(format!("{probe}.gaps.txt"))).unwrap_or_default();
+    let gaps: Vec<&str> = gaps.iter().copied().chain(file.lines().filter(|l| !l.is_empty())).collect();
+    compare_probe(probe, &expected, &got, &gaps);
+}
+
+/// What same-origin frames share with their parent and what their
+/// requests carry (`storage.html`): cookies, `localStorage` and
+/// `sessionStorage` (and `storage` events), IndexedDB, BroadcastChannel;
+/// `navigator`, `screen` and media queries; `Referer`, `Origin`,
+/// `Sec-Fetch-*` and cookies of the frame's navigations, of `fetch` and
+/// XHR from its realm and of a form targeting it (Chrome's in
+/// `storage.chrome.txt`).
+#[test]
+fn frames_share_storage_and_send_chromes_headers() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_site_probe("storage", &[]);
+}
+
+/// The lifecycle of same-origin frames as their parent sees it
+/// (`lifecycle.html`, frames `life-frame.html`): the documents' events in
+/// order, the initial `about:blank` document and its replacement,
+/// `document.open`/`write`/`close` into a blank frame, the events of a
+/// removed and a navigated frame, timers and promises of a removed
+/// frame, microtasks across realms, and hidden frames' animation frames,
+/// visibility, sizes and intersections (Chrome's in
+/// `lifecycle.chrome.txt`).
+#[test]
+fn frame_lifecycles_are_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("lifecycle", &[]);
+}
+
+/// Events and errors across a page and its same-origin frame
+/// (`events.html`, frame `ev-frame.html`): which window's `onerror` and
+/// `unhandledrejection` a realm's errors reach, events made in one realm
+/// and dispatched in another, messages' sources, trust and order,
+/// observers of the frame's document, focus, stacks and `currentScript`
+/// (Chrome's in `events.chrome.txt`).
+#[test]
+fn frame_events_and_errors_are_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("events", &[]);
 }

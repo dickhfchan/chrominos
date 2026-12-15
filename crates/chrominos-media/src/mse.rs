@@ -82,9 +82,11 @@ pub(crate) struct Store {
 /// at the gap, as Chrome does for all but the smallest gaps.
 const GAP: i64 = 500_000;
 
-/// The most coded bytes a buffer keeps before frames well behind the
-/// playback position are dropped.
-const QUOTA: usize = 160 << 20;
+/// The most coded bytes a video buffer holds, and an audio buffer:
+/// Chrome's `kDefaultVideoMemoryLimit` and `kDefaultAudioMemoryLimit`.
+/// Past them an append evicts frames first (MSE §3.5.13).
+pub(crate) const VIDEO_LIMIT: usize = 150 << 20;
+pub(crate) const AUDIO_LIMIT: usize = 12 << 20;
 
 fn be32(d: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?))
@@ -333,9 +335,48 @@ impl Buffer {
         self.init.as_ref().map(|i| &i.config)
     }
 
+    /// The most coded bytes the buffer holds.
+    pub fn limit(&self) -> usize {
+        if self.video { VIDEO_LIMIT } else { AUDIO_LIMIT }
+    }
+
+    /// Bytes of coded frames held.
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The coded frame eviction algorithm (MSE §3.5.13), as Chrome's
+    /// `SourceBufferStream::GarbageCollectIfNeeded` runs it: makes room for
+    /// `incoming` more bytes within [`Buffer::limit`], dropping first the
+    /// groups of pictures (a sync frame up to the next) played before the
+    /// one at `now` (µs), oldest first, then those after it, latest first.
+    /// `false`: the buffer is still full (`QuotaExceededError`).
+    pub fn evict(&mut self, incoming: usize, now: i64) -> bool {
+        let limit = self.limit();
+        // Before the playing group: whole groups that end by `now`.
+        while self.bytes + incoming > limit {
+            let cut = self.samples.iter().skip(1).position(|s| s.sync).map_or(self.samples.len(), |i| i + 1);
+            if cut == 0 || self.samples[..cut].iter().any(|s| s.pts + s.dur > now) {
+                break;
+            }
+            self.bytes -= self.samples.drain(..cut).map(|s| s.data.len()).sum::<usize>();
+        }
+        // After it: the last group, while it starts after `now`.
+        while self.bytes + incoming > limit {
+            let Some(last) = self.samples.iter().rposition(|s| s.sync) else { break };
+            if self.samples[last..].iter().any(|s| s.pts <= now) {
+                break;
+            }
+            self.bytes -= self.samples.drain(last..).map(|s| s.data.len()).sum::<usize>();
+        }
+        self.bytes + incoming <= limit
+    }
+
     /// The coded frame processing of an append (MSE §3.5.1, §3.5.8):
     /// parses the whole boxes now here. `offset` is `timestampOffset` in
-    /// microseconds; frames well before `now` are dropped past the quota.
+    /// microseconds; `now` the playback position, before which frames are
+    /// evicted first if the buffer is over its limit.
     pub fn append(&mut self, bytes: &[u8], offset: i64, now: i64) -> Result<(), String> {
         self.pending.extend_from_slice(bytes);
         let mut at = 0;
@@ -372,15 +413,9 @@ impl Buffer {
         if self.pending.len() > 64 << 20 {
             return Err("not an ISO BMFF stream".into());
         }
-        // Past the quota: frames well behind the playback position go,
-        // from a sync frame to the next.
-        while self.bytes > QUOTA {
-            let cut = self.samples.iter().skip(1).position(|s| s.sync).map_or(self.samples.len(), |i| i + 1);
-            if cut == 0 || self.samples[cut - 1].pts > now - 10_000_000 {
-                break;
-            }
-            self.bytes -= self.samples.drain(..cut).map(|s| s.data.len()).sum::<usize>();
-        }
+        // Over the limit still (an append larger than the room the
+        // eviction before it made): played frames go first, as there.
+        self.evict(0, now);
         Ok(())
     }
 
@@ -960,5 +995,39 @@ pub(crate) mod tests {
         assert_eq!(b.ranges().len(), 1);
         assert_eq!(b.bytes, 2);
         assert!(b.append(&boxed(b"moof", &[]), 0, 0).is_ok());
+    }
+
+    /// Coded frame eviction (MSE §3.5.13) under Chrome's audio limit:
+    /// frames played go first, then those furthest ahead; a buffer that
+    /// cannot make room refuses the append (`QuotaExceededError`).
+    #[test]
+    fn appends_past_the_limit_evict_played_frames_then_the_furthest_ahead() {
+        let mut b = Buffer::default();
+        b.append(&audio_init(), 0, 0).unwrap();
+        // 1 MiB a second of sound: a second is 43 frames of 1024 samples.
+        let frame = 1 << 20 >> 5;
+        let second = |s: u64| segment(44100 * s, &[frame; 43]);
+        let mut now = 0;
+        for s in 0..30 {
+            let seg = second(s);
+            assert!(b.evict(seg.len(), now), "second {s}");
+            b.append(&seg, 0, now).unwrap();
+            assert!(b.bytes() <= AUDIO_LIMIT, "second {s}: {}", b.bytes());
+            // Playback keeps up: four seconds behind the appends.
+            now = i64::try_from(s.saturating_sub(4)).unwrap() * 1_000_000;
+        }
+        let r = b.ranges();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].0 > 10.0 && r[0].0 < 26.0 && (r[0].1 - 30.0).abs() < 0.1, "what was played went: {r:?}");
+        // Paused at the start of what is held: what lies furthest ahead
+        // goes, never what plays now.
+        let start = (r[0].0 * 1e6) as i64;
+        let seg = second(100);
+        assert!(b.evict(seg.len() * 4, start + 10));
+        let r2 = b.ranges();
+        assert!((r2[0].0 - r[0].0).abs() < 1e-6 && r2[0].1 < r[0].1, "{r:?} → {r2:?}");
+        // More than the limit can never fit.
+        assert!(!b.evict(AUDIO_LIMIT + 1, start + 10));
+        assert!(b.samples.iter().any(|x| x.pts <= start + 10 && x.pts + x.dur > start + 10), "the playing frame stays");
     }
 }

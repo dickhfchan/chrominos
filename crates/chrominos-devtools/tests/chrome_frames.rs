@@ -192,7 +192,7 @@ fn the_frame_probe_answers_are_chromes() {
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
     let site = serve(dir.clone());
-    for probe in ["probe", "docprobe", "history", "animations", "parse", "loadtimers"] {
+    for probe in ["probe", "docprobe", "history", "animations", "parse", "loadtimers", "realms", "lifecycle", "events"] {
         let answers = chrome_answers(&exe, site, probe);
         let expected_file = dir.join(format!("{probe}.chrome.txt"));
         if std::env::var_os("CHROMINOS_RECORD").is_some() {
@@ -237,6 +237,27 @@ fn the_navigation_probe_answers_are_chromes() {
             assert_eq!(recorded.trim_end(), got.trim_end(), "Chrome's answers differ from {probe}.{ext} (CHROMINOS_RECORD=1 records them)");
         }
     }
+}
+
+/// What same-origin frames share and send (`storage.html`): storage,
+/// cookies, BroadcastChannel, and the headers of their requests, which
+/// the server's `/headers` page shows. Chrome's answers are in
+/// `storage.chrome.txt`.
+#[test]
+fn the_storage_probe_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let answers = site.normalize(&chrome_answers(&exe, site.port, "storage"));
+    let file = dir.join("storage.chrome.txt");
+    if std::env::var_os("CHROMINOS_RECORD").is_some() {
+        std::fs::write(&file, format!("{answers}\n")).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from storage.chrome.txt (CHROMINOS_RECORD=1 records them)");
 }
 
 /// Typing into a same-origin frame's field (`type.html`): a click at

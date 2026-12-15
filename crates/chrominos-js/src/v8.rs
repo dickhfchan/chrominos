@@ -349,13 +349,36 @@ impl ScriptEngine for V8 {
             if tc.has_caught() && !tc.has_terminated() {
                 errors.push(caught(tc));
             }
+            // Rejections nobody handled by the end of the microtask
+            // checkpoint: `unhandledrejection` at the window of the
+            // promise's realm (HTML §8.1.7.4), a frame's own (ADR-0070);
+            // what no listener canceled goes to the console (Chrome's
+            // "Uncaught (in promise)").
+            for _ in 0..4 {
+                let pending = std::mem::take(&mut *shared.rejections.borrow_mut());
+                if pending.is_empty() {
+                    break;
+                }
+                for (promise, msg) in pending {
+                    if !notify_rejection(tc, &promise, &msg) {
+                        errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
+                    }
+                    if tc.has_terminated() {
+                        return Ok(());
+                    }
+                    tc.reset();
+                }
+                tc.perform_microtask_checkpoint();
+                if tc.has_caught() && !tc.has_terminated() {
+                    errors.push(caught(tc));
+                    tc.reset();
+                }
+            }
             Ok(())
         });
         if let Err(e) = ran {
             errors.push(e);
         }
-        // Rejections nobody handled by the end of the microtask checkpoint
-        // (Chrome's console: "Uncaught (in promise)").
         for (_, msg) in shared.rejections.borrow_mut().drain(..) {
             errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
         }
@@ -474,22 +497,46 @@ fn host_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     rv.set(from_host(scope, &result));
 }
 
-/// `__newRealm()`: the global object of a fresh realm that the page's
-/// scripts may reach into (HTML §7.3.1: a blank frame's window, with
-/// built-ins of its own), or undefined once the page has too many.
-fn new_realm(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+/// `__newRealm(reuse)`: the global object of a fresh realm that the
+/// page's scripts may reach into (HTML §7.3.1: a blank frame's window,
+/// with built-ins of its own), or undefined once the page has too many.
+///
+/// With `reuse`, the global object of a realm `__newRealm` made before (a
+/// frame's window whose document is being replaced), the new realm keeps
+/// that object: its old realm is detached from it and the new one gets
+/// it, so the frame's `WindowProxy` stays the same object across its
+/// documents, as HTML §7.2.3 has it (`contentWindow`, `frames[i]` and
+/// references script kept see the new document's window).
+fn new_realm(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
     let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
-    if shared.realms.borrow().len() >= MAX_REALMS {
+    let reuse = args.get(0);
+    let old = (reuse.is_object()).then(|| {
+        let realms = shared.realms.borrow();
+        realms.iter().position(|r| v8::Local::new(scope, r).global(scope).strict_equals(reuse))
+    });
+    let old = old.flatten();
+    if old.is_none() && shared.realms.borrow().len() >= MAX_REALMS {
         return;
     }
     let token = scope.get_current_context().get_security_token(scope);
-    let realm = v8::Context::new(scope, v8::ContextOptions::default());
+    let mut options = v8::ContextOptions::default();
+    if let Some(i) = old {
+        let context = v8::Local::new(scope, &shared.realms.borrow()[i]);
+        context.detach_global();
+        // Detaching gives the old realm a security token of its own; its
+        // code (a closure a page kept, a listener) is still the page's
+        // origin and reaches the window as before.
+        context.set_security_token(token);
+        shared.realms.borrow_mut().remove(i);
+        options.global_object = Some(reuse);
+    }
+    let realm = v8::Context::new(scope, options);
     realm.set_security_token(token);
     shared.realms.borrow_mut().push(v8::Global::new(scope, realm));
     rv.set(realm.global(scope).into());
 }
 
-/// `__realmRun(global, source, name)`: runs `source` as a classic script
+/// `__realmRun(global, source, name, line, column)`: runs `source` as a classic script
 /// in the realm whose global object is `global` (one `__newRealm` made),
 /// so its top-level `let`, `const` and `class` declarations stay for the
 /// realm's later scripts, as across `<script>` elements: an extension's
@@ -500,8 +547,12 @@ fn realm_run(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     let target = args.get(0);
     let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
     let (Some(realm), Some(code), Some(name)) = (realm, args.get(1).to_string(scope), args.get(2).to_string(scope)) else { return };
+    // An inline script's place in its document: its errors' lines and
+    // columns are the document's.
+    let line = args.get(3).int32_value(scope).unwrap_or(0);
+    let column = args.get(4).int32_value(scope).unwrap_or(0);
     let scope = &mut v8::ContextScope::new(scope, realm);
-    let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, false, None);
+    let origin = v8::ScriptOrigin::new(scope, name.into(), line, column, false, 0, None, false, false, false, None);
     if let Some(value) = v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)) {
         rv.set(value);
     }
@@ -816,6 +867,23 @@ fn html_dda_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArg
     if let Some(result) = call.call(scope, receiver, &values) {
         rv.set(result);
     }
+}
+
+/// Calls `__rejection(promise, reason, text)` of the realm `promise` was
+/// made in (the prelude's hook: `unhandledrejection` at that window, as a
+/// task, and the console's line if no listener cancels it); returns
+/// whether the realm took the rejection.
+fn notify_rejection(scope: &mut v8::PinScope<'_, '_>, promise: &v8::Global<v8::Promise>, text: &str) -> bool {
+    let promise = v8::Local::new(scope, promise);
+    let Some(context) = promise.get_creation_context(scope) else { return false };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let global = context.global(scope);
+    let Some(name) = v8::String::new(scope, "__rejection") else { return false };
+    let Some(hook) = global.get(scope, name.into()).and_then(|f| v8::Local::<v8::Function>::try_from(f).ok()) else { return false };
+    let reason = promise.result(scope);
+    let Some(text) = v8::String::new(scope, text) else { return false };
+    let receiver = global.into();
+    hook.call(scope, receiver, &[promise.into(), reason, text.into()]).is_some_and(|v| v.is_true())
 }
 
 /// V8 tells of a promise rejected with no handler, and of a handler added

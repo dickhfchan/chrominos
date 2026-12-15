@@ -308,13 +308,87 @@ reaches the parent after a quick frame's load. A frame on its own
 thread answers `document.referrer` with the `Referer` its request was
 sent with (the probe's frame finds its parent's origin there).
 
+The conformance sweep (`realms.html` with `realms-battery.js`,
+`lifecycle.html`, `storage.html`, `events.html`; Chrome's lines in
+`<probe>.chrome.txt`, re-checked live by `chrome_frames.rs`; the lines
+where Chrominos still differs in `<probe>.gaps.txt`, which the tests
+hold to: a gap that closes must leave the file). Probe lines are
+`key=value` and are compared by key, so a section that comes out short
+does not shift the rest. What it changed:
+
+* WindowProxy identity (HTML §7.2.3): a frame's next document gets a
+  realm made on the old realm's global proxy (`__newRealm(reuse)`:
+  `ContextOptions::global_object` after `Context::detach_global`, the
+  security token kept), so `contentWindow`, `frames[i]` and references
+  script kept stay the same object across reloads and navigations. A
+  frame loading a same-origin `src` shows its initial `about:blank`
+  window until the response arrives (`docKey` `initial`), not the
+  cross-context proxy; the first document of that origin keeps that
+  Window's expandos and listeners (§7.4.6 "initialize the document
+  object"); frames that turn out to be on their own thread are marked
+  and get the proxy.
+* The tab's page fires its window's `load` once its frames have loaded
+  (`ScriptOptions::frames_delay_load`, `ScriptReport::load_deferred`,
+  `UserInput::WindowLoad`, `Page::window_load_pending`); a frame's page
+  still fires its own at once, its parent's `load` waiting for it.
+* Unloading: a removed or navigated frame's document gets `pagehide`
+  (not persisted) and `visibilitychange` to hidden, a navigation
+  `beforeunload` first, and the old document's `defaultView` and the
+  removed window's `frameElement` are null. A frame navigated after its
+  load to another URL adds an entry to the joint session history
+  (`history.length` of every window).
+* `document.open` in a frame realm builds the held document with a
+  script-created parser rooted there, so written scripts run in the
+  frame's realm as the parser reaches them; `close()` ends with
+  `DOMContentLoaded`, `load` and the `<iframe>`'s `load`; the document
+  takes the opener's URL (§8.4.1 step 12).
+* Storage (§12.2): `localStorage`/`sessionStorage` are one map per
+  origin in the world, with `storage` events at the other same-origin
+  windows (only on an actual change); `BroadcastChannel` (§9.5) among
+  the windows of the runtime; `docOrigin()` (an about: document's is its
+  creator's) for `window.origin`, `document.domain`, IndexedDB, blob URLs
+  and messages, while `location.origin` of an about: URL is `"null"`.
+* Events and errors: platform events are trusted (`firePlatformEvent`,
+  `trustedMessageEvent`); unhandled rejections are dispatched as a
+  cancelable `unhandledrejection` task in the promise's realm (the V8
+  host calls the realm's `__rejection`); an error thrown by a callback is
+  reported to the callback's realm (matched by `Function.prototype`);
+  MutationObserver records go through one store in the world and are
+  made in the observer's realm; `UIEvent` `view` must be a window; an
+  inline script of a frame's document is compiled at its line and
+  column in the source (`scriptPosition`), as its errors and stacks say.
+* Shapes (Web IDL §3.7): the window's attributes are accessors
+  (`[LegacyUnforgeable]` ones not configurable, `[Replaceable]` ones
+  replaced by assignment), interface objects are not enumerable,
+  prototype members are, accessors are named `get x`, constants are
+  read-only, operations' lengths are Web IDL's; window has no own
+  `Symbol.toStringTag` or `addEventListener` under V8; listener lists
+  live in a `WeakMap` (no `__l` on targets); `domError` makes
+  `DOMException`s with their legacy codes; `createElement` checks the
+  name; the frame's viewport is 0×0 when its `<iframe>` has no box, and
+  IntersectionObserver's implicit root is clipped by the ancestors'
+  viewports; a navigable without `src` is found by name for targets.
+
 **What remains:** the copy laid out for a frame has
 no image sizes but those script decoded; a frame's parser does not wait for the network (its
 external scripts are fetched when reached, one at a time); a form or
 `location` change in a blank frame's window navigates the tab or
 nothing; blank frames are not painted (phase 3); a frame that navigates
 across origins is not moved between sessions (phase 3); the incumbent
-window is the realm last entered, not the caller's.
+window is the realm last entered, not the caller's (a frame's
+`parent.postMessage` from code the parent called gives the parent as
+`source`; V8's API has no incumbent context, and its stack censors
+`this` below strict frames). From the sweep (`<probe>.gaps.txt`):
+`srcdoc` frames and `javascript:` URL frames are not loaded (an
+`about:blank` window, no `load`); stacks include the prelude's frames
+and an uncaught error's `colno` is the `Error`'s construction, not the
+`throw`; the window's own keys are not in Chrome's order and indexed
+frame properties are not own names; `__` hooks the embedder calls and
+other objects' `__x` internals are visible; many interfaces and members
+Chrome has are missing; `(resolution)` media queries do not match;
+`Sec-Fetch-User` is sent for script navigations (no user activation is
+tracked); a cross-realm getter call on another window and
+`Object.setPrototypeOf` on a WindowProxy are not refused.
 
 ## Consequences
 * Same-origin frames no longer run in parallel with their parent: a slow

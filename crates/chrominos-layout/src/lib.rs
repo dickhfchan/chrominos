@@ -34,6 +34,7 @@
 
 mod block;
 pub mod box_tree;
+mod clamp;
 mod collapse;
 mod columns;
 mod control;

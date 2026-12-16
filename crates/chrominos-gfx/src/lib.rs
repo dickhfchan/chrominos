@@ -13,6 +13,7 @@
 //!
 //! [tiny-skia]: https://github.com/linebender/tiny-skia
 
+mod color_glyph;
 pub mod glyph_cache;
 pub mod image_cache;
 #[cfg(target_os = "macos")]

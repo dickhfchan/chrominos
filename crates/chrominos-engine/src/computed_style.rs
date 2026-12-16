@@ -284,7 +284,24 @@ impl Resolver<'_> {
         );
         put("clip-path", clip_path(s));
         put("color", color(s.color));
-        put("display", kebab(s.display));
+        put(
+            "display",
+            match s.display {
+                Display::WebkitBox => "-webkit-box".to_owned(),
+                Display::WebkitInlineBox => "-webkit-inline-box".to_owned(),
+                other => kebab(other),
+            },
+        );
+        // The 2009 flexbox properties (Chrome's `-webkit-box-*`) and
+        // `-webkit-line-clamp`.
+        let l = s.legacy_box;
+        put("-webkit-box-align", kebab(l.align));
+        put("-webkit-box-direction", (if l.reverse { "reverse" } else { "normal" }).to_owned());
+        put("-webkit-box-flex", num(l.flex));
+        put("-webkit-box-ordinal-group", l.ordinal_group.to_string());
+        put("-webkit-box-orient", (if l.vertical { "vertical" } else { "horizontal" }).to_owned());
+        put("-webkit-box-pack", kebab(l.pack));
+        put("-webkit-line-clamp", s.line_clamp.map_or_else(|| "none".to_owned(), |n| n.to_string()));
         put("flex-basis", lpa(&s.flex_basis));
         put("flex-direction", kebab(s.flex_direction));
         put("flex-grow", num(s.flex_grow));

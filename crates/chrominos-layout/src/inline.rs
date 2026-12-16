@@ -43,6 +43,9 @@ pub(crate) struct InlineLayout<'b> {
     pub oof: Vec<OofCandidate<'b>>,
     /// Whether any line box has in-flow content.
     pub has_lines: bool,
+    /// With `-webkit-line-clamp` (crate::clamp): the bottom of the clamp's
+    /// last line, if it is one of these lines.
+    pub clamp_height: Option<f32>,
 }
 
 impl InlineLayout<'_> {
@@ -727,6 +730,7 @@ pub(crate) fn layout<'b>(
     let mut first_baseline = None;
     let mut last_baseline = None;
     let mut has_lines = false;
+    let mut clamp_height = None;
     // Inline boxes open at the end of the previous line.
     let mut carried: Vec<&LayoutBox> = Vec::new();
     // Floats that did not fit on the line where they appeared.
@@ -1013,6 +1017,17 @@ pub(crate) fn layout<'b>(
         box_frags.sort_by_key(|(depth, _)| *depth);
         fragments.extend(box_frags.into_iter().map(|(_, f)| Fragment::Box(f)));
         fragments.extend(text_frags);
+        if crate::clamp::counting()
+            && crate::clamp::line(
+                origin.1 + line_top,
+                origin.1 + line_bottom,
+                origin.1 + baseline,
+                origin.0 + line_left + line_avail,
+                container,
+            )
+        {
+            clamp_height = Some(line_bottom);
+        }
         y += above + below;
         // A `<br>` with `clear` (`<br clear=all>`): the next line starts
         // below the floats it clears (CSS 2 §9.5.2).
@@ -1028,7 +1043,7 @@ pub(crate) fn layout<'b>(
     }
     fragments.append(&mut fp.fragments);
     oof.append(&mut fp.oof);
-    InlineLayout { fragments, height: y, first_baseline, last_baseline, oof, has_lines }
+    InlineLayout { fragments, height: y, first_baseline, last_baseline, oof, has_lines, clamp_height }
 }
 
 /// Whether a line contains anything that makes it non-empty (CSS Inline 3

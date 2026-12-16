@@ -64,6 +64,8 @@ resvg = { version = "0.50", default-features = false, features = ["raster-images
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
 unicode-linebreak = "0.1"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
+unicode-segmentation = "1.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "zstd"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 # A local HTTP/2 server for chrominos-net's transport tests.

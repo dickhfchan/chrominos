@@ -205,6 +205,7 @@ fn outer_kind(style: &ComputedStyle) -> LayoutBoxKind {
         Display::Inline
         | Display::InlineBlock
         | Display::InlineFlex
+        | Display::WebkitInlineBox
         | Display::InlineGrid
         | Display::InlineTable
         | Display::TableCell

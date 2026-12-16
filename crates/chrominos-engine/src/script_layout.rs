@@ -517,7 +517,9 @@ fn scroll_size(f: &BoxFragment, pb: Rect) -> (f32, f32) {
         bottom = bottom.max(b);
     }
     let px = |l: chrominos_style::LengthPercentage| l.resolve(0.0);
-    let (end_x, end_y) = (px(f.style.padding[1]), px(f.style.padding[2]));
+    // A clamping box's content ends at the clamp: what overflows it is the
+    // lines after, which take no end padding (as in Chrome).
+    let (end_x, end_y) = (px(f.style.padding[1]), if f.style.clamps { 0.0 } else { px(f.style.padding[2]) });
     let w = if right > pb.right() { right + end_x - pb.x } else { pb.width };
     let h = if bottom > pb.bottom() { bottom + end_y - pb.y } else { pb.height };
     (w.max(pb.width), h.max(pb.height))

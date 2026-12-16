@@ -661,6 +661,7 @@ impl App {
             }
             UiAction::CloseTab(i) => {
                 if !self.browser.close_tab(i) {
+                    eprintln!("[app] quitting: the last tab was closed");
                     event_loop.exit();
                 }
                 None
@@ -2029,6 +2030,7 @@ impl App {
                         return;
                     }
                     "q" => {
+                        eprintln!("[app] quitting: ⌘Q");
                         event_loop.exit();
                         return;
                     }
@@ -2444,6 +2446,7 @@ impl App {
                             if let Some(i) = self.browser.tabs.iter().position(|t| t.id == id)
                                 && !self.browser.close_tab(i)
                             {
+                                eprintln!("[app] quitting: an extension closed the last tab");
                                 event_loop.exit();
                             }
                         }
@@ -2504,6 +2507,7 @@ impl App {
             // `chrome.windows.remove`: the window closes with its tabs.
             "windowRemove" => {
                 (r.done)(Ok(serde_json::Value::Null));
+                eprintln!("[app] quitting: an extension removed the window");
                 event_loop.exit();
                 return;
             }
@@ -2731,13 +2735,22 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Every way out passes here, the app menu's Quit and the system's
+        // requests included; the paths that decide to quit say why first.
+        eprintln!("[app] the event loop is exiting");
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.task_manager.as_ref().is_some_and(|t| t.window.id() == id) {
             self.task_manager_event(&event);
             return;
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                eprintln!("[app] quitting: the window was asked to close");
+                event_loop.exit();
+            }
             WindowEvent::Resized(PhysicalSize { .. }) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.update_viewport();
                 self.refresh();

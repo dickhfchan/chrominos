@@ -120,6 +120,11 @@ pub enum UserEvent {
         /// The tab.
         tab: u64,
     },
+    /// The ✕ of a tab's docked DevTools was pressed.
+    DevToolsClose {
+        /// The tab.
+        tab: u64,
+    },
     /// What the window shows of extensions changed (ADR-0062).
     Extensions,
     /// `chrominos://extensions`' "Load unpacked": show the folder chooser.
@@ -2725,6 +2730,12 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(s) = &self.state {
                         s.window.request_redraw();
                     }
+                }
+            }
+            UserEvent::DevToolsClose { tab } => {
+                if self.dock.close(tab) {
+                    self.update_viewport();
+                    self.refresh();
                 }
             }
             UserEvent::Refresh { tab_id, nav_id, url } => {

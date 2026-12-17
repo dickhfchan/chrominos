@@ -19,6 +19,33 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 /// The smallest the pane or the page beside it gets, in CSS px.
 const MIN_WIDTH: f32 = 200.0;
 
+/// Shows the close button (✕) Chrome's front-end makes for docked DevTools
+/// and keeps hidden when it is not docked by Chrome itself, and reports a
+/// press of it to [`CLOSE_BINDING`]. (`can_dock=true` shows it too, but
+/// lays out room for the page within the pane.) Waits for the toolbar.
+const SHOW_CLOSE: &str = "(async () => {
+  for (let i = 0; i < 100; i++) {
+    try {
+      const { DockController } = (await import('devtools://devtools/bundled/ui/legacy/legacy.js')).DockController;
+      const button = DockController.instance().closeButton;
+      if (button.element.isConnected) {
+        const send = DevToolsAPI.sendMessageToEmbedder;
+        DevToolsAPI.sendMessageToEmbedder = function (method, ...rest) {
+          if (method === 'closeWindow') chrominosClose('');
+          else send.call(this, method, ...rest);
+        };
+        button.setVisible(true);
+        return true;
+      }
+    } catch {}
+    await new Promise(done => setTimeout(done, 100));
+  }
+  return false;
+})()";
+
+/// The function [`SHOW_CLOSE`] calls.
+const CLOSE_BINDING: &str = "chrominosClose";
+
 /// The headless Chrome: its debugging port, process and profile.
 static CHROME: Mutex<Option<(u16, std::process::Child, std::path::PathBuf)>> = Mutex::new(None);
 
@@ -113,6 +140,18 @@ struct Docked {
 }
 
 impl Docked {
+    fn new(tab: u64, size: (f32, f32, f32)) -> Self {
+        Self {
+            tab,
+            conn: Mutex::new(None),
+            target: Mutex::new(None),
+            visible: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            size: Mutex::new(size),
+            frame: Mutex::new(None),
+        }
+    }
+
     fn send(&self, method: &str, params: Value) {
         if let Some(c) = lock(&self.conn).as_ref() {
             let _ = c.send(method, params);
@@ -142,13 +181,16 @@ impl Docked {
     fn start(self: &Arc<Self>, url: String, proxy: EventLoopProxy<UserEvent>) {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            if let Err(e) = me.connect(&url, proxy) {
+            let notify = move |event| {
+                let _ = proxy.send_event(event);
+            };
+            if let Err(e) = me.connect(&url, notify) {
                 eprintln!("[devtools] could not open DevTools ({e}); in Chrome, chrome://inspect lists this page");
             }
         });
     }
 
-    fn connect(self: &Arc<Self>, url: &str, proxy: EventLoopProxy<UserEvent>) -> std::io::Result<()> {
+    fn connect(self: &Arc<Self>, url: &str, notify: impl Fn(UserEvent) + Send + 'static) -> std::io::Result<()> {
         let scale = lock(&self.size).2;
         let port = chrome(if scale > 0.0 { scale } else { 1.0 })?;
         let created: Value = serde_json::from_str(&client::http(port, "PUT", "/json/new?about:blank")?).map_err(std::io::Error::other)?;
@@ -157,8 +199,18 @@ impl Docked {
         let me = Arc::downgrade(self);
         let tab = self.tab;
         let conn = Connection::open(port, &format!("/devtools/page/{id}"), move |conn, msg| {
-            if msg["method"] != "Page.screencastFrame" {
-                return;
+            match msg["method"].as_str() {
+                Some("Page.screencastFrame") => {}
+                // The front-end is there (again: it reloads to reconnect).
+                Some("Page.loadEventFired") => {
+                    let _ = conn.send("Runtime.evaluate", json!({"expression": SHOW_CLOSE}));
+                    return;
+                }
+                Some("Runtime.bindingCalled") if msg["params"]["name"] == CLOSE_BINDING => {
+                    notify(UserEvent::DevToolsClose { tab });
+                    return;
+                }
+                _ => return,
             }
             let p = &msg["params"];
             let _ = conn.send("Page.screencastFrameAck", json!({"sessionId": p["sessionId"]}));
@@ -171,7 +223,7 @@ impl Docked {
                 #[allow(clippy::cast_possible_truncation)]
                 let css = |k: &str| p["metadata"][k].as_f64().unwrap_or_default() as f32;
                 *lock(&me.frame) = Some((Arc::new(b), css("deviceWidth"), css("deviceHeight")));
-                let _ = proxy.send_event(UserEvent::DevToolsFrame { tab });
+                notify(UserEvent::DevToolsFrame { tab });
             }
         })?;
         *lock(&self.conn) = Some(conn);
@@ -181,6 +233,9 @@ impl Docked {
         }
         self.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
         self.metrics();
+        self.send("Page.enable", json!({}));
+        self.send("Runtime.enable", json!({}));
+        self.send("Runtime.addBinding", json!({"name": CLOSE_BINDING}));
         self.send("Page.navigate", json!({"url": url}));
         if self.visible.load(Ordering::Relaxed) {
             self.screencast(true);
@@ -244,22 +299,20 @@ impl Dock {
     /// Opens DevTools for `tab` (the front-end at `url`, drawn at device
     /// scale `scale`), or closes it.
     pub fn toggle(&mut self, tab: u64, url: String, scale: f32) {
-        if let Some(d) = self.pages.remove(&tab) {
-            d.close();
-            self.focused = false;
+        if self.close(tab) {
             return;
         }
-        let d = Arc::new(Docked {
-            tab,
-            conn: Mutex::new(None),
-            target: Mutex::new(None),
-            visible: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            size: Mutex::new((0.0, 0.0, scale)),
-            frame: Mutex::new(None),
-        });
+        let d = Arc::new(Docked::new(tab, (0.0, 0.0, scale)));
         d.start(url, self.proxy.clone());
         self.pages.insert(tab, d);
+    }
+
+    /// Closes `tab`'s DevTools; whether it was open.
+    pub fn close(&mut self, tab: u64) -> bool {
+        let Some(d) = self.pages.remove(&tab) else { return false };
+        d.close();
+        self.focused = false;
+        true
     }
 
     /// Closes the front-ends of tabs that are gone.
@@ -400,5 +453,58 @@ impl Dock {
             params["type"] = json!("rawKeyDown");
         }
         d.send("Input.dispatchKeyEvent", params);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Chrome's own ✕ shows at the pane's top right, and pressing it asks
+    /// for the pane to be closed; pressing beside it does not.
+    #[test]
+    fn the_close_button_shows_and_closes() {
+        if crate::devtools::chrome_path().is_none() {
+            return;
+        }
+        let d = Arc::new(Docked::new(7, (600.0, 500.0, 1.0)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.connect("devtools://devtools/bundled/devtools_app.html", move |e| {
+            if let UserEvent::DevToolsClose { tab } = e {
+                let _ = tx.send(tab);
+            }
+        })
+        .unwrap();
+        let press = |x: f32| {
+            for (kind, count) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)] {
+                d.send("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": 13, "button": if count == 0 { "none" } else { "left" }, "clickCount": count}));
+            }
+        };
+        let (port, id) = lock(&d.target).clone().unwrap();
+        let shown = json!({"awaitPromise": true, "returnByValue": true, "expression": "(async () => {
+            const { DockController } = (await import('devtools://devtools/bundled/ui/legacy/legacy.js')).DockController;
+            const r = DockController.instance().closeButton.element.getBoundingClientRect();
+            return r.width ? r.x + r.width / 2 : 0;
+        })()"});
+        let start = Instant::now();
+        let mut at = 0.0;
+        while at == 0.0 && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(200));
+            let reply = client::call(port, &format!("/devtools/page/{id}"), "Runtime.evaluate", &shown).unwrap_or_default();
+            let value = reply.pointer("/result/value").or_else(|| reply.pointer("/result/result/value"));
+            at = value.and_then(Value::as_f64).unwrap_or_default();
+        }
+        assert!(at > 570.0 && at < 600.0, "the ✕ is at the top right, not at {at}");
+        #[allow(clippy::cast_possible_truncation)]
+        let at = at as f32;
+        // The toolbar's empty part, left of its last buttons.
+        press(495.0);
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_err(), "nothing closes it but the ✕");
+        press(at);
+        let closed = rx.recv_timeout(Duration::from_secs(10)).ok();
+        d.close();
+        shutdown();
+        assert_eq!(closed, Some(7), "a press on the ✕ closes the pane of its tab");
     }
 }

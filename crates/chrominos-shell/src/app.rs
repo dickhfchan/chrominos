@@ -429,7 +429,7 @@ impl App {
         let Some(url) = tab.page.as_ref().and_then(|h| h.view().favicon_url.clone()) else { return };
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let Ok(res) = chrominos_net::fetch(&url) else { return };
+            let Ok(res) = chrominos_net::observe::with_urgency("u=1, i", || chrominos_net::fetch(&url)) else { return };
             if !(200..300).contains(&res.status) {
                 return;
             }

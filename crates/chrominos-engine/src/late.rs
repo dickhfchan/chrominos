@@ -66,7 +66,7 @@ impl Late {
             if entry.0.len() == 1 {
                 let tx = tx.clone();
                 std::thread::spawn(chrominos_net::observe::carry(move || {
-                    let image = chrominos_net::fetch(&url).ok().and_then(|r| crate::decode_image(&r));
+                    let image = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(&url)).ok().and_then(|r| crate::decode_image(&r));
                     let _ = tx.send(Arrival::Image(url.to_string(), image));
                 }));
             }

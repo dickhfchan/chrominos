@@ -806,7 +806,7 @@
       Object.defineProperty(this, EV, {
         value: {
           type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed,
-          target: null, currentTarget: null, eventPhase: 0, timeStamp: vnow, trusted: false,
+          target: null, currentTarget: null, eventPhase: 0, timeStamp: seen(tick()), trusted: false,
           canceled: false, stop: false, stopNow: false, passive: false, dispatching: false, path: [],
         },
       });
@@ -6031,12 +6031,12 @@
     });
   }
   function fetch(input, init) {
-    let req;
-    try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
+    let req, priority;
+    try { req = new Request(input, init); priority = init && init.priority; } catch (e) { return Promise.reject(e); }
     const signal = req.signal;
     if (signal.aborted) return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
-      const id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(req[$$body]), req.credentials);
+      const id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(req[$$body]), req.credentials, priority === 'low' ? 'fetchlow' : 'fetch');
       if (id === null) { reject(new TypeError('Failed to fetch')); return; }
       let done = false;
       const onAbort = () => { if (!done) { done = true; H('netAbort', id); reject(signal.reason); } };
@@ -6118,7 +6118,7 @@
       const req = this[$$req];
       const b = req.method === 'GET' || req.method === 'HEAD' ? null : bodyText(body, req.headers);
       // withCredentials: cookies on cross-origin requests too (XHR §3.5.4).
-      this[$$id] = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(b), this.withCredentials ? 'include' : 'same-origin', 'xhr');
+      this[$$id] = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(b), this.withCredentials ? 'include' : 'same-origin', req.async ? 'xhr' : 'xhrsync');
       const gen = this[$$gen];
       if (!req.async) { this[$$deliver](gen); return; }
       this[$$event]('loadstart');
@@ -6586,7 +6586,8 @@
   // High Resolution Time and Navigation Timing (L1 `timing`/`navigation`
   // and the L2 `navigation` entry). Offsets are a plausible sequence
   // relative to `timeOrigin`: the real network timings are not observed.
-  const timeOrigin = Date.now();
+  // (The clock already runs when a page in the window gets here.)
+  const timeOrigin = Math.round(Date.now() - (joined ? 0 : H('clock') || 0));
   const navOffsets = { fetchStart: 1, domainLookupStart: 1, domainLookupEnd: 1, connectStart: 1, secureConnectionStart: 1, connectEnd: 1,
     requestStart: 2, responseStart: 50, responseEnd: 60, domInteractive: 100, domContentLoadedEventStart: 100,
     domContentLoadedEventEnd: 101, domComplete: 200, loadEventStart: 200, loadEventEnd: 201 };
@@ -6607,9 +6608,9 @@
     get timing() { return timing; }
     get navigation() { return { type: 0, redirectCount: 0, TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2 }; }
     get memory() { return { jsHeapSizeLimit: 4294705152, totalJSHeapSize: 10000000, usedJSHeapSize: 8000000 }; }
-    now() { return vnow; }
+    now() { const t = seen(tick()); return H('clock') === null ? t : Math.floor(t * 10) / 10; }
     mark(name, opts) {
-      const e = Object.assign(Object.create(PerformanceEntry.prototype), { name: String(name), entryType: 'mark', startTime: opts && opts.startTime !== undefined ? opts.startTime : vnow, duration: 0, detail: opts ? opts.detail : null });
+      const e = Object.assign(Object.create(PerformanceEntry.prototype), { name: String(name), entryType: 'mark', startTime: opts && opts.startTime !== undefined ? opts.startTime : seen(tick()), duration: 0, detail: opts ? opts.detail : null });
       perfEntries.push(e);
       perfNotify(e);
       return e;
@@ -6617,7 +6618,7 @@
     measure(name, start, end) {
       const at = (m, dflt) => { if (typeof m === 'number') return m; const e = perfEntries.filter((x) => x.name === m).pop(); return e ? e.startTime : m in navOffsets ? navOffsets[m] : dflt; };
       const st = typeof start === 'object' && start ? at(start.start, 0) : at(start, 0);
-      const en = typeof start === 'object' && start ? at(start.end, vnow) : at(end, vnow);
+      const en = typeof start === 'object' && start ? at(start.end, seen(tick())) : at(end, seen(tick()));
       const e = Object.assign(Object.create(PerformanceEntry.prototype), { name: String(name), entryType: 'measure', startTime: st, duration: en - st });
       perfEntries.push(e);
       perfNotify(e);
@@ -6638,12 +6639,12 @@
   class PerformanceResourceTiming extends PerformanceEntry {}
   Object.defineProperty(PerformanceResourceTiming.prototype, Symbol.toStringTag, { value: 'PerformanceResourceTiming', configurable: true });
   function frameResourceEntry(name) {
-    const start = Math.max(vnow - 1, 0.1);
+    const end = seen(vnow), start = Math.max(end - 1, 0.1);
     const e = Object.assign(Object.create(PerformanceResourceTiming.prototype), {
-      name, entryType: 'resource', startTime: start, duration: vnow - start, initiatorType: 'iframe', nextHopProtocol: 'http/1.1',
+      name, entryType: 'resource', startTime: start, duration: end - start, initiatorType: 'iframe', nextHopProtocol: 'http/1.1',
       renderBlockingStatus: 'non-blocking', contentType: 'text/html', workerStart: 0, redirectStart: 0, redirectEnd: 0,
       fetchStart: start, domainLookupStart: start, domainLookupEnd: start, connectStart: start, secureConnectionStart: 0, connectEnd: start,
-      requestStart: start, responseStart: vnow, firstInterimResponseStart: 0, finalResponseHeadersStart: vnow, responseEnd: vnow,
+      requestStart: start, responseStart: end, firstInterimResponseStart: 0, finalResponseHeadersStart: end, responseEnd: end,
       transferSize: 300, encodedBodySize: 0, decodedBodySize: 0, responseStatus: 200, serverTiming: [],
     });
     perfEntries.push(e);
@@ -6683,7 +6684,7 @@
   // (`performance.now()`), less its origin time.
   class AnimationTimeline {
     constructor() { throw new TypeError('Illegal constructor'); }
-    get currentTime() { const t = timelineOrigins.get(this); return t === undefined ? null : vnow - t; }
+    get currentTime() { const t = timelineOrigins.get(this); return t === undefined ? null : seen(vnow) - t; }
     get duration() { return null; }
   }
   Object.defineProperty(AnimationTimeline.prototype, Symbol.toStringTag, { value: 'AnimationTimeline', configurable: true });
@@ -7527,6 +7528,19 @@
   // Timers run on virtual time (like Chrome's --virtual-time-budget): the
   // host advances the clock to each due timer in order.
   let vnow = joined ? world.now() : 0;
+  // A frame realm keeps the page's clock, but its scripts see the time
+  // since their own document began (its `performance.timeOrigin`).
+  const clockStart = vnow;
+  const seen = (t) => t - clockStart;
+  // The page's time now. On the wall clock (in the window) it moves while
+  // a script runs, as in Chrome: schedulers (React's) stop after some
+  // milliseconds by it, and a loop may wait for it. Virtual time stands
+  // still during a task, as under Chrome's virtual time.
+  function tick() {
+    const t = H('clock');
+    if (t !== null && t > vnow) vnow = t;
+    return vnow;
+  }
   let seq = 0;
   // The order timers were set in, over all the windows of the page: those
   // due at once run in it (HTML §8.7 "run steps after a timeout").
@@ -7540,6 +7554,7 @@
     if (typeof fn !== 'function') { const src = String(fn); fn = () => (0, eval)(src); }
     // A frame realm's clock is the page's (ADR-0070).
     if (joined) { if (realmClosed) return ++seq; vnow = Math.max(vnow, world.now()); }
+    tick();
     delay = Math.max(0, Number(delay) || 0);
     if (nesting >= 5 && delay < 4) delay = 4; // HTML timer nesting clamp
     const id = ++seq;
@@ -11688,7 +11703,7 @@
     setInterval: (fn, d, ...a) => addTimer(fn, d, a, true),
     clearTimeout: (id) => { timers.delete(id); },
     clearInterval: (id) => { timers.delete(id); },
-    requestAnimationFrame: (fn) => { const id = ++rafSeq; rafs.set(id, addTimer(() => { rafs.delete(id); fn(vnow); }, 16, [], false)); return id; },
+    requestAnimationFrame: (fn) => { const id = ++rafSeq; rafs.set(id, addTimer(() => { rafs.delete(id); fn(seen(vnow)); }, 16, [], false)); return id; },
     cancelAnimationFrame: (id) => { timers.delete(rafs.get(id)); rafs.delete(id); },
     requestIdleCallback: (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false),
     cancelIdleCallback: (id) => { timers.delete(id); },

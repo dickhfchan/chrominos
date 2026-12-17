@@ -216,13 +216,17 @@ impl Requests {
         let req = chrominos_net::Request { method, url: url.clone(), headers, body, credentials };
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let (f, c) = (Arc::clone(&flow), Arc::clone(&cancel));
-        let kind = if args.get(6).is_some_and(|v| v.as_str() == "xhr") {
-            chrominos_net::observe::Kind::Xhr
-        } else {
-            chrominos_net::observe::Kind::Fetch
+        // What asks, and how urgent Chrome finds it: a synchronous
+        // `XMLHttpRequest` most, `fetch()` with `priority: 'low'` least.
+        let (kind, urgency) = match args.get(6).map(HostValue::as_str).as_deref() {
+            Some("xhr") => (chrominos_net::observe::Kind::Xhr, "u=1, i"),
+            Some("xhrsync") => (chrominos_net::observe::Kind::Xhr, "u=0, i"),
+            Some("fetchlow") => (chrominos_net::observe::Kind::Fetch, "i"),
+            _ => (chrominos_net::observe::Kind::Fetch, "u=1, i"),
         };
-        let thread =
-            std::thread::spawn(chrominos_net::observe::carry(move || chrominos_net::observe::with_kind(kind, || stream(&req, &f, &c))));
+        let thread = std::thread::spawn(chrominos_net::observe::carry(move || {
+            chrominos_net::observe::with_urgency(urgency, || chrominos_net::observe::with_kind(kind, || stream(&req, &f, &c)))
+        }));
         HostValue::Number(f64::from(self.add(Entry {
             url,
             flow,
@@ -242,25 +246,31 @@ impl Requests {
         self.next
     }
 
-    /// `subresourceStart(url)` → request id, or `null` for an unparsable
-    /// URL: a `no-cors` GET of a subresource (a stylesheet) through the
+    /// The picture `url` (an `img` or `Image` a script set) → request id,
+    /// or `null` for an unparsable URL: a `no-cors` GET through the
     /// HTTP cache, kept there for the engine's own use of it.
     pub(crate) fn start_subresource(&mut self, args: &[HostValue]) -> HostValue {
         let Some(Ok(url)) = args.first().map(|v| Url::parse(&v.as_str())) else { return HostValue::Null };
-        self.start_sheet(url, None)
+        self.start_load(url, chrominos_net::observe::Kind::Image, None)
     }
 
     /// [`Self::start_subresource`] for `url`, whose response `load` gives
     /// when the embedder already has it on its way (the load's own
     /// stylesheets, [`crate::LayoutProvider::parser_sheet`]).
     pub(crate) fn start_sheet(&mut self, url: Url, load: Option<crate::SheetLoader>) -> HostValue {
+        self.start_load(url, chrominos_net::observe::Kind::Stylesheet, load)
+    }
+
+    fn start_load(&mut self, url: Url, kind: chrominos_net::observe::Kind, load: Option<crate::SheetLoader>) -> HostValue {
         let u = url.clone();
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let f = Arc::clone(&flow);
         let thread = std::thread::spawn(chrominos_net::observe::carry(move || {
             let r = match load {
                 Some(load) => load(),
-                None => chrominos_net::preload_wait(&u, chrominos_net::Priority::High).map_err(|e| e.to_string()),
+                None => chrominos_net::observe::with_kind(kind, || {
+                    chrominos_net::preload_wait(&u, chrominos_net::Priority::High).map_err(|e| e.to_string())
+                }),
             };
             let mut f = lock(&f);
             match r {

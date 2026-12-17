@@ -363,6 +363,7 @@ fn observed(context: u64) -> bool {
 thread_local! {
     static CONTEXT: Cell<Option<u64>> = const { Cell::new(None) };
     static KIND: Cell<Option<Kind>> = const { Cell::new(None) };
+    static URGENCY: Cell<Option<&'static str>> = const { Cell::new(None) };
     /// The request this thread is sending, for the hops it makes.
     static CURRENT: RefCell<Option<Tracker>> = const { RefCell::new(None) };
 }
@@ -388,12 +389,44 @@ pub fn with_kind<T>(kind: Kind, f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// `f`, to run on another thread with this thread's context and kind.
+/// Runs `f` with `value` as the `priority` header (RFC 9218) of the
+/// requests it starts; empty for none, which means the default urgency.
+/// Without this the header follows from the request's kind.
+pub fn with_urgency<T>(value: &'static str, f: impl FnOnce() -> T) -> T {
+    let before = URGENCY.with(|u| u.replace(Some(value)));
+    let r = f();
+    URGENCY.with(|u| u.set(before));
+    r
+}
+
+/// The `priority` header Chrome gives the request this thread is about to
+/// send, whose other headers are `headers`; `None` where it sends none.
+pub(crate) fn urgency(url: &Url, headers: &[(String, String)]) -> Option<&'static str> {
+    let dest = headers.iter().find(|(k, _)| k == "sec-fetch-dest").map_or("", |(_, v)| v.as_str());
+    let value = match (dest, URGENCY.with(Cell::get)) {
+        ("document" | "iframe", _) => "u=0, i",
+        (_, Some(value)) => value,
+        ("worker" | "sharedworker", _) => "u=4, i",
+        ("video" | "audio", _) => "i",
+        _ => match KIND.with(Cell::get).or_else(|| Kind::from_url(url)) {
+            Some(Kind::Document) => "u=0, i",
+            Some(Kind::Stylesheet | Kind::Font) => "u=0",
+            Some(Kind::Xhr | Kind::Fetch) => "u=1, i",
+            Some(Kind::Image | Kind::Media) => "i",
+            Some(Kind::Script | Kind::Manifest | Kind::Other) | None => "",
+        },
+    };
+    (!value.is_empty()).then_some(value)
+}
+
+/// `f`, to run on another thread with this thread's context, kind and
+/// urgency.
 pub fn carry<T, F: FnOnce() -> T + Send>(f: F) -> impl FnOnce() -> T + Send {
-    let (cx, kind) = (context(), KIND.with(Cell::get));
+    let (cx, kind, urgency) = (context(), KIND.with(Cell::get), URGENCY.with(Cell::get));
     move || {
         set_context(cx);
         KIND.with(|k| k.set(kind));
+        URGENCY.with(|u| u.set(urgency));
         f()
     }
 }

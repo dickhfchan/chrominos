@@ -148,7 +148,7 @@ pub(crate) fn document_base(host: &Host) -> Option<Url> {
 /// # Errors
 /// What Chrome's console says of a module it could not load.
 pub(crate) fn fetch_module(url: &Url, json: bool) -> Result<String, String> {
-    let r = chrominos_net::fetch(url).map_err(|e| format!("Failed to load module script {url}: {e}"))?;
+    let r = chrominos_net::observe::with_urgency("u=1", || chrominos_net::fetch(url)).map_err(|e| format!("Failed to load module script {url}: {e}"))?;
     if !(200..300).contains(&r.status) {
         return Err(format!("Failed to load module script {url}: the server responded with a status of {}", r.status));
     }

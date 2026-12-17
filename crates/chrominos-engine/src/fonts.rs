@@ -90,7 +90,7 @@ fn load_url(url: &str) -> Option<FaceId> {
         return *hit;
     }
     let face =
-        Url::parse(url).ok().and_then(|u| chrominos_net::fetch(&u).ok()).and_then(|res| FontContext::global().load_web_font(&res.body));
+        Url::parse(url).ok().and_then(|u| chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Font, || chrominos_net::fetch(&u)).ok()).and_then(|res| FontContext::global().load_web_font(&res.body));
     if let Ok(mut c) = cache.lock() {
         c.insert(url.to_owned(), face);
     }

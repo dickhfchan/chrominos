@@ -2124,7 +2124,7 @@ impl SheetMemo {
     fn fetched(&self, url: &Url) -> Arc<std::sync::OnceLock<LoadedSheet>> {
         let cell = Arc::clone(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(url.clone()).or_default());
         cell.get_or_init(|| {
-            chrominos_net::fetch(url)
+            chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Stylesheet, || chrominos_net::fetch(url))
                 .map(|res| {
                     let sheets = parse_linked_sheet(&res);
                     (res, sheets)
@@ -2439,7 +2439,7 @@ type SvgInbox = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
 /// Fetches an inline SVG `<image>`'s file as a `data:` URL, if it is an
 /// image (FR-LAYOUT-15).
 fn load_svg_image(url: &Url) -> Option<String> {
-    let res = chrominos_net::fetch(url).ok().filter(|r| (200..300).contains(&r.status))?;
+    let res = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(url)).ok().filter(|r| (200..300).contains(&r.status))?;
     let mime = if res.mime_type.starts_with("image/") {
         res.mime_type.split(';').next().unwrap_or("image/png").trim().to_owned()
     } else {
@@ -2479,7 +2479,7 @@ type CssInbox = Arc<std::sync::Mutex<Vec<(Arc<str>, Option<chrominos_paint::CssI
 /// Fetches and decodes one CSS image: a raster format, or an SVG drawn at
 /// three times its intrinsic size.
 fn load_css_image(url: &Url) -> Option<chrominos_paint::CssImage> {
-    let res = chrominos_net::fetch(url).ok()?;
+    let res = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(url)).ok()?;
     let (bitmap, (width, height)) = decode_image(&res)?;
     Some(chrominos_paint::CssImage { bitmap, width, height })
 }
@@ -2705,7 +2705,7 @@ fn load_images(doc: &Document, base: Option<&Url>, decoded: &InterimImages) -> I
         if let Some(b) = decoded.lock().ok()?.get(u.as_str()) {
             return Some(b.clone());
         }
-        decode_image(&chrominos_net::fetch(u).ok()?)
+        decode_image(&chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(u)).ok()?)
     });
     // The rest are broken, now that every image has been tried: paint
     // knows them by this bitmap. They keep no natural size.
@@ -2738,7 +2738,7 @@ fn images_for_load(doc: &Document, base: Option<&Url>, decoded: &InterimImages) 
             return Some(b.clone());
         }
         let waits = !lazy.contains(u.as_str()) || !matches!(u.scheme(), "http" | "https");
-        let res = if waits { chrominos_net::fetch(u).ok()? } else { chrominos_net::cached(u)? };
+        let res = if waits { chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(u)).ok()? } else { chrominos_net::cached(u)? };
         let b = decode_image(&res)?;
         decoded.lock().ok()?.insert(u.as_str().to_owned(), b.clone());
         Some(b)
@@ -2805,7 +2805,7 @@ fn push_with_imports(out: &mut Vec<std::sync::Arc<Stylesheet>>, mut sheet: Style
         for rule in &sheet.rules {
             if let CssRule::Import { url, .. } = rule
                 && let Some(u) = resolve(base, url)
-                && let Ok(res) = chrominos_net::fetch(&u)
+                && let Ok(res) = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Stylesheet, || chrominos_net::fetch(&u))
             {
                 push_with_imports(out, Stylesheet::parse(&res.text()), Some(&res.url), depth + 1);
             }

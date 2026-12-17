@@ -1231,6 +1231,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         last_progress: None,
         parsing: true,
     };
+    host.borrow_mut().clock = run.live_clock;
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
     }
@@ -1507,6 +1508,7 @@ impl Runner {
             _ => self.opts.virtual_time_ms,
         };
         self.live_clock = Some((Instant::now(), now));
+        self.host.borrow_mut().clock = self.live_clock;
     }
 
     /// Virtual time corresponding to now.
@@ -2481,6 +2483,9 @@ impl Runner {
             if self.live_clock.is_some() && started.elapsed() >= LIVE_TIMER_SLICE {
                 return;
             }
+            // The clock moves while scripts run: what they made due
+            // meanwhile is due now, not at the next poll.
+            let limit = if self.live_clock.is_some() { limit.max(self.live_now()) } else { limit };
             // Messages from workers and other contexts are tasks too; one
             // that arrived while waiting is handled (and may start another
             // exchange) before virtual time moves on.
@@ -3898,6 +3903,45 @@ document.getElementById('o').textContent = out.join(' | ');
             ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
         assert_eq!(run(&window), "done");
         assert_eq!(run(&ScriptOptions::default()), "-", "headless limits still stop it");
+    }
+
+    /// In the window the page's clock moves while a script runs: a loop
+    /// that waits for it ends, a scheduler that works in slices of 5 ms
+    /// pauses (React's, which otherwise did all its work in one task), and
+    /// timers count from when they are set. It stood still during a task,
+    /// and Facebook's feed ran into the script limit.
+    #[test]
+    fn the_page_clock_moves_while_a_script_runs() {
+        let html = "<button id=b>go</button><p id=out>-</p><script>
+            document.getElementById('b').onclick = () => {
+              const t = performance.now(), d = Date.now();
+              while (performance.now() - t < 60 && Date.now() - d < 3000);
+              const e = new Event('x').timeStamp - t, spent = Date.now() - d;
+              let slices = 0, left = 30;
+              const mc = new MessageChannel();
+              mc.port1.onmessage = () => {
+                slices++;
+                const s = performance.now();
+                while (left > 0 && performance.now() - s < 5) { left--; const u = Date.now(); while (Date.now() - u < 2); }
+                if (left > 0) mc.port2.postMessage(0);
+                else document.getElementById('out').textContent = [spent < 1000, e >= 60 && e < 1000, slices > 4].join();
+              };
+              mc.port2.postMessage(0);
+            };
+          </script>";
+        let mut doc = chrominos_html::parse_with_scripting(html, true);
+        let window =
+            ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
+        let (_, s) = start_session(&mut doc, None, &window);
+        let s = s.unwrap();
+        let b = by_id(&doc, "b");
+        s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while doc.text_content(by_id(&doc, "out")) == "-" && Instant::now() < deadline {
+            let o = s.poll(&mut doc);
+            std::thread::sleep(o.wake_in.unwrap_or(Duration::from_millis(5)).min(Duration::from_millis(5)));
+        }
+        assert_eq!(doc.text_content(by_id(&doc, "out")), "true,true,true");
     }
 
     /// After load, a worker computes alongside its page: the page's tasks

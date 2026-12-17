@@ -156,6 +156,9 @@ pub(crate) struct Host {
     pub url_change: Option<Url>,
     /// A navigation to a fragment happened: the embedder scrolls to it.
     pub fragment_scroll: bool,
+    /// The wall clock the page is on, once it is: an instant, and the
+    /// page's time (`performance.now()`) at it.
+    pub clock: Option<(std::time::Instant, f64)>,
     /// After load: responses are delivered when they arrive, not waited for.
     pub live: bool,
     /// Whether the document is in an `<iframe>`.
@@ -335,6 +338,7 @@ impl Host {
             dirty: false,
             url_change: None,
             fragment_scroll: false,
+            clock: None,
             live: false,
             framed: false,
             parent_origin: None,
@@ -2606,6 +2610,8 @@ impl Host {
                     None => HostValue::Null,
                 }
             }
+            // clock() → the page's time now in ms, or null on virtual time.
+            "clock" => self.clock.map_or(HostValue::Null, |(at, v)| HostValue::Number(v + at.elapsed().as_secs_f64() * 1000.0)),
             "live" => HostValue::Bool(self.live),
             "urlParts" => crate::net::url_parts(args),
             "apiLog" => HostValue::Bool(std::env::var_os("CHROMINOS_API_LOG").is_some_and(|v| v != "0")),

@@ -335,13 +335,28 @@ pub fn preload(url: &Url, priority: Priority) {
 /// page's own request first and the preload after it, downloading (and
 /// listing in DevTools) a response HTTP does not let us reuse twice.
 pub fn preload_then(url: &Url, priority: Priority, then: impl FnOnce(&Resource) + Send + 'static) {
+    preload_after(url, priority, || (), then);
+}
+
+/// [`preload_then`] that sends nothing until `turn` returns, on the
+/// background thread; what it returns is dropped once the load is over,
+/// however it ended.
+pub fn preload_after<T>(
+    url: &Url,
+    priority: Priority,
+    turn: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&Resource) + Send + 'static,
+) {
     if !matches!(url.scheme(), "http" | "https") {
         return;
     }
     let url = url.clone();
     let claim = cache::claim(url.as_str());
     std::thread::spawn(observe::carry(move || {
-        if let Ok(res) = preload_with(&url, priority, claim) {
+        let turn = turn();
+        let loaded = preload_with(&url, priority, claim);
+        drop(turn);
+        if let Ok(res) = loaded {
             then(&res);
         }
     }));
@@ -610,6 +625,14 @@ fn open_following(
         }
         if credentials && let Some(c) = cookies::header_for(&url) {
             headers.push(("cookie".to_owned(), c));
+        }
+        // Only a host that multiplexes is told the urgency, as in Chrome,
+        // and only once it is known to (its first answer).
+        if limiter::is_multiplexed(&host_key(&url))
+            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("priority"))
+            && let Some(p) = observe::urgency(&url, &headers)
+        {
+            headers.push(("priority".to_owned(), p.to_owned()));
         }
         observe::hop_sent(&method, &url, &headers);
         let resp = transport::open(&method, &url, &headers, body.as_ref().map(|(b, _)| b.as_slice()))?;
@@ -1151,6 +1174,22 @@ mod tests {
         // A plain fetch is not a navigation.
         let head = fetch(&url).unwrap().text();
         assert!(!head.contains("sec-fetch-mode") && head.contains("sec-ch-ua:"), "{head}");
+    }
+
+    /// A host that multiplexes is told how urgent each request is; any
+    /// other is not, as in Chrome.
+    #[test]
+    fn only_multiplexed_hosts_are_told_the_urgency() {
+        let url = echo_server();
+        let image = || observe::with_kind(observe::Kind::Image, || fetch(&url)).unwrap().text();
+        assert!(!image().contains("priority:"));
+        limiter::mark_multiplexed(&host_key(&url));
+        assert!(image().contains("\npriority: i\r\n"));
+        let head = fetch_document(&url, None, &NavigationContext::default()).unwrap().text();
+        assert!(head.contains("\npriority: u=0, i\r\n"), "{head}");
+        // The default urgency is not sent.
+        let head = observe::with_urgency("", || fetch(&url)).unwrap().text();
+        assert!(!head.contains("priority:"), "{head}");
     }
 
     /// A server for redirect chains: `/form` answers 302 to `/next` and

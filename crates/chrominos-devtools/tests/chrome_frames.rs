@@ -290,6 +290,25 @@ fn the_storage_probe_answers_are_chromes() {
     assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from storage.chrome.txt (CHROMINOS_RECORD=1 records them)");
 }
 
+/// `fetch()`'s request modes within the origin and across two
+/// (`fetchmode.html`); Chrome's answers are in `fetchmode.chrome.txt`.
+#[test]
+fn the_fetch_mode_probe_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let answers = site.normalize(&chrome_answers(&exe, site.port, "fetchmode"));
+    let file = dir.join("fetchmode.chrome.txt");
+    if std::env::var_os("CHROMINOS_RECORD").is_some() {
+        std::fs::write(&file, format!("{answers}\n")).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from fetchmode.chrome.txt (CHROMINOS_RECORD=1 records them)");
+}
+
 /// Typing into a same-origin frame's field (`type.html`): a click at
 /// (20, 20), then a, b, Backspace, c and Enter as key events, as a user
 /// types them. Chrome's answers are in `type.chrome.txt`.

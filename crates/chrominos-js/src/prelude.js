@@ -4612,15 +4612,33 @@
   }
 
   // Headers (Fetch §5.2): case-insensitive, combined with ", ".
+  // Headers with the "request-no-cors" guard (Fetch §5.1) take only what a
+  // form could send; the rest is left out without a word.
+  const guard = Symbol('guard');
+  const noCorsSafe = (name, value) => value.length <= 128 && (name === 'content-type'
+    ? ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'].includes(value.split(';')[0].trim().toLowerCase())
+    : name === 'accept' || name === 'accept-language' || name === 'content-language');
   class Headers {
     constructor(init) {
+      Object.defineProperty(this, guard, { value: init && init[guard] || null });
+      if (init && init[guard]) init = init.from;
       this[$$h] = [];
       if (init instanceof Headers) init.forEach((v, k) => this.append(k, v));
       else if (init && typeof init[Symbol.iterator] === 'function') for (const [k, v] of init) this.append(k, v);
       else if (init && typeof init === 'object') for (const k of Object.keys(init)) this.append(k, init[k]);
     }
-    append(k, v) { this[$$h].push([String(k).toLowerCase(), String(v).trim()]); }
-    set(k, v) { this.delete(k); this.append(k, v); }
+    append(k, v) {
+      const name = String(k).toLowerCase(), value = String(v).trim();
+      if (this[guard] === 'no-cors') {
+        const all = this.get(name);
+        if (!noCorsSafe(name, all === null ? value : all + ', ' + value)) return;
+      }
+      this[$$h].push([name, value]);
+    }
+    set(k, v) {
+      if (this[guard] === 'no-cors' && !noCorsSafe(String(k).toLowerCase(), String(v).trim())) return;
+      this.delete(k); this.append(k, v);
+    }
     delete(k) { k = String(k).toLowerCase(); this[$$h] = this[$$h].filter((x) => x[0] !== k); }
     get(k) {
       k = String(k).toLowerCase();
@@ -5226,6 +5244,7 @@
     [$$consume]() {
       if (this.bodyUsed) return Promise.reject(new TypeError('Failed to execute on \'Response\': body stream already read'));
       if (this[$$stream] && this[$$stream].locked) return Promise.reject(new TypeError('Failed to execute on \'Response\': body stream is locked'));
+      if (!this[$$hasBody]) return Promise.resolve('');
       this[$$used] = true;
       if (this[$$stream]) return readAllBytes(this[$$stream]);
       return Promise.resolve(this[$$body]);
@@ -5240,8 +5259,9 @@
       if (this[$$stream]) {
         const [a, b] = this[$$stream].tee();
         this[$$stream] = a;
-        return new Response(b, { status: this.status, statusText: this.statusText, headers: new Headers(this.headers) });
+        return new Response(b, { status: this.status, statusText: this.statusText, headers: new Headers(this.headers), [$$url]: this.url, [$$redirected]: this.redirected, [$$type]: this.type });
       }
+      if (!this[$$hasBody]) return new Response(null, { status: this.status, statusText: this.statusText, headers: new Headers(this.headers), [$$url]: this.url, [$$redirected]: this.redirected, [$$type]: this.type });
       return new Response(this[$$body], { status: this.status, statusText: this.statusText, headers: new Headers(this.headers), [$$url]: this.url, [$$redirected]: this.redirected, [$$type]: this.type, [$$net]: true, [$$raw]: this[$$raw] });
     }
     static error() { const r = new Response(null, { status: 0, [$$type]: 'error' }); return r; }
@@ -5264,7 +5284,17 @@
       const from = input instanceof Request ? input : null;
       this.url = from ? from.url : resolveUrl(input instanceof URL ? input.href : input);
       this.method = String(init.method || (from && from.method) || 'GET').toUpperCase();
-      this.headers = new Headers(init.headers || (from && from.headers));
+      const mode = init.mode !== undefined ? String(init.mode) : from ? from.mode : 'cors';
+      if (!['navigate', 'same-origin', 'no-cors', 'cors'].includes(mode)) {
+        throw new TypeError(`Failed to construct 'Request': Failed to read the 'mode' property from 'RequestInit': The provided value '${mode}' is not a valid enum value of type RequestMode.`);
+      }
+      if (mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
+      if (mode === 'no-cors' && !['GET', 'HEAD', 'POST'].includes(this.method)) {
+        throw new TypeError(`Failed to construct 'Request': '${this.method}' is unsupported in no-cors mode.`);
+      }
+      this.mode = mode;
+      const headers = init.headers || (from && from.headers);
+      this.headers = new Headers(mode === 'no-cors' ? { [guard]: mode, from: headers } : headers);
       this.signal = init.signal || (from && from.signal) || new AbortSignal();
       // RequestCredentials (Fetch §5.3): which requests carry cookies.
       const credentials = init.credentials !== undefined ? String(init.credentials) : from ? from.credentials : 'same-origin';
@@ -5272,7 +5302,6 @@
         throw new TypeError(`Failed to construct 'Request': Failed to read the 'credentials' property from 'RequestInit': The provided value '${credentials}' is not a valid enum value of type RequestCredentials.`);
       }
       this.credentials = credentials;
-      this.mode = init.mode || 'cors';
       this.cache = init.cache || 'default';
       this.redirect = init.redirect || 'follow';
       this[$$body] = init.body !== undefined ? bodyText(init.body, this.headers) : from ? from[$$body] : null;
@@ -6032,11 +6061,14 @@
   }
   function fetch(input, init) {
     let req, priority;
-    try { req = new Request(input, init); priority = init && init.priority; } catch (e) { return Promise.reject(e); }
+    try { req = new Request(input, init); priority = init && init.priority; } catch (e) {
+      if (e instanceof TypeError) e.message = e.message.replace("Failed to construct 'Request'", `Failed to execute 'fetch' on '${isWorker ? 'WorkerGlobalScope' : 'Window'}'`);
+      return Promise.reject(e);
+    }
     const signal = req.signal;
     if (signal.aborted) return Promise.reject(signal.reason);
     return new Promise((resolve, reject) => {
-      const id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(req[$$body]), req.credentials, priority === 'low' ? 'fetchlow' : 'fetch');
+      const id = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(req[$$body]), req.credentials, priority === 'low' ? 'fetchlow' : 'fetch', req.mode);
       if (id === null) { reject(new TypeError('Failed to fetch')); return; }
       let done = false;
       const onAbort = () => { if (!done) { done = true; H('netAbort', id); reject(signal.reason); } };
@@ -6053,7 +6085,15 @@
         done = true;
         const h = H('netHead', id);
         if (!h || h[0] === 0) { fail(h && h[1]); return; }
-        const init = { status: h[0], statusText: h[1], headers: new Headers(h[3]), [$$url]: h[2], [$$redirected]: h[2] !== req.url, [$$type]: 'basic' };
+        if (h[4] === 'opaque') {
+          // Script learns only that an answer came; the rest of it is
+          // still received, then dropped.
+          const drop = () => { if (H('netDone', id)) H('netAbort', id); else addTimer(drop, 100, [], false); };
+          drop();
+          resolve(new Response(null, { status: 0, [$$type]: 'opaque' }));
+          return;
+        }
+        const init = { status: h[0], statusText: h[1], headers: new Headers(h[3]), [$$url]: h[2], [$$redirected]: h[2] !== req.url, [$$type]: h[4] };
         if (H('netDone', id)) {
           // All of the body is already here: hand it over whole.
           const r = H('netTake', id);

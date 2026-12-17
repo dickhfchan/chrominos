@@ -645,6 +645,16 @@ fn check_site_probe(probe: &str, gaps: &[&str]) {
     compare_probe(probe, &expected, &got, &gaps);
 }
 
+/// What script sees of `fetch()`'s responses in each request mode, within
+/// the origin and across two (`fetchmode.html`): a `no-cors` request
+/// succeeds whatever the other origin allows, with an opaque response.
+/// The mode was ignored, so a page that tests its connection with one
+/// took itself to be offline.
+#[test]
+fn fetch_modes_are_chromes() {
+    check_site_probe("fetchmode", &[]);
+}
+
 /// What same-origin frames share with their parent and what their
 /// requests carry (`storage.html`): cookies, `localStorage` and
 /// `sessionStorage` (and `storage` events), IndexedDB, BroadcastChannel;

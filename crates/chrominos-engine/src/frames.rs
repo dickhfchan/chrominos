@@ -331,7 +331,7 @@ impl Page {
         }
         // The window's `load`, once every frame has loaded and fired its
         // own (HTML §4.8.5: a frame's document delays its parent's load).
-        if self.window_load_pending && self.children_settled() {
+        if self.window_load_pending && self.children_settled() && self.late.as_ref().is_none_or(crate::late::Late::settled) {
             self.window_load_pending = false;
             if self.script.is_some()
                 && let Some(action) = self.script_input(chrominos_js::UserInput::WindowLoad).action
@@ -345,7 +345,7 @@ impl Page {
 
     /// The earliest time a frame needs polling.
     pub(crate) fn frames_wake(&self) -> Option<Instant> {
-        let waiting = (!self.load_waiting.is_empty() || self.window_load_pending).then(|| Instant::now() + LOAD_POLL);
+        let waiting = (!self.load_waiting.is_empty() || self.window_load_pending || self.late.is_some()).then(|| Instant::now() + LOAD_POLL);
         self.frames
             .values()
             .filter_map(|f| match &f.state {
@@ -1032,7 +1032,7 @@ impl Page {
     /// Whether this page and its frames have all loaded, their `load`
     /// events fired.
     fn frames_settled(&self) -> bool {
-        !self.window_load_pending && self.children_settled()
+        !self.window_load_pending && self.late.is_none() && self.children_settled()
     }
 
     /// Whether this page's frames have all loaded, their `load` events

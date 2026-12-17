@@ -73,6 +73,12 @@ pub(crate) fn interactive_loads() -> bool {
     INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the page loading on this thread is shown and usable before its
+/// `load` (NFR-PERF-27): a tab's page, not a frame's, in the window.
+pub(crate) fn hands_over_early() -> bool {
+    interactive_loads() && FRAME_DEPTH.with(std::cell::Cell::get) == 0
+}
+
 /// Runs `doc`'s scripts, printing console output and uncaught errors to
 /// stderr (prefixed `[js]`). The returned session keeps the page's script
 /// context alive for user input (SRS FR-JS-9).
@@ -122,6 +128,7 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
         // The tab's page loads its frames after the session has run: its
         // `load` waits for them. (A frame's page still fires its own at
         // once; its parent's `load` waits for that.)
+        early: hands_over_early(),
         frames_delay_load: FRAME_DEPTH.with(std::cell::Cell::get) == 0,
         worker_budgets: interactive.then_some(WINDOW_WORKER_BUDGETS),
         ..chrominos_js::ScriptOptions::default()
@@ -138,6 +145,7 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
         popups: report.popups,
         names: report.names,
         load_deferred: report.load_deferred,
+        early: report.early,
     }
 }
 
@@ -156,6 +164,8 @@ pub struct Ran {
     pub popups: Vec<chrominos_js::popup::PopupRequest>,
     /// The window's `load` waits for the page's frames.
     pub load_deferred: bool,
+    /// The page is in use before its `load` (NFR-PERF-27).
+    pub early: bool,
     /// `window.name` set by script during the load.
     pub names: Vec<(Option<chrominos_dom::NodeId>, String)>,
 }

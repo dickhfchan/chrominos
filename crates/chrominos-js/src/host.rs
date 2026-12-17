@@ -74,6 +74,8 @@ pub(crate) struct Host {
     /// `defer` and `async` external scripts the parser has reached.
     pub(crate) parser_deferred: Vec<NodeId>,
     pub(crate) parser_async: Vec<NodeId>,
+    /// Scripts script made with `async = false` (no longer "force async").
+    pub(crate) ordered_scripts: std::collections::HashSet<NodeId>,
     /// The document's import map (ADR-0068).
     pub(crate) import_map: crate::modules::ImportMap,
     /// HTML's ignore-destructive-writes counter: while an external script
@@ -313,6 +315,7 @@ impl Host {
             parser_pending: None,
             parser_deferred: Vec::new(),
             parser_async: Vec::new(),
+            ordered_scripts: std::collections::HashSet::new(),
             import_map: crate::modules::ImportMap::default(),
             ignore_destructive_writes: 0,
             console: Vec::new(),
@@ -1622,6 +1625,17 @@ impl Host {
             "parserFinished" => HostValue::Bool(self.parser.as_ref().is_none_or(chrominos_html::IncrementalParser::is_finished)),
             // Inline scripts an insertion made ready, for the prelude to
             // run before the inserting call returns.
+            // scriptOrdered(script, ordered): `script.async` was set.
+            "scriptOrdered" => {
+                if let Some(n) = self.node(arg(0)) {
+                    if matches!(arg(1), Some(HostValue::Bool(true))) {
+                        self.ordered_scripts.insert(n);
+                    } else {
+                        self.ordered_scripts.remove(&n);
+                    }
+                }
+                HostValue::Undefined
+            }
             "inlineReady" => HostValue::Bool(!self.inline_ready.is_empty()),
             "takeInline" => HostValue::Array({
                 self.inline_run += self.inline_ready.len();

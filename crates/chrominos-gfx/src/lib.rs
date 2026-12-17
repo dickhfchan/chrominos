@@ -891,16 +891,7 @@ struct Placement {
 impl Placement {
     /// Where content drawn at `r` ends up through the transforms.
     fn map(&self, r: RectF) -> RectF {
-        let mut r = r;
-        for ([a, b, c, d, e, f], (ox, oy)) in self.matrices.iter().rev() {
-            let pt = |x: f32, y: f32| (a * (x - ox) + c * (y - oy) + ox + e, b * (x - ox) + d * (y - oy) + oy + f);
-            let ps = [pt(r.x, r.y), pt(r.x + r.w, r.y), pt(r.x, r.y + r.h), pt(r.x + r.w, r.y + r.h)];
-            let (x0, y0) = ps.iter().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.0), y.min(p.1)));
-            let (x1, y1) = ps.iter().fold((f32::MIN, f32::MIN), |(x, y), p| (x.max(p.0), y.max(p.1)));
-            // A pixel more for anti-aliasing at the transformed edges.
-            r = RectF::new(x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0);
-        }
-        r
+        self.matrices.iter().rev().fold(r, |r, (m, origin)| after_transform(*m, *origin, r))
     }
 
     /// Follows a structural item at `origin` (where it is placed);
@@ -1121,6 +1112,84 @@ pub fn damage_scrolled(
     Some(out)
 }
 
+/// What a canvas must cover so that `region` of the view comes out right:
+/// `region`, and where the transformed groups that land in it are drawn
+/// before they are transformed ([`Canvas::draw_scrolled_with`] draws a
+/// group in place on a layer of the canvas's size, then moves it). A part
+/// of a frame drawn on a canvas of its own loses what lies outside this:
+/// a text field's label, moved up and scaled down over its border, lost
+/// the glyphs whose untransformed place was not in the part. `list` is
+/// drawn at `(dx, dy)` and `scroll_y` in a view of `view` CSS px, from the
+/// list's origin; all in CSS px on the canvas.
+#[must_use]
+pub fn source_area(list: &DisplayList, dx: f32, dy: f32, scroll_y: f32, view: (f32, f32), region: RectF) -> RectF {
+    let sticky_view = RectF::new(0.0, 0.0, view.0, view.1);
+    let mut area = region;
+    let mut p = Placement::default();
+    // The part of each open transformed group that shows in `region`.
+    let mut shown = vec![region];
+    let mut groups = vec![([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], (0.0, 0.0))];
+    for item in &list.items {
+        let (x, y) = (dx + p.x, p.y + if p.fixed > 0 { dy } else { dy - scroll_y });
+        let visible = shown.last().copied().unwrap_or(region);
+        match item {
+            DisplayItem::PushTransform(m) => {
+                shown.push(before_transform(*m, (x, y), visible));
+                groups.push((*m, (x, y)));
+            }
+            DisplayItem::PopTransform if shown.len() > 1 => {
+                shown.pop();
+                groups.pop();
+            }
+            _ if shown.len() > 1 => {
+                let drawn = match item {
+                    DisplayItem::Embed { rect, .. } => Some(RectF::new(rect.x + x, rect.y + y, rect.w, rect.h)),
+                    _ => Canvas::item_bounds(item, x, y, 1.0),
+                };
+                // Where it is drawn, and where each group around it but
+                // the outermost leaves it for the next.
+                let mut drawn = drawn;
+                for (visible, (m, origin)) in shown.iter().zip(&groups).skip(1).rev() {
+                    let Some(d) = drawn.map(|d| d.intersect(visible)).filter(|d| !d.is_empty()) else { break };
+                    area = area.union(&d);
+                    drawn = Some(after_transform(*m, *origin, d));
+                }
+            }
+            _ => {}
+        }
+        p.follow(item, scroll_y, sticky_view, (x, y));
+    }
+    area
+}
+
+/// Where the transform `m`, about `origin`, takes `r`.
+fn after_transform([a, b, c, d, e, f]: [f32; 6], (ox, oy): (f32, f32), r: RectF) -> RectF {
+    let pt = |x: f32, y: f32| (a * (x - ox) + c * (y - oy) + ox + e, b * (x - ox) + d * (y - oy) + oy + f);
+    let ps = [pt(r.x, r.y), pt(r.x + r.w, r.y), pt(r.x, r.y + r.h), pt(r.x + r.w, r.y + r.h)];
+    let (x0, y0) = ps.iter().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.0), y.min(p.1)));
+    let (x1, y1) = ps.iter().fold((f32::MIN, f32::MIN), |(x, y), p| (x.max(p.0), y.max(p.1)));
+    // A pixel more for anti-aliasing at the transformed edges.
+    RectF::new(x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0)
+}
+
+/// The rectangle whose points the transform `m`, about `origin`, may take
+/// into `r`; empty when it flattens everything.
+fn before_transform([a, b, c, d, e, f]: [f32; 6], (ox, oy): (f32, f32), r: RectF) -> RectF {
+    let det = a * d - b * c;
+    if r.is_empty() || det.abs() < 1e-6 {
+        return RectF::new(0.0, 0.0, 0.0, 0.0);
+    }
+    let back = |x: f32, y: f32| {
+        let (x, y) = (x - ox - e, y - oy - f);
+        ((d * x - c * y) / det + ox, (a * y - b * x) / det + oy)
+    };
+    let ps = [back(r.x, r.y), back(r.x + r.w, r.y), back(r.x, r.y + r.h), back(r.x + r.w, r.y + r.h)];
+    let (x0, y0) = ps.iter().fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.0), y.min(p.1)));
+    let (x1, y1) = ps.iter().fold((f32::MIN, f32::MIN), |(x, y), p| (x.max(p.0), y.max(p.1)));
+    // Neighbouring pixels are sampled too.
+    RectF::new(x0 - 2.0, y0 - 2.0, x1 - x0 + 4.0, y1 - y0 + 4.0)
+}
+
 impl DisplayList {
     /// Appends an item.
     pub fn push(&mut self, item: DisplayItem) {
@@ -1164,6 +1233,8 @@ pub struct Canvas {
     video_holes: bool,
     /// The holes left since [`Canvas::take_video_holes`].
     holes: Vec<VideoHole>,
+    /// The view's size for the next list drawn ([`Canvas::set_view_size`]).
+    view_size: Option<(f32, f32)>,
 }
 
 /// Where a video was left transparent for the window to show it through a
@@ -1245,6 +1316,7 @@ impl Canvas {
             scale: 1.0,
             video_holes: false,
             holes: Vec::new(),
+            view_size: None,
         })
     }
 
@@ -1715,6 +1787,7 @@ impl Canvas {
     ) {
         let depth = self.clip_stack.len();
         let layer_depth = self.layers.len();
+        let view_size = self.view_size.take();
         let mut fixed = 0u32;
         let mut offsets: Vec<(f32, f32)> = Vec::new();
         let (mut ox, mut oy) = (0.0, 0.0);
@@ -1736,7 +1809,8 @@ impl Canvas {
                 DisplayItem::PushSticky(c) => {
                     // The scrollport in document coordinates.
                     #[allow(clippy::cast_precision_loss)]
-                    let (w, h) = (self.width() as f32 / self.scale - dx, self.height() as f32 / self.scale - dy);
+                    let (w, h) =
+                        view_size.unwrap_or((self.width() as f32 / self.scale - dx, self.height() as f32 / self.scale - dy));
                     let (sx, sy) = c.offset(RectF::new(0.0, scroll_y, w, h));
                     offsets.push((sx, sy));
                     ox += sx;
@@ -2045,6 +2119,13 @@ impl Canvas {
         };
         // Anti-aliasing reaches a pixel past the geometry.
         Some(RectF::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0))
+    }
+
+    /// The view's size (CSS px, from the list's origin) for the next list
+    /// drawn, when the canvas is only a part of the view: sticky content
+    /// keeps to the view's edges, not to the part's.
+    pub fn set_view_size(&mut self, size: (f32, f32)) {
+        self.view_size = Some(size);
     }
 
     /// Intersects the clip with `rect` (CSS px) until [`Canvas::pop_clip`].

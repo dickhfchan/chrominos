@@ -77,6 +77,7 @@ pub use find::FindResult;
 mod fonts;
 mod forms;
 mod frames;
+mod late;
 mod media;
 mod pointer;
 mod preload;
@@ -263,6 +264,8 @@ pub struct Page {
     /// Parsed stylesheets by source (linked by URL, inline by a hash of
     /// their text), for restyling after scripts change the document.
     sheet_memo: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
+    /// The linked sheets that arrived, shared with the scripts' layout.
+    load_sheets: Arc<SheetMemo>,
     /// Query containers' content-box sizes from the last layout (`@container`).
     container_sizes: HashMap<NodeId, (f32, f32)>,
     /// The last style pass, for the next (NFR-PERF-6).
@@ -335,6 +338,8 @@ pub struct Page {
     /// The window's `load` waits for the page's frames: fired once they
     /// have loaded (HTML §4.8.5; see `poll_frames`).
     window_load_pending: bool,
+    /// Images, posters and fonts on their way (NFR-PERF-27).
+    late: Option<late::Late>,
     /// The frame that has the keyboard focus.
     focused_frame: Option<NodeId>,
     /// The frame the pointer is over.
@@ -560,8 +565,9 @@ impl Page {
         // (ADR-0070): not here.
         let joins = has_scripts && script::joins_parent(base_url.as_ref());
         let has_scripts = has_scripts && !joins;
-        let shared =
-            script_layout::Shared::new(base_url.clone(), viewport, linked_sheet_urls(&document, base_url.as_ref()), Arc::clone(&memo));
+        let parsed_links = linked_sheet_urls(&document, base_url.as_ref());
+        let parser_sheets = script::hands_over_early().then_some(parsed_links.as_slice());
+        let shared = script_layout::Shared::new(base_url.clone(), viewport, parsed_links.clone(), Arc::clone(&memo));
         let media = chrominos_media::Media::new(!script::interactive_loads()).for_page(base_url.clone());
         // Previews while scripts run: the pre-script document first, then
         // (in the window) the document as scripts have built it so far,
@@ -577,13 +583,15 @@ impl Page {
                 let _ = tx.send(Some(d));
             }))
         });
-        let script::Ran { session, navigation: load_navigation, messages, scrolls, popups, names, load_deferred } = std::thread::scope(|scope| {
+        let script::Ran { session, navigation: load_navigation, messages, scrolls, popups, names, load_deferred, early } = std::thread::scope(|scope| {
             if has_scripts {
                 let _ = snapshots.send(Some(document.clone()));
-                let (base, memo, done) = (base_url.clone(), &*memo, &scripts_done);
+                let (base, memo, done, parser_sheets) = (base_url.clone(), &*memo, &scripts_done, parser_sheets);
+                // Shared with the finished page: what is decoded for a
+                // preview is not fetched again.
+                let decoded = shared.decoded();
                 let mut first_paint = first_paint;
                 scope.spawn(chrominos_net::observe::carry(move || {
-                    let decoded = InterimImages::default();
                     let mut first = true;
                     loop {
                         // `None`: the scripts are done, and the load waits
@@ -599,7 +607,7 @@ impl Page {
                         if !first && done.load(std::sync::atomic::Ordering::Acquire) {
                             return; // the finished page is coming
                         }
-                        let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo);
+                        let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo, parser_sheets);
                         // The first preview waits for no image; later ones
                         // show those that have arrived.
                         let images = if first { Images::default() } else { arrived_images(&snapshot, base.as_ref(), &decoded) };
@@ -631,19 +639,33 @@ impl Page {
         // Stylesheets and images do not depend on each other: fetch both
         // at once. Web fonts need the stylesheets, so they load while
         // images do.
-        let (stylesheets, web_fonts, images) = std::thread::scope(|scope| {
-            let images = scope.spawn(chrominos_net::observe::carry(|| {
-                let mut images = load_images(&document, base_url.as_ref(), &shared.decoded());
-                images.posters = media::load_posters(&document, base_url.as_ref());
-                images
-            }));
-            let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
-            let web_fonts = fonts::load_web_fonts(&sheets, &env, &document);
-            (sheets, web_fonts, images.join().unwrap_or_default())
-        });
+        //
+        // A page in the window waits for its stylesheets only, as Chrome's
+        // rendering does: images, posters and fonts still on their way are
+        // put in as they arrive (NFR-PERF-27).
+        let mut late = None;
+        let (stylesheets, web_fonts, images) = if early || (session.is_none() && !joins && script::hands_over_early()) {
+            let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo, parser_sheets);
+            let images = arrived_images(&document, base_url.as_ref(), &shared.decoded());
+            late = Some(late::Late::start(&document, base_url.as_ref(), &images, &sheets, env));
+            (sheets, WebFonts::new(), images)
+        } else {
+            std::thread::scope(|scope| {
+                let images = scope.spawn(chrominos_net::observe::carry(|| {
+                    let mut images = load_images(&document, base_url.as_ref(), &shared.decoded());
+                    images.posters = media::load_posters(&document, base_url.as_ref());
+                    images
+                }));
+                let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo, None);
+                let web_fonts = fonts::load_web_fonts(&sheets, &env, &document);
+                (sheets, web_fonts, images.join().unwrap_or_default())
+            })
+        };
         frames::trace(|| format!("load phase: subresources done after {} ms: {}", t0.elapsed().as_millis(), short()));
         let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session, media);
         page.scripts_for_parent = joins;
+        page.late = late;
+        page.take_fonts_at_hand();
         page.window_load_pending = load_deferred && page.script.is_some();
         page.source_for_parent = joins.then(|| std::sync::Arc::from(html));
         page.load_navigation = match load_navigation {
@@ -680,6 +702,7 @@ impl Page {
         page.apply_names(names);
         page.script_layout = page.script.is_some().then_some(shared);
         page.sheet_memo = memo.arrived();
+        page.load_sheets = memo;
         page.update_rendering();
         for (node, x, y) in scrolls {
             page.set_scroll_offset(node, x, y);
@@ -750,11 +773,13 @@ impl Page {
             held_names: HashMap::new(),
             scripts_for_parent: false,
             window_load_pending: false,
+            late: None,
             focused_frame: None,
             hovered_frame: None,
             pressed: None,
             outbox: Vec::new(),
             sheet_memo: HashMap::new(),
+            load_sheets: Arc::default(),
             container_sizes: HashMap::new(),
             style_cache: chrominos_style::StyleCache::default(),
             printing: false,
@@ -2114,6 +2139,21 @@ impl SheetMemo {
         self.fetched(url).get().and_then(|r| r.as_ref().ok()).map(|(_, s)| s.clone())
     }
 
+    /// The sheet at `url` if it has arrived. The cache gives a response
+    /// HTTP does not let us reuse (`no-store`) once: it is kept here for
+    /// both the page and the scripts' layout, the lock held so that
+    /// neither finds it taken by the other and not here yet.
+    fn at_hand(&self, url: &Url) -> Option<Vec<Arc<Stylesheet>>> {
+        let mut memo = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = memo.entry(url.clone()).or_default();
+        if cell.get().is_none() {
+            let res = chrominos_net::cached(url)?;
+            let sheets = parse_linked_sheet(&res);
+            let _ = cell.set(Ok((res, sheets)));
+        }
+        cell.get()?.as_ref().ok().map(|(_, s)| s.clone())
+    }
+
     /// The response for `url`, for script's view of the sheet.
     pub(crate) fn response(&self, url: &Url) -> Result<chrominos_net::Resource, String> {
         self.fetched(url).get().cloned().unwrap_or_else(|| Err("not loaded".into())).map(|(r, _)| r)
@@ -2140,7 +2180,7 @@ impl Page {
     /// has arrived in the HTTP cache, and is otherwise skipped until its
     /// `load` event marks the document changed again (FR-JS-3).
     fn refresh_stylesheets(&mut self) {
-        self.stylesheets = gather_stylesheets(&self.document, self.url.as_ref(), &mut self.sheet_memo);
+        self.stylesheets = gather_stylesheets(&self.document, self.url.as_ref(), &mut self.sheet_memo, &self.load_sheets);
     }
 
     /// Draws `doc` in place of the page's document: a frame whose document
@@ -2156,12 +2196,13 @@ impl Page {
 
 /// The author stylesheets of `doc` in document order, parsing each
 /// `<style>` text and linked sheet once (`memo`). A linked sheet not
-/// parsed before is taken from the HTTP cache, or skipped until it has
-/// arrived.
+/// parsed before is taken from `late`, which the page shares with its
+/// scripts' layout, or skipped until it has arrived.
 pub(crate) fn gather_stylesheets(
     doc: &Document,
     base: Option<&Url>,
     memo: &mut HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
+    late: &SheetMemo,
 ) -> Vec<std::sync::Arc<Stylesheet>> {
     let base = doc_base(doc, base);
     let base = base.as_ref();
@@ -2186,8 +2227,8 @@ pub(crate) fn gather_stylesheets(
                 let Some(url) = el.attr("href").and_then(|h| resolve(base, h)) else { continue };
                 let key = SheetKey::Linked(url.clone());
                 if !memo.contains_key(&key) {
-                    let Some(res) = chrominos_net::cached(&url) else { continue };
-                    memo.insert(key.clone(), parse_linked_sheet(&res));
+                    let Some(sheets) = late.at_hand(&url) else { continue };
+                    memo.insert(key.clone(), sheets);
                 }
                 key
             }
@@ -2222,8 +2263,10 @@ pub(crate) fn linked_sheet_urls(doc: &Document, base: Option<&Url>) -> Vec<Url> 
 /// Gathers author stylesheets in document order: `<style>` elements and
 /// `<link rel=stylesheet>`, expanding `@import`s. Linked sheets are fetched
 /// concurrently (as Blink's preload scanner starts them all at once) and
-/// then applied in document order.
-fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> Vec<std::sync::Arc<Stylesheet>> {
+/// then applied in document order. With `waited`, only those sheets are
+/// waited for: one a script inserted does not block rendering, and applies
+/// when it has arrived ([`Page::refresh_stylesheets`]).
+fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo, waited: Option<&[Url]>) -> Vec<std::sync::Arc<Stylesheet>> {
     let base = doc_base(doc, base);
     let base = base.as_ref();
     enum Source {
@@ -2251,6 +2294,7 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> 
                     let mut sheets = Vec::new();
                     match src {
                         Source::Inline(text) => push_with_imports(&mut sheets, Stylesheet::parse(text), base, 0),
+                        Source::Linked(url) if waited.is_some_and(|w| !w.contains(url)) => return memo.at_hand(url).unwrap_or_default(),
                         Source::Linked(url) => return memo.load(url).unwrap_or_default(),
                     }
                     sheets

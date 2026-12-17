@@ -2526,7 +2526,7 @@
     for (const p of on(['HTMLScriptElement'])) {
       Object.defineProperty(p, 'async', {
         get() { return forceAsync.has(this) || aHas(this, 'async'); },
-        set(v) { forceAsync.delete(this); aToggle(this, 'async', !!v); },
+        set(v) { forceAsync.delete(this); aToggle(this, 'async', !!v); H('scriptOrdered', nid(this), !v); },
         configurable: true, enumerable: true,
       });
       // HTML §4.12.1: the script types this browser runs.

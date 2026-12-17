@@ -170,7 +170,7 @@ impl chrominos_js::LayoutProvider for Shared {
                 }
             }
         }
-        let sheets = gather_stylesheets(doc, i.base.as_ref(), &mut i.sheets);
+        let sheets = gather_stylesheets(doc, i.base.as_ref(), &mut i.sheets, &i.memo);
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (i.viewport.width as f32, i.viewport.height as f32);
         let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h, print: false }, scripting: true, undisplayed: true, container_sizes: None };
@@ -247,7 +247,7 @@ impl chrominos_js::LayoutProvider for Shared {
     fn layout_frame(&self, doc: &Document, base: Option<&Url>, (w, h): (f32, f32), scroll: (f32, f32)) -> Option<Box<dyn PageLayout>> {
         let mut i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let i = &mut *i;
-        let sheets = gather_stylesheets(doc, base, &mut i.sheets);
+        let sheets = gather_stylesheets(doc, base, &mut i.sheets, &i.memo);
         let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h, print: false }, scripting: true, undisplayed: true, container_sizes: None };
         let mut images = ImageSizes::new();
         images.extend(doc.images.iter().map(|(&n, px)| (n, px.natural)));

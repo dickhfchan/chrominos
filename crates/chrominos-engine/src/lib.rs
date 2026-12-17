@@ -293,6 +293,12 @@ pub struct Page {
     /// A same-origin frame's page whose document an ancestor's runtime
     /// holds (ADR-0070): its own same-origin frames are held there too.
     held_by_ancestor: bool,
+    /// The page is an `<iframe srcdoc>` document (HTML §4.8.5): its URL is
+    /// `about:srcdoc`; `url` is its parent's base URL, which it inherits
+    /// with its origin.
+    pub(crate) about_srcdoc: bool,
+    /// The document's sandboxing flags (`<iframe sandbox>`).
+    pub(crate) sandbox: chrominos_js::Sandbox,
     /// For that ancestor, what happened to this page's frames, in order:
     /// `(loaded, path)`, the path the `<iframe>`s from this page down; a
     /// frame's document ready to hold (`false`), its `load` due (`true`).
@@ -310,6 +316,9 @@ pub struct Page {
     popup: Option<u64>,
     /// Windows opened, navigated or closed, for the embedder.
     pub(crate) popup_requests: Vec<chrominos_js::popup::PopupRequest>,
+    /// When the user last used the page, a frame of it included (a press,
+    /// a key), until a window opened used that up ([`Page::user_active`]).
+    pub(crate) activated_at: Option<std::time::Instant>,
     /// The name script gave this page's window, if it did; its parent
     /// takes it for the frame's navigable ([`Page::window_name_reported`]).
     pub(crate) window_name: Option<String>,
@@ -456,13 +465,13 @@ impl Page {
     /// Loads `url` into window `popup`, which script or a link opened
     /// ([`Page::take_popup_requests`]): its document has that window's
     /// name and `opener`; `referrer` is the document that asked (`None`
-    /// for `noreferrer`). The embedder shows it as a tab and keeps the id
+    /// for `noreferrer`), `activated` whether the user's doing. The embedder shows it as a tab and keeps the id
     /// for the tab's later loads.
     ///
     /// # Errors
     /// As [`Page::load`].
-    pub fn load_popup(url: &Url, popup: u64, referrer: Option<&Url>, viewport: Viewport) -> Result<Self, EngineError> {
-        let nav = NavigationContext { scripted: true, ..NavigationContext::from_page(referrer) };
+    pub fn load_popup(url: &Url, popup: u64, referrer: Option<&Url>, activated: bool, viewport: Viewport) -> Result<Self, EngineError> {
+        let nav = NavigationContext { scripted: !activated, ..NavigationContext::from_page(referrer) };
         Self::load_navigation_in(url, None, &nav, Some(popup), viewport, |_| {})
     }
 
@@ -535,7 +544,7 @@ impl Page {
     #[must_use]
     pub fn from_html_progressive(html: &str, base_url: Option<Url>, viewport: Viewport, first_paint: impl FnMut(Page) + Send) -> Self {
         let t0 = Instant::now();
-        let scripting = script::enabled();
+        let scripting = script::enabled() && !script::SANDBOX.with(std::cell::Cell::get).no_scripts;
         let mut document = chrominos_html::parse_with_scripting(html, scripting);
         #[allow(clippy::cast_precision_loss)]
         let env = MediaEnvironment { width: viewport.width as f32, height: viewport.height as f32, print: false };
@@ -553,37 +562,39 @@ impl Page {
         let has_scripts = has_scripts && !joins;
         let shared =
             script_layout::Shared::new(base_url.clone(), viewport, linked_sheet_urls(&document, base_url.as_ref()), Arc::clone(&memo));
-        let media = chrominos_media::Media::new(!script::interactive_loads());
+        let media = chrominos_media::Media::new(!script::interactive_loads()).for_page(base_url.clone());
         // Previews while scripts run: the pre-script document first, then
         // (in the window) the document as scripts have built it so far,
         // every half second at most, each with the stylesheets and the
         // images that have arrived. A preview worker builds them; it skips
         // to the newest snapshot and stops when the scripts are done, so
         // every preview is delivered before the finished page.
-        let (snapshots, newest) = std::sync::mpsc::channel::<Document>();
+        let (snapshots, newest) = std::sync::mpsc::channel::<Option<Document>>();
         let scripts_done = std::sync::atomic::AtomicBool::new(false);
         let progress = (has_scripts && script::interactive_loads()).then(|| {
             let tx = snapshots.clone();
             chrominos_js::Progress(Arc::new(move |d| {
-                let _ = tx.send(d);
+                let _ = tx.send(Some(d));
             }))
         });
         let script::Ran { session, navigation: load_navigation, messages, scrolls, popups, names, load_deferred } = std::thread::scope(|scope| {
             if has_scripts {
-                let _ = snapshots.send(document.clone());
+                let _ = snapshots.send(Some(document.clone()));
                 let (base, memo, done) = (base_url.clone(), &*memo, &scripts_done);
                 let mut first_paint = first_paint;
                 scope.spawn(chrominos_net::observe::carry(move || {
                     let decoded = InterimImages::default();
                     let mut first = true;
                     loop {
-                        let mut snapshot = match newest.recv_timeout(Duration::from_millis(20)) {
-                            Ok(d) => d,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !done.load(std::sync::atomic::Ordering::Acquire) => continue,
-                            Err(_) => return,
-                        };
+                        // `None`: the scripts are done, and the load waits
+                        // for this thread.
+                        let Ok(Some(mut snapshot)) = newest.recv() else { return };
+                        let mut last = false;
                         while let Ok(d) = newest.try_recv() {
-                            snapshot = d;
+                            match d {
+                                Some(d) => snapshot = d,
+                                None => last = true,
+                            }
                         }
                         if !first && done.load(std::sync::atomic::Ordering::Acquire) {
                             return; // the finished page is coming
@@ -598,6 +609,9 @@ impl Page {
                         preview.update_rendering();
                         first_paint(preview);
                         first = false;
+                        if last {
+                            return;
+                        }
                     }
                 }));
             }
@@ -607,6 +621,7 @@ impl Page {
                 script::Ran::default()
             };
             scripts_done.store(true, std::sync::atomic::Ordering::Release);
+            let _ = snapshots.send(None);
             ran
         });
         let parse = t0.elapsed(); // includes script execution
@@ -720,6 +735,8 @@ impl Page {
             pending_targets: Vec::new(),
             navigation_initiator: None,
             held_by_ancestor,
+            about_srcdoc: false,
+            sandbox: script::SANDBOX.with(std::cell::Cell::get),
             source_for_parent: None,
             held_events: Vec::new(),
             load_waiting: Vec::new(),
@@ -727,6 +744,7 @@ impl Page {
             held_scrolls: HashMap::new(),
             popup: None,
             popup_requests: Vec::new(),
+            activated_at: None,
             window_name: None,
             window_name_reported: true,
             held_names: HashMap::new(),
@@ -795,7 +813,7 @@ impl Page {
         let ctx = StyleContext {
             author_sheets: &self.stylesheets,
             viewport: MediaEnvironment { width: w, height: h, print: self.printing },
-            scripting: script::enabled(),
+            scripting: script::enabled() && !self.sandbox.no_scripts,
             undisplayed: false,
             container_sizes: None,
         };
@@ -1400,6 +1418,14 @@ impl Page {
     /// attribute on a link to the document's own origin, a `data:` or a
     /// `blob:` URL, as Chrome allows; HTML §4.6.5), the name the attribute
     /// gives it (`None` when empty).
+    /// Whether the page has transient user activation (HTML §6.4.2): the
+    /// user pressed in it or typed within Chrome's 5 s. A navigation it
+    /// starts then is the user's (`Sec-Fetch-User`).
+    #[must_use]
+    pub fn user_active(&self) -> bool {
+        self.activated_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+    }
+
     /// The document that asked for the navigation this page last returned
     /// ([`PageAction::Navigate`], [`PageAction::Post`]) when it was not the
     /// page's own document: a frame's document targeting `_top` or

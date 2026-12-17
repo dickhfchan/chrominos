@@ -125,6 +125,10 @@ pub enum NodeData {
     Doctype {
         /// The doctype name, normally `"html"`.
         name: String,
+        /// Its public identifier, empty when it has none.
+        public_id: String,
+        /// Its system identifier, empty when it has none.
+        system_id: String,
     },
     /// An element.
     Element(ElementData),
@@ -751,7 +755,7 @@ impl Document {
             NodeData::Element(e) => self.create_foreign_element(&e.local_name, e.attributes.clone()),
             NodeData::Text(t) => self.create_text(t),
             NodeData::Comment(t) => self.create_comment(t),
-            NodeData::Doctype { name } => self.create_doctype(name),
+            NodeData::Doctype { name, public_id, system_id } => self.create_doctype(name, public_id, system_id),
             NodeData::Document => self.create_element(FRAGMENT, Vec::new()),
         };
         for c in src.children(node).collect::<Vec<_>>() {
@@ -797,8 +801,8 @@ impl Document {
     }
 
     /// Creates a detached doctype node.
-    pub fn create_doctype(&mut self, name: &str) -> NodeId {
-        self.alloc(NodeData::Doctype { name: name.to_owned() })
+    pub fn create_doctype(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
+        self.alloc(NodeData::Doctype { name: name.to_owned(), public_id: public_id.to_owned(), system_id: system_id.to_owned() })
     }
 
     /// Appends `child` as the last child of `parent`, detaching it from any
@@ -995,7 +999,7 @@ impl Document {
         let indent = "  ".repeat(depth);
         match &self.node(node).data {
             NodeData::Document => {}
-            NodeData::Doctype { name } => {
+            NodeData::Doctype { name, .. } => {
                 let _ = writeln!(out, "| {indent}<!DOCTYPE {name}>");
             }
             NodeData::Element(e) => {

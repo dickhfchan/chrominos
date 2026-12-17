@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<!-- ADR-0070 / FR-FRAME-2: `srcdoc` frames (HTML §4.8.5, §7.4.2.3:
+     an about:srcdoc document with the parent's origin and base URL;
+     srcdoc wins over src; a change loads it again) and `javascript:` URL
+     frames (§7.4.6: the script runs in the frame's window, a string
+     result becomes its document). Chrome's lines are srcdoc.chrome.txt. -->
+<html><head><title>srcdoc</title><base href="/sub/"></head><body>
+<iframe id=m srcdoc="<p id=p>markup</p><a id=a href='x.html'>x</a><script>window.ran = [document.readyState, location.href, document.baseURI.replace(/127\.0\.0\.1:\d+/, 'H'), document.getElementById('a').href.replace(/127\.0\.0\.1:\d+/, 'H'), origin === parent.origin, document.referrer.replace(/127\.0\.0\.1:\d+/, 'H')].join(); parent.log.push('m script')</script>" src="plain.html"></iframe>
+<pre id="out"></pre>
+<script>
+const out = [];
+var log = [];
+let phase = 'async';
+const put = (el, at) => { phase = 'sync'; at.appendChild(el); phase = 'async'; };
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(name + '=' + v); };
+const show = () => { document.getElementById('out').textContent = out.join('\n'); };
+const loaded = (el, ms) => new Promise((resolve) => {
+  const done = (how) => { clearTimeout(timer); el.removeEventListener('load', onload); resolve(how); };
+  const onload = () => done('load ' + phase);
+  const timer = setTimeout(() => done('timeout'), ms || 2000);
+  el.addEventListener('load', onload);
+});
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+const docOf = (el) => { const d = el.contentDocument; return d ? [d.URL, d.readyState, d.body ? d.body.textContent.trim() : 'nobody'].join() : 'null'; };
+const m = document.getElementById('m');
+t('m.atScript', () => [m.srcdoc.length > 0, m.getAttribute('src'), docOf(m)].join());
+addEventListener('load', async () => {
+  t('m.doc', () => docOf(m));
+  t('m.ran', () => m.contentWindow.ran);
+  t('m.log', () => log.join());
+  t('m.p', () => m.contentDocument.getElementById('p').textContent);
+  t('m.window', () => [m.contentWindow.parent === window, m.contentWindow.frameElement === m, m.contentDocument.defaultView === m.contentWindow].join());
+  t('m.location', () => { const l = m.contentWindow.location; return [l.href, l.protocol, l.pathname, l.origin, l.host].join(); });
+  t('m.origin', () => [m.contentWindow.origin, m.contentDocument.domain].join().replace(/127\.0\.0\.1:\d+/, 'H'));
+  t('m.instance', () => [m.contentDocument.body instanceof m.contentWindow.HTMLElement, m.contentDocument.body instanceof HTMLElement].join());
+  // Made by script, before and after it is inserted.
+  const c = document.createElement('iframe');
+  c.srcdoc = '<p>created</p><script>parent.log.push("c script " + document.readyState)<\/script>';
+  const cl = loaded(c);
+  put(c, document.body);
+  t('c.sync', () => docOf(c));
+  t('c.syncKey', () => c.contentWindow.location.href);
+  t('c.load', () => 'pending');
+  out[out.length - 1] = 'c.load=' + await cl;
+  t('c.doc', () => docOf(c));
+  t('c.log', () => log.join());
+  // srcdoc changed: the frame loads the new one, in the same window.
+  const cw = c.contentWindow;
+  cw.expando = 1;
+  const cl2 = loaded(c);
+  c.srcdoc = '<p>second</p>';
+  t('c2.sync', () => docOf(c));
+  out.push('c2.load=' + await cl2);
+  t('c2.doc', () => docOf(c));
+  t('c2.sameWindow', () => [c.contentWindow === cw, cw.expando].join());
+  // setAttribute too.
+  const cl3 = loaded(c);
+  c.setAttribute('srcdoc', '<p>third</p>');
+  out.push('c3.load=' + await cl3);
+  t('c3.doc', () => docOf(c));
+  // srcdoc wins over src set later, and removing it loads src.
+  const cl4 = loaded(c);
+  c.src = '/plain.html';
+  out.push('c4.load=' + await loaded(c, 800));
+  t('c4.doc', () => docOf(c));
+  const cl5 = loaded(c);
+  c.removeAttribute('srcdoc');
+  out.push('c5.load=' + await cl5);
+  t('c5.doc', () => docOf(c).replace(/127\.0\.0\.1:\d+/, 'H'));
+  void cl4;
+  // An empty srcdoc.
+  const e = document.createElement('iframe');
+  e.srcdoc = '';
+  const el = loaded(e);
+  put(e, document.body);
+  out.push('e.load=' + await el);
+  t('e.doc', () => [e.contentDocument.URL, e.contentDocument.documentElement.outerHTML].join());
+  // Nested srcdoc.
+  const n = document.createElement('iframe');
+  n.srcdoc = '<iframe id=inner srcdoc="<p id=deep>deep</p>"></iframe>';
+  const nl = loaded(n);
+  put(n, document.body);
+  out.push('n.load=' + await nl);
+  t('n.inner', () => { const i = n.contentDocument.getElementById('inner'); return [docOf(i), i.contentWindow.parent === n.contentWindow, i.contentWindow.top === window, i.contentDocument.getElementById('deep').textContent].join(); });
+  // Errors in a srcdoc frame's script are its window's.
+  const x = document.createElement('iframe');
+  x.srcdoc = '<script>window.onerror = (m) => { parent.log.push("x onerror " + m); return true; }; throw new Error("in srcdoc")<\/script>';
+  const xl = loaded(x);
+  put(x, document.body);
+  out.push('x.load=' + await xl);
+  t('x.log', () => log.slice(-1).join());
+  // javascript: URLs.
+  window.fromParent = 'parent value';
+  const j = document.createElement('iframe');
+  j.src = "javascript:'<p id=jp>' + parent.fromParent + ' ' + typeof document + '</p>'";
+  const jl = loaded(j);
+  put(j, document.body);
+  t('j.sync', () => docOf(j));
+  out.push('j.load=' + await jl);
+  t('j.doc', () => docOf(j));
+  t('j.p', () => j.contentDocument.getElementById('jp').textContent);
+  t('j.window', () => [j.contentWindow.parent === window, j.contentWindow.location.href].join());
+  // A result that is not a string leaves the initial document.
+  const u = document.createElement('iframe');
+  u.src = 'javascript:window.marker = 7; undefined';
+  const ul = loaded(u, 800);
+  put(u, document.body);
+  out.push('u.load=' + await ul);
+  t('u.doc', () => [docOf(u), u.contentWindow.marker].join());
+  // Percent-decoded, and set on a frame already in the document.
+  const v = document.createElement('iframe');
+  put(v, document.body);
+  const vl = loaded(v);
+  v.src = 'javascript:%22%3Cb%3Eencoded%3C%2Fb%3E%22';
+  out.push('v.load=' + await vl);
+  t('v.doc', () => docOf(v));
+  // In markup.
+  const k = document.createElement('div');
+  k.innerHTML = '<iframe src="javascript:\'<i>markup js</i>\'"></iframe>';
+  const kf = k.firstChild;
+  const kl = loaded(kf);
+  put(k, document.body);
+  out.push('k.load=' + await kl);
+  t('k.doc', () => docOf(kf));
+  // A javascript: URL that throws: the frame's window reports it.
+  const w = document.createElement('iframe');
+  put(w, document.body);
+  w.contentWindow.onerror = (msg) => { log.push('w onerror ' + msg); return true; };
+  const wl = loaded(w, 800);
+  w.src = 'javascript:throw new Error("from js url")';
+  out.push('w.load=' + await wl);
+  t('w.log', () => log.slice(-1).join());
+  t('w.doc', () => docOf(w));
+  show();
+  document.title = 'done';
+});
+</script>
+</body></html>

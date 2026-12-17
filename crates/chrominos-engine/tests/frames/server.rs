@@ -6,7 +6,8 @@
 //! as Chrome made them. `/headers` answers with the request's
 //! `Referer`, `Origin`, `Sec-Fetch-*` and `Cookie` headers, one a line
 //! (`name: value`, `-` when absent), in a page's `<pre id=h>`, and lets
-//! any origin read it (`Access-Control-Allow-Origin`).
+//! any origin read it (`Access-Control-Allow-Origin`). `/seen?X` answers
+//! with the `Sec-Fetch-User` (or `-`) of the last `/headers?X` request.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -48,7 +49,7 @@ impl Site {
     /// server, method, path and query, body, and the `Content-Type`,
     /// `Origin` and `Referer` headers.
     pub fn requests(&self) -> String {
-        let mut lines: Vec<String> = self.log.lock().unwrap().iter().map(|l| self.normalize(l)).collect();
+        let mut lines: Vec<String> = self.log.lock().unwrap().iter().filter(|l| !l.starts_with('#')).map(|l| self.normalize(l)).collect();
         lines.sort();
         lines.join("\n")
     }
@@ -95,7 +96,13 @@ fn answer(stream: &std::net::TcpStream, dir: &std::path::Path, log: &Mutex<Vec<S
             or(referer)
         ));
     }
-    let page = if path == "/headers" {
+    let page = if path == "/seen" {
+        let asked = format!("# {} ", target.replacen("/seen", "/headers", 1));
+        let seen = log.lock().unwrap().iter().rev().find_map(|l| l.strip_prefix(&asked).map(str::to_owned));
+        Some(seen.unwrap_or_else(|| "none".into()).into_bytes())
+    } else if path == "/headers" {
+        let user = seen.iter().find(|(k, _)| k == "sec-fetch-user").map_or("-", |(_, v)| v.as_str());
+        log.lock().unwrap().push(format!("# {target} {user}"));
         let lines: Vec<String> = ["referer", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "cookie"]
             .iter()
             .map(|h| format!("{h}: {}", seen.iter().find(|(k, _)| k == h).map_or("-", |(_, v)| v.as_str())))

@@ -1,0 +1,8 @@
+<!DOCTYPE html>
+<body style="margin: 0"><button style="width: 100px; height: 40px" onclick="clicked()">in frame</button>
+<script>
+function clicked() {
+  parent.inFrame(window);
+  location = '/headers?via=self';
+}
+</script>

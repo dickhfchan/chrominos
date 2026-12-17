@@ -35,6 +35,10 @@ pub(crate) struct Frame {
     /// The URL of the `<iframe>`'s `src` the frame was loaded for (a
     /// navigation inside the frame keeps it: only a new `src` reloads).
     url: Url,
+    /// The `<iframe srcdoc>` the frame was loaded for: it wins over `src`
+    /// (HTML §4.8.5 "process the iframe attributes"), and a change loads
+    /// it again.
+    srcdoc: Option<String>,
     pub(crate) state: FrameState,
     /// For a frame whose document the page's scripts hold (ADR-0070): the
     /// held document as the frame last drew it, to tell when it changed.
@@ -71,18 +75,29 @@ impl Page {
         }
         let root = self.layout.root.as_ref();
         let doc = &self.document;
-        let mut wanted: HashMap<NodeId, (Url, Viewport)> = HashMap::new();
+        let mut wanted: HashMap<NodeId, (Url, Option<String>, Viewport)> = HashMap::new();
+        let base = crate::doc_base(&self.document, self.url.as_ref());
         for n in doc.descendants(doc.root()) {
             let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "iframe") else { continue };
-            let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
-                trace(|| format!("iframe name={:?} has no src: not loaded", el.attr("name").unwrap_or("")));
-                continue;
-            };
-            let Some(url) = resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), src)
-                .filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file"))
-            else {
-                trace(|| format!("iframe src {:?} not loadable", src.chars().take(120).collect::<String>()));
-                continue;
+            // `srcdoc` wins over `src`: an `about:srcdoc` document with the
+            // parent's origin and base URL (HTML §4.8.5, §7.4.2.3).
+            let srcdoc = el.attr("srcdoc").map(str::to_owned);
+            let (url, srcdoc) = match srcdoc {
+                Some(html) => match base.clone() {
+                    Some(b) => (b, Some(html)),
+                    None => continue,
+                },
+                None => {
+                    let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
+                        trace(|| format!("iframe name={:?} has no src: not loaded", el.attr("name").unwrap_or("")));
+                        continue;
+                    };
+                    let Some(url) = resolve(base.as_ref(), src).filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file")) else {
+                        trace(|| format!("iframe src {:?} not loadable", src.chars().take(120).collect::<String>()));
+                        continue;
+                    };
+                    (url, None)
+                }
             };
             // An `<iframe>` that is not rendered (`display: none`, or in a
             // hidden subtree) still loads, as in Chrome: at its `width` and
@@ -99,27 +114,29 @@ impl Page {
                     Viewport::new(dim("width", 300), dim("height", 150))
                 }
             };
-            wanted.insert(n, (url, size));
+            wanted.insert(n, (url, srcdoc, size));
         }
-        self.frames.retain(|n, f| wanted.get(n).is_some_and(|(u, _)| *u == f.url));
-        for (n, (url, size)) in wanted {
+        self.frames.retain(|n, f| wanted.get(n).is_some_and(|(u, d, _)| *u == f.url && *d == f.srcdoc));
+        for (n, (url, srcdoc, size)) in wanted {
             match self.frames.get_mut(&n) {
                 Some(Frame { state: FrameState::Ready(page), .. }) if page.viewport() != size => page.set_viewport(size),
                 Some(_) => {}
                 None => {
                     trace(|| format!("loading frame {}", url.as_str().chars().take(160).collect::<String>()));
                     let depth = self.frame_depth + 1;
-                    let nav = frame_nav(self.url.as_ref(), true);
+                    let nav = frame_nav(self.url.as_ref(), !self.user_active());
                     let name = self.frame_name(n);
                     let parent = self.url.clone();
-                    let join = self.runs_frame_scripts();
+                    let sandbox = self.frame_sandbox(n);
+                    let join = self.runs_frame_scripts() && !sandbox.opaque_origin;
                     self.frames.insert(
                         n,
                         Frame {
                             url: url.clone(),
-                            state: FrameState::Loading(spawn_load(url, None, size, depth, nav, name, parent, join)),
+                            srcdoc: srcdoc.clone(),
+                            state: FrameState::Loading(spawn_load(url, None, srcdoc, size, depth, nav, name, parent, join, sandbox)),
                             shown: None,
-                held: None,
+                            held: None,
                         },
                     );
                 }
@@ -156,16 +173,25 @@ impl Page {
             }
             return;
         }
+        // What the document posted before it navigated still arrives.
+        if matches!(self.frames.get(&node).map(|f| &f.state), Some(FrameState::Ready(p)) if !p.outbox.is_empty()) {
+            self.route_messages();
+        }
         let size = match self.frames.get(&node).map(|f| &f.state) {
             Some(FrameState::Ready(p)) => p.viewport(),
             _ => Viewport::new(300, 150),
         };
         let depth = self.frame_depth + 1;
-        let nav = frame_nav(load.initiator.as_ref(), false);
+        // The user's doing if they used the frame, or a page of its origin
+        // that holds it (activation is shared within the origin).
+        let within = self.url.as_ref().map(Url::origin) == load.initiator.as_ref().map(Url::origin) && self.user_active();
+        let active = within || matches!(self.frames.get(&node).map(|f| &f.state), Some(FrameState::Ready(p)) if p.user_active());
+        let nav = frame_nav(load.initiator.as_ref(), !active);
         let name = self.frame_name(node);
         let parent = self.url.clone();
-        let join = self.runs_frame_scripts();
-        let src = self.frames.get(&node).map_or_else(|| load.url.clone(), |f| f.url.clone());
+        let sandbox = self.frame_sandbox(node);
+        let join = self.runs_frame_scripts() && !sandbox.opaque_origin;
+        let (src, srcdoc) = self.frames.get(&node).map_or_else(|| (load.url.clone(), None), |f| (f.url.clone(), f.srcdoc.clone()));
         if self.document.frame_documents.contains_key(&node) {
             // The document the scripts held goes with the navigation.
             self.settle_scripts();
@@ -175,7 +201,8 @@ impl Page {
             node,
             Frame {
                 url: src,
-                state: FrameState::Loading(spawn_load(load.url, load.body, size, depth, nav, name, parent, join)),
+                srcdoc,
+                state: FrameState::Loading(spawn_load(load.url, load.body, None, size, depth, nav, name, parent, join, sandbox)),
                 shown: None,
                 held: None,
             },
@@ -629,7 +656,7 @@ impl Page {
             let chrominos_js::OutMessage::ToFrame { frame, data, target_origin } = m else { continue };
             let origin = self.origin();
             match self.frame_page(frame) {
-                Some(page) if origin_allows(&target_origin, page.url()) => {
+                Some(page) if origin_allows(&target_origin, page.origin_url()) => {
                     page.receive_message(&data, &origin, chrominos_js::MessageSource::Parent);
                     any = true;
                 }
@@ -650,7 +677,7 @@ impl Page {
             let msgs = std::mem::take(&mut page.outbox);
             for m in msgs {
                 match m {
-                    chrominos_js::OutMessage::ToParent { data, target_origin } if origin_allows(&target_origin, self.url.as_ref()) => {
+                    chrominos_js::OutMessage::ToParent { data, target_origin } if origin_allows(&target_origin, self.origin_url()) => {
                         self.receive_message(&data, &sender, chrominos_js::MessageSource::Frame(node));
                         any = true;
                     }
@@ -658,7 +685,7 @@ impl Page {
                         let from = self.frame_name(node);
                         let to = self.frames.keys().copied().find(|&n| self.frame_name(n) == name);
                         match to.and_then(|to| self.frame_page(to)) {
-                            Some(page) if origin_allows(&target_origin, page.url()) => {
+                            Some(page) if origin_allows(&target_origin, page.origin_url()) => {
                                 page.receive_message(&data, &sender, chrominos_js::MessageSource::Sibling(from));
                                 any = true;
                             }
@@ -744,7 +771,13 @@ impl Page {
 
     /// This page's origin, serialised.
     pub(crate) fn origin(&self) -> String {
-        self.url.as_ref().map_or_else(|| "null".to_owned(), |u| u.origin().ascii_serialization())
+        self.origin_url().map_or_else(|| "null".to_owned(), |u| u.origin().ascii_serialization())
+    }
+
+    /// The URL whose origin is this page's; `None` when its sandbox makes
+    /// that opaque.
+    fn origin_url(&self) -> Option<&Url> {
+        self.url.as_ref().filter(|_| !self.sandbox.opaque_origin)
     }
 }
 
@@ -781,6 +814,22 @@ pub(crate) fn trace(line: impl FnOnce() -> String) {
 /// from a fresh copy after each change. Phase 1: frames without scripts of
 /// their own, with V8 (QuickJS keeps every frame isolated).
 impl Page {
+    /// The sandboxing flags a document loaded into `<iframe>` `node` of
+    /// this page gets: the element's, and this document's own.
+    fn frame_sandbox(&self, node: NodeId) -> chrominos_js::Sandbox {
+        chrominos_js::Sandbox::parse(self.document.node(node).as_element().and_then(|e| e.attr("sandbox"))).within(self.sandbox)
+    }
+
+    /// The sandboxing flags of this page's own document (`from` `None`),
+    /// or of the held document of `<iframe>` `from`.
+    pub(crate) fn sandbox_from(&mut self, from: Option<NodeId>) -> chrominos_js::Sandbox {
+        let Some(node) = from else { return self.sandbox };
+        match entry_mut(&mut self.frames, &self.document, node) {
+            Some(Frame { state: FrameState::Ready(p), .. }) => p.sandbox,
+            _ => self.frame_sandbox(node),
+        }
+    }
+
     /// Whether this page's runtime runs the scripts of its same-origin
     /// frames (ADR-0070): a top-level page of `http`/`https` with scripts
     /// of its own, on V8; or a same-origin frame's page whose document
@@ -817,6 +866,8 @@ impl Page {
     /// of the page's `<iframe>`s or one in a held frame document.
     fn adopt_frame(&mut self, node: NodeId) {
         let (url, scriptless) = match entry_mut(&mut self.frames, &self.document, node) {
+            // Its sandbox gives it an origin of its own.
+            Some(Frame { state: FrameState::Ready(page), .. }) if page.sandbox.opaque_origin => return,
             Some(Frame { state: FrameState::Ready(page), .. }) => (page.url().cloned(), page.script.is_none()),
             _ => return,
         };
@@ -840,7 +891,7 @@ impl Page {
         } else {
             *held = None;
         }
-        let url = page.url().map(ToString::to_string).unwrap_or_default();
+        let url = if page.about_srcdoc { "about:srcdoc".to_owned() } else { page.url().map(ToString::to_string).unwrap_or_default() };
         trace(|| format!("frame document held by the page: {url}"));
         *shown = Some(chrominos_js::outer_html(&self.document, root));
         let scripts = page.scripts_for_parent;
@@ -1161,21 +1212,36 @@ fn frame_nav(initiator: Option<&Url>, scripted: bool) -> crate::NavigationContex
 fn spawn_load(
     url: Url,
     body: Option<String>,
+    srcdoc: Option<String>,
     size: Viewport,
     depth: usize,
     nav: crate::NavigationContext,
     name: String,
     parent: Option<Url>,
     join: bool,
+    sandbox: chrominos_js::Sandbox,
 ) -> JoinHandle<Option<Page>> {
     std::thread::Builder::new()
         .name("frame-load".into())
         .spawn(chrominos_net::observe::carry(move || {
             crate::script::FRAMED.with(|f| *f.borrow_mut() = Some(name));
             crate::script::FRAME_PARENT.with(|f| *f.borrow_mut() = parent.as_ref().map(|u| u.origin().ascii_serialization()));
-            crate::script::JOIN_PARENT.with(|f| *f.borrow_mut() = join.then(|| parent.map(|u| u.origin().ascii_serialization())).flatten());
+            crate::script::JOIN_PARENT.with(|f| *f.borrow_mut() = join.then(|| parent.as_ref().map(|u| u.origin().ascii_serialization())).flatten());
             crate::script::FRAME_DEPTH.with(|d| d.set(depth));
-            let mut page = Page::load_navigation(&url, body.as_deref(), &nav, size, |_| {}).ok()?;
+            crate::script::SANDBOX.with(|s| s.set(sandbox));
+            crate::script::SRCDOC.with(|s| s.set(srcdoc.is_some()));
+            let mut page = match srcdoc {
+                // An `about:srcdoc` document: its parent's base URL (`url`)
+                // and origin, and its parent's URL as its referrer.
+                Some(html) => {
+                    let before = crate::script::DOC_REFERRER.with(|r| r.replace(parent.as_ref().map(ToString::to_string)));
+                    let mut page = Page::from_html(&html, Some(url), size);
+                    crate::script::DOC_REFERRER.with(|r| *r.borrow_mut() = before);
+                    page.about_srcdoc = true;
+                    page
+                }
+                None => Page::load_navigation(&url, body.as_deref(), &nav, size, |_| {}).ok()?,
+            };
             page.frame_depth = depth;
             page.sync_frames();
             Some(page)
@@ -1218,6 +1284,10 @@ impl Page {
     /// page's own document). Returns this page's own navigation, for its
     /// embedder; frames' navigations are started here.
     pub(crate) fn navigate_target(&mut self, from: Option<NodeId>, target: &str, load: Load) -> Option<PageAction> {
+        if !is_self(target) && !self.sandbox_lets_navigate(from, target) {
+            trace(|| format!("navigation of {target:?} blocked by the frame's sandbox"));
+            return None;
+        }
         if is_self(target) {
             return match from {
                 Some(frame) => {
@@ -1261,6 +1331,35 @@ impl Page {
         load.and_then(|load| self.navigate_up(target, load))
     }
 
+    /// Whether the sandbox of the document of `from` lets it navigate
+    /// `target`, which is not its own navigable (HTML §7.4.2.1 "allowed by
+    /// sandboxing to navigate"): its frames always, the tab with
+    /// `allow-top-navigation`, a new window with `allow-popups`, no other.
+    fn sandbox_lets_navigate(&mut self, from: Option<NodeId>, target: &str) -> bool {
+        let s = self.sandbox_from(from);
+        if s == chrominos_js::Sandbox::default() {
+            return true;
+        }
+        let depth = self.frame_depth + from.map_or(0, |f| held_depth(&self.document, f));
+        let up = target.eq_ignore_ascii_case("_parent");
+        if target.eq_ignore_ascii_case("_top") || (up && depth <= 1) {
+            return s.allows_top_navigation(self.user_active());
+        }
+        if up {
+            return false;
+        }
+        if target.eq_ignore_ascii_case("_blank") {
+            return !s.no_popups;
+        }
+        from.is_none() && self.has_frame_named(target) || !s.no_popups
+    }
+
+    /// Whether a frame in this page's tree has the name.
+    fn has_frame_named(&mut self, name: &str) -> bool {
+        let nodes: Vec<NodeId> = self.frames.keys().copied().collect();
+        nodes.into_iter().any(|n| self.frame_name(n) == name || self.frame_page(n).is_some_and(|p| p.has_frame_named(name)))
+    }
+
     /// This page's own document navigates. The tab's page returns the
     /// navigation for its embedder; a frame's returns it too when the
     /// frame's own document asked, else asks its parent to load it, so
@@ -1285,11 +1384,14 @@ impl Page {
         if self.frame_depth == 0 && !matches!(target.to_ascii_lowercase().as_str(), "_top" | "_parent" | "_self" | "") && load.body.is_none() {
             let blank = target.eq_ignore_ascii_case("_blank");
             let referrer = load.initiator.clone().or_else(|| self.url.clone());
+            let activated = self.user_active();
             match (!blank).then(|| chrominos_js::popup::find_named(target)).flatten() {
-                Some(id) => self.popup_requests.push(chrominos_js::popup::PopupRequest::Navigate { id, url: load.url, referrer }),
+                Some(id) => self.popup_requests.push(chrominos_js::popup::PopupRequest::Navigate { id, url: load.url, referrer, activated }),
                 None => {
                     let id = chrominos_js::popup::open(if blank { "" } else { target }, None, false);
-                    self.popup_requests.push(chrominos_js::popup::PopupRequest::Open { id, url: load.url, referrer });
+                    self.popup_requests.push(chrominos_js::popup::PopupRequest::Open { id, url: load.url, referrer, activated });
+                    self.activated_at = None;
+                    self.script_input(chrominos_js::UserInput::WindowOpened);
                 }
             }
             return None;

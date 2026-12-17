@@ -11,9 +11,17 @@
 //   matrix that maps the style's space to the space the host draws in.
 (function (I) {
   'use strict';
-  const { H, g, domError, addTimer, Blob, bytesToStr, strToBytes, document, imageState, canvasSize, nid } = I;
+  // Internal state on platform objects, under symbols so that script sees
+  // no names of ours (the registry's: frames' windows share them).
+  const [
+    $$args, $$attrs, $$c, $$canvas, $$d, $$dir, $$h, $$id, $$keep, $$kind, $$m, $$p, $$path, $$rect, $$rep, $$s, $$src, $$stack, $$state,
+    $$stops, $$strokeStyle, $$target, $$text, $$touched, $$w,
+  ] = (
+    'args attrs c canvas d dir h id keep kind m p path rect rep s src stack state stops strokeStyle target text touched w'
+  ).split(' ').map((k) => Symbol.for('chrominos.' + k));
+  const { H, g, domError, addTimer, Blob, bytesToStr, strToBytes, document, imageState, canvasSize, nid, define } = I;
   const hidden = (o, props) => {
-    for (const [k, v] of Object.entries(props)) Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false });
+    for (const k of Reflect.ownKeys(props)) Object.defineProperty(o, k, { value: props[k], writable: true, configurable: true, enumerable: false });
   };
   const tag = (proto, name) => Object.defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
   const finite = (...v) => v.every((x) => Number.isFinite(x));
@@ -107,17 +115,17 @@
   tag(DOMMatrixReadOnly.prototype, 'DOMMatrixReadOnly');
   tag(DOMMatrix.prototype, 'DOMMatrix');
   class DOMPointReadOnly {
-    constructor(x = 0, y = 0, z = 0, w = 1) { hidden(this, { __p: [Number(x), Number(y), Number(z), Number(w)] }); }
+    constructor(x = 0, y = 0, z = 0, w = 1) { hidden(this, { [$$p]: [Number(x), Number(y), Number(z), Number(w)] }); }
     static fromPoint(p) { p = p || {}; return new this(p.x, p.y, p.z, p.w); }
-    get x() { return this.__p[0]; }
-    get y() { return this.__p[1]; }
-    get z() { return this.__p[2]; }
-    get w() { return this.__p[3]; }
+    get x() { return this[$$p][0]; }
+    get y() { return this[$$p][1]; }
+    get z() { return this[$$p][2]; }
+    get w() { return this[$$p][3]; }
     matrixTransform(m) { return new DOMMatrixReadOnly(fromInit(m)).transformPoint(this); }
     toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w }; }
   }
   class DOMPoint extends DOMPointReadOnly {}
-  ['x', 'y', 'z', 'w'].forEach((k, i) => Object.defineProperty(DOMPoint.prototype, k, { get() { return this.__p[i]; }, set(v) { this.__p[i] = Number(v); }, configurable: true, enumerable: true }));
+  ['x', 'y', 'z', 'w'].forEach((k, i) => Object.defineProperty(DOMPoint.prototype, k, { get() { return this[$$p][i]; }, set(v) { this[$$p][i] = Number(v); }, configurable: true, enumerable: true }));
   tag(DOMPointReadOnly.prototype, 'DOMPointReadOnly');
   tag(DOMPoint.prototype, 'DOMPoint');
 
@@ -148,16 +156,16 @@
     }
   }
   // The path-building methods shared by the context and Path2D (HTML
-  // §4.12.5.1.7, CanvasPath). `this.__path()` is the PathData and
-  // `this.__m()` the matrix into its space.
+  // §4.12.5.1.7, CanvasPath). `this[$$path]()` is the PathData and
+  // `this[$$m]()` the matrix into its space.
   const pathMethods = {
-    moveTo(x, y) { x = +x; y = +y; if (!finite(x, y)) return; this.__path().move(...apply(this.__m(), x, y)); },
-    lineTo(x, y) { x = +x; y = +y; if (!finite(x, y)) return; this.__path().line(...apply(this.__m(), x, y)); },
-    closePath() { this.__path().close(); },
+    moveTo(x, y) { x = +x; y = +y; if (!finite(x, y)) return; this[$$path]().move(...apply(this[$$m](), x, y)); },
+    lineTo(x, y) { x = +x; y = +y; if (!finite(x, y)) return; this[$$path]().line(...apply(this[$$m](), x, y)); },
+    closePath() { this[$$path]().close(); },
     quadraticCurveTo(cx, cy, x, y) {
       const v = [cx, cy, x, y].map(Number);
       if (!finite(...v)) return;
-      const p = this.__path(), m = this.__m();
+      const p = this[$$path](), m = this[$$m]();
       if (!p.open) p.move(...apply(m, v[0], v[1]));
       const [a, b] = apply(m, v[0], v[1]);
       const [c, d] = apply(m, v[2], v[3]);
@@ -166,7 +174,7 @@
     bezierCurveTo(c1x, c1y, c2x, c2y, x, y) {
       const v = [c1x, c1y, c2x, c2y, x, y].map(Number);
       if (!finite(...v)) return;
-      const p = this.__path(), m = this.__m();
+      const p = this[$$path](), m = this[$$m]();
       if (!p.open) p.move(...apply(m, v[0], v[1]));
       const pts = [...apply(m, v[0], v[1]), ...apply(m, v[2], v[3]), ...apply(m, v[4], v[5])];
       p.cmds.push(3, ...pts); p.lx = pts[4]; p.ly = pts[5];
@@ -221,7 +229,7 @@
       else sweep = -sweep >= TAU ? -TAU : -((((-sweep) % TAU) + TAU) % TAU);
       const cr = Math.cos(rot), sr = Math.sin(rot);
       const pt = (t) => [x + rx * Math.cos(t) * cr - ry * Math.sin(t) * sr, y + rx * Math.cos(t) * sr + ry * Math.sin(t) * cr];
-      const p = this.__path();
+      const p = this[$$path]();
       const [x0, y0] = pt(start);
       if (p.open) this.lineTo(x0, y0); else this.moveTo(x0, y0);
       if (sweep === 0) return;
@@ -242,9 +250,9 @@
       if (!finite(...v)) return;
       [x1, y1, x2, y2, r] = v;
       if (r < 0) throw domError('IndexSizeError', `Failed to execute 'arcTo' on '${this instanceof Path2D ? 'Path2D' : 'CanvasRenderingContext2D'}': The radius provided (${r}) is negative.`);
-      const p = this.__path();
+      const p = this[$$path]();
       if (!p.open) this.moveTo(x1, y1);
-      const inv = invert(this.__m());
+      const inv = invert(this[$$m]());
       if (!inv) return;
       const [x0, y0] = apply(inv, p.lx, p.ly);
       const near = (a, b, c, d) => Math.abs(a - c) < 1e-9 && Math.abs(b - d) < 1e-9;
@@ -270,17 +278,17 @@
   // Path2D (HTML §4.12.5.1.8), with SVG path data.
   class Path2D {
     constructor(init) {
-      hidden(this, { __p: new PathData() });
-      if (init instanceof Path2D) this.__p.append(init.__p, ID);
+      hidden(this, { [$$p]: new PathData() });
+      if (init instanceof Path2D) this[$$p].append(init[$$p], ID);
       else if (init !== undefined) parseSvgPath(this, String(init));
     }
-    __path() { return this.__p; }
-    __m() { return ID; }
+    [$$path]() { return this[$$p]; }
+    [$$m]() { return ID; }
     addPath(path, m) {
       if (!(path instanceof Path2D)) throw new TypeError("Failed to execute 'addPath' on 'Path2D': parameter 1 is not of type 'Path2D'.");
       const t = m === undefined ? ID : fromInit(m);
       if (!finite(...t)) return;
-      this.__p.append(path.__p, t);
+      this[$$p].append(path[$$p], t);
     }
   }
   Object.assign(Path2D.prototype, pathMethods);
@@ -374,7 +382,7 @@
       if (offset < 0 || offset > 1) throw domError('IndexSizeError', `Failed to execute 'addColorStop' on 'CanvasGradient': The provided value (${offset}) is outside the range (0.0, 1.0).`);
       const c = parseColor(color);
       if (!c) throw domError('SyntaxError', `Failed to execute 'addColorStop' on 'CanvasGradient': The value provided ('${String(color)}') could not be parsed as a color.`);
-      const stops = this.__stops;
+      const stops = this[$$stops];
       let i = stops.length;
       while (i > 0 && stops[i - 1][0] > offset) i--;
       stops.splice(i, 0, [offset, ...c]);
@@ -383,11 +391,11 @@
   tag(CanvasGradient.prototype, 'CanvasGradient');
   const makeGradient = (kind, args) => {
     const gr = Object.create(CanvasGradient.prototype);
-    hidden(gr, { __kind: kind, __args: args, __stops: [] });
+    hidden(gr, { [$$kind]: kind, [$$args]: args, [$$stops]: [] });
     return gr;
   };
   class CanvasPattern {
-    setTransform(m) { const t = m === undefined ? ID : fromInit(m); if (finite(...t)) this.__m = t; }
+    setTransform(m) { const t = m === undefined ? ID : fromInit(m); if (finite(...t)) this[$$m] = t; }
   }
   tag(CanvasPattern.prototype, 'CanvasPattern');
 
@@ -396,17 +404,17 @@
   function paintOf(style, base) {
     if (Array.isArray(style)) return ['c', ...style];
     if (style instanceof CanvasGradient) {
-      const stops = style.__stops.flat();
+      const stops = style[$$stops].flat();
       if (!stops.length) return ['c', 0, 0, 0, 0];
-      const a = style.__args;
+      const a = style[$$args];
       // A degenerate gradient paints nothing (§4.12.5.1.9).
-      if (style.__kind === 'l' && a[0] === a[2] && a[1] === a[3]) return ['c', 0, 0, 0, 0];
-      if (style.__kind === 'r' && a[0] === a[3] && a[1] === a[4] && a[2] === a[5]) return ['c', 0, 0, 0, 0];
-      if (style.__kind === 'l') return ['l', a[0], a[1], a[2], a[3], stops, base];
-      if (style.__kind === 'r') return ['r', a[0], a[1], a[2], a[3], a[4], a[5], stops, base];
+      if (style[$$kind] === 'l' && a[0] === a[2] && a[1] === a[3]) return ['c', 0, 0, 0, 0];
+      if (style[$$kind] === 'r' && a[0] === a[3] && a[1] === a[4] && a[2] === a[5]) return ['c', 0, 0, 0, 0];
+      if (style[$$kind] === 'l') return ['l', a[0], a[1], a[2], a[3], stops, base];
+      if (style[$$kind] === 'r') return ['r', a[0], a[1], a[2], a[3], a[4], a[5], stops, base];
       return ['k', a[0], a[1], a[2], stops, base];
     }
-    return ['p', style.__kind, style.__src, style.__rep, mul(base, style.__m)];
+    return ['p', style[$$kind], style[$$src], style[$$rep], mul(base, style[$$m])];
   }
 
   // ---- ImageData (HTML §4.12.5.1.15) -----------------------------------------------------
@@ -427,11 +435,11 @@
         if (!h) throw domError('IndexSizeError', "Failed to construct 'ImageData': The source height is zero or not a number.");
         data = new Uint8ClampedArray(w * h * 4);
       }
-      hidden(this, { __w: w, __h: h, __d: data });
+      hidden(this, { [$$w]: w, [$$h]: h, [$$d]: data });
     }
-    get width() { return this.__w; }
-    get height() { return this.__h; }
-    get data() { return this.__d; }
+    get width() { return this[$$w]; }
+    get height() { return this[$$h]; }
+    get data() { return this[$$d]; }
     get colorSpace() { return 'srgb'; }
   }
   tag(ImageData.prototype, 'ImageData');
@@ -439,14 +447,14 @@
   class TextMetrics {}
   const METRIC_NAMES = ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'fontBoundingBoxAscent', 'fontBoundingBoxDescent',
     'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline', 'alphabeticBaseline', 'ideographicBaseline'];
-  METRIC_NAMES.forEach((k, i) => Object.defineProperty(TextMetrics.prototype, k, { get() { return this.__m[i]; }, configurable: true, enumerable: true }));
+  METRIC_NAMES.forEach((k, i) => Object.defineProperty(TextMetrics.prototype, k, { get() { return this[$$m][i]; }, configurable: true, enumerable: true }));
   tag(TextMetrics.prototype, 'TextMetrics');
 
   // ImageBitmap: pixels copied into a canvas of its own.
   class ImageBitmap {
-    get width() { return this.__c ? this.__w : 0; }
-    get height() { return this.__c ? this.__h : 0; }
-    close() { this.__c = null; }
+    get width() { return this[$$c] ? this[$$w] : 0; }
+    get height() { return this[$$c] ? this[$$h] : 0; }
+    close() { this[$$c] = null; }
   }
   tag(ImageBitmap.prototype, 'ImageBitmap');
 
@@ -467,8 +475,8 @@
       return ['cv', nid(img), w, h];
     }
     if (img instanceof ImageBitmap) {
-      if (!img.__c) throw domError('InvalidStateError', `Failed to execute '${method}' on 'CanvasRenderingContext2D': The image source is detached.`);
-      return ['cv', nid(img.__c), img.__w, img.__h];
+      if (!img[$$c]) throw domError('InvalidStateError', `Failed to execute '${method}' on 'CanvasRenderingContext2D': The image source is detached.`);
+      return ['cv', nid(img[$$c]), img[$$w], img[$$h]];
     }
     if (g.HTMLVideoElement && img instanceof g.HTMLVideoElement) return null; // no video frames
     throw new TypeError(`Failed to execute '${method}' on 'CanvasRenderingContext2D': The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.`);
@@ -500,84 +508,84 @@
   const N = (name) => `Failed to execute '${name}' on 'CanvasRenderingContext2D'`;
 
   class CanvasRenderingContext2D {
-    get canvas() { return this.__canvas; }
-    __path() { return this.__p; }
-    __m() { return this.__s.m; }
-    __id() { this.__touched = true; surfaceOf(this.__canvas, !this.__attrs.alpha); return nid(this.__canvas); }
-    __state() {
-      const s = this.__s;
+    get canvas() { return this[$$canvas]; }
+    [$$path]() { return this[$$p]; }
+    [$$m]() { return this[$$s].m; }
+    [$$id]() { this[$$touched] = true; surfaceOf(this[$$canvas], !this[$$attrs].alpha); return nid(this[$$canvas]); }
+    [$$state]() {
+      const s = this[$$s];
       return [s.alpha, s.op, s.smoothing, s.shadowColor, s.shadowBlur, s.shadowOffsetX, s.shadowOffsetY];
     }
-    __strokeStyle() { const s = this.__s; return [s.lineWidth, s.lineCap, s.lineJoin, s.miter, s.dash, s.dashOffset]; }
+    [$$strokeStyle]() { const s = this[$$s]; return [s.lineWidth, s.lineCap, s.lineJoin, s.miter, s.dash, s.dashOffset]; }
     // The device-space path for a Path2D argument, or the current path.
-    __target(path) { if (path === undefined) return this.__p; const p = new PathData(); p.append(path.__p, this.__s.m); return p; }
+    [$$target](path) { if (path === undefined) return this[$$p]; const p = new PathData(); p.append(path[$$p], this[$$s].m); return p; }
 
     // State (§4.12.5.1.3).
-    save() { this.__stack.push(copyState(this.__s)); H('cvSave', this.__id()); }
-    restore() { if (!this.__stack.length) return; this.__s = this.__stack.pop(); H('cvRestore', this.__id()); }
+    save() { this[$$stack].push(copyState(this[$$s])); H('cvSave', this[$$id]()); }
+    restore() { if (!this[$$stack].length) return; this[$$s] = this[$$stack].pop(); H('cvRestore', this[$$id]()); }
     reset() {
-      this.__s = freshState(); this.__stack = []; this.__p = new PathData();
-      surfaces.delete(this.__canvas);
-      this.__id();
+      this[$$s] = freshState(); this[$$stack] = []; this[$$p] = new PathData();
+      surfaces.delete(this[$$canvas]);
+      this[$$id]();
     }
     isContextLost() { return false; }
-    getContextAttributes() { return Object.assign({}, this.__attrs, { toneMapping: Object.assign({}, this.__attrs.toneMapping) }); }
+    getContextAttributes() { return Object.assign({}, this[$$attrs], { toneMapping: Object.assign({}, this[$$attrs].toneMapping) }); }
 
     // Transformations (§4.12.5.1.6).
-    scale(x, y) { if (finite(x, y)) this.__s.m = mul(this.__s.m, [x, 0, 0, y, 0, 0]); }
-    rotate(a) { if (finite(a)) this.__s.m = mul(this.__s.m, [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0]); }
-    translate(x, y) { if (finite(x, y)) this.__s.m = mul(this.__s.m, [1, 0, 0, 1, x, y]); }
-    transform(a, b, c, d, e, f) { if (finite(a, b, c, d, e, f)) this.__s.m = mul(this.__s.m, [a, b, c, d, e, f]); }
+    scale(x, y) { if (finite(x, y)) this[$$s].m = mul(this[$$s].m, [x, 0, 0, y, 0, 0]); }
+    rotate(a) { if (finite(a)) this[$$s].m = mul(this[$$s].m, [Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0]); }
+    translate(x, y) { if (finite(x, y)) this[$$s].m = mul(this[$$s].m, [1, 0, 0, 1, x, y]); }
+    transform(a, b, c, d, e, f) { if (finite(a, b, c, d, e, f)) this[$$s].m = mul(this[$$s].m, [a, b, c, d, e, f]); }
     setTransform(a, b, c, d, e, f) {
-      if (arguments.length <= 1) { const t = fromInit(a); if (finite(...t)) this.__s.m = t; return; }
-      if (finite(a, b, c, d, e, f)) this.__s.m = [a, b, c, d, e, f];
+      if (arguments.length <= 1) { const t = fromInit(a); if (finite(...t)) this[$$s].m = t; return; }
+      if (finite(a, b, c, d, e, f)) this[$$s].m = [a, b, c, d, e, f];
     }
-    resetTransform() { this.__s.m = ID.slice(); }
-    getTransform() { return new DOMMatrix(this.__s.m); }
+    resetTransform() { this[$$s].m = ID.slice(); }
+    getTransform() { return new DOMMatrix(this[$$s].m); }
 
     // Rectangles (§4.12.5.1.10).
-    __rect(x, y, w, h) {
-      const p = new PathData(), m = this.__s.m;
+    [$$rect](x, y, w, h) {
+      const p = new PathData(), m = this[$$s].m;
       p.move(...apply(m, x, y)); p.line(...apply(m, x + w, y)); p.line(...apply(m, x + w, y + h)); p.line(...apply(m, x, y + h)); p.close();
       return p;
     }
     clearRect(x, y, w, h) {
-      if (!finite(x, y, w, h) || !w || !h || !invertible(this.__s.m)) return;
-      H('cvClear', this.__id(), this.__rect(x, y, w, h).cmds);
+      if (!finite(x, y, w, h) || !w || !h || !invertible(this[$$s].m)) return;
+      H('cvClear', this[$$id](), this[$$rect](x, y, w, h).cmds);
     }
     fillRect(x, y, w, h) {
-      if (!finite(x, y, w, h) || !w || !h || !invertible(this.__s.m)) return;
-      H('cvFill', this.__id(), this.__rect(x, y, w, h).cmds, 'nonzero', paintOf(this.__s.fill, this.__s.m), this.__state());
+      if (!finite(x, y, w, h) || !w || !h || !invertible(this[$$s].m)) return;
+      H('cvFill', this[$$id](), this[$$rect](x, y, w, h).cmds, 'nonzero', paintOf(this[$$s].fill, this[$$s].m), this[$$state]());
     }
     strokeRect(x, y, w, h) {
-      if (!finite(x, y, w, h) || (!w && !h) || !invertible(this.__s.m)) return;
-      H('cvStroke', this.__id(), this.__rect(x, y, w, h).cmds, paintOf(this.__s.stroke, ID), this.__state(), this.__s.m, this.__strokeStyle());
+      if (!finite(x, y, w, h) || (!w && !h) || !invertible(this[$$s].m)) return;
+      H('cvStroke', this[$$id](), this[$$rect](x, y, w, h).cmds, paintOf(this[$$s].stroke, ID), this[$$state](), this[$$s].m, this[$$strokeStyle]());
     }
 
     // Paths (§4.12.5.1.13).
-    beginPath() { this.__p = new PathData(); }
+    beginPath() { this[$$p] = new PathData(); }
     fill(a, b) {
       const [path, rule] = a instanceof Path2D ? [a, b] : [undefined, a];
-      if (!invertible(this.__s.m) && path === undefined) return;
-      H('cvFill', this.__id(), this.__target(path).cmds, fillRule(rule, 'fill'), paintOf(this.__s.fill, this.__s.m), this.__state());
+      if (!invertible(this[$$s].m) && path === undefined) return;
+      H('cvFill', this[$$id](), this[$$target](path).cmds, fillRule(rule, 'fill'), paintOf(this[$$s].fill, this[$$s].m), this[$$state]());
     }
     stroke(path) {
-      if (!invertible(this.__s.m)) return;
-      H('cvStroke', this.__id(), this.__target(path).cmds, paintOf(this.__s.stroke, ID), this.__state(), this.__s.m, this.__strokeStyle());
+      if (!invertible(this[$$s].m)) return;
+      H('cvStroke', this[$$id](), this[$$target](path).cmds, paintOf(this[$$s].stroke, ID), this[$$state](), this[$$s].m, this[$$strokeStyle]());
     }
     clip(a, b) {
       const [path, rule] = a instanceof Path2D ? [a, b] : [undefined, a];
-      H('cvClip', this.__id(), this.__target(path).cmds, fillRule(rule, 'clip'));
+      H('cvClip', this[$$id](), this[$$target](path).cmds, fillRule(rule, 'clip'));
     }
     isPointInPath(a, b, c, d) {
       const [path, x, y, rule] = a instanceof Path2D ? [a, b, c, d] : [undefined, a, b, c];
       if (!finite(x, y)) return false;
-      return H('cvInPath', this.__target(path).cmds, x, y, fillRule(rule, 'isPointInPath'));
+      return H('cvInPath', this[$$target](path).cmds, x, y, fillRule(rule, 'isPointInPath'));
     }
     isPointInStroke(a, b, c) {
       const [path, x, y] = a instanceof Path2D ? [a, b, c] : [undefined, a, b];
       if (!finite(x, y)) return false;
-      return H('cvInStroke', this.__target(path).cmds, x, y, this.__s.m, this.__strokeStyle());
+      return H('cvInStroke', this[$$target](path).cmds, x, y, this[$$s].m, this[$$strokeStyle]());
     }
     drawFocusIfNeeded() {}
     scrollPathIntoView() {}
@@ -586,9 +594,9 @@
     setLineDash(segments) {
       const list = Array.from(segments, Number);
       if (!list.every((v) => Number.isFinite(v) && v >= 0)) return;
-      this.__s.dash = list.length % 2 ? list.concat(list) : list;
+      this[$$s].dash = list.length % 2 ? list.concat(list) : list;
     }
-    getLineDash() { return this.__s.dash.slice(); }
+    getLineDash() { return this[$$s].dash.slice(); }
 
     // Fill and stroke styles (§4.12.5.1.9).
     createLinearGradient(x0, y0, x1, y1) {
@@ -622,11 +630,11 @@
         copy.width = src[2]; copy.height = src[3];
         copy.getContext('2d').drawImage(image instanceof ImageBitmap ? image : image, 0, 0);
         id = nid(copy);
-        hidden(copy, { __keep: true });
+        hidden(copy, { [$$keep]: true });
         kindHold.add(copy);
       }
       const p = Object.create(CanvasPattern.prototype);
-      hidden(p, { __kind: kind, __src: id, __rep: repetition, __m: ID.slice() });
+      hidden(p, { [$$kind]: kind, [$$src]: id, [$$rep]: repetition, [$$m]: ID.slice() });
       return p;
     }
 
@@ -655,24 +663,24 @@
       if (sx + sw > iw) { dw -= (sx + sw - iw) * fx; sw = iw - sx; }
       if (sy + sh > ih) { dh -= (sy + sh - ih) * fy; sh = ih - sy; }
       if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
-      H('cvImage', this.__id(), kind, id, [sx, sy, sw, sh], [dx, dy, dw, dh], this.__s.m, this.__state());
+      H('cvImage', this[$$id](), kind, id, [sx, sy, sw, sh], [dx, dy, dw, dh], this[$$s].m, this[$$state]());
     }
 
     // Text (§4.12.5.1.11, §4.12.5.1.12).
-    fillText(t, x, y, maxWidth) { this.__text('fill', t, x, y, maxWidth); }
-    strokeText(t, x, y, maxWidth) { this.__text('stroke', t, x, y, maxWidth); }
-    __text(mode, t, x, y, maxWidth) {
+    fillText(t, x, y, maxWidth) { this[$$text]('fill', t, x, y, maxWidth); }
+    strokeText(t, x, y, maxWidth) { this[$$text]('stroke', t, x, y, maxWidth); }
+    [$$text](mode, t, x, y, maxWidth) {
       if (!finite(x, y) || (maxWidth !== undefined && (!Number.isFinite(+maxWidth) || +maxWidth <= 0))) return;
-      const s = this.__s;
+      const s = this[$$s];
       const style = mode === 'fill' ? s.fill : s.stroke;
-      H('cvText', this.__id(), mode, String(t), x, y, s.font, s.textAlign, s.textBaseline, this.__dir(), maxWidth === undefined ? null : +maxWidth,
-        paintOf(style, ID), this.__state(), s.m, this.__strokeStyle());
+      H('cvText', this[$$id](), mode, String(t), x, y, s.font, s.textAlign, s.textBaseline, this[$$dir](), maxWidth === undefined ? null : +maxWidth,
+        paintOf(style, ID), this[$$state](), s.m, this[$$strokeStyle]());
     }
-    __dir() { return this.__s.direction === 'rtl' ? 'rtl' : this.__s.direction === 'ltr' ? 'ltr' : (this.__canvas.closest && this.__canvas.closest('[dir=rtl]') ? 'rtl' : 'ltr'); }
+    [$$dir]() { return this[$$s].direction === 'rtl' ? 'rtl' : this[$$s].direction === 'ltr' ? 'ltr' : (this[$$canvas].closest && this[$$canvas].closest('[dir=rtl]') ? 'rtl' : 'ltr'); }
     measureText(t) {
-      const s = this.__s;
+      const s = this[$$s];
       const m = Object.create(TextMetrics.prototype);
-      hidden(m, { __m: H('cvMeasure', String(t), s.font, s.textAlign, s.textBaseline, this.__dir()) });
+      hidden(m, { [$$m]: H('cvMeasure', String(t), s.font, s.textAlign, s.textBaseline, this[$$dir]()) });
       return m;
     }
 
@@ -691,8 +699,8 @@
       if (!sw || !sh) throw domError('IndexSizeError', `${N('getImageData')}: The source ${!sw ? 'width' : 'height'} is 0.`);
       // Chrome reads transparent black from a context nothing has used yet,
       // even an opaque one: its backing store does not exist until then.
-      if (!this.__touched) return new ImageData(Math.abs(sw), Math.abs(sh));
-      const id = this.__id();
+      if (!this[$$touched]) return new ImageData(Math.abs(sw), Math.abs(sh));
+      const id = this[$$id]();
       if (H('cvTainted', id)) throw domError('SecurityError', `${N('getImageData')}: The canvas has been tainted by cross-origin data.`);
       if (sw < 0) { sx += sw; sw = -sw; }
       if (sh < 0) { sy += sh; sh = -sh; }
@@ -713,7 +721,7 @@
       const x0 = Math.max(0, x), y0 = Math.max(0, y);
       const x1 = Math.min(img.width, x + w), y1 = Math.min(img.height, y + h);
       if (x1 <= x0 || y1 <= y0) return;
-      H('cvPut', this.__id(), bytesToStr(new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.length)), img.width, img.height, dx, dy, x0, y0, x1 - x0, y1 - y0);
+      H('cvPut', this[$$id](), bytesToStr(new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.length)), img.width, img.height, dx, dy, x0, y0, x1 - x0, y1 - y0);
     }
   }
   Object.assign(CanvasRenderingContext2D.prototype, pathMethods);
@@ -730,17 +738,17 @@
   // Attributes with validation: invalid values are ignored (§4.12.5.1).
   const prop = (name, get, set) => Object.defineProperty(CanvasRenderingContext2D.prototype, name, { get, set, configurable: true, enumerable: true });
   const styleProp = (name, key) => prop(name, function () {
-    const v = this.__s[key];
+    const v = this[$$s][key];
     return Array.isArray(v) ? serializeColor(v) : v;
   }, function (v) {
-    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { this.__s[key] = v; return; }
+    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { this[$$s][key] = v; return; }
     const c = parseColor(v);
-    if (c) this.__s[key] = c;
+    if (c) this[$$s][key] = c;
   });
   styleProp('fillStyle', 'fill');
   styleProp('strokeStyle', 'stroke');
-  prop('shadowColor', function () { return serializeColor(this.__s.shadowColor); }, function (v) { const c = parseColor(v); if (c) this.__s.shadowColor = c; });
-  const numProp = (name, key, ok) => prop(name, function () { return this.__s[key]; }, function (v) { v = Number(v); if (Number.isFinite(v) && ok(v)) this.__s[key] = v; });
+  prop('shadowColor', function () { return serializeColor(this[$$s].shadowColor); }, function (v) { const c = parseColor(v); if (c) this[$$s].shadowColor = c; });
+  const numProp = (name, key, ok) => prop(name, function () { return this[$$s][key]; }, function (v) { v = Number(v); if (Number.isFinite(v) && ok(v)) this[$$s][key] = v; });
   numProp('globalAlpha', 'alpha', (v) => v >= 0 && v <= 1);
   numProp('lineWidth', 'lineWidth', (v) => v > 0);
   numProp('miterLimit', 'miter', (v) => v > 0);
@@ -748,7 +756,7 @@
   numProp('shadowBlur', 'shadowBlur', (v) => v >= 0);
   numProp('shadowOffsetX', 'shadowOffsetX', () => true);
   numProp('shadowOffsetY', 'shadowOffsetY', () => true);
-  const enumProp = (name, key, values) => prop(name, function () { return this.__s[key]; }, function (v) { v = String(v); if (values.includes(v)) this.__s[key] = v; });
+  const enumProp = (name, key, values) => prop(name, function () { return this[$$s][key]; }, function (v) { v = String(v); if (values.includes(v)) this[$$s][key] = v; });
   enumProp('globalCompositeOperation', 'op', COMPOSITE);
   enumProp('lineCap', 'lineCap', ['butt', 'round', 'square']);
   enumProp('lineJoin', 'lineJoin', ['round', 'bevel', 'miter']);
@@ -760,13 +768,13 @@
   enumProp('fontStretch', 'fontStretch', ['ultra-condensed', 'extra-condensed', 'condensed', 'semi-condensed', 'normal', 'semi-expanded', 'expanded', 'extra-expanded', 'ultra-expanded']);
   enumProp('fontVariantCaps', 'fontVariantCaps', ['normal', 'small-caps', 'all-small-caps', 'petite-caps', 'all-petite-caps', 'unicase', 'titling-caps']);
   enumProp('textRendering', 'textRendering', ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision']);
-  prop('imageSmoothingEnabled', function () { return this.__s.smoothing; }, function (v) { this.__s.smoothing = !!v; });
-  prop('filter', function () { return this.__s.filter; }, function (v) { this.__s.filter = String(v); }); // stored, not applied
-  prop('lang', function () { return this.__s.lang; }, function (v) { this.__s.lang = String(v); });
+  prop('imageSmoothingEnabled', function () { return this[$$s].smoothing; }, function (v) { this[$$s].smoothing = !!v; });
+  prop('filter', function () { return this[$$s].filter; }, function (v) { this[$$s].filter = String(v); }); // stored, not applied
+  prop('lang', function () { return this[$$s].lang; }, function (v) { this[$$s].lang = String(v); });
   for (const k of ['letterSpacing', 'wordSpacing']) {
-    prop(k, function () { return this.__s[k]; }, function (v) { v = String(v); if (/^-?(\d+\.?\d*|\.\d+)px$/.test(v)) this.__s[k] = v; });
+    prop(k, function () { return this[$$s][k]; }, function (v) { v = String(v); if (/^-?(\d+\.?\d*|\.\d+)px$/.test(v)) this[$$s][k] = v; });
   }
-  prop('font', function () { return this.__s.font; }, function (v) { const f = H('cvFont', String(v)); if (f) this.__s.font = f; });
+  prop('font', function () { return this[$$s].font; }, function (v) { const f = H('cvFont', String(v)); if (f) this[$$s].font = f; });
 
   // ---- HTMLCanvasElement (§4.12.5) -----------------------------------------------------------
   const ctxTypes = new WeakMap(); // canvas → the context type it has
@@ -804,13 +812,13 @@
         const a = attrs || {};
         c = Object.create(CanvasRenderingContext2D.prototype);
         hidden(c, {
-          __canvas: this, __s: freshState(), __stack: [], __p: new PathData(), __touched: false,
-          __attrs: { alpha: a.alpha === undefined ? true : !!a.alpha, colorSpace: 'srgb', colorType: 'unorm8', desynchronized: !!a.desynchronized, toneMapping: { mode: 'standard' }, willReadFrequently: !!a.willReadFrequently },
+          [$$canvas]: this, [$$s]: freshState(), [$$stack]: [], [$$p]: new PathData(), [$$touched]: false,
+          [$$attrs]: { alpha: a.alpha === undefined ? true : !!a.alpha, colorSpace: 'srgb', colorType: 'unorm8', desynchronized: !!a.desynchronized, toneMapping: { mode: 'standard' }, willReadFrequently: !!a.willReadFrequently },
         });
         contexts.set(this, c);
         ctxTypes.set(this, type);
         surfaces.delete(this);
-        surfaceOf(this, !c.__attrs.alpha);
+        surfaceOf(this, !c[$$attrs].alpha);
       }
       return c;
     },
@@ -862,7 +870,7 @@
         if (source instanceof ImageData) ctx.putImageData(source, -sx, -sy);
         else draw(ctx, sx, sy, sw, sh);
         const bmp = Object.create(ImageBitmap.prototype);
-        Object.defineProperties(bmp, { __c: { value: c, writable: true }, __w: { value: sw }, __h: { value: sh } });
+        Object.defineProperties(bmp, { [$$c]: { value: c, writable: true }, [$$w]: { value: sw }, [$$h]: { value: sh } });
         resolve(bmp);
       } catch (e) { reject(e); }
     });
@@ -872,7 +880,7 @@
     CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, TextMetrics, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly,
     ImageBitmap, createImageBitmap,
   })) {
-    Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: k === 'createImageBitmap' });
+    define(k, { value: v, writable: true, configurable: true, enumerable: k === 'createImageBitmap' });
   }
   // Interfaces that pages may not construct.
   for (const C of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, TextMetrics, ImageBitmap]) {
@@ -880,7 +888,7 @@
     const ctor = { [C.name]: illegal(C.name) }[C.name];
     ctor.prototype = proto;
     Object.defineProperty(proto, 'constructor', { value: ctor, writable: true, configurable: true });
-    Object.defineProperty(g, C.name, { value: ctor, writable: true, configurable: true, enumerable: false });
+    define(C.name, { value: ctor, writable: true, configurable: true, enumerable: false });
   }
 
   // WebGL (webgl.js, FR-WEBGL-1), loaded on first use.
@@ -892,7 +900,7 @@
         // A WebGL canvas's surface exists from the start (the host made it).
         registerSurface: (c) => surfaces.set(c, canvasSize(c)),
       });
-      for (const [k, v] of Object.entries(webglApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+      for (const [k, v] of Object.entries(webglApi.globals)) define(k, { value: v, writable: true, configurable: true, enumerable: false });
     }
     return webglApi;
   }
@@ -900,7 +908,7 @@
     for (const k of ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLObject', 'WebGLBuffer', 'WebGLFramebuffer', 'WebGLProgram', 'WebGLRenderbuffer',
       'WebGLShader', 'WebGLTexture', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLVertexArrayObject', 'WebGLQuery',
       'WebGLSampler', 'WebGLSync', 'WebGLTransformFeedback', 'WebGLContextEvent']) {
-      Object.defineProperty(g, k, {
+      define(k, {
         configurable: true, enumerable: false,
         get() { return webgl().globals[k]; },
         set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },
@@ -917,14 +925,14 @@
         H, g, domError, nid, canvasSize, sourceOf, bytesToStr, strToBytes, addTimer,
         registerSurface: (c) => surfaces.set(c, canvasSize(c)),
       });
-      for (const [k, v] of Object.entries(webgpuApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+      for (const [k, v] of Object.entries(webgpuApi.globals)) define(k, { value: v, writable: true, configurable: true, enumerable: false });
     }
     return webgpuApi;
   }
   const GPU_NAMES = ["GPU", "GPUAdapter", "GPUAdapterInfo", "GPUBindGroup", "GPUBindGroupLayout", "GPUBuffer", "GPUBufferUsage", "GPUCanvasContext", "GPUColorWrite", "GPUCommandBuffer", "GPUCommandEncoder", "GPUCompilationInfo", "GPUCompilationMessage", "GPUComputePassEncoder", "GPUComputePipeline", "GPUDevice", "GPUDeviceLostInfo", "GPUError", "GPUExternalTexture", "GPUInternalError", "GPUMapMode", "GPUOutOfMemoryError", "GPUPipelineError", "GPUPipelineLayout", "GPUQuerySet", "GPUQueue", "GPURenderBundle", "GPURenderBundleEncoder", "GPURenderPassEncoder", "GPURenderPipeline", "GPUSampler", "GPUShaderModule", "GPUShaderStage", "GPUSupportedFeatures", "GPUSupportedLimits", "GPUTexture", "GPUTextureUsage", "GPUTextureView", "GPUUncapturedErrorEvent", "GPUValidationError"];
   if (g.HTMLCanvasElement) {
     for (const k of GPU_NAMES) {
-      Object.defineProperty(g, k, {
+      define(k, {
         configurable: true, enumerable: false,
         get() { return webgpu().globals[k]; },
         set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },
@@ -949,9 +957,9 @@
       }
       const c = contexts.get(canvas);
       if (c) {
-        c.__s = freshState(); c.__stack = []; c.__p = new PathData();
+        c[$$s] = freshState(); c[$$stack] = []; c[$$p] = new PathData();
         surfaces.delete(canvas);
-        surfaceOf(canvas, !c.__attrs.alpha);
+        surfaceOf(canvas, !c[$$attrs].alpha);
       } else if (surfaces.has(canvas)) {
         surfaces.delete(canvas);
         surfaceOf(canvas);

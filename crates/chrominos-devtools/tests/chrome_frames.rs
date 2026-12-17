@@ -208,6 +208,36 @@ fn the_frame_probe_answers_are_chromes() {
     }
 }
 
+/// The probes of the third sweep (ADR-0070): `srcdoc` and `javascript:`
+/// URL frames (`srcdoc.html`), uncaught errors' positions and stacks
+/// (`errors.html`), the incumbent window of messages (`incumbent.html`),
+/// the window's own properties (`winprops.html`), media queries and user
+/// activation (`activation.html`). Each is recorded on its own with
+/// `CHROMINOS_RECORD=<probe>` (or `1` for all).
+#[test]
+fn the_third_sweep_probe_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = serve(dir.clone());
+    let record = std::env::var("CHROMINOS_RECORD").ok();
+    for probe in ["srcdoc", "errors", "incumbent", "globals", "winprops", "names", "resolution", "activation", "reflect", "dommisc"] {
+        if !dir.join(format!("{probe}.html")).exists() {
+            continue;
+        }
+        let answers = chrome_answers(&exe, site, probe);
+        let expected_file = dir.join(format!("{probe}.chrome.txt"));
+        if record.as_deref().is_some_and(|r| r == "1" || r == probe) {
+            std::fs::write(&expected_file, format!("{answers}\n")).unwrap();
+            continue;
+        }
+        let recorded = std::fs::read_to_string(&expected_file).unwrap();
+        assert_eq!(recorded.trim_end(), answers.trim_end(), "Chrome's answers differ from {probe}.chrome.txt (CHROMINOS_RECORD={probe} records them)");
+    }
+}
+
 #[path = "../../chrominos-engine/tests/frames/server.rs"]
 mod nav_server;
 
@@ -356,4 +386,37 @@ fn the_frame_scroll_probe_answers_are_chromes() {
         return;
     }
     assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from scroll.chrome.txt");
+}
+
+/// User activation and `Sec-Fetch-User` (`gesture.html`): a click on each
+/// of its ten targets in turn. Chrome's answers are in
+/// `gesture.chrome.txt`.
+#[test]
+fn the_user_activation_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let drive = |tab: &Tab| {
+        for step in 0..10 {
+            let title = if step == 0 { "ready".to_owned() } else { format!("step{step}") };
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while tab.eval("document.title") != title {
+                assert!(Instant::now() < deadline, "{title} did not come: {}", tab.eval("document.getElementById('out').textContent"));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for t in ["mousePressed", "mouseReleased"] {
+                tab.call("Input.dispatchMouseEvent", json!({"type": t, "x": 50, "y": 20 + 40 * step, "button": "left", "clickCount": 1}));
+            }
+        }
+    };
+    let answers = site.normalize(&chrome_answers_driven(&exe, site.port, "gesture", Some(&drive)));
+    let file = dir.join("gesture.chrome.txt");
+    if std::env::var("CHROMINOS_RECORD").is_ok_and(|r| r == "1" || r == "gesture") {
+        std::fs::write(&file, format!("{answers}\n")).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from gesture.chrome.txt");
 }

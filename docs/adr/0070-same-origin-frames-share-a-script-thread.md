@@ -374,21 +374,60 @@ no image sizes but those script decoded; a frame's parser does not wait for the 
 external scripts are fetched when reached, one at a time); a form or
 `location` change in a blank frame's window navigates the tab or
 nothing; blank frames are not painted (phase 3); a frame that navigates
-across origins is not moved between sessions (phase 3); the incumbent
-window is the realm last entered, not the caller's (a frame's
-`parent.postMessage` from code the parent called gives the parent as
-`source`; V8's API has no incumbent context, and its stack censors
-`this` below strict frames). From the sweep (`<probe>.gaps.txt`):
-`srcdoc` frames and `javascript:` URL frames are not loaded (an
-`about:blank` window, no `load`); stacks include the prelude's frames
-and an uncaught error's `colno` is the `Error`'s construction, not the
-`throw`; the window's own keys are not in Chrome's order and indexed
-frame properties are not own names; `__` hooks the embedder calls and
-other objects' `__x` internals are visible; many interfaces and members
-Chrome has are missing; `(resolution)` media queries do not match;
-`Sec-Fetch-User` is sent for script navigations (no user activation is
-tracked); a cross-realm getter call on another window and
-`Object.setPrototypeOf` on a WindowProxy are not refused.
+across origins is not moved between sessions (phase 3).
+
+### The sweep's gaps closed
+* **`srcdoc` and `javascript:` frames** are documents of the page: a
+  `srcdoc` document (`about:srcdoc`) takes its parent's origin and base
+  URL; a `javascript:` URL runs in the frame's window, and a string it
+  gives becomes the frame's document.
+* **Errors**: an uncaught error's line and column are the `throw`'s, and
+  the prelude's frames are cut from `stack`.
+* **Incumbent window**: `postMessage`'s `source` is the window whose code
+  called it, not the realm last entered.
+* **The window is a native class** (V8): its global is made from a
+  `FunctionTemplate` named `Window` with an immutable prototype and an
+  interceptor for child frames, so `0`, `1`... are own, read-only
+  properties. At the end of the prelude the own properties are put in
+  Chrome's order (a recorded list). Canvas, WebGL and WebGPU interfaces
+  stay lazy, as lazy data properties.
+* **Hooks are hidden**: the functions the embedder calls (`__name`) are
+  in an object kept on the Rust side; `eval_hook` compiles its call with
+  that object as a context extension. Internal fields are
+  `Symbol.for('chrominos...')` symbols, which the realms share.
+* **Receivers**: a getter or method called on what is not its interface's
+  object throws `Illegal invocation`, over realms too; a cross-origin
+  window gives only the properties of HTML §7.2.1.3 and refuses the rest
+  with Chrome's `SecurityError`s.
+* **User activation** (HTML §6.4): a press or a key (not Escape)
+  activates every same-origin window of the page for 5 s; opening a
+  window uses it up. The engine keeps its own time of the last use, and a
+  navigation started within it is the user's: `Sec-Fetch-User: ?1`, else
+  the header is absent.
+* `resolution` and `-webkit-device-pixel-ratio` media features.
+
+* **`<iframe sandbox>`** (HTML §7.1.5, `sandbox.html`): a document's
+  flags are its `<iframe>`'s when it is loaded, added to its parent
+  document's, and stay with it when the attribute changes. Without
+  `allow-scripts` nothing runs in it, whoever inserts it. Without
+  `allow-same-origin` its origin is opaque: it gets a thread of its own
+  and the cross-origin proxy both ways, has no storage or cookies, and
+  its requests come from `null`. Without `allow-forms`, `allow-popups` or
+  `allow-top-navigation` those do nothing, or throw as Chrome's do.
+  Left: the CSP `sandbox` directive, `allow-modals`, `allow-downloads`,
+  and the `SameSite=None` cookies Chrome would send with an opaque
+  document's credentialed requests (`SameSite` is not kept).
+* A worker made by a same-origin frame's window gets its messages there,
+  and what a frame on its own thread posts right before it navigates
+  still arrives.
+
+**Left:** `navigation` and `styleMedia` are missing from the window's
+keys; strict-mode stores on `window[0]` do not throw (rusty_v8 reports
+sloppy mode to interceptors always); `Window.prototype`,
+`EventTarget.prototype` and `location` can have their prototype set; one
+stack line differs for a callback run by `Array.prototype.forEach`.
+Interfaces and members still missing are listed by specification in the
+SRS (§6, item 6.7.9).
 
 ## Consequences
 * Same-origin frames no longer run in parallel with their parent: a slow
@@ -399,6 +438,7 @@ tracked); a cross-realm getter call on another window and
 * Cross-origin frames are unchanged.
 * Same-origin access works on V8 only; QuickJS builds keep the old
   isolation until QuickJS is removed.
-* Each same-origin frame window costs a prelude boot (5–10 ms) when
+* Each same-origin frame window costs a prelude boot (about 17 ms on the
+  2026-12-16 measure, 15 ms before the sweep's gaps were closed) when
   script first reaches it; a page may hold 64 live realms, after which a
   blank frame gets the step-1 stand-in.

@@ -102,6 +102,12 @@ mod tests {
             }
         });
         assert!(peak.load(std::sync::atomic::Ordering::Relaxed) <= max_decodes());
-        assert_eq!(*RUNNING.0.lock().unwrap(), 0, "every turn was given back");
+        // Other tests decode at the same time: theirs end soon, a turn not
+        // given back never does.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *RUNNING.0.lock().unwrap() != 0 {
+            assert!(std::time::Instant::now() < end, "every turn was given back");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }

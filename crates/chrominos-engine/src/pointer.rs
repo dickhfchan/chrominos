@@ -76,6 +76,7 @@ impl Page {
             return self.devtools_pick(x, y);
         }
         self.settle_scripts();
+        self.activated_at = Some(std::time::Instant::now());
         if !self.frames.is_empty() {
             self.trace_press(x, y);
         }

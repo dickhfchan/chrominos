@@ -466,10 +466,10 @@ fn window_open_opens_windows_as_chromes() {
         }
         for r in requests {
             match r {
-                PopupRequest::Open { id, url, referrer } => tabs.push(Page::load_popup(&url, id, referrer.as_ref(), vp).unwrap()),
-                PopupRequest::Navigate { id, url, referrer } => {
+                PopupRequest::Open { id, url, referrer, activated } => tabs.push(Page::load_popup(&url, id, referrer.as_ref(), activated, vp).unwrap()),
+                PopupRequest::Navigate { id, url, referrer, activated } => {
                     if let Some(t) = tabs.iter_mut().find(|t| t.popup_id() == Some(id)) {
-                        *t = Page::load_popup(&url, id, referrer.as_ref(), vp).unwrap();
+                        *t = Page::load_popup(&url, id, referrer.as_ref(), activated, vp).unwrap();
                     }
                 }
                 PopupRequest::Close { id } => {
@@ -688,4 +688,194 @@ fn frame_events_and_errors_are_chromes() {
         return;
     }
     check_probe("events", &[]);
+}
+
+/// `<iframe sandbox>` (`sandbox.html`, HTML §7.1.5): what the parent
+/// reaches in the frame and what the frame may do, by the sandbox's tokens
+/// (Chrome's lines in `sandbox.chrome.txt`).
+#[test]
+fn sandboxed_frames_are_kept_apart_as_chrome_does() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("sandbox", &[]);
+}
+
+/// `srcdoc` frames and `javascript:` URL frames (`srcdoc.html`, HTML
+/// §4.8.5, §7.4.6): in markup and made by script, `srcdoc` winning over
+/// `src` and loading again when changed, nested, with scripts and errors;
+/// a `javascript:` URL's string result as the frame's document (Chrome's
+/// lines in `srcdoc.chrome.txt`).
+#[test]
+fn srcdoc_and_javascript_url_frames_are_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("srcdoc", &[]);
+}
+
+/// Uncaught errors and stacks (`errors.html`): `ErrorEvent`'s place is
+/// the `throw`'s (timers, listeners, handlers, microtasks, observers,
+/// values that are not errors, errors from the platform's functions), and
+/// stacks hold the page's frames only, also for a page's
+/// `Error.prepareStackTrace` (Chrome's lines in `errors.chrome.txt`).
+#[test]
+fn uncaught_errors_and_stacks_are_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("errors", &[]);
+}
+
+/// The incumbent window (`incumbent.html`): a message's `source` is the
+/// window of the script that called `postMessage`, through functions of
+/// one realm called by another's, `call`, `bind`, timers and microtasks
+/// (Chrome's lines in `incumbent.chrome.txt`).
+#[test]
+fn a_messages_source_is_the_incumbent_window() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("incumbent", &[]);
+}
+
+/// `globals.html`'s lines: `owner=name:kind name:kind…`, by owner.
+fn names_by_owner(text: &str) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(owner, names)| (owner.to_owned(), names.split(' ').filter_map(|n| n.rsplit_once(':')).map(|(n, k)| (n.to_owned(), k.to_owned())).collect()))
+        .collect()
+}
+
+/// The window's names and every interface's members (`globals.html`): those
+/// Chrome has and we do not are exactly `globals.missing.txt`'s (`owner:
+/// names`; `+name` is one only we have, `name:kind` one of another kind,
+/// as `globals.html` writes kinds), so a name lost, or one added without
+/// Chrome having it, shows. `CHROMINOS_PROBE_GAPS=1` rewrites the list.
+#[test]
+fn the_names_a_page_finds_are_chromes_but_for_a_known_list() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let want = names_by_owner(&std::fs::read_to_string(dir.join("globals.chrome.txt")).unwrap());
+    let got = probe_output(dir.clone(), "globals.html");
+    if let Some(to) = std::env::var_os("CHROMINOS_PROBE_OUT") {
+        let _ = std::fs::write(Path::new(&to).join("globals.txt"), &got);
+    }
+    let have = names_by_owner(&got);
+    let mut list = String::new();
+    for (owner, names) in &want {
+        let Some(ours) = have.get(owner) else { continue }; // the window's line says the interface is missing
+        let mut differ: Vec<String> = names
+            .iter()
+            .filter_map(|(n, kind)| match ours.get(n) {
+                None => Some(n.clone()),
+                Some(k) if k != kind => Some(format!("{n}:{k}")),
+                Some(_) => None,
+            })
+            .collect();
+        differ.extend(ours.keys().filter(|n| !names.contains_key(*n)).map(|n| format!("+{n}")));
+        if !differ.is_empty() {
+            list.push_str(&format!("{owner}: {}\n", differ.join(" ")));
+        }
+    }
+    let file = dir.join("globals.missing.txt");
+    if std::env::var_os("CHROMINOS_PROBE_GAPS").is_some() {
+        std::fs::write(&file, &list).unwrap();
+    }
+    let known = std::fs::read_to_string(&file).unwrap_or_default();
+    let changed: Vec<&str> = list.lines().filter(|l| !known.lines().any(|k| k == *l)).chain(known.lines().filter(|k| !list.lines().any(|l| l == *k))).collect();
+    assert!(changed.is_empty(), "not as globals.missing.txt says:\n{}", changed.join("\n"));
+}
+
+/// The window's own names come in Chrome's order (`names.html`).
+#[test]
+fn the_windows_names_are_in_chromes_order() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let want = std::fs::read_to_string(dir.join("names.chrome.txt")).unwrap();
+    let got = probe_output(dir, "names.html");
+    let ours: Vec<&str> = got.lines().filter(|l| want.lines().any(|w| w == *l)).collect();
+    let theirs: Vec<&str> = want.lines().filter(|w| ours.contains(w)).collect();
+    assert!(ours.len() > 400, "{} names", ours.len());
+    assert_eq!(ours, theirs);
+}
+
+/// The window's own properties (`winprops.html`): key order, child
+/// windows by index, the immutable prototype, and attributes and
+/// operations on another window or a wrong receiver (Chrome's lines in
+/// `winprops.chrome.txt`).
+#[test]
+fn window_properties_are_chromes() {
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    check_probe("winprops", &[]);
+}
+
+/// Media queries on the device's resolution, and ranges
+/// (`resolution.html`), in `matchMedia` and in sheets.
+#[test]
+fn resolution_media_queries_are_chromes() {
+    check_probe("resolution", &[]);
+}
+
+/// `navigator.userActivation` before any input (`activation.html`).
+#[test]
+fn user_activation_is_chromes() {
+    check_probe("activation", &[]);
+}
+
+/// User activation and `Sec-Fetch-User` (`gesture.html`): a press and
+/// release on each of its ten targets in turn, the windows opened loaded
+/// as the shell does. Chrome's lines are in `gesture.chrome.txt`.
+#[test]
+fn user_activation_and_its_header_are_chromes() {
+    use chrominos_js::popup::PopupRequest;
+    if !chrominos_js::same_origin_frames() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let url = Url::parse(&format!("http://127.0.0.1:{}/gesture.html", site.port)).unwrap();
+    let vp = Viewport::new(1200, 774);
+    let mut page = Page::load(&url, vp).unwrap();
+    let end = Instant::now() + Duration::from_secs(40);
+    let mut step = 0u8;
+    while page.title() != "done" && Instant::now() < end {
+        page.poll_scripts();
+        if page.title() == if step == 0 { "ready".to_owned() } else { format!("step{step}") } {
+            let y = 20.0 + 40.0 * f32::from(step);
+            page.pointer_down(50.0, y);
+            page.pointer_up(50.0, y);
+            step += 1;
+        }
+        for r in page.take_popup_requests() {
+            if let PopupRequest::Open { id, url, referrer, activated } = r {
+                Page::load_popup(&url, id, referrer.as_ref(), activated, vp).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    let want = std::fs::read_to_string(dir.join("gesture.chrome.txt")).unwrap();
+    compare_probe("gesture", &want, &site.normalize(&doc.text_content(out)), &[]);
+}
+
+/// The IDL attributes that reflect content attributes (`reflect.html`).
+#[test]
+fn reflected_attributes_are_chromes() {
+    check_probe("reflect", &[]);
+}
+
+/// XPath, `XMLSerializer`, static ranges, rectangle lists, quads,
+/// doctypes, `DOMException` and an input's number and date values
+/// (`dommisc.html`).
+#[test]
+fn dom_and_form_interfaces_are_chromes() {
+    check_probe("dommisc", &[]);
 }

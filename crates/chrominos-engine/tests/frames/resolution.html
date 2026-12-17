@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<!-- `resolution` and `-webkit-device-pixel-ratio` media features (Media
+     Queries 4 §6.1) at one device pixel per CSS pixel, in matchMedia and
+     in sheets, and range queries. Chrome's lines are
+     resolution.chrome.txt. -->
+<html><head><title>resolution</title></head><body><pre id="out"></pre><p id=p>x</p>
+<script>
+const out = ['dpr=' + devicePixelRatio];
+const style = document.createElement('style');
+document.head.appendChild(style);
+for (const q of ['(resolution: 1dppx)', '(resolution: 1x)', '(resolution: 96dpi)', '(resolution: 2dppx)', '(resolution: 37.795dpcm)', '(resolution)',
+  '(min-resolution: 1dppx)', '(min-resolution: 1.5dppx)', '(max-resolution: 1.5dppx)', '(max-resolution: 0.5x)', '(min-resolution: 144dpi)',
+  '(min-resolution: 96dpi)', '(max-resolution: 95dpi)', '(resolution >= 1x)', '(resolution > 1x)', '(resolution < 2x)', '(resolution = 1dppx)',
+  '(1x <= resolution <= 2x)', '(1x < resolution)', '(2x > resolution)', '(resolution: 1)', '(resolution: 1px)', '(resolution: -1x)', '(min-resolution: 0x)',
+  '(-webkit-device-pixel-ratio: 1)', '(-webkit-min-device-pixel-ratio: 1)', '(-webkit-min-device-pixel-ratio: 1.5)', '(-webkit-max-device-pixel-ratio: 1.5)',
+  '(-webkit-device-pixel-ratio)', '(-webkit-min-device-pixel-ratio: 1x)', '(min-device-pixel-ratio: 1)',
+  '(-webkit-min-device-pixel-ratio: 1.5), (min-resolution: 144dpi)', 'only screen and (-webkit-min-device-pixel-ratio: 2)', 'not all and (min-resolution: 2x)',
+  '(100px <= width <= 5000px)', '(100px <= width < 200px)', '(5000px >= width >= 100px)', '(100px < height)', '(5000px < width)', '(100px <= width >= 5000px)']) {
+  style.textContent = '#p { order: 0 } @media ' + q + ' { #p { order: 1 } }';
+  out.push(q.replace(/=/g, '~') + '=' + matchMedia(q).matches + ',' + getComputedStyle(document.getElementById('p')).order);
+}
+document.getElementById('out').textContent = out.join('\n');
+document.title = 'done';
+</script>
+</body></html>

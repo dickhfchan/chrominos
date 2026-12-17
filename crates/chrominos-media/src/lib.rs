@@ -16,6 +16,7 @@
 
 mod audio;
 mod demux;
+mod file;
 mod mse;
 mod output;
 #[cfg(not(target_os = "macos"))]
@@ -110,7 +111,7 @@ impl Frame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     /// `readyState`: 0 nothing, 1 metadata, 2 the current frame, 4 enough
-    /// to play through (the whole file is here).
+    /// to play through.
     pub ready_state: u8,
     /// `currentTime`, seconds.
     pub time: f64,
@@ -177,6 +178,10 @@ struct State {
     seek_gen: u64,
     seek_to: f64,
     stop: bool,
+    /// The sound due now has not arrived.
+    starved: bool,
+    /// Where a file's samples are, for `buffered`.
+    spans: Arc<Vec<demux::Span>>,
     /// `volume`, 0 to 1.
     volume: f32,
     /// `muted`: players start muted until script says otherwise.
@@ -186,7 +191,7 @@ struct State {
 impl State {
     /// Whether the frame for the current position is decoded.
     fn ready(&self) -> bool {
-        self.duration.is_some() && (!self.has_video || (!self.frames.is_empty() && (self.eof || self.complete_until > micros(self.time()))))
+        self.duration.is_some() && !self.starved && (!self.has_video || (!self.frames.is_empty() && (self.eof || self.complete_until > micros(self.time()))))
     }
 
     /// The media time now, without side effects.
@@ -250,12 +255,11 @@ impl State {
         if self.duration.is_none() {
             0
         } else if !self.has_video {
-            // Sound decodes far faster than it plays, from a file that is
-            // all here.
-            4
+            // Sound decodes far faster than it plays.
+            if self.starved { 2 } else { 4 }
         } else if self.frame_key().is_none() || self.seeking() {
             1
-        } else if self.eof || self.frames.range(micros(self.time())..).count() >= 2 {
+        } else if !self.starved && (self.eof || self.frames.range(micros(self.time())..).count() >= 2) {
             4
         } else {
             2
@@ -282,17 +286,22 @@ struct Player {
     sized: Option<(u32, u32)>,
     /// The buffers of a player fed by a `MediaSource` (FR-MEDIA-4).
     source: Option<Arc<Mutex<mse::Store>>>,
+    /// The file played, unless a `MediaSource` feeds the player.
+    file: Option<file::File>,
 }
 
 impl Player {
-    /// A player for `url`; `audible` lets it open the sound output.
-    fn open(url: Url, autoplay: bool, looping: bool, audible: bool) -> Self {
+    /// A player for `url`, fetched for `page`; `audible` lets it open the
+    /// sound output.
+    fn open(url: Url, page: Option<Url>, autoplay: bool, looping: bool, audible: bool) -> Self {
         let state = State { playing: autoplay, looping, volume: 1.0, muted: true, ..State::default() };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let worker = Arc::clone(&shared);
-        let u = url.clone();
-        let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || decode_loop(&u, &worker, audible));
-        Self { url, shared, shown: None, sized: None, source: None }
+        let file = file::File::open(url.clone(), page);
+        file.set_playing(autoplay);
+        let (u, f) = (url.clone(), file.clone());
+        let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || decode_loop(&u, &f, &worker, audible));
+        Self { url, shared, shown: None, sized: None, source: None, file: Some(file) }
     }
 
     /// A player fed by a `MediaSource`'s buffers.
@@ -310,7 +319,7 @@ impl Player {
                 .name("media-sound".into())
                 .spawn(move || mse::sound_loop(&worker, &source, output::Output::open));
         }
-        Self { url: Url::parse("about:mediasource").expect("a valid URL"), shared, shown: None, sized: None, source: Some(store) }
+        Self { url: Url::parse("about:mediasource").expect("a valid URL"), shared, shown: None, sized: None, source: Some(store), file: None }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -326,36 +335,36 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.lock().stop = true;
         self.wake();
+        if let Some(f) = &self.file {
+            f.close();
+        }
     }
 }
 
-/// Fetches and demuxes `url`, starts its sound (when `audible`), and
+/// Demuxes `file` (from `url`) as it arrives, starts its sound (when `audible`), and
 /// decodes its picture, keeping [`AHEAD`] frames past the clock, until the
 /// player is dropped.
-fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) {
+fn decode_loop(url: &Url, file: &file::File, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) {
     let (lock, cvar) = &**shared;
     let fail = |msg: String| {
         let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         s.error = Some(msg);
         cvar.notify_all();
     };
-    let bytes = match chrominos_net::fetch(url) {
-        Ok(r) if (200..300).contains(&r.status) || r.status == 0 => r.body,
-        Ok(r) => return fail(format!("HTTP {}", r.status)),
-        Err(e) => return fail(format!("network error: {e}")),
-    };
-    let video = match demux::Track::open(bytes.clone()) {
+    // A file that could not be fetched says so, whatever was read of it.
+    let reason = |e: String| file.error().unwrap_or(e);
+    let video = match demux::Track::open(file) {
         Ok(t) => t,
-        Err(e) => return fail(e),
+        Err(e) => return fail(reason(e)),
     };
     // A damaged sound track leaves the picture playing.
-    let sound = match audio::AudioTrack::open(bytes) {
+    let sound = match audio::AudioTrack::open(file) {
         Ok(t) => t,
         Err(e) if video.is_some() => {
             eprintln!("[media] {url}: no sound: {e}");
             None
         }
-        Err(e) => return fail(e),
+        Err(e) => return fail(reason(e)),
     };
     let sound_duration = sound.as_ref().map(|t| t.duration);
     let Some(mut track) = video else {
@@ -363,11 +372,12 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
         {
             let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             s.duration = Some(sound.duration);
+            s.spans = Arc::new(sound.spans());
             s.run_clock();
             cvar.notify_all();
         }
         if audible {
-            sound_loop(sound, shared, output::Output::open);
+            sound_loop(sound, file, shared, output::Output::open);
         }
         return;
     };
@@ -379,19 +389,20 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
         {
             let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             s.has_video = true;
+            s.spans = Arc::new(track.spans());
             // The longer track sets the duration, as in Chrome.
             (s.width, s.height, s.duration) =
                 (track.width, track.height, Some(sound_duration.map_or(track.duration, |d| d.max(track.duration))));
             cvar.notify_all();
         }
         if audible && let Some(sound) = sound {
-            let shared = Arc::clone(shared);
-            let _ = std::thread::Builder::new().name("media-sound".into()).spawn(move || sound_loop(sound, &shared, output::Output::open));
+            let (shared, file) = (Arc::clone(shared), file.clone());
+            let _ = std::thread::Builder::new().name("media-sound".into()).spawn(move || sound_loop(sound, &file, &shared, output::Output::open));
         }
         let mut generation = u64::MAX;
         let mut next = 0usize;
         loop {
-            let (index, data, now) = {
+            let (index, now) = {
                 let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 loop {
                     if s.stop {
@@ -400,6 +411,7 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
                     // Before the seek check: reaching the end of a looping
                     // video seeks back to the start.
                     s.check_end();
+                    file.set_playing(s.playing);
                     if s.seek_gen != generation {
                         generation = s.seek_gen;
                         // OpenH264 holds pictures back for reordering:
@@ -425,8 +437,15 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
                     }
                     s = cvar.wait_timeout(s, Duration::from_millis(15)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
                 }
-                (next, track.data(next), micros(s.time()))
+                (next, micros(s.time()))
             };
+            // Outside the lock: this waits for the network.
+            let data = track.data(index);
+            if data.is_none()
+                && let Some(e) = file.error()
+            {
+                return fail(e);
+            }
             next += 1;
             let sample = track.samples[index].clone();
             // A frame that ends before the position (decoded from the sync
@@ -479,7 +498,7 @@ const SOUND_AHEAD: f64 = 0.5;
 /// clock, and tells the queue the clock and volume, until the player is
 /// dropped. The output (from `open`) opens the first time there is
 /// something to hear.
-fn sound_loop(mut track: audio::AudioTrack, shared: &Arc<(Mutex<State>, Condvar)>, open: impl Fn() -> Result<output::Output, String>) {
+fn sound_loop(mut track: audio::AudioTrack, file: &file::File, shared: &Arc<(Mutex<State>, Condvar)>, open: impl Fn() -> Result<output::Output, String>) {
     let (lock, cvar) = &**shared;
     let mut out: Option<(output::Output, audio::Resampler)> = None;
     let mut failed = false;
@@ -492,6 +511,7 @@ fn sound_loop(mut track: audio::AudioTrack, shared: &Arc<(Mutex<State>, Condvar)
                 return;
             }
             s.check_end();
+            file.set_playing(s.playing);
             (s.started.map(|t| (s.base, t)), if s.muted { 0.0 } else { s.volume }, s.seek_gen, s.time())
         };
         if out.is_none() && !failed && clock.is_some() && gain > 0.0 {
@@ -523,7 +543,14 @@ fn sound_loop(mut track: audio::AudioTrack, shared: &Arc<(Mutex<State>, Condvar)
                 next = track.packet_before(now);
             }
             // Decode outside the queue's lock: the device reads it.
+            let mut starved = false;
             while next < track.len() && o.queue.lock().is_ok_and(|q| q.samples.is_empty() || q.end() < now + SOUND_AHEAD) {
+                // Not here yet: the sound already decoded plays on, then
+                // the clock waits.
+                if !track.request(next) {
+                    starved = o.queue.lock().is_ok_and(|q| q.samples.is_empty() || q.end() <= now + audio::DRIFT);
+                    break;
+                }
                 let decoded = track.decode(next);
                 next += 1;
                 let Some((time, pcm)) = decoded else { continue };
@@ -532,6 +559,12 @@ fn sound_loop(mut track: audio::AudioTrack, shared: &Arc<(Mutex<State>, Condvar)
                     q.start = time;
                 }
                 resampler.push(&pcm, &mut q.samples);
+            }
+            let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if s.starved != starved {
+                s.starved = starved;
+                s.check_end();
+                cvar.notify_all();
             }
         }
         let s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -561,6 +594,8 @@ struct Registry {
     blocking: bool,
     /// Opens nothing (a load's preview paint).
     inert: bool,
+    /// The document the players' files are fetched for.
+    page: Option<Url>,
     /// Players shown through layers ([`Media::set_layered`]).
     layered: std::collections::HashSet<usize>,
 }
@@ -577,6 +612,7 @@ impl Media {
                 pinned: std::collections::HashSet::new(),
                 blocking,
                 inert: false,
+                page: None,
                 layered: std::collections::HashSet::new(),
             })),
         }
@@ -589,6 +625,13 @@ impl Media {
         let m = Self::new(false);
         m.registry().inert = true;
         m
+    }
+
+    /// Fetches the players' files for the document at `page`.
+    #[must_use]
+    pub fn for_page(self, page: Option<Url>) -> Self {
+        self.registry().page = page;
+        self
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -613,7 +656,7 @@ impl Media {
                 Arc::clone(&p.shared)
             }
             _ => {
-                let player = Player::open(url.clone(), autoplay, looping, !r.blocking);
+                let player = Player::open(url.clone(), r.page.clone(), autoplay, looping, !r.blocking);
                 let shared = Arc::clone(&player.shared);
                 r.players.insert(key, player);
                 shared
@@ -704,6 +747,11 @@ impl Media {
     /// `HTMLMediaElement.buffered`: ranges in seconds.
     #[must_use]
     pub fn source_ranges(&self, key: usize, buffer: Option<usize>) -> Vec<(f64, f64)> {
+        let file = self.registry().players.get(&key).and_then(|p| p.file.clone());
+        if let Some(file) = file {
+            let Some((spans, duration)) = self.with(key, |s| (Arc::clone(&s.spans), s.duration)) else { return Vec::new() };
+            return duration.map_or_else(Vec::new, |d| demux::buffered(&spans, &file.parts(), d));
+        }
         self.source(key, |s, _| match buffer {
             Some(b) => s.buffers.get(b).map(mse::Buffer::ranges).unwrap_or_default(),
             None => s.ranges(),
@@ -1053,13 +1101,14 @@ mod tests {
     #[test]
     fn sound_follows_the_clock_through_seeks_and_pauses() {
         let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/tone-aac.m4a")).unwrap();
-        let track = audio::AudioTrack::open(bytes).unwrap().unwrap();
+        let file = file::File::whole(bytes);
+        let track = audio::AudioTrack::open(&file).unwrap().unwrap();
         let state = State { duration: Some(track.duration), volume: 1.0, muted: false, ..State::default() };
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = Arc::clone(&shared);
         std::thread::spawn(move || {
-            sound_loop(track, &worker, move || {
+            sound_loop(track, &file, &worker, move || {
                 let o = output::Output::detached(48000, 2);
                 let _ = tx.send(Arc::clone(&o.queue));
                 Ok(o)
@@ -1160,5 +1209,25 @@ mod tests {
         let m = Media::new(true);
         m.open(1, &Url::parse("file:///nonexistent/clip.mp4").unwrap(), false, false);
         assert!(m.status(1).unwrap().error.is_some());
+    }
+
+    /// A video over HTTP plays from what has arrived, and `buffered` says
+    /// how much that is; one whose file breaks off fails.
+    #[test]
+    fn plays_a_file_over_http() {
+        let bytes = std::fs::read(clip().to_file_path().unwrap()).unwrap();
+        let (url, log) = file::tests::serve(bytes, true);
+        let m = Media::new(true);
+        m.open(1, &url, false, false);
+        let s = m.status(1).unwrap();
+        assert_eq!((s.width, s.height, s.error), (320, 240, None));
+        assert_eq!(frame_number(&m.frame(1).unwrap()), 0);
+        m.seek(1, 1.5);
+        assert_eq!(frame_number(&m.frame(1).unwrap()), 45);
+        assert_eq!(m.source_ranges(1, None), [(0.0, 2.0)]);
+        assert_eq!(log.lock().unwrap()[0].0, "bytes=0-");
+        let (url, _) = file::tests::serve(b"not a video".repeat(9), true);
+        m.open(2, &url, false, false);
+        assert!(m.status(2).unwrap().error.unwrap().starts_with("not an MP4 file"));
     }
 }

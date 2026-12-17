@@ -228,6 +228,7 @@ impl Page {
     /// Applies an editing key to the focused text control.
     pub fn edit(&mut self, key: EditKey) -> PageAction {
         self.settle_scripts();
+        self.activated_at = Some(std::time::Instant::now());
         if let Some(action) = self.edit_frame(key.clone()) {
             return action;
         }
@@ -567,7 +568,16 @@ impl Page {
         }
         let mut scrolled = !outcome.scrolls.is_empty();
         self.outbox.extend(outcome.messages.iter().cloned());
-        self.popup_requests.extend(outcome.popups.iter().cloned());
+        if !outcome.popups.is_empty() {
+            let active = self.user_active();
+            self.popup_requests.extend(outcome.popups.iter().cloned().map(|mut p| {
+                p.set_activated(active);
+                p
+            }));
+            if outcome.popups.iter().any(|p| matches!(p, chrominos_js::popup::PopupRequest::Open { .. })) {
+                self.activated_at = None;
+            }
+        }
         self.apply_names(outcome.names.clone());
         if let Some(u) = outcome.url.clone() {
             self.url = Some(u); // history.pushState(): same document, new URL
@@ -916,6 +926,10 @@ impl Page {
 
     pub(crate) fn submit(&mut self, control: NodeId, submitter: Option<NodeId>) -> Option<PageAction> {
         let form = self.form_of(control)?;
+        let from = self.held_frame_of(form);
+        if self.sandbox_from(from).no_forms {
+            return None;
+        }
         let fel = self.element(form);
         let method = submitter
             .and_then(|s| self.element(s).attr("formmethod"))

@@ -94,6 +94,13 @@ pub(crate) fn offline() -> bool {
     replay_dir().is_some() || *OFFLINE.get_or_init(|| flag("CHROMINOS_OFFLINE"))
 }
 
+/// Whether responses are replayed or recorded, whole, rather than only
+/// taken from the network.
+#[must_use]
+pub fn active() -> bool {
+    offline() || recording()
+}
+
 pub(crate) fn recording() -> bool {
     static RECORD: OnceLock<bool> = OnceLock::new();
     *RECORD.get_or_init(|| flag("CHROMINOS_RECORD"))

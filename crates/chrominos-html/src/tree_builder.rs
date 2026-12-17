@@ -394,10 +394,10 @@ impl TreeBuilder {
 
     fn process(&mut self, tok: Token) {
         match tok {
-            Token::Doctype { name } => {
+            Token::Doctype { name, public_id, system_id } => {
                 if self.html.is_none() && !self.saw_doctype {
                     self.saw_doctype = name == "html";
-                    let dt = self.doc.create_doctype(&name);
+                    let dt = self.doc.create_doctype(&name, &public_id, &system_id);
                     self.doc.append_child(self.doc_root(), dt);
                 }
             }

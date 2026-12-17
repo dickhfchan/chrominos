@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<!-- FR-JS-*: uncaught errors are reported where they were thrown (HTML
+     §8.1.4.6 "report an exception": ErrorEvent filename, lineno, colno
+     from the throw), and stacks hold the page's frames only (V8's stack
+     trace API, with a page's Error.prepareStackTrace). Chrome's lines
+     are errors.chrome.txt. -->
+<html><head><title>errors</title></head><body><pre id="out"></pre>
+<script>
+var early = [];
+window.onerror = (message, filename, lineno, colno, error) => {
+  early.push([message, String(filename).replace(/127\.0\.0\.1:\d+/g, 'H'), lineno, colno, error === null ? 'null' : typeof error].join('|'));
+  return true;
+};
+</script>
+<script src="errors-ext.js"></script>
+<script>
+  if (true) {   throw new Error('top level'); }
+</script>
+<script>
+  var x = 1;
+  let = ;
+</script>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(name + '=' + v); };
+const clean = (s) => String(s).replace(/127\.0\.0\.1:\d+/g, 'H');
+const seen = [];
+window.onerror = (message, filename, lineno, colno, error) => {
+  seen.push([message, clean(filename), lineno, colno, error === null ? 'null' : typeof error].join('|'));
+  return true;
+};
+const stackOf = (e) => clean(e.stack).split('\n').map((l) => l.trim()).join(' / ');
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+addEventListener('load', async () => {
+  // A timer: the Error is made on one line, thrown on another.
+  setTimeout(() => {
+    const e = new Error('made here');
+      throw e;
+  }, 0);
+  // A listener and a handler.
+  const b = document.createElement('button');
+  b.addEventListener('click', () => { const x = 1;   throw new TypeError('in listener'); });
+  b.onclick = function () {     throw new RangeError('in handler'); };
+  b.addEventListener('click', { handleEvent() {   null.f(); } });
+  b.click();
+  // Not an Error.
+  setTimeout(() => {      throw 'a string'; }, 0);
+  setTimeout(() => {  throw { custom: 1 }; }, 0);
+  // A microtask.
+  queueMicrotask(() => {        throw new Error('in microtask'); });
+  // From an API the page called.
+  setTimeout(() => { document.querySelector('[['); }, 0);
+  setTimeout(() => { document.createElement('1x'); }, 0);
+  // A MutationObserver callback.
+  const mo = new MutationObserver(() => {    throw new Error('in observer'); });
+  mo.observe(document.body, { childList: true });
+  document.body.appendChild(document.createElement('i'));
+  // From the external script's function.
+  setTimeout(() => { extThrow(); }, 0);
+  setTimeout(extThrow, 0);
+  // reportError()
+  setTimeout(() => {   reportError(new Error('reported')); }, 0);
+  await later(100);
+  t('errors', () => seen.join(' ; '));
+  t('errors.early', () => early.join(' ; '));
+  // Stacks.
+  t('stack.listener', () => { let s; const el = document.createElement('div'); el.addEventListener('x', () => { s = new Error('in x').stack; }); el.dispatchEvent(new Event('x')); return clean(s).split('\n').map((l) => l.trim()).join(' / '); });
+  t('stack.timer', () => 'pending');
+  const timerStack = await new Promise((r) => setTimeout(function named() { r(stackOf(new Error('timer'))); }, 0));
+  out[out.length - 1] = 'stack.timer=' + timerStack;
+  t('stack.api', () => { try { document.querySelector('[['); } catch (e) { return stackOf(e); } });
+  t('stack.forEach', () => { let s; document.querySelectorAll('pre').forEach(() => { s = new Error('fe').stack; }); return clean(s).split('\n').map((l) => l.trim()).join(' / '); });
+  t('stack.ext', () => stackOf(extError()));
+  t('stack.captured', () => { const o = {}; Error.captureStackTrace(o); return clean(o.stack).split('\n').map((l) => l.trim()).join(' / '); });
+  t('stack.limit', () => { const was = Error.stackTraceLimit; Error.stackTraceLimit = 1; const s = new Error('l').stack; Error.stackTraceLimit = was; return clean(s).split('\n').length; });
+  // A page's Error.prepareStackTrace sees the page's call sites.
+  t('prepare', () => {
+    Error.prepareStackTrace = (err, sites) => [String(err), sites.length, ...sites.map((s) => [s.getFunctionName(), clean(s.getFileName()), s.getLineNumber(), s.getColumnNumber(), s.isEval(), s.isNative()].join(':'))].join(' | ');
+    let s;
+    const el = document.createElement('div');
+    el.addEventListener('y', function inY() { s = new Error('prep').stack; });
+    el.dispatchEvent(new Event('y'));
+    delete Error.prepareStackTrace;
+    return s;
+  });
+  t('prepare.value', () => { Error.prepareStackTrace = () => 42; const v = new Error('v').stack; delete Error.prepareStackTrace; return [typeof v, v].join(); });
+  t('prepare.read', () => { const f = () => 1; Error.prepareStackTrace = f; const same = Error.prepareStackTrace === f; delete Error.prepareStackTrace; return [same, 'prepareStackTrace' in Error].join(); });
+  t('stack.desc', () => { const d = Object.getOwnPropertyDescriptor(new Error('d'), 'stack'); return d ? [typeof d.get, typeof d.value, d.writable, d.enumerable, d.configurable].join() : 'none'; });
+  show();
+  document.title = 'done';
+});
+const show = () => { document.getElementById('out').textContent = out.join('\n'); };
+</script>
+</body></html>

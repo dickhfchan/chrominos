@@ -126,7 +126,7 @@ pub(crate) struct Host {
     /// How many of them the prelude has run since the count was taken.
     pub(crate) inline_run: usize,
     /// In-flight `fetch()` / `XMLHttpRequest` requests.
-    net: crate::net::Requests,
+    pub(crate) net: crate::net::Requests,
     sockets: crate::websocket::Sockets,
     /// The latest navigation script asked for (performed by the embedder).
     pub navigation: Option<crate::Navigation>,
@@ -159,6 +159,8 @@ pub(crate) struct Host {
     /// Whether the document is in an `<iframe>`.
     pub framed: bool,
     pub parent_origin: Option<String>,
+    /// The current realm's document's sandboxing flags.
+    pub sandbox: crate::Sandbox,
     /// The initial `window.name`.
     pub window_name: String,
     /// `postMessage` calls to other windows, not yet handed over.
@@ -216,13 +218,13 @@ pub(crate) struct Host {
     pub(crate) realm: usize,
     /// For a frame realm whose document is `about:blank`: its URL (the
     /// creator's base URL and origin stay in `base`).
-    doc_url: Option<String>,
+    pub(crate) doc_url: Option<String>,
     /// What a frame realm's `document.write` parser builds, before it is
     /// copied into the frame's document.
     realm_scratch: Option<Document>,
     /// Where inline scripts the parser of a frame realm stopped at are in
     /// their document's source (see `scriptPosition`).
-    script_positions: std::collections::HashMap<NodeId, (u32, u32)>,
+    pub(crate) script_positions: std::collections::HashMap<NodeId, (u32, u32)>,
 }
 
 /// Computed styles read from a layout, by element and property.
@@ -252,6 +254,7 @@ struct RealmFields {
     base_cache: Option<Option<Url>>,
     framed: bool,
     parent_origin: Option<String>,
+    sandbox: crate::Sandbox,
     window_name: String,
     parser: Option<chrominos_html::IncrementalParser>,
     parser_driven: bool,
@@ -275,17 +278,24 @@ impl Host {
         if !name.bytes().any(|b| b.is_ascii_uppercase()) {
             return name.to_owned();
         }
-        let mut svg = self.svg_made.contains(&node);
+        if self.is_svg(node) { name.to_owned() } else { name.to_ascii_lowercase() }
+    }
+
+    /// Whether `node` is an SVG element (see [`Self::attr_name`]).
+    fn is_svg(&self, node: NodeId) -> bool {
+        if self.svg_made.contains(&node) {
+            return true;
+        }
         let mut at = Some(node);
-        while let (false, Some(n)) = (svg, at) {
+        while let Some(n) = at {
             match self.doc.node(n).as_element().map(|e| e.local_name.as_str()) {
-                Some("svg") => svg = true,
-                Some("foreignObject") if n != node => break,
+                Some("svg") => return true,
+                Some("foreignObject") if n != node => return false,
                 _ => {}
             }
             at = self.doc.node(n).parent();
         }
-        if svg { name.to_owned() } else { name.to_ascii_lowercase() }
+        false
     }
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
@@ -325,6 +335,7 @@ impl Host {
             live: false,
             framed: false,
             parent_origin: None,
+            sandbox: crate::Sandbox::default(),
             window_name: String::new(),
             outbox: Vec::new(),
             ctx: 0,
@@ -698,7 +709,11 @@ impl Host {
                 let same = if op == "setAttr" { now == Some(text(2).as_str()) } else { now.is_none() };
                 if same { Reach::Nothing } else { placed(Some(n)) }
             }
-            "setTextContent" | "setInnerHTML" | "remove" | "sheetOverride" => placed(node(0)),
+            // An image loaded for an element outside the document shows
+            // nowhere yet, and giving up one that never arrived (every new
+            // `src` does) changes nothing.
+            "imgDrop" if !node(0).is_some_and(|n| self.canvas.has_image(n.index())) => Reach::Nothing,
+            "setTextContent" | "setInnerHTML" | "remove" | "sheetOverride" | "imgTake" | "imgBytes" | "imgDrop" => placed(node(0)),
             // Moving a node out of the document changes it too.
             "insert" => match (placed(node(0)), placed(node(1))) {
                 (Reach::Detached, Reach::Detached) => Reach::Detached,
@@ -832,6 +847,23 @@ impl Host {
         }
     }
 
+    /// The current document's origin, serialised: `null` when its sandbox
+    /// makes it opaque.
+    pub(crate) fn own_origin(&self) -> String {
+        match &self.base {
+            Some(b) if !self.sandbox.opaque_origin => b.origin().ascii_serialization(),
+            _ => "null".to_owned(),
+        }
+    }
+
+    /// The sandboxing flags of the document `n` is in.
+    fn sandbox_of(&self, n: NodeId) -> crate::Sandbox {
+        match self.realm_of(n) {
+            Some(k) if k != self.realm => self.realms.get(k).and_then(|r| r.stash.as_ref()).map_or(self.sandbox, |f| f.sandbox),
+            _ => self.sandbox,
+        }
+    }
+
     /// Makes realm `k` current: the fields each realm has of its own are
     /// swapped for its (ADR-0070). Realm 0 is the page's.
     pub(crate) fn enter_realm(&mut self, k: usize) {
@@ -844,6 +876,7 @@ impl Host {
             base_cache: self.base_cache.take(),
             framed: self.framed,
             parent_origin: self.parent_origin.take(),
+            sandbox: self.sandbox,
             window_name: std::mem::take(&mut self.window_name),
             parser: self.parser.take(),
             parser_driven: self.parser_driven,
@@ -868,6 +901,7 @@ impl Host {
         self.base_cache = next.base_cache;
         self.framed = next.framed;
         self.parent_origin = next.parent_origin;
+        self.sandbox = next.sandbox;
         self.window_name = next.window_name;
         self.parser = next.parser;
         self.parser_driven = next.parser_driven;
@@ -893,6 +927,9 @@ impl Host {
             self.realms.push(RealmDoc { frame: None, root, stash: None, closed: false, pending: Vec::new() });
         }
         let blank = doc.is_none();
+        // An `about:srcdoc` document inherits its creator's base URL and
+        // origin, as `about:blank` does (HTML §2.4.3, §7.4.6).
+        let inherits = blank || url == "about:srcdoc";
         let root = doc.unwrap_or_else(|| {
             let d = self.doc.create_element(chrominos_dom::INERT_DOCUMENT, Vec::new());
             let html = self.doc.create_element("html", Vec::new());
@@ -904,12 +941,16 @@ impl Host {
             d
         });
         let name = self.doc.node(frame).as_element().and_then(|e| e.attr("name")).unwrap_or_default().to_owned();
-        let parent_origin = self.base.as_ref().map(|b| b.origin().ascii_serialization());
+        let parent_origin = self.base.as_ref().map(|_| self.own_origin());
+        let sandbox = crate::Sandbox::parse(self.doc.node(frame).as_element().and_then(|e| e.attr("sandbox"))).within(self.sandbox);
         let fields = RealmFields {
-            base: if blank { self.base.clone() } else { Url::parse(url).ok() },
-            doc_url: blank.then(|| "about:blank".to_owned()),
+            // (A srcdoc document's fallback base URL is its parent's
+            // document base URL, `<base href>` included.)
+            base: if blank { self.base.clone() } else if inherits { self.doc_base().or_else(|| self.base.clone()) } else { Url::parse(url).ok() },
+            doc_url: inherits.then(|| if blank { "about:blank".to_owned() } else { url.to_owned() }),
             framed: true,
             parent_origin,
+            sandbox,
             window_name: name,
             ..RealmFields::default()
         };
@@ -1049,7 +1090,7 @@ impl Host {
             "fallbackBase" => self.base.as_ref().map_or(HostValue::Null, |b| HostValue::String(b.to_string())),
             // An about:blank frame's origin is its creator's.
             "inheritedOrigin" => match (&self.doc_url, &self.base) {
-                (Some(_), Some(b)) => HostValue::String(b.origin().ascii_serialization()),
+                (Some(_), Some(_)) => HostValue::String(self.own_origin()),
                 _ => HostValue::Null,
             },
             // External scripts inserted into the current frame realm's
@@ -1125,9 +1166,25 @@ impl Host {
             },
             "name" => match self.node(arg(0)).map(|n| &self.doc.node(n).data) {
                 Some(NodeData::Element(e)) => HostValue::String(e.local_name.clone()),
-                Some(NodeData::Doctype { name }) => HostValue::String(name.clone()),
+                Some(NodeData::Doctype { name, .. }) => HostValue::String(name.clone()),
                 _ => HostValue::Null,
             },
+            // doctypeIds(node): a doctype's public and system identifiers.
+            "doctypeIds" => match self.node(arg(0)).map(|n| &self.doc.node(n).data) {
+                Some(NodeData::Doctype { public_id, system_id, .. }) => {
+                    HostValue::Array(vec![HostValue::String(public_id.clone()), HostValue::String(system_id.clone())])
+                }
+                _ => HostValue::Null,
+            },
+            // createDoctype(name, publicId, systemId): a detached doctype.
+            "createDoctype" => {
+                let dt = self.doc.create_doctype(&s(0), &s(1), &s(2));
+                HostValue::Number(f64::from(dt.index() as u32))
+            }
+            // isSvg(node): whether an element is SVG's.
+            "isSvg" => HostValue::Bool(self.node(arg(0)).is_some_and(|n| self.is_svg(n))),
+            // domVersion(): a number that changes with the tree.
+            "domVersion" => HostValue::Number(self.doc.version() as f64),
             "parent" => opt(self.node(arg(0)).and_then(|n| self.doc.node(n).parent())),
             "children" => self.node(arg(0)).map_or(HostValue::Null, |n| ids(self.doc.children(n).collect())),
             // One step in the tree, without the child list: `firstChild`,
@@ -1263,7 +1320,7 @@ impl Host {
             // `<html><head><title>…</title></head><body></body></html>`.
             "createDocument" => {
                 let d = self.doc.create_element(chrominos_dom::INERT_DOCUMENT, Vec::new());
-                let dt = self.doc.create_doctype("html");
+                let dt = self.doc.create_doctype("html", "", "");
                 self.doc.append_child(d, dt);
                 let html = self.doc.create_element("html", Vec::new());
                 self.doc.append_child(d, html);
@@ -1838,6 +1895,33 @@ impl Host {
             "wsClose" => self.sockets.close(args),
             "wsPoll" => self.sockets.poll(args),
             "framed" => HostValue::Bool(self.framed),
+            // The document is sandboxed without `allow-same-origin`.
+            "opaqueOrigin" => HostValue::Bool(self.sandbox.opaque_origin),
+            // navigationBlocked(realm|null, activated): whether the sandbox of
+            // the realm whose script asks (null: this one) keeps it from
+            // navigating this realm's window (null: the tab) (HTML
+            // §7.4.2.1 "allowed by sandboxing to navigate").
+            "navigationBlocked" => {
+                let activated = arg(1).is_some_and(HostValue::truthy);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let by = arg(0).and_then(HostValue::as_number).map(|k| k.max(0.0) as usize);
+                let Some(by) = by.filter(|&k| k != self.realm) else {
+                    return HostValue::Bool(by.is_none() && !self.sandbox.allows_top_navigation(activated));
+                };
+                let Some(s) = self.realms.get(by).and_then(|r| r.stash.as_ref()).map(|f| f.sandbox) else { return HostValue::Bool(false) };
+                // Its frames' windows are its to navigate.
+                let mut up = Some(self.realm);
+                while let Some(k) = up {
+                    if k == by {
+                        return HostValue::Bool(false);
+                    }
+                    up = self.realms.get(k).and_then(|r| r.frame).and_then(|f| self.realm_of(f));
+                }
+                HostValue::Bool(s != crate::Sandbox::default() && (self.realm != 0 || !s.allows_top_navigation(activated)))
+            }
+            // Whether the sandbox of the document the node is in keeps
+            // its scripts from running.
+            "scriptsBlocked" => HostValue::Bool(self.node(arg(0)).is_some_and(|n| self.sandbox_of(n).no_scripts)),
             op if op.starts_with("crypto") => crate::crypto::call(op, args),
             "compress" | "decompress" => crate::compression::call(op, args),
             // Video players (FR-MEDIA-2). Without a player set (a worker,
@@ -2016,6 +2100,9 @@ impl Host {
             // navigable has): url (resolved, or empty), name, noopener,
             // noreferrer. Returns the window's id, null for `noopener`.
             "openPopup" => {
+                if self.sandbox.no_popups {
+                    return HostValue::Null;
+                }
                 let (url, name) = (s(0), s(1));
                 let flag = |i: usize| matches!(args.get(i), Some(HostValue::Bool(true)));
                 let noreferrer = flag(3);
@@ -2027,13 +2114,13 @@ impl Host {
                     && let Some(id) = crate::popup::find(&name)
                 {
                     if let Some(url) = url {
-                        self.popups.push(crate::popup::PopupRequest::Navigate { id, url, referrer });
+                        self.popups.push(crate::popup::PopupRequest::Navigate { id, url, referrer, activated: false });
                     }
                     return if noopener { HostValue::Null } else { HostValue::Number(id as f64) };
                 }
                 let id = crate::popup::open(if named { &name } else { "" }, (!noopener).then_some(self.ctx), !noopener);
                 let url = url.unwrap_or_else(|| Url::parse("about:blank").expect("about:blank"));
-                self.popups.push(crate::popup::PopupRequest::Open { id, url, referrer });
+                self.popups.push(crate::popup::PopupRequest::Open { id, url, referrer, activated: false });
                 if noopener { HostValue::Null } else { HostValue::Number(id as f64) }
             }
             "popupBound" => {
@@ -2061,7 +2148,7 @@ impl Host {
                 if let Ok(url) = Url::parse(&s(1))
                     && !crate::popup::is_closed(id)
                 {
-                    self.popups.push(crate::popup::PopupRequest::Navigate { id, url, referrer: self.base.clone() });
+                    self.popups.push(crate::popup::PopupRequest::Navigate { id, url, referrer: self.base.clone(), activated: false });
                 }
                 HostValue::Undefined
             }
@@ -2216,6 +2303,8 @@ impl Host {
             }
             // canvasSource(): canvas.js, which the prelude loads on first use.
             "canvasSource" => HostValue::String(crate::CANVAS.to_owned()),
+            // xpathSource(): xpath.js, which the prelude loads on first use.
+            "xpathSource" => HostValue::String(crate::XPATH.to_owned()),
             // intlSource(): intl.js, which intl-stub.js loads on first use.
             "intlSource" => HostValue::String(crate::INTL.to_owned()),
             "tzList" => HostValue::Array(jiff::tz::db().available().map(|n| HostValue::String(n.as_str().to_owned())).collect()),
@@ -2233,7 +2322,7 @@ impl Host {
             "postMessage" => {
                 let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
                 let mut target_origin = s(3);
-                let own = self.base.as_ref().map_or_else(|| "null".to_owned(), |b| b.origin().ascii_serialization());
+                let own = self.own_origin();
                 if target_origin == "/" {
                     target_origin.clone_from(&own);
                 }
@@ -2267,9 +2356,9 @@ impl Host {
             }
             // document.cookie (FR-NET-12): the process cookie jar, for the
             // document's URL; HttpOnly cookies stay hidden.
-            "cookieGet" => HostValue::String(self.base.as_ref().map(chrominos_net::cookies::script_cookies).unwrap_or_default()),
+            "cookieGet" => HostValue::String(self.base.as_ref().filter(|_| !self.sandbox.opaque_origin).map(chrominos_net::cookies::script_cookies).unwrap_or_default()),
             "cookieSet" => {
-                if let (Some(b), Some(v)) = (&self.base, args.first()) {
+                if let (Some(b), Some(v), false) = (&self.base, args.first(), self.sandbox.opaque_origin) {
                     chrominos_net::cookies::set_from_script(b, &v.as_str());
                 }
                 HostValue::Undefined
@@ -2473,7 +2562,7 @@ impl Host {
                 }
                 // A cross-origin image fetched without CORS taints a canvas
                 // it is drawn on (HTML §4.12.5.4); data: URLs do not.
-                let page = self.base.as_ref().map(|b| b.origin().ascii_serialization());
+                let page = self.base.as_ref().map(|_| self.own_origin());
                 let tainted = no_cors && resp.url.scheme() != "data" && Some(resp.url.origin().ascii_serialization()) != page;
                 let r = self.canvas.decode_image(node.index(), &resp.body, tainted);
                 // The engine paints the image (FR-JS-15): lay out again.
@@ -2641,6 +2730,9 @@ impl Host {
                 _ => return,
             }
         };
+        if self.sandbox_of(n).no_scripts {
+            return;
+        }
         let scripts: Vec<NodeId> = self.doc.descendants(n).filter(|&d| is_script(&self.doc, d)).collect();
         for sc in scripts {
             let el = self.doc.node(sc).as_element();
@@ -2687,7 +2779,7 @@ fn clone_node(doc: &mut Document, node: NodeId, deep: bool) -> NodeId {
         NodeData::Element(e) => doc.create_foreign_element(&e.local_name, e.attributes),
         NodeData::Text(t) => doc.create_text(&t),
         NodeData::Comment(t) => doc.create_comment(&t),
-        NodeData::Doctype { name } => doc.create_doctype(&name),
+        NodeData::Doctype { name, public_id, system_id } => doc.create_doctype(&name, &public_id, &system_id),
         NodeData::Document => doc.create_element(FRAGMENT, Vec::<Attribute>::new()),
     };
     if deep {
@@ -2750,7 +2842,7 @@ pub(crate) fn serialize(doc: &Document, n: NodeId, out: &mut String) {
         NodeData::Comment(t) => {
             let _ = write!(out, "<!--{t}-->");
         }
-        NodeData::Doctype { name } => {
+        NodeData::Doctype { name, .. } => {
             let _ = write!(out, "<!DOCTYPE {name}>");
         }
         NodeData::Document => {}

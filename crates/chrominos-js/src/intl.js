@@ -677,6 +677,7 @@
 // ---- second part: dates, collation, text services, the namespace ----------
 (function (g) {
   'use strict';
+  const [$$input, $$s] = [Symbol.for('chrominos.input'), Symbol.for('chrominos.s')];
   const C = g.__intlCore;
   delete g.__intlCore;
   const { toOptions, getOpt, getNum, brand, resolveLocale, supportedLocalesOf, canonicalList, canonicalTag, parseTag, tag, hidden, NumberFormat, nfFormat, formatParts, join, toObjects, PluralRules, pluralOf, Locale, CURRENCIES, SIMPLE_UNITS, H } = C;
@@ -1318,13 +1319,13 @@
     return out;
   }
   class Segments {
-    constructor(s, input) { this.__s = s; this.__input = input; }
+    constructor(s, input) { this[$$s] = s; this[$$input] = input; }
     containing(i) {
       i = i === undefined ? 0 : Math.trunc(Number(i)) || 0;
-      if (i < 0 || i >= this.__input.length) return undefined;
-      return segmentList(this.__s, this.__input).find((x) => i >= x.index && i < x.index + x.segment.length);
+      if (i < 0 || i >= this[$$input].length) return undefined;
+      return segmentList(this[$$s], this[$$input]).find((x) => i >= x.index && i < x.index + x.segment.length);
     }
-    [Symbol.iterator]() { return segmentList(this.__s, this.__input)[Symbol.iterator](); }
+    [Symbol.iterator]() { return segmentList(this[$$s], this[$$input])[Symbol.iterator](); }
   }
 
   // ---- Intl.DisplayNames ----------------------------------------------------------------

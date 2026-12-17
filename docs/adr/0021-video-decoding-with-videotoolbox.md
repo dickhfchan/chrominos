@@ -53,3 +53,9 @@ audited exception).
   leads; the sound follows it. Media Source Extensions and other codecs
   are later steps; each new platform call goes in this module or needs its
   own ADR.
+* Files are read on demand (2026-12-16, FR-MEDIA-5): `file.rs` fetches
+  ranges on a thread per player, and the sample tables come from `moov`
+  without reading the samples. Closing a request is what limits it: the
+  network layer reads multiplexed responses up to 32 MB ahead of their
+  consumer (so that one stream cannot stall the connection), so a
+  transfer merely left unread would not stop.

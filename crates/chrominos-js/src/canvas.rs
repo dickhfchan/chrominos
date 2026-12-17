@@ -658,6 +658,11 @@ impl Canvases {
         }
     }
 
+    /// Whether an `<img>` element's image is held.
+    pub(crate) fn has_image(&self, node: usize) -> bool {
+        self.images.contains_key(&node)
+    }
+
     /// Decodes an `<img>` element's image (`imgTake`/`imgBytes`), giving
     /// its natural size.
     pub(crate) fn decode_image(&mut self, node: usize, bytes: &[u8], tainted: bool) -> HostValue {

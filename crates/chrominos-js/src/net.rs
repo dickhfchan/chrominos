@@ -104,6 +104,9 @@ impl Entry {
 /// from its first bytes instead of after its last (ADR-0033).
 #[derive(Default)]
 pub(crate) struct Requests {
+    /// The document has an opaque origin (a sandboxed frame): every
+    /// request is cross-origin, from `null`.
+    pub(crate) opaque_origin: bool,
     next: u32,
     running: HashMap<u32, Entry>,
 }
@@ -174,12 +177,15 @@ impl Requests {
                 .collect(),
             _ => Vec::new(),
         };
-        let page_origin = page_origin(base);
+        let page_origin = page_origin(base.filter(|_| !self.opaque_origin));
         let same_origin = url.origin().ascii_serialization() == page_origin;
         let mode = args.get(5).map(|v| v.as_str().into_owned()).unwrap_or_default();
         let include = mode == "include";
         let credentials = match mode.as_str() {
-            "include" => true,
+            // A document with an opaque origin is cross-site to all, so only
+            // `SameSite=None` cookies would go; which those are is not kept
+            // (see `cookies.rs`), so none do.
+            "include" => !self.opaque_origin,
             "omit" => false,
             // "same-origin", the default (and XHR without withCredentials).
             _ => same_origin,
@@ -198,7 +204,7 @@ impl Requests {
         if let Some(r) = initiator.referrer(&url) {
             headers.push(("referer".into(), r));
         }
-        headers.push(("sec-fetch-site".into(), initiator.site(&url).to_owned()));
+        headers.push(("sec-fetch-site".into(), if self.opaque_origin { "cross-site" } else { initiator.site(&url) }.to_owned()));
         headers.push(("sec-fetch-mode".into(), "cors".into()));
         headers.push(("sec-fetch-dest".into(), "empty".into()));
         let binary = matches!(args.get(4), Some(HostValue::Bool(true)));
@@ -317,7 +323,7 @@ impl Requests {
         let head = e.flow().head.clone()?;
         Some(head.and_then(|h| {
             if !e.no_cors {
-                cors_check(base, &e.url, &h, e.include)?;
+                cors_check(base.filter(|_| !self.opaque_origin), &e.url, &h, e.include)?;
             }
             Ok(h)
         }))
@@ -409,7 +415,7 @@ impl Requests {
         f.end.take().unwrap_or(Ok(()))?;
         resp.body = std::mem::take(&mut f.body);
         if !no_cors {
-            cors_check(base, &url, &resp, include)?;
+            cors_check(base.filter(|_| !self.opaque_origin), &url, &resp, include)?;
         }
         Ok((resp, no_cors))
     }

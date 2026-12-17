@@ -129,6 +129,8 @@ pub enum PopupRequest {
         url: url::Url,
         /// The opener's document, for the request's `Referer`.
         referrer: Option<url::Url>,
+        /// The user's doing (a click within 5 s): `Sec-Fetch-User`.
+        activated: bool,
     },
     /// Navigate window `id`, already open, to `url`.
     Navigate {
@@ -138,10 +140,22 @@ pub enum PopupRequest {
         url: url::Url,
         /// The document that asked.
         referrer: Option<url::Url>,
+        /// As in [`PopupRequest::Open`].
+        activated: bool,
     },
     /// Close window `id` (`close()` by its opener, or by itself).
     Close {
         /// The window.
         id: u64,
     },
+}
+
+impl PopupRequest {
+    /// Says whether the request is the user's doing (the engine knows; the
+    /// scripts' host does not).
+    pub fn set_activated(&mut self, on: bool) {
+        if let Self::Open { activated, .. } | Self::Navigate { activated, .. } = self {
+            *activated = on;
+        }
+    }
 }

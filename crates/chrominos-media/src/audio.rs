@@ -9,7 +9,8 @@
 //! two drift more than [`DRIFT`] apart (after a seek, a stall or a pause).
 
 use std::collections::VecDeque;
-use std::io::Cursor;
+use crate::demux::{Samples, Span};
+use crate::file::File;
 use std::time::Instant;
 use symphonia_core::audio::{Channels, SampleBuffer};
 use symphonia_core::codecs::{CODEC_TYPE_AAC, CodecParameters, Decoder as _, DecoderOptions};
@@ -21,7 +22,7 @@ pub(crate) const DRIFT: f64 = 0.03;
 
 /// An AAC track ready to decode.
 pub(crate) struct AudioTrack {
-    reader: mp4::Mp4Reader<Cursor<Vec<u8>>>,
+    data: Samples,
     id: u32,
     decoder: symphonia_codec_aac::AacDecoder,
     /// Samples per second, as decoded.
@@ -40,9 +41,9 @@ pub(crate) struct AudioTrack {
 
 impl AudioTrack {
     /// The file's first AAC track, or `None` without one.
-    pub fn open(bytes: Vec<u8>) -> Result<Option<Self>, String> {
-        let size = bytes.len() as u64;
-        let mut reader = mp4::Mp4Reader::read_header(Cursor::new(bytes), size).map_err(|e| format!("not an MP4 file: {e}"))?;
+    pub fn open(file: &File) -> Result<Option<Self>, String> {
+        let size = file.size()?;
+        let reader = mp4::Mp4Reader::read_header(file.reader(), size).map_err(|e| format!("not an MP4 file: {e}"))?;
         let movie_timescale = reader.timescale().max(1);
         let Some((id, track)) =
             reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::AAC)).map(|(id, t)| (*id, t))
@@ -77,11 +78,8 @@ impl AudioTrack {
             .and_then(|l| l.entries.iter().find(|e| e.media_time != u64::from(u32::MAX) && e.media_time != u64::MAX))
             .map(|e| (e.media_time, e.segment_duration));
         let start = edit.map_or(0, |(t, _)| i64::try_from(t).unwrap_or(0));
-        let mut packets = Vec::new();
-        for n in 1..=track.sample_count() {
-            let Some(s) = reader.read_sample(id, n).map_err(|e| format!("audio sample {n}: {e}"))? else { break };
-            packets.push((i64::try_from(s.start_time).unwrap_or(i64::MAX), i64::from(s.duration)));
-        }
+        let data = Samples::new(file, reader, id)?;
+        let packets: Vec<(i64, i64)> = data.entries.iter().map(|e| (e.dts, e.duration)).collect();
         let end = packets.last().map_or(0, |(t, d)| t + d);
         #[allow(clippy::cast_precision_loss)]
         let duration = match edit {
@@ -90,7 +88,7 @@ impl AudioTrack {
             Some((_, length)) if length > 0 => length as f64 / f64::from(movie_timescale),
             _ => (end - start).max(0) as f64 / f64::from(timescale),
         };
-        Ok(Some(Self { reader, id, decoder, rate, channels, timescale, start, packets, duration }))
+        Ok(Some(Self { data, id, decoder, rate, channels, timescale, start, packets, duration }))
     }
 
     /// Seconds for a time in track units, relative to the edit's start.
@@ -113,6 +111,17 @@ impl AudioTrack {
         self.packets.len()
     }
 
+    /// Asks for packet `index` without waiting; whether it is here.
+    pub fn request(&self, index: usize) -> bool {
+        self.data.request(index)
+    }
+
+    /// Where each packet's data is and when it plays, for `buffered`.
+    pub fn spans(&self) -> Vec<Span> {
+        let place = |(e, &(t, d)): (&crate::demux::Entry, &(i64, i64))| Span { offset: e.offset, end: e.offset.saturating_add(u64::from(e.size)), from: self.seconds(t), to: self.seconds(t + d) };
+        self.data.entries.iter().zip(&self.packets).map(place).collect()
+    }
+
     /// Forgets the decoder's state, before decoding from a new position.
     pub fn reset(&mut self) {
         self.decoder.reset();
@@ -122,9 +131,8 @@ impl AudioTrack {
     /// samples, interleaved. `None` when the packet is damaged.
     pub fn decode(&mut self, index: usize) -> Option<(f64, Vec<f32>)> {
         let (dts, duration) = *self.packets.get(index)?;
-        let n = u32::try_from(index + 1).ok()?;
-        let sample = self.reader.read_sample(self.id, n).ok().flatten()?;
-        let packet = Packet::new_from_slice(self.id, u64::try_from(dts).unwrap_or(0), u64::try_from(duration).unwrap_or(0), &sample.bytes);
+        let sample = self.data.data(index)?;
+        let packet = Packet::new_from_slice(self.id, u64::try_from(dts).unwrap_or(0), u64::try_from(duration).unwrap_or(0), &sample);
         let decoded = self.decoder.decode(&packet).ok()?;
         let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
         buf.copy_interleaved_ref(decoded);
@@ -291,7 +299,7 @@ mod tests {
     /// second, then 880 Hz, at 0.5 on the left and 0.25 on the right.
     #[test]
     fn decodes_aac_with_the_priming_trimmed() {
-        let mut t = AudioTrack::open(tone()).unwrap().unwrap();
+        let mut t = AudioTrack::open(&File::whole(tone())).unwrap().unwrap();
         assert_eq!((t.rate, t.channels), (44100, 2));
         assert!((t.duration - 2.0).abs() < 1e-3, "{}", t.duration);
         let mut left = Vec::new();
@@ -326,7 +334,7 @@ mod tests {
 
     #[test]
     fn seeking_decodes_cleanly_from_the_packet_before() {
-        let mut t = AudioTrack::open(tone()).unwrap().unwrap();
+        let mut t = AudioTrack::open(&File::whole(tone())).unwrap().unwrap();
         let i = t.packet_before(1.5);
         t.reset();
         let (time, s) = t.decode(i).unwrap();
@@ -418,7 +426,7 @@ mod tests {
             i += 8 + size + (size & 1);
         };
         let theirs: Vec<f32> = data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        let mut t = AudioTrack::open(tone()).unwrap().unwrap();
+        let mut t = AudioTrack::open(&File::whole(tone())).unwrap().unwrap();
         let mut ours = Vec::new();
         let mut first = 0.0;
         for i in 0..t.len() {

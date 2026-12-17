@@ -325,22 +325,22 @@ impl Browser {
     /// Opens window `popup`, which a page opened (`window.open`, a link's
     /// `target`), as a new tab loading `url`, `referrer` the document
     /// that asked.
-    pub fn new_popup_tab(&mut self, popup: u64, url: Url, referrer: Option<Url>) -> LoadRequest {
+    pub fn new_popup_tab(&mut self, popup: u64, url: Url, referrer: Option<Url>, activated: bool) -> LoadRequest {
         let mut req = self.new_tab(url);
         self.tabs[self.active].popup = Some(popup);
         req.popup = Some(popup);
-        req.context = chrominos_engine::NavigationContext { scripted: true, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
+        req.context = chrominos_engine::NavigationContext { scripted: !activated, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
         req
     }
 
     /// Navigates window `popup`'s tab to `url`, if it is open.
-    pub fn navigate_popup(&mut self, popup: u64, url: Url, referrer: Option<Url>) -> Option<LoadRequest> {
+    pub fn navigate_popup(&mut self, popup: u64, url: Url, referrer: Option<Url>, activated: bool) -> Option<LoadRequest> {
         let i = self.tabs.iter().position(|t| t.popup == Some(popup))?;
         let active = self.active;
         self.active = i;
         let mut req = self.navigate(url);
         self.active = active;
-        req.context = chrominos_engine::NavigationContext { scripted: true, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
+        req.context = chrominos_engine::NavigationContext { scripted: !activated, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
         Some(req)
     }
 
@@ -467,18 +467,18 @@ impl Browser {
         active == Some(tab.id) && sy != before
     }
 
-    /// Navigates the active tab as the user asked from its page (a link
-    /// or a form): the page is the navigation's initiator.
+    /// Navigates the active tab as its page asked (a link, a form, a
+    /// script): the page is the navigation's initiator, and the navigation
+    /// the user's if they used the page just before.
     pub fn navigate_from_page(&mut self, url: Url, post: Option<String>) -> LoadRequest {
-        let initiator = self.tabs[self.active].page.as_ref().and_then(|h| {
-            let view = h.view();
-            view.navigation_initiator.clone().or_else(|| view.url.clone())
-        });
+        let view = self.tabs[self.active].page.as_ref().map(PageHost::view);
+        let initiator = view.as_ref().and_then(|v| v.navigation_initiator.clone().or_else(|| v.url.clone()));
+        let active = view.is_some_and(|v| v.user_active);
         let mut req = match post {
             Some(body) => self.navigate_post(url, body),
             None => self.navigate(url),
         };
-        req.context = chrominos_engine::NavigationContext::from_page(initiator.as_ref());
+        req.context = chrominos_engine::NavigationContext { scripted: !active, ..chrominos_engine::NavigationContext::from_page(initiator.as_ref()) };
         req
     }
 

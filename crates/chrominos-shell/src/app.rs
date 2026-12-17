@@ -1077,12 +1077,12 @@ impl App {
         use chrominos_engine::popup::PopupRequest;
         for r in requests {
             match r {
-                PopupRequest::Open { id, url, referrer } => {
-                    let req = self.browser.new_popup_tab(id, url, referrer);
+                PopupRequest::Open { id, url, referrer, activated } => {
+                    let req = self.browser.new_popup_tab(id, url, referrer, activated);
                     self.start(req);
                 }
-                PopupRequest::Navigate { id, url, referrer } => {
-                    if let Some(req) = self.browser.navigate_popup(id, url, referrer) {
+                PopupRequest::Navigate { id, url, referrer, activated } => {
+                    if let Some(req) = self.browser.navigate_popup(id, url, referrer, activated) {
                         self.start(req);
                     }
                 }

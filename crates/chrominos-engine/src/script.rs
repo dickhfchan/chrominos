@@ -29,6 +29,17 @@ thread_local! {
     /// On a frame's loader thread: how deeply the frame is nested (the
     /// page loading knows it is a frame before its own frames start).
     pub(crate) static FRAME_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The sandboxing flags of the document being loaded.
+    pub(crate) static SANDBOX: std::cell::Cell<chrominos_js::Sandbox> = const { std::cell::Cell::new(chrominos_js::Sandbox {
+        no_scripts: false,
+        opaque_origin: false,
+        no_forms: false,
+        no_popups: false,
+        no_top_navigation: false,
+        top_navigation_by_user: false,
+    }) };
+    /// Loading an `about:srcdoc` document.
+    pub(crate) static SRCDOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Loading a document into a window script or a link opened
     /// (`chrominos_js::popup`): its id.
     pub(crate) static POPUP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -102,6 +113,8 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
         popup: POPUP.with(std::cell::Cell::get),
         referrer: DOC_REFERRER.with(|r| r.borrow().clone()),
         parent_origin: FRAME_PARENT.with(|f| f.borrow().clone()),
+        sandbox: SANDBOX.with(std::cell::Cell::get),
+        document_url: SRCDOC.with(std::cell::Cell::get).then(|| "about:srcdoc".to_owned()),
         layout: Some(layout),
         media: Some(media),
         progress,

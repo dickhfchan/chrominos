@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<!-- The window object's own properties (HTML §7.2.2, §7.2.3; Web IDL
+     §3.7.6-3.8): key order, child windows by index as own properties,
+     nothing of the browser's own among the names, the prototype that
+     cannot be set, and attributes and operations called on another
+     window or on no window. Chrome's lines are winprops.chrome.txt. -->
+<html><head><title>winprops</title></head><body><pre id="out"></pre>
+<iframe id=a name=first></iframe><iframe id=b></iframe>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name + ': ' + e.message; } out.push(name + '=' + v); };
+const desc = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); return d ? ['value' in d ? 'value' : 'accessor', d.writable, d.enumerable, d.configurable].join() : 'none'; };
+const f0 = document.getElementById('a').contentWindow;
+t('keys', () => Object.keys(window).slice(0, 60).join());
+t('keys.frame', () => Object.keys(f0).slice(0, 12).join());
+t('underscore', () => Object.getOwnPropertyNames(window).filter((k) => /^_/.test(k)).join());
+t('underscore.document', () => Reflect.ownKeys(document).concat(Reflect.ownKeys(Document.prototype), Reflect.ownKeys(Node.prototype), Reflect.ownKeys(Element.prototype), Reflect.ownKeys(EventTarget.prototype)).filter((k) => /^_/.test(String(k))).join());
+t('underscore.objects', () => [new Event('x'), new MessageChannel().port1, new XMLHttpRequest(), new MutationObserver(() => {}), new Headers(), new Response(''), new Request('/x'), new URL('http://a/'), document.createElement('div'), document.createElement('video'), document.createElement('canvas'), new FileReader(), new AbortController(), navigator, screen, history, performance, localStorage].map((o) => { const names = []; for (let p = o; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) names.push(...Object.getOwnPropertyNames(p).filter((k) => /^_/.test(k))); return names.length ? o.constructor.name + ':' + names.join('/') : ''; }).filter(Boolean).join());
+t('index.own', () => [Object.prototype.hasOwnProperty.call(window, '0'), Object.hasOwn(window, 1), Object.hasOwn(window, 2), 0 in window, 2 in window].join());
+t('index.desc', () => desc(window, '0'));
+t('index.is', () => [window[0] === f0, window[1] === document.getElementById('b').contentWindow, window[2], window[0] === frames[0]].join());
+t('index.names', () => Object.getOwnPropertyNames(window).slice(0, 4).join());
+t('index.forin', () => { const l = []; for (const k in window) { l.push(k); if (l.length === 4) break; } return l.join(); });
+t('index.set', () => { window[0] = 5; return window[0] === f0; });
+t('index.set.strict', () => { 'use strict'; window[0] = 5; return 'set'; });
+t('index.set.beyond', () => { window[7] = 5; return [window[7], Object.hasOwn(window, 7)].join(); });
+t('index.delete', () => [delete window[0], window[0] === f0, delete window[9]].join());
+t('index.define', () => Reflect.defineProperty(window, '0', { value: 1 }));
+t('index.define.throw', () => { Object.defineProperty(window, '0', { value: 1 }); return 'defined'; });
+t('index.live', () => { const c = document.createElement('iframe'); document.body.insertBefore(c, document.body.firstChild); const r = [window.length, window[0] === c.contentWindow, window[1] === f0, Object.keys(window).slice(0, 4).join('/')].join(); c.remove(); return r + ',' + window.length; });
+t('name.own', () => [Object.hasOwn(window, 'first'), 'first' in window, window.first === f0].join());
+t('proto.set', () => { Object.setPrototypeOf(window, {}); return 'set'; });
+t('proto.reflect', () => Reflect.setPrototypeOf(window, {}));
+t('proto.same', () => Reflect.setPrototypeOf(window, Object.getPrototypeOf(window)));
+t('proto.dunder', () => { window.__proto__ = {}; return 'set'; });
+t('proto.frame', () => { Object.setPrototypeOf(f0, null); return 'set'; });
+t('proto.Window.prototype', () => Reflect.setPrototypeOf(Window.prototype, {}));
+t('proto.EventTarget.prototype', () => Reflect.setPrototypeOf(EventTarget.prototype, {}) + ',' + Reflect.setPrototypeOf(EventTarget.prototype, Object.prototype));
+t('proto.location', () => Reflect.setPrototypeOf(location, {}));
+t('preventExtensions', () => [Object.isExtensible(window)].join());
+const getter = (o, k) => Object.getOwnPropertyDescriptor(o, k).get;
+for (const k of ['document', 'location', 'navigator', 'innerWidth', 'self', 'name', 'onload', 'localStorage', 'length', 'closed']) {
+  t('get.' + k + '.frame', () => { const v = getter(window, k).call(f0); return v === f0[k] && (v !== window[k] || typeof v !== 'object' || v === null); });
+  t('get.' + k + '.undefined', () => getter(window, k).call(undefined) === window[k]);
+  t('get.' + k + '.object', () => { getter(window, k).call({}); return 'returned'; });
+  t('get.' + k + '.derived', () => { void Object.create(window)[k]; return 'returned'; });
+}
+t('set.name.frame', () => { Object.getOwnPropertyDescriptor(window, 'name').set.call(f0, 'renamed'); return [f0.name, window.name === 'renamed'].join(); });
+t('set.onload.object', () => { Object.getOwnPropertyDescriptor(window, 'onload').set.call({}, null); return 'returned'; });
+for (const k of ['setTimeout', 'getComputedStyle', 'postMessage', 'matchMedia', 'atob', 'fetch', 'focus', 'queueMicrotask', 'structuredClone', 'requestAnimationFrame', 'getSelection']) {
+  t('call.' + k + '.object', () => { const r = window[k].call({}, document.body); if (r && r.catch) r.catch(() => {}); return 'returned'; });
+  t('call.' + k + '.undefined', () => { const g = window[k]; const r = g.call(undefined, k === 'atob' ? 'YQ==' : k === 'matchMedia' ? 'all' : k === 'getComputedStyle' ? document.body : k === 'fetch' ? '/plain.html' : () => {}); if (r && r.catch) r.catch(() => {}); return 'returned'; });
+}
+t('node.firstChild', () => Node.prototype.firstChild);
+t('node.firstChild.object', () => getter(Node.prototype, 'firstChild').call({}));
+t('node.appendChild.object', () => Node.prototype.appendChild.call({}, document.body));
+t('element.id', () => Element.prototype.id);
+t('element.getAttribute.object', () => Element.prototype.getAttribute.call({}, 'id'));
+t('document.createElement.object', () => Document.prototype.createElement.call({}, 'p'));
+t('document.body.object', () => getter(Document.prototype, 'body').call({}));
+t('event.type', () => Event.prototype.type);
+t('eventtarget.add.object', () => EventTarget.prototype.addEventListener.call({}, 'x', () => {}));
+t('htmlelement.hidden', () => HTMLElement.prototype.hidden);
+t('input.value', () => HTMLInputElement.prototype.value);
+t('input.value.div', () => getter(HTMLInputElement.prototype, 'value').call(document.createElement('div')));
+t('navigator.userAgent', () => Navigator.prototype.userAgent);
+t('window.ctor', () => [Object.hasOwn(window, 'constructor'), window.constructor === Window, Object.hasOwn(Window.prototype, 'constructor')].join());
+t('Window.prototype.names', () => Reflect.ownKeys(Window.prototype).map(String).join());
+t('lazy', () => ['Path2D', 'WebGLRenderingContext', 'ImageData', 'DOMMatrix'].map((k) => desc(window, k)).join(' '));
+document.getElementById('out').textContent = out.join('\n');
+document.title = 'done';
+</script>
+</body></html>

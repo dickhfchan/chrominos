@@ -66,6 +66,9 @@ pub struct PageView {
     /// The document that asked for the page's last navigation, when not
     /// the page's own (a frame's form targeting `_top`).
     pub navigation_initiator: Option<Url>,
+    /// Whether the user used the page within the last 5 s: a navigation it
+    /// asks for now is theirs.
+    pub user_active: bool,
     /// Its title.
     pub title: String,
     /// The document's height and whether the viewport scrolls it.
@@ -90,6 +93,7 @@ impl PageView {
         Self {
             url: page.url().cloned(),
             navigation_initiator: page.navigation_initiator().cloned(),
+            user_active: page.user_active(),
             title: page.title(),
             document_height: page.document_height(),
             viewport_scrolls: page.viewport_scrolls(),

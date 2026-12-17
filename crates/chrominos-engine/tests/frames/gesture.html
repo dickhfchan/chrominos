@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<!-- User activation (HTML §6.4) and what it sends (`Sec-Fetch-User`,
+     Fetch Metadata §2.4). The test clicks (50, 20 + 40 i) for step i once
+     the title is `step<i>` (`ready` for the first): links, scripts and
+     forms navigate the frame `f`, at once, after a timer and after the
+     activation is over. Chrome's lines are gesture.chrome.txt. -->
+<html><head><title></title><style>
+body { margin: 0 } .s { display: block; position: absolute; left: 0; width: 100px; height: 40px; margin: 0; padding: 0; border: 0; background: #ccc }
+iframe { position: absolute; left: 200px; top: 0; width: 100px; height: 100px; border: 0 }
+</style></head><body><pre id="out" style="position: absolute; left: 400px; top: 0; margin: 0"></pre>
+<a class=s id=s0 style="top: 0" href="/headers?via=link" target=f>link</a>
+<button class=s id=s1 style="top: 40px">script</button>
+<button class=s id=s2 style="top: 80px">timer</button>
+<button class=s id=s3 style="top: 120px">requestSubmit</button>
+<form action="/headers?via=submit" method=post target=f><button class=s id=s4 style="top: 160px">submit</button></form>
+<button class=s id=s5 style="top: 200px">src</button>
+<button class=s id=s6 style="top: 240px">late</button>
+<button class=s id=s7 style="top: 280px">open</button>
+<iframe class=s id=s8 style="left: 0; width: 100px; top: 320px" src="gestureframe.html"></iframe>
+<a class=s id=s9 style="top: 360px" href="/headers?via=blank" target=_blank>blank</a>
+<iframe name=f id=f src="about:blank"></iframe>
+<iframe id=other srcdoc="x"></iframe>
+<form id=form action="/headers?via=requestSubmit" method=post target=f></form>
+<script>
+const out = [];
+const $ = (id) => document.getElementById(id);
+const log = (k, v) => { out.push(k + '=' + v); $('out').textContent = out.join('\n'); };
+const state = (w) => { const a = (w || window).navigator.userActivation; return a.hasBeenActive + '/' + a.isActive; };
+let step = -1;
+const next = () => { step++; document.title = step === 0 ? 'ready' : step === 10 ? 'done' : 'step' + step; };
+let wanted = null;
+$('f').addEventListener('load', () => {
+  if (!wanted) return;
+  const h = $('f').contentDocument.getElementById('h');
+  if (!h || !h.textContent.includes('via=' + wanted)) return;
+  const k = wanted;
+  wanted = null;
+  log(k + '.user', (/sec-fetch-user: (\S+)/.exec(h.textContent) || [])[1]);
+  next();
+});
+const go = (k, f) => { wanted = k; f(); };
+log('before', state());
+for (const type of ['pointerdown', 'mousedown', 'pointerup', 'click']) $('s0').addEventListener(type, () => log('link.' + type, state()));
+$('s0').addEventListener('click', () => { wanted = 'link'; });
+$('s1').onclick = () => go('script', () => { frames.f.location = '/headers?via=script'; });
+$('s2').onclick = () => setTimeout(() => { log('timer.state', state()); go('timer', () => { frames.f.location.href = '/headers?via=timer'; }); }, 200);
+$('s3').onclick = () => go('requestSubmit', () => $('form').requestSubmit());
+$('s4').onclick = () => { wanted = 'submit'; };
+$('s5').onclick = () => go('src', () => { $('f').src = '/headers?via=src'; });
+$('s6').onclick = () => setTimeout(() => { log('late.state', state()); go('late', () => { frames.f.location = '/headers?via=late'; }); }, 5300);
+$('s7').onclick = () => {
+  log('open.before', state());
+  const w = open('/headers?via=open');
+  log('open.after', state());
+  setTimeout(async () => { log('open.user', await (await fetch('/seen?via=open')).text()); w.close(); next(); }, 1000);
+};
+$('s9').onclick = () => setTimeout(async () => { log('blank.user', await (await fetch('/seen?via=blank')).text()); log('blank.state', state()); next(); }, 1000);
+window.inFrame = (w) => {
+  log('frame.states', [state(w), state(), state($('f').contentWindow), state($('other').contentWindow)].join());
+};
+$('s8').addEventListener('load', () => {
+  const h = $('s8').contentDocument.getElementById('h');
+  if (h) { log('self.user', (/sec-fetch-user: (\S+)/.exec(h.textContent) || [])[1]); next(); }
+});
+window.addEventListener('load', () => setTimeout(next, 100));
+</script>
+</body></html>

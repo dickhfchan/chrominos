@@ -750,6 +750,12 @@ enum StreamBody {
 }
 
 impl StreamingResponse {
+    /// The first header named `name` (lower-case).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
     /// The next piece of the body as it arrives (blocking until there is
     /// one), `None` at its end.
     ///

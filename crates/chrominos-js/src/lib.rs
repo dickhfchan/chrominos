@@ -50,6 +50,7 @@ pub mod popup;
 #[cfg(feature = "quickjs")]
 pub mod quickjs;
 mod idb;
+mod sandbox;
 mod storage;
 pub mod v8;
 mod websocket;
@@ -81,14 +82,14 @@ pub fn same_origin_frames() -> bool {
     std::env::var_os("CHROMINOS_JS_ENGINE").is_none_or(|v| v != "quickjs")
 }
 
-fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
+fn new_engine(window: bool) -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
     if std::env::var_os("CHROMINOS_JS_ENGINE").is_some_and(|v| v == "quickjs") {
         #[cfg(feature = "quickjs")]
         return Ok(Box::new(quickjs::QuickJs::new()?));
         #[cfg(not(feature = "quickjs"))]
         return Err(engine::ScriptError("CHROMINOS_JS_ENGINE=quickjs needs a build with the `quickjs` feature".into()));
     }
-    Ok(Box::new(v8::V8::new()?))
+    Ok(Box::new(v8::V8::new(window)?))
 }
 #[cfg(feature = "quickjs")]
 pub use bytecode::enable_bytecode_cache;
@@ -116,6 +117,7 @@ static DEVICE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 pub fn set_device_scale(scale: f32) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     DEVICE_SCALE.store((scale.clamp(1.0, 4.0) * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    chrominos_css::media::set_device_scale(scale.clamp(1.0, 4.0));
 }
 
 pub(crate) fn device_scale() -> f64 {
@@ -134,6 +136,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use url::Url;
+
+pub use sandbox::Sandbox;
 
 /// Limits and environment for running a document's scripts.
 #[derive(Clone, Debug)]
@@ -166,6 +170,11 @@ pub struct ScriptOptions {
     /// the frame's own origin, `parent` offers the standard built-ins;
     /// otherwise other members throw SecurityError, as across origins.
     pub parent_origin: Option<String>,
+    /// The document's sandboxing flags (`<iframe sandbox>`).
+    pub sandbox: Sandbox,
+    /// The document's URL when it is not the base URL it was given:
+    /// `about:srcdoc`.
+    pub document_url: Option<String>,
     /// The context is a dedicated worker (HTML §10.2), not a window: its
     /// global is a `DedicatedWorkerGlobalScope` and the document's URL is
     /// the worker's script URL.
@@ -208,11 +217,15 @@ pub struct ScriptOptions {
 }
 
 /// Whether `doc` has `<iframe>`s whose documents the embedder loads (a
-/// `src` of an `http`, `https`, `data` or `file` URL), which delay the
-/// window's `load`.
+/// `srcdoc`, or a `src` of an `http`, `https`, `data` or `file` URL), which
+/// delay the window's `load`.
 fn loading_frames(doc: &Document, base: Option<&Url>) -> bool {
     doc.descendants(doc.root()).any(|n| {
         let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "iframe") else { return false };
+        // (`srcdoc` documents need a base URL to inherit.)
+        if el.attr("srcdoc").is_some() {
+            return base.is_some();
+        }
         let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else { return false };
         let url = base.map_or_else(|| Url::parse(src), |b| b.join(src));
         url.is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "data" | "file"))
@@ -243,6 +256,8 @@ impl Default for ScriptOptions {
             echo_console: false,
             framed: false,
             parent_origin: None,
+            sandbox: Sandbox::default(),
+            document_url: None,
             window_name: String::new(),
             popup: None,
             referrer: None,
@@ -343,6 +358,8 @@ pub(crate) const INTL: &str = include_str!("intl.js");
 /// Canvas 2D (FR-CANVAS-1): loaded by the prelude on first use through the
 /// host op `canvasSource`; the source evaluates to an installer function.
 pub(crate) const CANVAS: &str = include_str!("canvas.js");
+/// XPath and XML serialization (`xpath.js`), loaded by the prelude on first use.
+pub(crate) const XPATH: &str = include_str!("xpath.js");
 /// WebGL 1 and 2 (`webgl.js`, FR-WEBGL-1), loaded by canvas.js on first use.
 pub(crate) const WEBGL: &str = include_str!("webgl.js");
 /// WebGPU (`webgpu.js`, FR-WEBGPU-1), loaded by canvas.js on first use.
@@ -720,6 +737,9 @@ pub enum UserInput {
     /// scrolls: its `wheel`, if no listener on its path could cancel it,
     /// fires now, as Chrome scrolls before such an event reaches the page.
     WheelDone,
+    /// A link or form of the page opened a window, which uses up the
+    /// user's activation (HTML §6.4.4).
+    WindowOpened,
     /// `keydown` (and `keypress` for characters and Enter) at the focused
     /// element, or the body.
     KeyDown(Key),
@@ -1055,7 +1075,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     };
     report.fetch_time += t.elapsed();
 
-    let mut engine = match new_engine() {
+    let mut engine = match new_engine(opts.worker.is_none()) {
         Ok(e) => e,
         Err(e) => {
             report.errors.push(e.0);
@@ -1086,10 +1106,15 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     host.borrow_mut().limits = opts.worker_budgets.unwrap_or((opts.script_budget, opts.page_budget));
     host.borrow_mut().framed = opts.framed;
     host.borrow_mut().parent_origin = opts.parent_origin.clone();
+    host.borrow_mut().sandbox = opts.sandbox;
+    host.borrow_mut().net.opaque_origin = opts.sandbox.opaque_origin;
+    if opts.document_url.is_some() {
+        host.borrow_mut().doc_url.clone_from(&opts.document_url);
+    }
     host.borrow_mut().window_name.clone_from(&opts.window_name);
     host.borrow_mut().referrer = opts.referrer.clone().unwrap_or_default();
     if let Some(id) = opts.popup {
-        let origin = host.borrow().base.as_ref().map_or_else(|| "null".to_owned(), |b| b.origin().ascii_serialization());
+        let origin = host.borrow().own_origin();
         if let Some((name, opener)) = popup::bind(id, ctx, &origin) {
             let mut h = host.borrow_mut();
             h.window_name = name;
@@ -1522,7 +1547,10 @@ impl Runner {
                         "__extMail()".to_owned()
                     }
                     mail::Mail::Window { data, origin, target_origin, kind, id, .. } => {
-                        let own = self.host.borrow().base.as_ref().map(Url::origin);
+                        let own = {
+                            let h = self.host.borrow();
+                            h.base.as_ref().filter(|_| !h.sandbox.opaque_origin).map(Url::origin)
+                        };
                         let allowed = target_origin == "*"
                             || Url::parse(&target_origin).is_ok_and(|t| own.as_ref().is_some_and(|o| *o == t.origin() && o.is_tuple()));
                         if !allowed {
@@ -1627,6 +1655,10 @@ impl Runner {
             }
             UserInput::DevTools(message) => {
                 self.devtools(message);
+                return true;
+            }
+            UserInput::WindowOpened => {
+                self.eval_hook("__windowOpened()");
                 return true;
             }
             UserInput::FrameLoaded { target } => {
@@ -1786,7 +1818,16 @@ impl Runner {
             };
             self.report_parser_insertions(mark);
             let chrominos_html::Pause::Script(n) = pause else { break };
-            self.host.borrow_mut().started.insert(n);
+            {
+                // Where its text is in the document: its errors' and
+                // stacks' lines and columns are the document's.
+                let mut h = self.host.borrow_mut();
+                h.started.insert(n);
+                let text = h.doc.text_content(n);
+                if let Some(at) = h.parser.as_ref().and_then(|p| p.script_position(&text)) {
+                    h.script_positions.insert(n, at);
+                }
+            }
             let (classic, deferred, async_) = {
                 let h = self.host.borrow();
                 let async_ = h.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
@@ -1930,11 +1971,13 @@ impl Runner {
             self.eval_hook(&format!("__scriptDone({}, false)", n.index()));
             return;
         }
+        let inline = matches!(source, Source::Inline(_));
         let (name, text) = match source {
             Source::BadSrc | Source::Module => unreachable!("handled above"),
             Source::Inline(t) => (self.host.borrow().base.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string), Ok(t)),
             Source::External(url, r) => (url.to_string(), r),
         };
+        let (line, column) = if inline { self.host.borrow().script_positions.get(&n).copied().unwrap_or((0, 0)) } else { (0, 0) };
         let external = text.is_ok() && self.host.borrow().doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some());
         if external {
             self.host.borrow_mut().ignore_destructive_writes += 1;
@@ -1945,11 +1988,22 @@ impl Runner {
                 let deadline = self.deadline();
                 let t = Instant::now();
                 let w0 = self.net_wait.get();
-                let r = self.engine.eval(&text, &name, deadline);
+                let r = self.engine.eval_script(&text, &name, line, column, deadline);
                 self.report.scripts_run += 1;
-                if let Err(e) = r {
-                    let line = syntax_error_line(&e.0, &text);
-                    self.error(e.0 + &line);
+                match r {
+                    Err(e) => {
+                        let line = syntax_error_line(&e.0, &text);
+                        self.error(e.0 + &line);
+                    }
+                    // Reported to the page (and logged) as uncaught.
+                    Ok(Some(e)) => {
+                        if let Some(id) = extension_api::owner(self.host.borrow().ctx) {
+                            extension_api::record_error(&id, &format!("Uncaught {}", e.0));
+                        }
+                        self.host.borrow_mut().log_entry("error", &format!("Uncaught {}", e.0));
+                        self.report.errors.push(e.0);
+                    }
+                    Ok(None) => {}
                 }
                 // HTML §8.1.4.4 "clean up after running script": the
                 // microtask checkpoint runs before "execute the script
@@ -2144,7 +2198,7 @@ impl Runner {
         let deadline = self.deadline();
         let t = Instant::now();
         let w0 = self.net_wait.get();
-        let r = match self.engine.eval(code, "chrominos:hook", deadline) {
+        let r = match self.engine.eval_hook(code, deadline) {
             Ok(v) => v,
             Err(e) => {
                 self.error(e.0);
@@ -3597,6 +3651,17 @@ document.getElementById('o').textContent = out.join(' | ');
             "inserted, then removed"
         );
         assert_eq!(layouts(&format!("const d = document.createElement('div'); d.append(a); {again}")), 2, "moved out of the document");
+        // Images: only one in the document changes the layout, when it
+        // arrives and when it is given up for another.
+        let svg = |w: u32| format!("data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%22{w}%22 height=%224%22/>");
+        let (one, two) = (svg(4), svg(8));
+        let load = |before: &str| {
+            layouts(&format!(
+                "const m = new Image(); {before} {again} let n = 0; m.onload = () => {{ {again} if (++n === 1) {{ m.src = '{two}'; {again} }} else document.title = 'done' + m.naturalWidth; }}; m.src = '{one}'; {again}"
+            ))
+        };
+        assert_eq!(load(""), 1, "an image outside the document");
+        assert!(load("document.body.append(m);") >= 4, "an image in the document");
     }
 
     /// A layout provider whose inputs change only when the test says so.

@@ -125,7 +125,18 @@ impl Page {
             self.interact(|i| i.focus = to);
         }
         let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
-            if let Some((url, download, target)) = self.link_target_at(x, y) {
+            // The link the clicked element is in, not the one under the
+            // pointer now: the click's listeners may have removed what was
+            // clicked and uncovered another link (HTML §4.6.4, activation
+            // behaviour runs on the event's target).
+            let link = match target {
+                Some(t) => self.link_target_of(t),
+                None => self.link_target_at(x, y),
+            };
+            crate::frames::trace(|| {
+                format!("click default on {:?}: link {:?}", target.map(NodeId::index), link.as_ref().map(|l| (l.0.host_str().unwrap_or("").to_owned(), l.2.clone())))
+            });
+            if let Some((url, download, target)) = link {
                 return match download {
                     Some(name) => PageAction::Download { url, name },
                     None => {
@@ -219,7 +230,7 @@ impl Page {
         if let Some(in_frame) = self.frame_text_control_at(x, y) {
             return in_frame;
         }
-        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets));
+        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets));
         target
             .and_then(|n| self.control_ancestor(n))
             .is_some_and(|(n, ty)| matches!(ty, ControlType::Text | ControlType::TextArea) && !self.is_disabled(n))
@@ -629,6 +640,20 @@ impl Page {
         let navigations = if outcome.navigations.is_empty() { outcome.navigation.into_iter().collect() } else { outcome.navigations };
         let mut action = None;
         for navigation in navigations {
+            if std::env::var_os("CHROMINOS_NAV_LOG").is_some() {
+                let path = |u: &Url| format!("{}{}", u.host_str().unwrap_or(""), u.path());
+                eprintln!(
+                    "[nav] a script task of {} asked: {}",
+                    self.url.as_ref().map_or_else(String::new, path),
+                    match &navigation {
+                        Navigation::Url(u) => format!("this page to {}", path(u)),
+                        Navigation::Targeted { target, url, .. } => format!("target {target:?} to {}", path(url)),
+                        Navigation::Frame(_, u) => format!("a frame to {}", path(u)),
+                        Navigation::SubmitForm(..) => "a form submission".to_owned(),
+                        _ => "a download or print".to_owned(),
+                    }
+                );
+            }
             let next = match navigation {
                 Navigation::Url(u) => {
                     self.navigation_initiator = None;

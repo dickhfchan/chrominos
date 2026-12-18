@@ -349,7 +349,7 @@
     if (t === 1) {
       const name = H('name', id);
       const svg = SVG_NAMES.has(name) && H('isSvg', id);
-      w = new (svg ? SVGElement : elementClasses[name] || HTMLElement)(id);
+      w = new (svg ? svgClasses[name] || SVGElement : elementClasses[name] || HTMLElement)(id);
       if (name === 'select') w = selectProxy(w); else if (name === 'form') w = formProxy(w);
     }
     else if (t === 3) w = new Text(id);
@@ -1874,15 +1874,50 @@
   }
   function parseStyle(el) {
     const m = new Map();
-    for (const d of (aGet(el, 'style') || '').split(';')) {
+    for (const d of splitDecls(aGet(el, 'style') || '')) {
       const i = d.indexOf(':');
-      if (i > 0) m.set(d.slice(0, i).trim().toLowerCase(), d.slice(i + 1).trim());
+      if (i > 0) m.set(propName(d.slice(0, i).trim()), d.slice(i + 1).trim());
     }
     return m;
   }
+  const styleText = (m) => [...m].map(([k, v]) => `${k}: ${v};`).join(' ');
+  // Emptied, the attribute stays (`style=""`), as in Chrome.
   function writeStyle(el, m) {
-    const s = [...m].map(([k, v]) => `${k}: ${v};`).join(' ');
-    if (s) aSet(el, 'style', s); else aRemove(el, 'style');
+    if (m.size || aGet(el, 'style') !== null) aSet(el, 'style', styleText(m));
+  }
+  // A property's name as declarations key it: custom properties keep
+  // their case (CSS Variables §2: `--fooBar` and `--foobar` are two
+  // properties), the others are ASCII case-insensitive.
+  const propName = (k) => { k = String(k); return k.startsWith('--') ? k : k.toLowerCase(); };
+  // A declaration list's parts: split at the semicolons outside strings,
+  // brackets (`url(data:image/png;base64,…)`) and comments.
+  function splitDecls(body) {
+    if (body.includes('/*')) body = body.replace(/("(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*')|\/\*[^]*?(?:\*\/|$)/g, (_, str) => str || '');
+    if (!/["'(\[{\\]/.test(body)) return body.split(';');
+    const parts = [];
+    let depth = 0, start = 0, q = null;
+    for (let i = 0; i < body.length; i++) {
+      const c = body[i];
+      if (c === '\\') i++;
+      else if (q) { if (c === q) q = null; }
+      else if (c === '"' || c === "'") q = c;
+      else if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') depth--;
+      else if (c === ';' && depth <= 0) { parts.push(body.slice(start, i)); start = i + 1; }
+    }
+    parts.push(body.slice(start));
+    return parts;
+  }
+  const IMPORTANT = /\s*!\s*important$/i;
+  const withoutPriority = (v) => (v === undefined ? '' : v.replace(IMPORTANT, ''));
+  // Sets or (with an empty value) removes one declaration of `el`'s.
+  function setStyle(el, k, v, important) {
+    // `undefined` is the text "undefined": no standard property takes it.
+    if (v === undefined && !k.startsWith('--')) return;
+    const m = parseStyle(el);
+    v = v === null ? '' : String(v);
+    if (v === '') { if (!m.delete(k)) return; } else m.set(k, v.trim() + (important ? ' !important' : ''));
+    writeStyle(el, m);
   }
   // One declaration object per element (`el.style === el.style`, and
   // script's own properties on it stay).
@@ -1899,36 +1934,39 @@
         if (typeof p !== 'string' || (p in Object.prototype && p !== 'constructor')) return t[p];
         switch (p) {
           case 'setProperty': return (k, v, prio) => {
-            const m = parseStyle(el);
-            k = String(k).toLowerCase();
-            if (v === null || v === undefined || v === '') m.delete(k);
-            else m.set(k, String(v) + (prio === 'important' ? ' !important' : ''));
-            writeStyle(el, m);
+            prio = prio === undefined || prio === null ? '' : String(prio).toLowerCase();
+            if (prio === '' || prio === 'important') setStyle(el, propName(k), v, prio !== '');
           };
-          case 'getPropertyValue': return (k) => parseStyle(el).get(String(k).toLowerCase()) || '';
-          case 'getPropertyPriority': return () => '';
+          case 'getPropertyValue': return (k) => withoutPriority(parseStyle(el).get(propName(k)));
+          case 'getPropertyPriority': return (k) => (IMPORTANT.test(parseStyle(el).get(propName(k)) || '') ? 'important' : '');
           case 'removeProperty': return (k) => {
-            const m = parseStyle(el); k = String(k).toLowerCase();
-            const v = m.get(k) || ''; m.delete(k); writeStyle(el, m); return v;
+            k = propName(k);
+            const v = withoutPriority(parseStyle(el).get(k));
+            setStyle(el, k, '');
+            return v;
           };
-          case 'cssText': return aGet(el, 'style') || '';
+          case 'cssText': return styleText(parseStyle(el));
           case 'length': return parseStyle(el).size;
           case 'item': return (i) => [...parseStyle(el).keys()][i] || '';
           case 'parentRule': return null;
           default:
-            if (isCssPropertyName(p)) return parseStyle(el).get(kebab(p)) || '';
+            if (isCssPropertyName(p)) return withoutPriority(parseStyle(el).get(kebab(p)));
             return /^\d+$/.test(p) ? [...parseStyle(el).keys()][+p] : t[p];
         }
       },
       has(t, p) { return typeof p === 'string' && (isCssPropertyName(p) || (/^\d+$/.test(p) && +p < parseStyle(el).size)) || p in t; },
       set(t, p, v) {
         if (typeof p !== 'string') return Reflect.set(t, p, v);
-        if (p === 'cssText') { aSet(el, 'style', String(v)); return true; }
+        if (p === 'cssText') { v = String(v);
+          aSet(el, 'style', v);
+          // A property given twice stays so: which value holds is the
+          // cascade's to say (`-webkit-line-clamp: 4; -webkit-line-clamp: -1`).
+          const m = parseStyle(el);
+          if (splitDecls(v).filter((d) => d.indexOf(':') > 0).length === m.size) aSet(el, 'style', styleText(m));
+          return true;
+        }
         if (!isCssPropertyName(p)) return Reflect.set(t, p, v);
-        const m = parseStyle(el);
-        const k = kebab(p);
-        if (v === null || v === undefined || v === '') m.delete(k); else m.set(k, String(v));
-        writeStyle(el, m);
+        setStyle(el, kebab(p), v);
         return true;
       },
     });
@@ -1949,15 +1987,15 @@
     // is hundreds of strings.
     const value = (k) => {
       const v = H('computedValue', nid(el), k);
-      if (v === undefined) return parseStyle(el).get(k) || '';
-      return v !== null ? v : (el.isConnected && parseStyle(el).get(k)) || '';
+      if (v === undefined) return withoutPriority(parseStyle(el).get(k));
+      return v !== null ? v : el.isConnected ? withoutPriority(parseStyle(el).get(k)) : '';
     };
     const readOnly = (p) => { throw new DOMException(`Failed to execute '${p}' on 'CSSStyleDeclaration': These styles are computed, and therefore the '${p === 'setProperty' ? 'property' : p}' property is read-only.`, 'NoModificationAllowedError'); };
     return new Proxy(Object.create(CSSStyleDeclaration.prototype), {
       get(t, p) {
         if (typeof p !== 'string' || (p in Object.prototype && p !== 'constructor')) return t[p];
         switch (p) {
-          case 'getPropertyValue': return (k) => value(String(k).toLowerCase());
+          case 'getPropertyValue': return (k) => value(propName(k));
           case 'getPropertyPriority': return () => '';
           case 'setProperty': return () => readOnly('setProperty');
           case 'removeProperty': return () => readOnly('removeProperty');
@@ -4057,9 +4095,66 @@
     cls.prototype.toString = function () { return this.href; };
   }
   class SVGElement extends Element {
+    constructor(id) {
+      if (id === undefined) throw new TypeError(`Failed to construct '${new.target.name}': Illegal constructor`);
+      super(id);
+    }
     get namespaceURI() { return 'http://www.w3.org/2000/svg'; }
   }
-  elementClasses.svg = SVGElement;
+  // The outer `<svg>` (none for itself when it is one), and the nearest.
+  for (const k of ['ownerSVGElement', 'viewportElement']) {
+    Object.defineProperty(SVGElement.prototype, k, {
+      get() {
+        for (let p = this.parentNode; p && p.nodeType === 1 && p.localName !== 'foreignObject'; p = p.parentNode) if (p instanceof g.SVGSVGElement) return p;
+        return null;
+      },
+      enumerable: true, configurable: true,
+    });
+  }
+  // `SVGRect`: what `getBBox()` gives, a plain value.
+  const svgRects = new WeakMap();
+  class SVGRect {
+    constructor(v) { if (!Array.isArray(v)) throw new TypeError("Failed to construct 'SVGRect': Illegal constructor"); svgRects.set(this, v); }
+  }
+  ['x', 'y', 'width', 'height'].forEach((k, i) => Object.defineProperty(SVGRect.prototype, k, {
+    get() { const v = svgRects.get(this); if (!v) throw new TypeError('Illegal invocation'); return v[i]; },
+    set(n) { const v = svgRects.get(this); if (!v) throw new TypeError('Illegal invocation'); v[i] = +n; },
+    enumerable: true, configurable: true,
+  }));
+  idl(SVGRect);
+  g.SVGRect = SVGRect;
+  // SVG's element interfaces (SVG 2), parents first: `Name<Parent: tags`.
+  const svgClasses = Object.create(null);
+  const svgInterfaces = { SVGElement };
+  for (const line of ('Graphics Animation Gradient ComponentTransferFunction ClipPath:clipPath Desc:desc Filter:filter Marker:marker Mask:mask '
+    + 'Metadata:metadata MPath:mpath Pattern:pattern Script Stop:stop Style Title:title View:view '
+    + 'FEBlend:feBlend FEColorMatrix:feColorMatrix FEComponentTransfer:feComponentTransfer FEComposite:feComposite '
+    + 'FEConvolveMatrix:feConvolveMatrix FEDiffuseLighting:feDiffuseLighting FEDisplacementMap:feDisplacementMap '
+    + 'FEDistantLight:feDistantLight FEDropShadow:feDropShadow FEFlood:feFlood FEGaussianBlur:feGaussianBlur FEImage:feImage '
+    + 'FEMerge:feMerge FEMergeNode:feMergeNode FEMorphology:feMorphology FEOffset:feOffset FEPointLight:fePointLight '
+    + 'FESpecularLighting:feSpecularLighting FESpotLight:feSpotLight FETile:feTile FETurbulence:feTurbulence '
+    + 'Geometry<Graphics TextContent<Graphics A<Graphics:a Defs<Graphics:defs ForeignObject<Graphics:foreignObject G<Graphics:g '
+    + 'Image<Graphics:image SVG<Graphics:svg Symbol<Graphics:symbol Switch<Graphics:switch Use<Graphics:use '
+    + 'Circle<Geometry:circle Ellipse<Geometry:ellipse Line<Geometry:line Path<Geometry:path Polygon<Geometry:polygon '
+    + 'Polyline<Geometry:polyline Rect<Geometry:rect TextPath<TextContent:textPath TextPositioning<TextContent '
+    + 'Text<TextPositioning:text TSpan<TextPositioning:tspan Animate<Animation:animate AnimateMotion<Animation:animateMotion '
+    + 'AnimateTransform<Animation:animateTransform Set<Animation:set LinearGradient<Gradient:linearGradient RadialGradient<Gradient:radialGradient '
+    + 'FEFuncA<ComponentTransferFunction:feFuncA FEFuncB<ComponentTransferFunction:feFuncB FEFuncG<ComponentTransferFunction:feFuncG '
+    + 'FEFuncR<ComponentTransferFunction:feFuncR').split(' ')) {
+    const [, n, up, tag] = /^(\w+)(?:<(\w+))?(?::(\w+))?$/.exec(line);
+    const name = `SVG${n}Element`;
+    const cls = { [name]: class extends svgInterfaces[`SVG${up || ''}Element`] {} }[name];
+    Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    svgInterfaces[name] = cls;
+    g[name] = cls;
+    if (tag) svgClasses[tag] = cls;
+  }
+  elementClasses.svg = svgInterfaces.SVGSVGElement;
+  // getBBox() (SVG 2 §4.6.4): the geometry in the element's user space.
+  Object.defineProperty(g.SVGGraphicsElement.prototype, 'getBBox', {
+    value: { getBBox() { return new SVGRect(H('svgBBox', nid(this)) || [0, 0, 0, 0]); } }.getBBox,
+    writable: true, enumerable: true, configurable: true,
+  });
 
   // ---- document -------------------------------------------------------------
   // The document's element collections (HTML §3.1.3), as snapshots with
@@ -5499,19 +5594,9 @@
   const ws = (t) => t.replace(/\s+/g, ' ').trim();
   function declText(body) {
     const parts = [];
-    let depth = 0, start = 0, q = null;
-    for (let i = 0; i <= body.length; i++) {
-      const c = body[i];
-      if (q) { if (c === q) q = null; continue; }
-      if (c === '"' || c === "'") q = c;
-      else if (c === '(') depth++;
-      else if (c === ')') depth--;
-      else if ((c === ';' || c === undefined) && depth <= 0) {
-        const d = body.slice(start, i).trim();
-        const k = d.indexOf(':');
-        if (k > 0) parts.push(`${ws(d.slice(0, k)).toLowerCase()}: ${ws(d.slice(k + 1))};`);
-        start = i + 1;
-      }
+    for (const d of splitDecls(body)) {
+      const k = d.indexOf(':');
+      if (k > 0 && d.slice(0, k).trim()) parts.push(`${propName(ws(d.slice(0, k)))}: ${ws(d.slice(k + 1))};`);
     }
     return parts;
   }
@@ -5611,6 +5696,7 @@
       // Properties by name too: `rule.style.backgroundColor`.
       d.style = new Proxy(st, {
         get(t, k, recv) {
+          if (typeof k === 'string' && /^\d+$/.test(k)) return t.item(k) || undefined;
           if (typeof k !== 'string' || k in t || !isCssPropertyName(k)) return Reflect.get(t, k, recv);
           return t.getPropertyValue(kebab(k));
         },
@@ -5676,7 +5762,7 @@
     get length() { return this[$$d]().length; }
     item(i) { const d = this[$$d]()[i >>> 0]; return d ? d.slice(0, d.indexOf(':')) : ''; }
     getPropertyValue(name) {
-      name = String(name).toLowerCase();
+      name = propName(name);
       for (const d of this[$$d]()) {
         const k = d.indexOf(':');
         if (d.slice(0, k) === name) return d.slice(k + 2, -1).replace(/\s*!important$/i, '');
@@ -5684,12 +5770,12 @@
       return '';
     }
     getPropertyPriority(name) {
-      name = String(name).toLowerCase();
+      name = propName(name);
       const d = this[$$d]().find((x) => x.slice(0, x.indexOf(':')) === name);
       return d && /!important;$/i.test(d) ? 'important' : '';
     }
     setProperty(name, value, priority = '') {
-      name = String(name).toLowerCase();
+      name = propName(name);
       const decls = this[$$d]();
       const i = decls.findIndex((x) => x.slice(0, x.indexOf(':')) === name);
       if (value === null || value === '') { if (i >= 0) decls.splice(i, 1); return; }
@@ -5699,6 +5785,8 @@
     removeProperty(name) { const v = this.getPropertyValue(name); this.setProperty(name, ''); return v; }
     get parentRule() { return this[$$rule]; }
   }
+  // Web IDL §3.7.9: an indexed getter makes the interface iterable.
+  Object.defineProperty(CSSStyleDeclaration.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
   function insertInto(list, text, index, sheet, parent) {
     index = Number(index) >>> 0;
     if (index > list.length) throw domError('IndexSizeError', `Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (${index}) is larger than the maximum index (${list.length}).`);
@@ -12508,7 +12596,12 @@
           if (!at || at.nodeType === 9) return false;
           const clicked = trustedEvent(PointerEvent, 'click', at, Object.assign({}, init, { detail: ptr.clicks }));
           if (ptr.clicks === 2) trustedEvent(MouseEvent, 'dblclick', at, Object.assign({}, init, { detail: 2 }));
-          return clicked && ptr.downOk && at === t;
+          // A canceled mousedown keeps the focus and the caret where they
+          // were, and nothing else: the click still follows a link, checks
+          // a box or submits (UI Events §3.4.2; Baidu's top links cancel
+          // every mousedown).
+          const caretOnly = !ptr.downOk && t.closest && t.closest('textarea, select, input:not([type=checkbox], [type=radio], [type=submit], [type=button], [type=reset], [type=image], [type=file], [type=color])');
+          return clicked && !caretOnly && at === t;
         }
         case 'keydown': {
           const ok = fire(KeyboardEvent, 'keydown', {});

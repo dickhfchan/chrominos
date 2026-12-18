@@ -81,6 +81,10 @@ pub enum PropertyId {
     MaxWidth,
     MaxHeight,
     BoxSizing,
+    /// `overflow-anchor` (CSS Scroll Anchoring 1 §3).
+    OverflowAnchor,
+    /// `object-fit` (CSS Images 3 §5.5).
+    ObjectFit,
     FontFamily,
     FontSize,
     FontWeight,
@@ -1045,6 +1049,11 @@ pub enum PropertyValue {
     /// `background-repeat` / `mask-repeat` per layer.
     BackgroundRepeats(Vec<crate::background::BgRepeat>),
     BoxSizing(BoxSizing),
+    /// `overflow-anchor`: whether it is `none`.
+    OverflowAnchor(bool),
+    /// `object-fit`: 0 `fill`, 1 `contain`, 2 `cover`, 3 `none`,
+    /// 4 `scale-down`.
+    ObjectFit(u8),
     Float(Float),
     Clear(Clear),
     /// `vertical-align`.
@@ -1423,6 +1432,8 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "max-width" => P::MaxWidth,
         "max-height" => P::MaxHeight,
         "box-sizing" => P::BoxSizing,
+        "overflow-anchor" => P::OverflowAnchor,
+        "object-fit" => P::ObjectFit,
         "font-family" => P::FontFamily,
         "font-size" => P::FontSize,
         "font-weight" => P::FontWeight,
@@ -2358,6 +2369,19 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::Padding(_) => V::LengthPercentage(non_negative_lp(p)?),
         P::BorderWidth(_) => V::Length(border_width(p)?),
         P::BorderStyle(_) => V::BorderStyle(border_style(p)?),
+        P::ObjectFit => V::ObjectFit(match p.ident()?.as_str() {
+            "fill" => 0,
+            "contain" => 1,
+            "cover" => 2,
+            "none" => 3,
+            "scale-down" => 4,
+            _ => return None,
+        }),
+        P::OverflowAnchor => V::OverflowAnchor(match p.ident()?.as_str() {
+            "auto" => false,
+            "none" => true,
+            _ => return None,
+        }),
         P::BoxSizing => V::BoxSizing(match p.ident()?.as_str() {
             "content-box" => BoxSizing::ContentBox,
             "border-box" => BoxSizing::BorderBox,

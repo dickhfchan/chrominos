@@ -439,3 +439,84 @@ fn the_user_activation_answers_are_chromes() {
     }
     assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from gesture.chrome.txt");
 }
+
+/// Style declarations through script (`styledecl.html`); Chrome's answers
+/// are in `styledecl.chrome.txt`.
+#[test]
+fn the_style_declaration_probe_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let answers = site.normalize(&chrome_answers(&exe, site.port, "styledecl"));
+    let file = dir.join("styledecl.chrome.txt");
+    if std::env::var_os("CHROMINOS_RECORD").is_some() {
+        std::fs::write(&file, format!("{answers}\n")).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from styledecl.chrome.txt (CHROMINOS_RECORD=1 records them)");
+}
+
+/// SVG interfaces and bounding boxes (`svgdom.html`); Chrome's answers
+/// are in `svgdom.chrome.txt`.
+#[test]
+fn the_svg_dom_probe_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let answers = site.normalize(&chrome_answers(&exe, site.port, "svgdom"));
+    let file = dir.join("svgdom.chrome.txt");
+    if std::env::var_os("CHROMINOS_RECORD").is_some() {
+        std::fs::write(&file, format!("{answers}\n")).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from svgdom.chrome.txt (CHROMINOS_RECORD=1 records them)");
+}
+
+/// Stacking order of positioned boxes (`stackorder.html`); Chrome's answers
+/// are in `stackorder.chrome.txt`.
+#[test]
+fn the_stacking_order_probe_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let answers = site.normalize(&chrome_answers(&exe, site.port, "stackorder"));
+    let file = dir.join("stackorder.chrome.txt");
+    if std::env::var_os("CHROMINOS_RECORD").is_some() {
+        std::fs::write(&file, format!("{answers}\n")).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from stackorder.chrome.txt (CHROMINOS_RECORD=1 records them)");
+}
+
+/// Scroll anchoring (`scrollanchor.html`); Chrome's answers
+/// are in `scrollanchor.chrome.txt`.
+#[test]
+fn the_scroll_anchoring_probe_answers_are_chromes() {
+    let Some(exe) = chrome() else {
+        eprintln!("Chrome is not installed: skipped");
+        return;
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../chrominos-engine/tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let drive = |tab: &Tab| {
+        for t in ["mousePressed", "mouseReleased"] {
+            tab.call("Input.dispatchMouseEvent", json!({"type": t, "x": 50, "y": 50, "button": "left", "clickCount": 1}));
+        }
+    };
+    let answers = site.normalize(&chrome_answers_driven(&exe, site.port, "scrollanchor", Some(&drive)));
+    let file = dir.join("scrollanchor.chrome.txt");
+    if std::env::var_os("CHROMINOS_RECORD").is_some() {
+        std::fs::write(&file, format!("{answers}\n")).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim_end(), answers.trim_end(), "Chrome's answers differ from scrollanchor.chrome.txt (CHROMINOS_RECORD=1 records them)");
+}

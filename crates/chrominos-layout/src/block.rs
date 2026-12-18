@@ -488,6 +488,7 @@ pub(crate) fn layout_block_fresh<'b>(
                     b: child,
                     static_pos: (child_cb.x, cursor + child_strut.resolve()),
                     parent: None,
+                    index: children.len(),
                     align: None,
                     area: None,
                 });
@@ -761,7 +762,7 @@ fn finish_positioned<'b>(ctx: &LayoutContext<'_>, out: &mut BlockOutput<'b>) {
     out.oof = fixed;
     for c in &mine {
         let (frag, more) = positioned::layout_absolute(ctx, c, padding_box);
-        positioned::attach(&mut out.fragment, c.parent, frag);
+        positioned::attach(&mut out.fragment, c.parent, c.index, frag);
         out.oof.extend(more);
     }
 }

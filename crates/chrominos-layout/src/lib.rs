@@ -228,7 +228,7 @@ pub fn layout_document(doc: &Document, styles: &StyleMap, ctx: &LayoutContext<'_
     let mut pending: std::collections::VecDeque<_> = out.oof.into();
     while let Some(c) = pending.pop_front() {
         let (frag, more) = positioned::layout_absolute(ctx, &c, icb);
-        positioned::attach(&mut root, c.parent, frag);
+        positioned::attach(&mut root, c.parent, c.index, frag);
         pending.extend(more);
     }
     if let Some(c) = ctx.cache {

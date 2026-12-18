@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<!-- Declarations through script (CSSOM §6.6): custom properties keep the
+     case of their names (CSS Variables §2), priorities, iteration, and
+     values that hold semicolons. -->
+<html><head><title>styledecl</title><style>#r{display:flex;width:900px}#r>*{flex:0 0 auto;height:4px;flex-basis:var(--x-flexBasis)}</style></head><body><div id="r"></div><pre id="out"></pre>
+<script>
+const out = [], r = document.getElementById('r');
+const t = (name, f) => {
+  const e = document.createElement('p');
+  r.append(e);
+  let v;
+  try { v = f(e, e.style); } catch (x) { v = 'throws ' + x.name; }
+  out.push([name, JSON.stringify(e.getAttribute('style')), e.getBoundingClientRect().width, JSON.stringify(v)].join(' | '));
+};
+t('setProperty keeps case', (e, s) => { s.setProperty('--x-flexBasis', '110px'); return [s[0], s.item(0), s.getPropertyValue('--x-flexBasis'), s.getPropertyValue('--x-flexbasis')]; });
+t('attribute keeps case', (e, s) => { e.setAttribute('style', '--x-flexBasis:110px'); return [s[0], s.getPropertyValue('--x-flexBasis')]; });
+t('other property set after', (e, s) => { e.setAttribute('style', '--x-flexBasis:110px'); s.color = 'red'; return s.length; });
+t('cssText', (e, s) => { s.cssText = '--x-flexBasis:110px;COLOR:red'; return s.cssText; });
+t('two cases are two properties', (e, s) => { s.setProperty('--aB', '1'); s.setProperty('--ab', '2'); return [s.length, s.getPropertyValue('--aB'), s.getPropertyValue('--ab')]; });
+t('remove by exact case', (e, s) => { s.setProperty('--aB', '1'); return [s.removeProperty('--ab'), s.length, s.removeProperty('--aB'), s.length]; });
+t('remove from nothing', (e, s) => s.removeProperty('color'));
+t('empty on nothing', (e, s) => { s.color = ''; return s.length; });
+t('priority', (e, s) => { s.setProperty('--aB', '1', 'important'); s.setProperty('color', 'red', 'IMPORTANT'); s.setProperty('top', '1px', 'no'); return [s.getPropertyPriority('--aB'), s.getPropertyPriority('--ab'), s.getPropertyPriority('color'), s.getPropertyValue('color'), s.color, s.getPropertyPriority('top'), s.length]; });
+t('priority replaced', (e, s) => { s.setProperty('color', 'red', 'important'); s.color = 'blue'; return [s.getPropertyPriority('color'), s.color]; });
+t('remove returns the value', (e, s) => { s.setProperty('color', 'red', 'important'); return s.removeProperty('COLOR'); });
+t('standard names any case', (e, s) => { s.setProperty('COLOR', 'red'); return [s.getPropertyValue('Color'), s[0]]; });
+t('undefined and null', (e, s) => { s.color = 'red'; s.color = undefined; const a = s.color; s.color = null; s.setProperty('--u', undefined); return [a, s.color, s.getPropertyValue('--u')]; });
+t('data URL', (e, s) => { e.setAttribute('style', 'background-image: url("data:image/gif;base64,R0lGODlhAQABAAAAACw="); color: red'); s.top = '1px'; return [s.length > 2, s.backgroundImage, s.color]; });
+t('unquoted data URL', (e, s) => { e.setAttribute('style', 'background-image: url(data:image/gif;base64,R0lGODlhAQABAAAAACw=); color: red'); return [s.color, s.length]; });
+t('comment', (e, s) => { e.setAttribute('style', '/* a; b */ color: red; /* c: d */ top: 1px'); return [...s]; });
+t('string with semicolon', (e, s) => { s.setProperty('--s', '"a;b"'); s.color = 'red'; return [s.length, s.getPropertyValue('--s')]; });
+t('iterate', (e, s) => { s.cssText = '--aB:1;color:red'; return [[...s], Array.from(s), typeof s[Symbol.iterator], s[9] === undefined, s.item(9)]; });
+t('computed', (e) => { e.innerHTML = '<i style="--aB:1"></i>'; const c = getComputedStyle(e.firstChild); return [c.getPropertyValue('--aB'), c.getPropertyValue('--ab'), c.getPropertyValue('DISPLAY')]; });
+t('rule', () => {
+  const st = document.createElement('style');
+  st.textContent = '.zz{--aB:1;COLOR:red}';
+  document.head.append(st);
+  const s = st.sheet.cssRules[0].style;
+  const before = [...s];
+  s.setProperty('--cD', '2');
+  return [before, s[0], s.getPropertyValue('--aB'), s.getPropertyValue('--ab'), s.getPropertyValue('--cD'), s.removeProperty('--cd'), s.length, st.sheet.cssRules[0].cssText];
+});
+document.getElementById('out').textContent = out.join('\n');
+document.title = 'done';
+</script></body></html>

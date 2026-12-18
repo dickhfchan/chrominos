@@ -144,6 +144,15 @@ impl Page {
                 let mut changed = self.interact(|i| i.active = None);
                 if let Some(t) = target {
                     let r = self.script_input(UserInput::PointerUp { target: t, x, y });
+                    trace(|| {
+                        format!(
+                            "release at ({x:.0}, {y:.0}): pressed {:?}, released on {:?}; scripts: action {}, allowed {}",
+                            down.map(NodeId::index),
+                            t.index(),
+                            r.action.is_some(),
+                            r.allowed
+                        )
+                    });
                     if let Some(action) = r.action {
                         return action;
                     }
@@ -199,7 +208,7 @@ impl Page {
 
     /// The element hit at document position `(x, y)`.
     fn hit(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets))
+        self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets))
     }
 
     /// The element hit at `(x, y)`; while the button is down after a

@@ -2384,6 +2384,16 @@ impl Host {
             // Geometry (FR-JS-5, CSSOM View): coordinates relative to the
             // viewport, as scripts see them.
             "geom" => self.geometry(self.node(arg(0))),
+            // svgBBox(el) → [x, y, width, height] in the element's user
+            // space, null when it shows nothing.
+            "svgBBox" => {
+                let Some((n, k)) = self.node(arg(0)).and_then(|n| Some((n, self.layout_realm(n)?))) else { return HostValue::Null };
+                self.ensure_layout(k);
+                match self.layout_ref(k).and_then(|l| l.svg_bounding_box(&self.doc, n)) {
+                    Some(b) => HostValue::Array(b.iter().map(|&v| HostValue::Number(f64::from(v))).collect()),
+                    None => HostValue::Null,
+                }
+            }
             // `getComputedStyle`: [name, value, name, value, …]; null without
             // a computed style, undefined without a layout provider.
             "computedStyle" => {

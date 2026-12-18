@@ -27,6 +27,14 @@ pub(crate) struct Inputs {
     base: Option<Url>,
     viewport: Viewport,
     viewport_scroll: (f32, f32),
+    /// What the page's view is held to (scroll anchoring), from its
+    /// layout when the task began; and where that put the viewport at
+    /// the scripts' last layout, when it moved it. Scripts that change
+    /// the content above the view and measure in the same task see the
+    /// view where the page will put it, as in Chrome, not thousands of
+    /// pixels off (Facebook paused the video in view on that).
+    anchor: Option<crate::anchor::Anchor>,
+    anchored: Option<f32>,
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
     /// Natural sizes of the images the engine loaded (scripts' own are in
     /// the document).
@@ -68,6 +76,8 @@ impl Shared {
             base,
             viewport,
             viewport_scroll: (0.0, 0.0),
+            anchor: None,
+            anchored: None,
             scroll_offsets: HashMap::new(),
             generation: 0,
             images: ImageSizes::new(),
@@ -110,7 +120,10 @@ impl Inputs {
         scroll_offsets: &HashMap<NodeId, (f32, f32)>,
         images: &ImageSizes,
         web_fonts: &Arc<WebFonts>,
+        anchor: Option<crate::anchor::Anchor>,
     ) {
+        self.anchor = anchor;
+        self.anchored = None;
         let same = self.live
             && self.viewport == viewport
             && self.viewport_scroll == viewport_scroll
@@ -229,6 +242,19 @@ impl chrominos_js::LayoutProvider for Shared {
                 doc.len(),
             );
         }
+        // Where script scrolled the viewport this task (the root's entry,
+        // clamped by the script host), else the embedder's, moved with
+        // the page's anchor.
+        let scripted = doc.document_element().and_then(|r| scrolls.get(&r)).copied();
+        i.anchored = None;
+        if scripted.is_none()
+            && let (Some(a), Some(root)) = (&i.anchor, &result.root)
+            && let Ok(by) = a.moved(root)
+            && by.abs() >= 0.5
+        {
+            i.anchored = Some((i.viewport_scroll.1 + by).clamp(0.0, (result.document_height - h).max(0.0)));
+        }
+        let viewport_scroll = scripted.unwrap_or((i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1)));
         Box::new(Laid {
             result,
             styles,
@@ -236,11 +262,10 @@ impl chrominos_js::LayoutProvider for Shared {
             fragments: std::sync::OnceLock::new(),
             scroll_offsets: offsets,
             viewport: (w, h),
-            // Where script scrolled the viewport this task (the root's
-            // entry, clamped by the script host), else the embedder's.
-            viewport_scroll: doc.document_element().and_then(|r| scrolls.get(&r)).copied().unwrap_or(i.viewport_scroll),
+            viewport_scroll,
             transition_starts,
             wants_transitions,
+            web_fonts: Arc::clone(&i.web_fonts),
         })
     }
 
@@ -277,11 +302,13 @@ impl chrominos_js::LayoutProvider for Shared {
             viewport_scroll: scroll,
             transition_starts: Vec::new(),
             wants_transitions: false,
+            web_fonts: Arc::clone(&i.web_fonts),
         }))
     }
 
     fn viewport_scroll(&self) -> (f32, f32) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).viewport_scroll
+        let i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1))
     }
 
     fn viewport_size(&self) -> Option<(f32, f32)> {
@@ -379,6 +406,8 @@ struct Laid {
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
     viewport: (f32, f32),
     viewport_scroll: (f32, f32),
+    /// For SVG text (`getBBox`).
+    web_fonts: Arc<WebFonts>,
 }
 
 impl Laid {
@@ -480,7 +509,17 @@ impl PageLayout for Laid {
     }
 
     fn element_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.result.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets))
+        self.result.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets))
+    }
+
+    fn svg_bounding_box(&self, doc: &Document, node: NodeId) -> Option<[f32; 4]> {
+        // The outer `<svg>` is the one with a box.
+        let mut at = Some(node);
+        while at.is_some_and(|n| !self.boxes.contains_key(&n)) {
+            at = at.and_then(|n| doc.node(n).parent());
+        }
+        let outer = at.and_then(|n| self.index().get(self.result.root.as_ref()?, n)).and_then(|f| f.replaced_content).map_or((300.0, 150.0), |r| (r.width, r.height));
+        crate::svg_text::bounding_box(doc, &self.styles, node, Some(&self.web_fonts), outer)
     }
 
     fn document_size(&self) -> (f32, f32) {

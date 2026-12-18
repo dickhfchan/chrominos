@@ -1,0 +1,10 @@
+scrolled | scrollY=2800 | p8.top=-100
+shrink above | scrollY=2600 | p8.top=-100
+grow above | scrollY=3200 | p8.top=-100
+remove above | scrollY=2900 | p8.top=-100
+insert above | scrollY=3200 | p8.top=-100
+change below | scrollY=3200 | p8.top=-100
+anchor opted out | scrollY=3200 | p8.top=-390
+opted in again | scrollY=2910 | p8.top=-390
+at top | scrollY=0 | p8.top=2520
+grow at top | scrollY=0 | p8.top=2720

@@ -53,9 +53,17 @@ impl AudioTrack {
         let esds = track.trak.mdia.minf.stbl.stsd.mp4a.as_ref().and_then(|a| a.esds.as_ref()).ok_or("no AAC configuration")?;
         let d = &esds.es_desc.dec_config.dec_specific;
         let (profile, freq_index, chan_conf) = (d.profile, d.freq_index, d.chan_conf);
-        if profile != 2 {
+        // HE-AAC (object types 5, SBR, and 29, SBR with parametric
+        // stereo; ISO/IEC 14496-3 §1.6.5) is AAC-LC at half the sample
+        // rate plus data that rebuilds the upper half of the spectrum, put
+        // where an AAC-LC decoder skips it. The AAC-LC part is decoded:
+        // the sound plays, without its highest frequencies (and in mono
+        // for parametric stereo). The sample rate and channels read above
+        // are those of the AAC-LC part.
+        if !matches!(profile, 2 | 5 | 29) {
             return Err(format!("unsupported AAC profile {profile}"));
         }
+        let profile = 2;
         let rate = mp4::SampleFreqIndex::try_from(freq_index).map_err(|e| format!("AAC sample rate: {e}"))?.freq();
         let channels = usize::from(chan_conf.clamp(1, 2));
         // The AudioSpecificConfig (ISO/IEC 14496-3 §1.6.2.1), rebuilt from
@@ -330,6 +338,34 @@ mod tests {
         // The tone starts at time zero: silence would mean the priming
         // was not trimmed.
         assert!(peak(&left[..441]) > 0.1, "sound in the first 10 ms");
+    }
+
+    /// HE-AAC (`tone-he-aac.m4a`: the test tone through `afconvert -d
+    /// aach`, its configuration rewritten to name object type 5 first, as
+    /// Facebook's videos do): the AAC-LC part plays, at half the rate.
+    #[test]
+    fn decodes_the_aac_lc_part_of_he_aac() {
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/tone-he-aac.m4a")).unwrap();
+        let mut t = AudioTrack::open(&File::whole(bytes)).unwrap().unwrap();
+        assert_eq!((t.rate, t.channels), (22050, 2));
+        // `afconvert` writes no edit list: the length includes the encoder's
+        // priming and padding.
+        assert!((t.duration - 2.0).abs() < 0.2, "{}", t.duration);
+        let mut left = Vec::new();
+        let mut first = None;
+        for i in 0..t.len() {
+            let (time, s) = t.decode(i).unwrap();
+            first.get_or_insert(time);
+            left.extend(s.iter().step_by(2));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let zero = (-first.unwrap() * 22050.0).round().max(0.0) as usize;
+        let left = &left[zero..];
+        let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let (a, b) = (&left[2205..19845], &left[24255..41895]);
+        assert!((frequency(a, 22050) - 440.0).abs() < 3.0, "{}", frequency(a, 22050));
+        assert!((frequency(b, 22050) - 880.0).abs() < 3.0, "{}", frequency(b, 22050));
+        assert!((peak(a) - 0.5).abs() < 0.1, "{}", peak(a));
     }
 
     #[test]

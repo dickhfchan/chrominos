@@ -471,6 +471,9 @@ impl Browser {
     /// script): the page is the navigation's initiator, and the navigation
     /// the user's if they used the page just before.
     pub fn navigate_from_page(&mut self, url: Url, post: Option<String>) -> LoadRequest {
+        if std::env::var_os("CHROMINOS_NAV_LOG").is_some() {
+            eprintln!("[nav] the page navigates the tab to {}{} (post: {})", url.host_str().unwrap_or(""), url.path(), post.is_some());
+        }
         let view = self.tabs[self.active].page.as_ref().map(PageHost::view);
         let initiator = view.as_ref().and_then(|v| v.navigation_initiator.clone().or_else(|| v.url.clone()));
         let active = view.is_some_and(|v| v.user_active);
@@ -525,7 +528,11 @@ impl Browser {
     }
 
     /// Reloads the active tab.
+    #[track_caller]
     pub fn reload(&mut self) -> Option<LoadRequest> {
+        if std::env::var_os("CHROMINOS_NAV_LOG").is_some() {
+            eprintln!("[nav] reload asked at {}", std::panic::Location::caller());
+        }
         let url = self.active_tab().url()?.clone();
         Some(self.request(url))
     }
@@ -775,7 +782,7 @@ impl Browser {
             && sy != before
         {
             h.send(move |p, _| {
-                p.set_viewport_scroll(0.0, sy);
+                p.wheel_viewport_scroll(before, sy);
                 PageAction::Ignored
             });
         }

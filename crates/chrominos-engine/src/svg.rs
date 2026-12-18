@@ -19,6 +19,7 @@
 //! * `<image>` elements' remote `href`s are replaced by `data:` URLs of the
 //!   images once loaded (`images`): resvg reads only `data:` URLs and
 //!   files. Facebook draws avatars this way, masked into circles.
+//! * `<text>` becomes the outlines of its glyphs (`svg_text`).
 
 use chrominos_css::properties::SvgPaint;
 use chrominos_dom::{Document, NodeData, NodeId};
@@ -36,11 +37,14 @@ pub(crate) fn serialize(
     width: f32,
     height: f32,
     images: &mut dyn FnMut(&str) -> Option<String>,
+    web_fonts: Option<&chrominos_text::WebFonts>,
 ) -> String {
     let mut w = Writer {
         doc,
         styles,
         images,
+        fonts: crate::svg_text::Fonts(web_fonts),
+        size: (width, height),
         out: String::new(),
         ids: HashSet::new(),
         refs: Vec::new(),
@@ -72,23 +76,45 @@ pub(crate) fn serialize(
     out
 }
 
-fn find_id(doc: &Document, id: &str) -> Option<NodeId> {
-    let root = doc.document_element()?;
-    let mut stack = vec![root];
-    while let Some(n) = stack.pop() {
-        if doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id)) {
-            return Some(n);
-        }
-        let kids: Vec<NodeId> = doc.children(n).collect();
-        stack.extend(kids.into_iter().rev());
+/// The first element in tree order with `id`. A page full of icons asks
+/// for the same few ids from every `<use>` at every rendering, so the ids
+/// of the document as it stands are kept (per thread) until it changes.
+pub(crate) fn find_id(doc: &Document, id: &str) -> Option<NodeId> {
+    type Ids = ((usize, u64, usize), std::collections::HashMap<String, NodeId>);
+    thread_local! {
+        static IDS: std::cell::RefCell<Option<Ids>> = const { std::cell::RefCell::new(None) };
     }
-    None
+    let has = |n: NodeId| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id));
+    let key = (std::ptr::from_ref(doc) as usize, doc.version(), doc.len());
+    IDS.with_borrow_mut(|kept| {
+        if kept.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut ids = std::collections::HashMap::new();
+            let mut stack: Vec<NodeId> = doc.document_element().into_iter().collect();
+            while let Some(n) = stack.pop() {
+                if let Some(v) = doc.node(n).as_element().and_then(|e| e.attr("id"))
+                    && !ids.contains_key(v)
+                {
+                    ids.insert(v.to_owned(), n);
+                }
+                let at = stack.len();
+                stack.extend(doc.children(n));
+                stack[at..].reverse();
+            }
+            *kept = Some((key, ids));
+        }
+        // Checked against the document: another one may have stood at
+        // this address with this version.
+        kept.as_ref().and_then(|(_, ids)| ids.get(id).copied()).filter(|&n| n.index() < doc.len() && has(n))
+    })
 }
 
 struct Writer<'a> {
     doc: &'a Document,
     styles: &'a StyleMap,
     images: &'a mut dyn FnMut(&str) -> Option<String>,
+    fonts: crate::svg_text::Fonts<'a>,
+    /// The outer `<svg>`'s size.
+    size: (f32, f32),
     out: String,
     /// Ids defined in what was written.
     ids: HashSet<String>,
@@ -100,7 +126,7 @@ struct Writer<'a> {
     initial: ComputedStyle,
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -130,7 +156,9 @@ impl Writer<'_> {
             _ => return,
         };
         let s = &s.clone();
-        let name = e.local_name.as_str();
+        // Text is drawn as its glyphs' outlines (`svg_text`).
+        let text = e.local_name == "text";
+        let name = if text { "g" } else { e.local_name.as_str() };
         let _ = write!(self.out, "<{name}");
         if viewport.is_some() {
             self.out.push_str(" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
@@ -203,7 +231,23 @@ impl Writer<'_> {
             let _ = write!(style, ";opacity:{};visibility:{shown}", s.opacity.clamp(0.0, 1.0));
         }
         let _ = write!(self.out, " style=\"{}\">", escape(style.trim_start_matches(';')));
-        let kids: Vec<NodeId> = self.doc.children(n).collect();
+        if text {
+            for p in crate::svg_text::lay_out(self.doc, self.styles, n, self.fonts, self.size) {
+                let d = p.path();
+                if d.is_empty() {
+                    continue;
+                }
+                let _ = write!(self.out, "<path d=\"{d}\"");
+                // A `<tspan>`'s own paint.
+                if p.node != n
+                    && let Some(s) = self.styles.computed(p.node)
+                {
+                    let _ = write!(self.out, " style=\"fill:{};stroke:{}\"", escape(&paint(&s.fill, s)), escape(&paint(&s.stroke, s)));
+                }
+                self.out.push_str("/>");
+            }
+        }
+        let kids: Vec<NodeId> = if text { Vec::new() } else { self.doc.children(n).collect() };
         for c in kids {
             match &self.doc.node(c).data {
                 NodeData::Text(t) => self.out.push_str(&escape(t)),

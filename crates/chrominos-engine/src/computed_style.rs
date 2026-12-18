@@ -274,6 +274,8 @@ impl Resolver<'_> {
         );
         put("bottom", inset(2));
         put("box-sizing", kebab(s.box_sizing));
+        put("overflow-anchor", if s.overflow_anchor_none { "none" } else { "auto" }.to_owned());
+        put("object-fit", ["fill", "contain", "cover", "none", "scale-down"][usize::from(s.object_fit.min(4))].to_owned());
         put("clear", kebab(s.clear));
         put(
             "clip",

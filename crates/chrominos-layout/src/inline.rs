@@ -805,7 +805,7 @@ pub(crate) fn layout<'b>(
                     }
                     PieceKind::OutOfFlow(b) => {
                         let x = if b.style.positioned_from_inline { line_left } else { 0.0 };
-                        oof.push(OofCandidate { b, static_pos: (x, y), parent: None, align: None, area: None });
+                        oof.push(OofCandidate { b, static_pos: (x, y), parent: None, index: usize::MAX, align: None, area: None });
                     }
                     _ => {}
                 }
@@ -994,7 +994,7 @@ pub(crate) fn layout<'b>(
                 // block-level starts at the content box's left, on a line of
                 // its own after any content already on this one (Chrome).
                 PieceKind::OutOfFlow(b) if b.style.positioned_from_inline => {
-                    oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None, align: None, area: None })
+                    oof.push(OofCandidate { b, static_pos: (x, line_top), parent: None, index: usize::MAX, align: None, area: None })
                 }
                 PieceKind::OutOfFlow(b) => {
                     let after_content = seen_content[i];
@@ -1002,6 +1002,7 @@ pub(crate) fn layout<'b>(
                         b,
                         static_pos: (0.0, if after_content { line_bottom } else { line_top }),
                         parent: None,
+                        index: usize::MAX,
                         align: None,
                         area: None,
                     });

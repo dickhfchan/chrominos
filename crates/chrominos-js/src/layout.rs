@@ -85,6 +85,12 @@ pub trait PageLayout {
     /// pairs, serialised as CSS (`getComputedStyle`, CSSOM §9), or `None`
     /// when it has no computed style (not an element, not connected).
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>>;
+    /// The bounding box `[x, y, width, height]` of an SVG graphics element
+    /// in its own user space (`getBBox()`), or `None` when it shows
+    /// nothing or is not rendered.
+    fn svg_bounding_box(&self, _doc: &Document, _node: NodeId) -> Option<[f32; 4]> {
+        None
+    }
     /// The CSS transitions this layout's styles start, against those of
     /// the provider's layout before it (CSS Transitions 1 §3).
     fn transition_starts(&self) -> Vec<TransitionStart> {
@@ -209,5 +215,8 @@ impl PageLayout for MappedLayout {
     }
     fn computed_style(&self, _doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>> {
         self.inner.computed_style(&self.doc, *self.to_copy.get(&node)?)
+    }
+    fn svg_bounding_box(&self, _doc: &Document, node: NodeId) -> Option<[f32; 4]> {
+        self.inner.svg_bounding_box(&self.doc, *self.to_copy.get(&node)?)
     }
 }

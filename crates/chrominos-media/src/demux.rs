@@ -180,6 +180,14 @@ impl Track {
         let Some((id, track)) =
             reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::H264)).map(|(id, t)| (*id, t))
         else {
+            // A picture track in a codec not decoded from files: say so
+            // once, as the page shows no picture and nothing else tells why.
+            for t in reader.tracks().values() {
+                if t.trak.mdia.hdlr.handler_type.to_string() == "vide" {
+                    let codec = t.box_type().map_or_else(|_| "not avc1, hev1 or vp09".to_owned(), |b| b.to_string());
+                    eprintln!("[media] no picture: the video track's codec is {codec}, and only H.264 (avc1) plays from a file");
+                }
+            }
             return Ok(None);
         };
         let sps = track.sequence_parameter_set().map_err(|e| format!("no SPS: {e}"))?.to_vec();

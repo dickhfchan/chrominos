@@ -31,7 +31,8 @@ impl Page {
         if (self.viewport_scroll.0, self.viewport_scroll.1) == (0.0, to) {
             return false;
         }
-        self.set_viewport_scroll(0.0, to);
+        crate::frames::trace(|| format!("script scrolls the viewport {:.0} -> {to:.0}", self.viewport_scroll.1));
+        self.set_viewport_scroll_inner(0.0, to);
         self.scroll_request = Some(to);
         self.repaint();
         true
@@ -56,7 +57,7 @@ impl Page {
                 Some(self.script_input(UserInput::Wheel { target: t, x: cx, y: cy, dx, dy, modifiers }))
             } else {
                 self.frame_page(node).and_then(|page| {
-                    let t = page.script.is_some().then(|| page.layout.root.as_ref().and_then(|r| hit_test(r, fx, fy, &page.scroll_offsets))).flatten()?;
+                    let t = page.script.is_some().then(|| page.layout.root.as_ref().and_then(|r| hit_test(r, fx, fy, page.viewport_scroll, &page.scroll_offsets))).flatten()?;
                     Some(page.script_input(UserInput::Wheel { target: t, x: fx, y: fy, dx, dy, modifiers }))
                 })
             };
@@ -83,7 +84,7 @@ impl Page {
             }
             return if scrolled { crate::pointer::merge(action, PageAction::Repaint) } else { action };
         }
-        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets)).or_else(|| self.document.document_element());
+        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets)).or_else(|| self.document.document_element());
         let mut action = PageAction::Ignored;
         if let (Some(target), true) = (target, self.script.is_some()) {
             let r = self.script_input(UserInput::Wheel { target, x, y, dx, dy, modifiers });

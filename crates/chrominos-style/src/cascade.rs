@@ -1990,6 +1990,13 @@ fn presentational_hints(doc: &Document, node: NodeId, el: &chrominos_dom::Elemen
                 css.push_str(&format!("{prop}:{};", v.replace([';', '{', '}'], "")));
             }
         }
+        // Text's (a number alone is in user units), and `display`.
+        for prop in ["display", "font-family", "font-size", "font-style", "font-weight", "letter-spacing"] {
+            if let Some(v) = el.attr(prop).map(str::trim).filter(|v| !v.is_empty()) {
+                let px = if matches!(prop, "font-size" | "letter-spacing") && v.parse::<f32>().is_ok() { "px" } else { "" };
+                css.push_str(&format!("{prop}:{}{px};", v.replace([';', '{', '}'], "")));
+            }
+        }
         if el.local_name == "svg" {
             for prop in ["width", "height"] {
                 if let Some(v) = el.attr(prop).map(str::trim).filter(|v| !v.is_empty()) {
@@ -2337,6 +2344,8 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::MaxWidth, V::LengthPercentageAuto(l)) => style.max_width = ctx.non_negative_lpa(l, fs),
         (P::MaxHeight, V::LengthPercentageAuto(l)) => style.max_height = ctx.non_negative_lpa(l, fs),
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
+        (P::OverflowAnchor, V::OverflowAnchor(none)) => style.overflow_anchor_none = *none,
+        (P::ObjectFit, V::ObjectFit(fit)) => style.object_fit = *fit,
         (P::FontFamily, V::FontFamily(f)) => style.font_family = Arc::from(f.clone()),
         (P::FontSize, V::FontSize(size)) => {
             let parent_size = ctx.parent.font_size;
@@ -2619,6 +2628,8 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::MaxWidth => style.max_width = from.max_width,
         P::MaxHeight => style.max_height = from.max_height,
         P::BoxSizing => style.box_sizing = from.box_sizing,
+        P::OverflowAnchor => style.overflow_anchor_none = from.overflow_anchor_none,
+        P::ObjectFit => style.object_fit = from.object_fit,
         P::FontFamily => style.font_family = Arc::clone(&from.font_family),
         P::FontSize => {
             style.font_size = from.font_size;

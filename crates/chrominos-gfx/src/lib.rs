@@ -2520,6 +2520,15 @@ fn pixmap_from_premultiplied(width: u32, height: u32, rgba: Vec<u8>) -> Result<t
     tiny_skia::Pixmap::from_vec(rgba, size).ok_or(GfxError::InvalidSize)
 }
 
+/// The bounding box `[x, y, width, height]` of the geometry of an SVG
+/// document, strokes left out; `None` when it has none.
+#[must_use]
+pub fn svg_bounds(svg: &str) -> Option<[f32; 4]> {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
+    let b = tree.root().bounding_box()?;
+    Some([b.x(), b.y(), b.width(), b.height()])
+}
+
 /// Rasterizes an SVG image file `oversample` times its intrinsic size (at
 /// most 1024 px a side): the pixels and the intrinsic size.
 fn render_svg_intrinsic(svg: &[u8], oversample: f32) -> Result<(tiny_skia::Pixmap, f32, f32), GfxError> {

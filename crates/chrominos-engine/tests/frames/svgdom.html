@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<!-- SVG's element interfaces and `getBBox()` (SVG 2 §4.6): shapes, groups
+     and transforms, `<use>`, text by its character cells. Facebook asks
+     `e instanceof SVGGraphicsElement ? e.getBBox() : null` of a label. -->
+<html><head><title>svgdom</title><style>.hide{display:none}text{font-family:Helvetica;font-size:16px}</style></head><body>
+<svg id="s" width="300" height="200" viewBox="0 0 300 200">
+<defs id="defs"><g id="icon"><rect x="1" y="2" width="10" height="20"/></g><symbol id="sym" viewBox="0 0 10 10"><rect width="10" height="10"/></symbol><linearGradient id="lg"><stop/></linearGradient><clipPath id="cp"><rect width="5" height="5"/></clipPath></defs>
+<rect id="rect" x="10" y="20" width="30" height="40" stroke="red" stroke-width="10"/>
+<rect id="moved" x="10" y="20" width="30" height="40" transform="translate(5 5)"/>
+<g id="group"><rect x="10" y="20" width="30" height="40" transform="translate(100 0)"/><circle cx="20" cy="20" r="10"/></g>
+<g id="outer" transform="scale(2)"><g id="inner" transform="translate(3 4)"><rect width="5" height="6"/></g></g>
+<path id="path" d="M10 10 C 20 0 30 0 40 10 L 40 50 Z"/>
+<path id="nofill" d="M1 2 L 11 22" fill="none"/>
+<line id="line" x1="5" y1="6" x2="25" y2="36"/>
+<line id="flat" x1="5" y1="6" x2="25" y2="6"/>
+<polygon id="poly" points="1,1 9,1 5,8"/>
+<ellipse id="ell" cx="50" cy="50" rx="20" ry="10"/>
+<rect id="clipped" width="50" height="50" clip-path="url(#cp)"/>
+<rect id="unseen" width="7" height="8" visibility="hidden" opacity="0"/>
+<rect id="gone" class="hide" width="7" height="8"/>
+<rect id="percent" x="10%" width="50%" height="25%"/>
+<use id="use" href="#icon" x="5" y="6"/>
+<use id="usesym" href="#sym" x="5" y="6" width="20" height="20"/>
+<image id="img" x="1" y="2" width="30" height="20"/>
+<foreignObject id="fo" x="3" y="4" width="50" height="60"><div id="div">x</div></foreignObject>
+<text id="text" x="10" y="50">Hello world</text>
+<text id="spaces" x="10" y="50">  Hello
+   world  </text>
+<text id="middle" x="100" y="50" text-anchor="middle">Hello</text>
+<text id="end" x="100" y="50" style="text-anchor:end">Hello</text>
+<text id="big" x="0" y="50" font-size="40" style="font-size:32px">Hello</text>
+<text id="spans" x="10" y="50">One <tspan id="span" dy="20">two</tspan> <tspan x="10" dy="20">three</tspan></text>
+<text id="list" x="0 20 40" y="50">abcd</text>
+<text id="empty" x="10" y="10"></text>
+<a id="a"><rect width="3" height="4"/></a><g id="none"></g><title id="title">t</title><desc id="desc"></desc>
+<script id="script" type="text/plain"></script><switch id="switch"></switch><marker id="marker"></marker><mask id="mask"></mask><pattern id="pattern"></pattern>
+<filter id="filter"><feBlend id="feBlend"/><feFuncA id="feFuncA"/></filter><animate id="animate"/><set id="set"/><tref id="tref"></tref>
+</svg>
+<svg id="small" width="100" height="50"><rect id="half" width="50%" height="100%"/></svg>
+<pre id="out"></pre>
+<script>
+const out = [], $ = (i) => document.getElementById(i);
+const req = (n, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(n + '=' + v); };
+const chain = (o) => { const c = []; for (let p = Object.getPrototypeOf(o); p && p !== Element.prototype; p = Object.getPrototypeOf(p)) c.push(p.constructor.name); return c.join('<'); };
+for (const i of ['s', 'defs', 'lg', 'cp', 'sym', 'rect', 'group', 'path', 'line', 'poly', 'ell', 'use', 'img', 'fo', 'text', 'span', 'a', 'title', 'desc', 'switch', 'marker', 'mask', 'pattern', 'filter', 'feBlend', 'feFuncA', 'animate', 'set']) req(i + ' is', () => chain($(i)));
+req('div is', () => chain($('div')));
+for (const n of ['svg', 'g', 'text', 'path', 'use', 'polyline', 'radialGradient']) req('made ' + n, () => chain(document.createElementNS('http://www.w3.org/2000/svg', n)));
+const box = (b) => [b.x, b.y, b.width, b.height].map((v) => Math.round(v * 10) / 10).join(' ');
+for (const i of ['rect', 'moved', 'group', 'outer', 'inner', 'path', 'nofill', 'line', 'flat', 'poly', 'ell', 'clipped', 'unseen', 'gone', 'percent', 'half', 'use', 'usesym', 'img', 'fo', 'text', 'spaces', 'middle', 'end', 'big', 'spans', 'list', 'empty', 'a', 'none', 'switch']) req(i + ' box', () => box($(i).getBBox()));
+req('detached box', () => box(document.createElementNS('http://www.w3.org/2000/svg', 'rect').getBBox()));
+req('no box', () => typeof $('lg').getBBox + ' ' + typeof $('filter').getBBox + ' ' + typeof $('div').getBBox);
+req('rect type', () => { const b = $('rect').getBBox(); b.x = 99; return Object.prototype.toString.call(b) + ' ' + b.x + ' ' + $('rect').getBBox().x; });
+req('owner', () => [$('s').ownerSVGElement, $('rect').ownerSVGElement.id, $('inner').viewportElement.id, $('s').viewportElement].join());
+req('new', () => new SVGPathElement());
+req('new rect', () => new SVGRect());
+req('moves with script', () => { $('rect').setAttribute('x', '70'); return box($('rect').getBBox()); });
+$('out').textContent = out.join('\n');
+document.title = 'done';
+</script></body></html>

@@ -655,6 +655,24 @@ fn fetch_modes_are_chromes() {
     check_site_probe("fetchmode", &[]);
 }
 
+/// Declarations through script (`styledecl.html`): custom properties keep
+/// the case of their names, priorities, iteration, values that hold
+/// semicolons (Chrome's in `styledecl.chrome.txt`). The names were
+/// lower-cased, so `flex-basis: var(--x-flexBasis)` found nothing and
+/// Facebook's row of reels collapsed to no width.
+#[test]
+fn style_declarations_are_chromes() {
+    check_site_probe("styledecl", &[]);
+}
+
+/// SVG's element interfaces and `getBBox()` (`svgdom.html`; Chrome's in
+/// `svgdom.chrome.txt`). Facebook's posts asked for `SVGGraphicsElement`
+/// while rendering, and each one failed on the missing name.
+#[test]
+fn svg_interfaces_and_bounding_boxes_are_chromes() {
+    check_site_probe("svgdom", &[]);
+}
+
 /// What same-origin frames share with their parent and what their
 /// requests carry (`storage.html`): cookies, `localStorage` and
 /// `sessionStorage` (and `storage` events), IndexedDB, BroadcastChannel;
@@ -888,4 +906,57 @@ fn reflected_attributes_are_chromes() {
 #[test]
 fn dom_and_form_interfaces_are_chromes() {
     check_probe("dommisc", &[]);
+}
+
+/// Positioned boxes at one stacking level are hit in tree order
+/// (`stackorder.html`; Chrome's in `stackorder.chrome.txt`). Absolutely
+/// positioned boxes were attached after their in-flow siblings, so a
+/// translucent cover that came first in Facebook's video player lay over
+/// the player's controls and took their clicks.
+#[test]
+fn positioned_boxes_stack_in_tree_order() {
+    check_site_probe("stackorder", &[]);
+}
+
+/// Loads a scroll-anchoring probe, clicks to start it, and returns its lines.
+fn anchored(name: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames");
+    let site = nav_server::Site::start(dir.clone());
+    let url = Url::parse(&format!("http://127.0.0.1:{}/{name}.html", site.port)).unwrap();
+    let mut page = Page::load(&url, Viewport::new(1200, 774)).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut clicked = false;
+    while page.title() != "done" && Instant::now() < end {
+        page.poll_scripts();
+        if !clicked && page.title() == "ready" {
+            page.pointer_down(50.0, 50.0);
+            page.pointer_up(50.0, 50.0);
+            clicked = true;
+        }
+        // The embedder follows the scrolls the page asks for.
+        page.take_scroll_request();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let doc = page.document();
+    let out = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some("out"))).expect("#out");
+    site.normalize(&doc.text_content(out))
+}
+
+
+/// Scroll anchoring (`scrollanchor.html`; Chrome's in
+/// `scrollanchor.chrome.txt`): the view stays on what it shows when the
+/// content above changes height. Without it Facebook's feed slid several
+/// posts on whenever posts far above were swapped for placeholders.
+#[test]
+fn the_viewport_is_anchored_as_chromes() {
+    let want = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/frames/scrollanchor.chrome.txt")).unwrap();
+    compare_probe("scrollanchor", &want, &anchored("scrollanchor"), &[]);
+}
+
+/// An anchor replaced in the task that moved it is stood in for by the
+/// box around it (`anchorgone.html`): Facebook re-renders a post in view
+/// while it drops posts far above.
+#[test]
+fn a_replaced_anchor_is_followed_by_the_box_around_it() {
+    assert_eq!(anchored("anchorgone").trim(), "scrolled | scrollY=2800 | p8.top=-100\nanchor replaced | scrollY=2600 | p8.top=-100");
 }

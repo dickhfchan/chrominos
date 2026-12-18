@@ -332,17 +332,21 @@ fn run(mut page: Page, rx: &mpsc::Receiver<Msg>, ctx: &Ctx, view: &Mutex<Arc<Pag
                 }
             }
         }
-        if let Some(y) = page.take_scroll_request() {
-            ctx.post(PageEvent::ScrollTo(y));
-        }
+        let scroll_to = page.take_scroll_request();
         let popups = page.take_popup_requests();
         if !popups.is_empty() {
             ctx.post(PageEvent::Popups(popups));
         }
         let list = page.shared_display_list();
         let changed = !Arc::ptr_eq(&list, &shown);
-        if ran || repaint || changed {
+        if ran || repaint || changed || scroll_to.is_some() {
             *view.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(PageView::of(&page));
+        }
+        // After the view: the window clamps the position to the document
+        // height it reads there, and a page that has just grown (a closed
+        // overlay's page restored) was sent back to the top by the old one.
+        if let Some(y) = scroll_to {
+            ctx.post(PageEvent::ScrollTo(y));
         }
         if repaint || changed {
             shown = list;

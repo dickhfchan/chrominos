@@ -435,7 +435,9 @@ impl TreeBuilder {
                 }
             }
             Token::EndTag { name } => {
-                if self.in_svg() {
+                // Right inside a `foreignObject` (an HTML integration point)
+                // only start tags and text are HTML's (§13.2.6).
+                if self.in_svg() || self.local_name(self.current()) == "foreignObject" {
                     // Close the nearest open element of that name inside the
                     // SVG subtree (names compare case-insensitively).
                     for i in (0..self.open.len()).rev() {
@@ -1063,6 +1065,9 @@ mod tests {
         assert!(d.contains("|     <svg>\n|       <g>\n|     <div>"), "{d}");
         let d = tree("<svg><foreignObject><div>x</div></foreignObject></svg>");
         assert!(d.contains("|       <foreignObject>\n|         <div>"), "{d}");
+        // `</foreignObject>` goes back to SVG.
+        let d = tree("<svg><foreignObject><div>x</div></foreignObject><clippath></clippath></svg><p>y</p>");
+        assert!(d.contains("|       <clipPath>\n|     <p>"), "{d}");
     }
 
     #[test]

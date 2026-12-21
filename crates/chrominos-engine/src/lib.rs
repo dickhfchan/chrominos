@@ -4075,6 +4075,37 @@ mod tests {
         assert_eq!(p.title(), "clicked true", "the box was checked by its click");
     }
 
+    /// Attributes Chrome lets a page assign to: `[PutForwards]` ones hand
+    /// the value to the object they return, `document.body` replaces the
+    /// body, and a rule's text can be rewritten.
+    #[test]
+    fn forwarding_and_rule_setters_assign() {
+        let mut p = Page::from_html(
+            "<!doctype html><style>@media print { p { color: red } } @keyframes k { from { top: 0 } } p { color: red }</style>\
+             <body><p id=p class=a>x</p><script>\
+             const out = []; const rules = document.styleSheets[0].cssRules;\
+             p.classList = 'b c'; out.push(p.className);\
+             p.part = 'q'; out.push(p.getAttribute('part'));\
+             rules[2].style = 'margin: 1px; top: 2px'; out.push(rules[2].style.cssText);\
+             rules[2].style.cssText = 'left: 3px'; out.push(rules[2].cssText);\
+             rules[0].media = 'screen'; out.push(rules[0].media.mediaText);\
+             rules[1].name = 'j'; out.push(rules[1].name);\
+             rules[1].cssRules[0].keyText = 'to'; out.push(rules[1].cssRules[0].keyText);\
+             try { rules[1].cssRules[0].keyText = 'x'; } catch (e) { out.push(e.name); }\
+             document.fullscreenElement = 1; out.push(String(document.fullscreenElement));\
+             const b = document.createElement('body'); b.id = 'nb'; document.body = b; out.push(document.body.id + document.querySelectorAll('body').length);\
+             try { document.body = document.createElement('div'); } catch (e) { out.push(e.name); }\
+             document.title = out.join(' | ');</script>",
+            Some(Url::parse("https://page.test/").unwrap()),
+            Viewport::new(400, 300),
+        );
+        p.settle_scripts();
+        assert_eq!(
+            p.title(),
+            "b c | q | margin: 1px; top: 2px; | p { left: 3px; } | screen | j | 100% | SyntaxError | null | nb1 | HierarchyRequestError"
+        );
+    }
+
     /// A `position: fixed` box stays in the viewport, so on a scrolled page
     /// it is hit at the viewport's point (Facebook's top bar could not be
     /// clicked once the feed had scrolled).

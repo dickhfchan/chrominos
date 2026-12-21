@@ -23,6 +23,18 @@
     + ' records redirected remote reparse req rule rules run runs s sc so search sel set setSearch siblings slotAssignment source sp started'
     + ' state states step stream supported targets text total ts type update updating url used video weak windowEnd windowStart'
   ).split(' ').map((k) => Symbol.for('chrominos.' + k));
+  // Internal methods of the interfaces: taken off the prototypes once the
+  // realm is set up (`hideMethods`), so that a page listing a prototype's
+  // symbols finds what Chrome has, and called through `hm`.
+  let HM = new WeakMap(); // prototype → { symbol: function }; one for a page's realms (ADR-0070), set below
+  const HIDDEN = [$$abort, $$d, $$rules, $$get, $$set, $$read, $$eventParent, $$check, $$open, $$flush, $$order, $$step, $$queue, $$consume, $$run, $$list, $$children, $$siblings, $$build, $$reparse, $$setSearch, $$parse, $$update, $$deliver, $$event, $$finish, $$head, $$state];
+  function hm(o, sym) {
+    for (let p = Object.getPrototypeOf(o); p; p = Object.getPrototypeOf(p)) {
+      const m = HM.get(p);
+      if (m && m[sym]) return m[sym];
+    }
+    return o[sym];
+  }
   const hostCall = g.__host;
   delete g.__host;
   const engineNames = new Set(Reflect.ownKeys(g)); // ECMAScript's globals, defined by the engine
@@ -246,6 +258,7 @@
   delete g.__world;
   const realmKey = joined ? joined.key : 0;
   const world = joined ? joined.world : bootRealm && frameAccess && realmRun ? { cache: null, realms: new Map(), natives: new WeakMap(), top: g, ran: new Set(), focus: new Map(), focused: g } : null;
+  if (world) HM = world.HM || (world.HM = HM); // an object of another window's is called through its own prototypes
   // The window whose script is running (`postMessage`'s `source`).
   const incumbent = () => { const w = incumbentNative ? incumbentNative() : g; return w && world && [...world.realms.values()].some((r) => r.g === w) ? w : g; };
   const newNamedProperties = g.__newNamedProperties; // V8 only (ADR-0063)
@@ -1405,7 +1418,7 @@
       const parentOf = (n) => {
         if (n === g) return null;
         if (n === document) return g;
-        if (!isNode(n)) return typeof n[$$eventParent] === 'function' ? n[$$eventParent]() : null;
+        if (!isNode(n)) { const up = hm(n, $$eventParent); return typeof up === 'function' ? up.call(n) : null; }
         const t = nType(n);
         if (t === 11 && shadowSlots) {
           const h = hostOf(n);
@@ -2023,13 +2036,13 @@
     }
     [$$get]() { return (aGet(this[$$el], this[$$attr]) || '').split(/\s+/).filter(Boolean); }
     [$$set](a) { aSet(this[$$el], this[$$attr], a.join(' ')); }
-    get length() { return this[$$get]().length; }
+    get length() { return hm(this, $$get).call(this).length; }
     get value() { return aGet(this[$$el], this[$$attr]) || ''; }
     set value(v) { aSet(this[$$el], this[$$attr], String(v)); }
-    item(i) { return this[$$get]()[i] || null; }
-    contains(t) { return this[$$get]().includes(String(t)); }
-    add(...ts) { const a = this[$$get](); for (const t of ts) if (!a.includes(String(t))) a.push(String(t)); this[$$set](a); }
-    remove(...ts) { const r = ts.map(String); this[$$set](this[$$get]().filter((x) => !r.includes(x))); }
+    item(i) { return hm(this, $$get).call(this)[i] || null; }
+    contains(t) { return hm(this, $$get).call(this).includes(String(t)); }
+    add(...ts) { const a = hm(this, $$get).call(this); for (const t of ts) if (!a.includes(String(t))) a.push(String(t)); hm(this, $$set).call(this, a); }
+    remove(...ts) { const r = ts.map(String); hm(this, $$set).call(this, hm(this, $$get).call(this).filter((x) => !r.includes(x))); }
     toggle(t, force) {
       t = String(t);
       const has = this.contains(t);
@@ -2037,10 +2050,10 @@
       if (want && !has) this.add(t); else if (!want && has) this.remove(t);
       return want;
     }
-    replace(a, b) { const l = this[$$get](); const i = l.indexOf(String(a)); if (i < 0) return false; l[i] = String(b); this[$$set](l); return true; }
-    forEach(f, self) { this[$$get]().forEach(f, self); }
+    replace(a, b) { const l = hm(this, $$get).call(this); const i = l.indexOf(String(a)); if (i < 0) return false; l[i] = String(b); hm(this, $$set).call(this, l); return true; }
+    forEach(f, self) { hm(this, $$get).call(this).forEach(f, self); }
     toString() { return this.value; }
-    [Symbol.iterator]() { return this[$$get]()[Symbol.iterator](); }
+    [Symbol.iterator]() { return hm(this, $$get).call(this)[Symbol.iterator](); }
   }
   // Attributes that (re)start an image load or reset a canvas.
   function mediaAttr(el, n) {
@@ -2263,6 +2276,7 @@
     get className() { return aGet(this, 'class') || ''; }
     set className(v) { aSet(this, 'class', v); }
     get classList() { return new DOMTokenList(this, 'class'); }
+    set classList(v) { aSet(this, 'class', String(v)); } // [PutForwards=value]
     get innerHTML() { return H('innerHTML', me(this)); }
     set innerHTML(v) {
       const gone = ceRemovalSet(this);
@@ -3118,7 +3132,7 @@
     get message() { return this[$$msg]; }
   }
   Object.assign(MediaError, { MEDIA_ERR_ABORTED: 1, MEDIA_ERR_NETWORK: 2, MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4 });
-  for (const [k, v] of Object.entries(MediaError)) Object.defineProperty(MediaError.prototype, k, { value: v });
+  for (const [k, v] of Object.entries(MediaError)) Object.defineProperty(MediaError.prototype, k, { value: v, enumerable: true });
   // `dataset`'s interface (HTML §3.2.6.6): not constructible by script.
   const DOMStringMap = { DOMStringMap: function () { throw new TypeError("Failed to construct 'DOMStringMap': Illegal constructor"); } }.DOMStringMap;
   Object.defineProperty(DOMStringMap.prototype, Symbol.toStringTag, { value: 'DOMStringMap', configurable: true });
@@ -3619,7 +3633,7 @@
       configurable: true,
       enumerable: o !== g || /^[a-z]/.test(k),
       get() { loadCanvas(); return o[k]; },
-      set(v) { loadCanvas(); Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false }); },
+      set(v) { loadCanvas(); Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: o !== g }); },
     });
   }
 
@@ -4082,8 +4096,8 @@
     for (const f of ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) {
       Object.defineProperty(cls.prototype, f, {
         get() { const u = parsed(this); return u ? u[f] : f === 'protocol' ? ':' : ''; },
-        set(v) {
-          if (f === 'origin') return;
+        // `origin` is read-only (HTML §4.6.3).
+        set: f === 'origin' ? undefined : function (v) {
           const u = parsed(this);
           if (!u) return;
           u[f] = v;
@@ -4232,6 +4246,16 @@
     get documentElement() { return wrap(H('documentElement')); }
     get head() { return wrap(H('head')); }
     get body() { return wrap(H('body')); }
+    set body(v) {
+      if (!(v instanceof Element) || !/^(body|frameset)$/.test(v.localName) || v.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+        throw domError('HierarchyRequestError', "Failed to set the 'body' property on 'Document': The new body element is of type '" + (v && v.nodeName) + "'. It must be either a 'BODY' or 'FRAMESET' element.");
+      }
+      const old = this.body, root = this.documentElement;
+      if (v === old) return;
+      if (old) old.parentNode.replaceChild(v, old);
+      else if (!root) throw domError('HierarchyRequestError', "Failed to set the 'body' property on 'Document': No document element exists.");
+      else root.appendChild(v);
+    }
     get currentScript() { return wrap(H('currentScript')); }
     // A document whose window is gone (its frame removed, or its window
     // taken over by the frame's next document) has none (HTML §3.1.1).
@@ -4467,7 +4491,7 @@
       } else if (typeof init === 'object') {
         for (const k of Object.keys(init)) this[$$p].push([k, String(init[k])]);
       } else {
-        this[$$parse](String(init));
+        hm(this, $$parse).call(this, String(init));
       }
     }
     [$$parse](s) {
@@ -4478,10 +4502,10 @@
         this[$$p].push(i < 0 ? [formDecode(part), ''] : [formDecode(part.slice(0, i)), formDecode(part.slice(i + 1))]);
       }
     }
-    [$$update]() { if (this[$$url]) this[$$url][$$setSearch](this.toString()); }
+    [$$update]() { if (this[$$url]) hm(this[$$url], $$setSearch).call(this[$$url], this.toString()); }
     get size() { return this[$$p].length; }
-    append(k, v) { this[$$p].push([String(k), String(v)]); this[$$update](); }
-    delete(k) { k = String(k); this[$$p] = this[$$p].filter((p) => p[0] !== k); this[$$update](); }
+    append(k, v) { this[$$p].push([String(k), String(v)]); hm(this, $$update).call(this); }
+    delete(k) { k = String(k); this[$$p] = this[$$p].filter((p) => p[0] !== k); hm(this, $$update).call(this); }
     get(k) { const p = this[$$p].find((x) => x[0] === String(k)); return p ? p[1] : null; }
     getAll(k) { return this[$$p].filter((x) => x[0] === String(k)).map((x) => x[1]); }
     has(k) { return this[$$p].some((x) => x[0] === String(k)); }
@@ -4490,9 +4514,9 @@
       const i = this[$$p].findIndex((x) => x[0] === k);
       if (i < 0) this[$$p].push([k, String(v)]);
       else { this[$$p][i][1] = String(v); this[$$p] = this[$$p].filter((x, j) => j <= i || x[0] !== k); }
-      this[$$update]();
+      hm(this, $$update).call(this);
     }
-    sort() { this[$$p].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); this[$$update](); }
+    sort() { this[$$p].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); hm(this, $$update).call(this); }
     forEach(fn, self) { for (const [k, v] of this[$$p]) fn.call(self, v, k, this); }
     *entries() { for (const p of this[$$p]) yield [p[0], p[1]]; }
     *keys() { for (const p of this[$$p]) yield p[0]; }
@@ -4506,20 +4530,20 @@
     constructor(url, base) {
       const parts = H('urlParts', String(url), base === undefined ? null : String(base));
       if (parts === null) throw new TypeError(`Failed to construct 'URL': Invalid URL`);
-      this[$$set](parts);
+      hm(this, $$set).call(this, parts);
     }
     [$$set](parts) {
       URL_FIELDS.forEach((f, i) => { this[Symbol.for('chrominos.' + f)] = parts[i]; });
-      if (this[$$sp]) this[$$sp][$$parse](this[$$search]); // keep the live searchParams
+      if (this[$$sp]) hm(this[$$sp], $$parse).call(this[$$sp], this[$$search]); // keep the live searchParams
     }
-    [$$reparse](href) { const p = H('urlParts', href, null); if (p !== null) this[$$set](p); }
+    [$$reparse](href) { const p = H('urlParts', href, null); if (p !== null) hm(this, $$set).call(this, p); }
     [$$build](o) {
       const v = (f) => (o[f] !== undefined ? o[f] : this[Symbol.for('chrominos.' + f)]);
       const auth = v('username') ? v('username') + (v('password') ? ':' + v('password') : '') + '@' : '';
       const special = /^(https?|wss?|ftp|file):$/.test(v('protocol'));
       return v('protocol') + (special || this[$$host] ? '//' : '') + auth + v('host') + v('pathname') + v('search') + v('hash');
     }
-    [$$setSearch](s) { this[$$reparse](this[$$build]({ search: s ? '?' + s : '' })); }
+    [$$setSearch](s) { hm(this, $$reparse).call(this, hm(this, $$build).call(this, { search: s ? '?' + s : '' })); }
     static canParse(url, base) { return H('urlParts', String(url), base === undefined ? null : String(base)) !== null; }
     static parse(url, base) { try { return new URL(url, base); } catch (e) { return null; } }
     get searchParams() {
@@ -4528,7 +4552,7 @@
     }
     get origin() { return this[$$origin]; }
     get href() { return this[$$href]; }
-    set href(v) { const p = H('urlParts', String(v), null); if (p === null) throw new TypeError(`Failed to set the 'href' property on 'URL': Invalid URL`); this[$$set](p); }
+    set href(v) { const p = H('urlParts', String(v), null); if (p === null) throw new TypeError(`Failed to set the 'href' property on 'URL': Invalid URL`); hm(this, $$set).call(this, p); }
     toString() { return this[$$href]; }
     toJSON() { return this[$$href]; }
   }
@@ -4544,7 +4568,7 @@
         const o = { [f]: v };
         if (f === 'hostname') o.host = v + (this[$$port] ? ':' + this[$$port] : '');
         if (f === 'port') o.host = this[$$hostname] + (v ? ':' + v : '');
-        this[$$reparse](this[$$build](o));
+        hm(this, $$reparse).call(this, hm(this, $$build).call(this, o));
       },
       configurable: true,
       enumerable: true,
@@ -4686,24 +4710,24 @@
       this.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
       firePlatformEvent(this, 'abort');
     }
-    static abort(reason) { const s = new AbortSignal(); s[$$abort](reason); return s; }
+    static abort(reason) { const s = new AbortSignal(); hm(s, $$abort).call(s, reason); return s; }
     static timeout(ms) {
       const s = new AbortSignal();
-      addTimer(() => s[$$abort](new DOMException('signal timed out', 'TimeoutError')), ms, [], false);
+      addTimer(() => hm(s, $$abort).call(s, new DOMException('signal timed out', 'TimeoutError')), ms, [], false);
       return s;
     }
     static any(signals) {
       const s = new AbortSignal();
       for (const x of signals) {
-        if (x.aborted) { s[$$abort](x.reason); break; }
-        x.addEventListener('abort', () => s[$$abort](x.reason));
+        if (x.aborted) { hm(s, $$abort).call(s, x.reason); break; }
+        x.addEventListener('abort', () => hm(s, $$abort).call(s, x.reason));
       }
       return s;
     }
   }
   class AbortController {
     constructor() { this.signal = new AbortSignal(); }
-    abort(reason) { this.signal[$$abort](reason); }
+    abort(reason) { hm(this.signal, $$abort).call(this.signal, reason); }
   }
 
   // Headers (Fetch §5.2): case-insensitive, combined with ", ".
@@ -5344,11 +5368,11 @@
       if (this[$$stream]) return readAllBytes(this[$$stream]);
       return Promise.resolve(this[$$body]);
     }
-    text() { return this[$$consume]().then((b) => (b instanceof Bin ? new TextDecoder().decode(bytesOfBin(b.str)) : b)); }
+    text() { return hm(this, $$consume).call(this).then((b) => (b instanceof Bin ? new TextDecoder().decode(bytesOfBin(b.str)) : b)); }
     json() { return this.text().then((t) => JSON.parse(t)); }
-    arrayBuffer() { return this[$$consume]().then((b) => bodyBytes(b, this[$$raw]).buffer); }
-    bytes() { return this[$$consume]().then((b) => bodyBytes(b, this[$$raw])); }
-    blob() { return this[$$consume]().then((b) => new Blob([bodyBytes(b, this[$$raw])], { type: this.headers.get('content-type') || '' })); }
+    arrayBuffer() { return hm(this, $$consume).call(this).then((b) => bodyBytes(b, this[$$raw]).buffer); }
+    bytes() { return hm(this, $$consume).call(this).then((b) => bodyBytes(b, this[$$raw])); }
+    blob() { return hm(this, $$consume).call(this).then((b) => new Blob([bodyBytes(b, this[$$raw])], { type: this.headers.get('content-type') || '' })); }
     clone() {
       if (this.bodyUsed) throw new TypeError('Failed to execute \'clone\' on \'Response\': Response body is already used');
       if (this[$$stream]) {
@@ -5407,12 +5431,12 @@
     clone() { return new Request(this); }
     [$$consume]() {
       if (this.bodyUsed) return Promise.reject(new TypeError("Failed to execute on 'Request': body stream already read"));
-      this.bodyUsed = true;
+      this[$$used] = true;
       return Promise.resolve(this[$$body] === null ? '' : this[$$body]);
     }
   }
   // The Body mixin (Fetch §5.2): Request reads its body as Response does.
-  Request.prototype.bodyUsed = false;
+  Object.defineProperty(Request.prototype, 'bodyUsed', { get() { return !!this[$$used]; }, enumerable: true, configurable: true });
   for (const k of ['text', 'json', 'arrayBuffer', 'bytes', 'blob']) {
     Object.defineProperty(Request.prototype, k, { value: Response.prototype[k], writable: true, configurable: true });
   }
@@ -5719,11 +5743,12 @@
     get parentRule() { return RD(this).parent; }
   }
   Object.assign(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12 });
-  for (const [k, v] of Object.entries(CSSRule)) Object.defineProperty(CSSRule.prototype, k, { value: v });
+  for (const [k, v] of Object.entries(CSSRule)) Object.defineProperty(CSSRule.prototype, k, { value: v, enumerable: true });
   class CSSStyleRule extends CSSRule {
     get selectorText() { return RD(this).selector; }
     set selectorText(v) { RD(this).selector = ws(String(v)); }
     get style() { return styleDecl(this); }
+    set style(v) { styleDecl(this).cssText = v; } // [PutForwards=cssText]
   }
   class CSSGroupingRule extends CSSRule {
     get cssRules() { return ruleList(childRules(this)); }
@@ -5731,24 +5756,42 @@
     deleteRule(index) { deleteFrom(childRules(this), index); if (RD(this).sheet) resyncAdopters(RD(this).sheet); }
   }
   class CSSConditionRule extends CSSGroupingRule { get conditionText() { return ws(RD(this).prelude); } }
-  class CSSMediaRule extends CSSConditionRule { get media() { return mediaList(() => RD(this).prelude); } }
+  class CSSMediaRule extends CSSConditionRule {
+    get media() { return mediaList(() => RD(this).prelude, (v) => { RD(this).prelude = v; ruleChanged(this); }); }
+    set media(v) { this.media.mediaText = v; } // [PutForwards=mediaText]
+  }
   class CSSSupportsRule extends CSSConditionRule {}
   class CSSImportRule extends CSSRule {
     get href() { return RD(this).href; }
-    get media() { return mediaList(() => RD(this).media); }
+    get media() { return mediaList(() => RD(this).media, (v) => { RD(this).media = v; ruleChanged(this); }); }
+    set media(v) { this.media.mediaText = v; }
     get styleSheet() { return null; }
   }
   class CSSFontFaceRule extends CSSRule { get style() { return styleDecl(this); } }
-  class CSSPageRule extends CSSRule { get selectorText() { return ws(RD(this).prelude); } get style() { return styleDecl(this); } }
+  class CSSPageRule extends CSSRule {
+    get selectorText() { return ws(RD(this).prelude); }
+    set selectorText(v) { RD(this).prelude = ws(String(v)); }
+    get style() { return styleDecl(this); }
+    set style(v) { styleDecl(this).cssText = v; }
+  }
   class CSSKeyframesRule extends CSSRule {
     get name() { return ws(RD(this).prelude); }
+    set name(v) { RD(this).prelude = ws(String(v)); ruleChanged(this); }
     get cssRules() { return ruleList(childRules(this)); }
     get length() { return childRules(this).length; }
   }
   class CSSKeyframeRule extends CSSRule {
     // Keyframe selectors serialise as percentages (from → 0%, to → 100%).
     get keyText() { return RD(this).selector.split(',').map((k) => ({ from: '0%', to: '100%' })[ws(k).toLowerCase()] || ws(k)).join(', '); }
+    // CSS Animations §7.2: an invalid keyframe selector is a SyntaxError.
+    set keyText(v) {
+      const keys = String(v).split(',').map(ws);
+      if (!keys.every((k) => /^(from|to|\d*\.?\d+%)$/i.test(k) && (!k.endsWith('%') || parseFloat(k) <= 100))) throw domError('SyntaxError', `Failed to set the 'keyText' property on 'CSSKeyframeRule': The key '${v}' is invalid and cannot be parsed`);
+      RD(this).selector = keys.join(', ');
+      ruleChanged(this);
+    }
     get style() { return styleDecl(this); }
+    set style(v) { styleDecl(this).cssText = v; }
   }
   class CSSRuleList {
     get length() { return this[$$items].length; }
@@ -5758,12 +5801,14 @@
   // A rule's declarations (read side of CSSStyleDeclaration).
   class CSSStyleDeclaration {
     [$$d]() { return RD(this[$$rule]).decls; }
-    get cssText() { return this[$$d]().join(' '); }
-    get length() { return this[$$d]().length; }
-    item(i) { const d = this[$$d]()[i >>> 0]; return d ? d.slice(0, d.indexOf(':')) : ''; }
+    get cssText() { return hm(this, $$d).call(this).join(' '); }
+    // CSSOM §6.6.1: the declarations are replaced by the parsed text.
+    set cssText(v) { const d = hm(this, $$d).call(this); d.splice(0, d.length, ...declText(String(v))); ruleChanged(this[$$rule]); }
+    get length() { return hm(this, $$d).call(this).length; }
+    item(i) { const d = hm(this, $$d).call(this)[i >>> 0]; return d ? d.slice(0, d.indexOf(':')) : ''; }
     getPropertyValue(name) {
       name = propName(name);
-      for (const d of this[$$d]()) {
+      for (const d of hm(this, $$d).call(this)) {
         const k = d.indexOf(':');
         if (d.slice(0, k) === name) return d.slice(k + 2, -1).replace(/\s*!important$/i, '');
       }
@@ -5771,12 +5816,12 @@
     }
     getPropertyPriority(name) {
       name = propName(name);
-      const d = this[$$d]().find((x) => x.slice(0, x.indexOf(':')) === name);
+      const d = hm(this, $$d).call(this).find((x) => x.slice(0, x.indexOf(':')) === name);
       return d && /!important;$/i.test(d) ? 'important' : '';
     }
     setProperty(name, value, priority = '') {
       name = propName(name);
-      const decls = this[$$d]();
+      const decls = hm(this, $$d).call(this);
       const i = decls.findIndex((x) => x.slice(0, x.indexOf(':')) === name);
       if (value === null || value === '') { if (i >= 0) decls.splice(i, 1); return; }
       const t = `${name}: ${ws(String(value))}${priority === 'important' ? ' !important' : ''};`;
@@ -5801,20 +5846,25 @@
     if (index >= list.length) throw domError('IndexSizeError', `Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (${index}) is larger than the maximum index (${Math.max(0, list.length - 1)}).`);
     list.splice(index, 1);
   }
+  // A rule's text changed: the sheet it is in is applied again.
+  function ruleChanged(r) { const sh = RD(r).sheet; if (sh && sheetState.get(sh)) resyncAdopters(sh); }
   class MediaList {
-    get mediaText() { return this[$$get]().split(',').map(ws).filter(Boolean).join(', '); }
+    get mediaText() { return hm(this, $$get).call(this).split(',').map(ws).filter(Boolean).join(', '); }
+    // CSSOM §4.1: null is the empty string.
+    set mediaText(v) { if (this[$$set]) hm(this, $$set).call(this, v === null ? '' : String(v)); }
     get length() { return this.mediaText ? this.mediaText.split(', ').length : 0; }
     item(i) { return this.mediaText.split(', ')[i >>> 0] || null; }
     toString() { return this.mediaText; }
   }
-  function mediaList(get) { const m = Object.create(MediaList.prototype); Object.defineProperty(m, $$get, { value: get }); return m; }
+  function mediaList(get, set) { const m = Object.create(MediaList.prototype); Object.defineProperty(m, $$get, { value: get }); if (set) Object.defineProperty(m, $$set, { value: set }); return m; }
   class StyleSheet {
     get type() { return 'text/css'; }
     get href() { const src = sheetState.get(this).source; return typeof src === 'string' ? null : src.url; }
     get ownerNode() { return sheetState.get(this).owner; }
     get parentStyleSheet() { return null; }
     get title() { const o = sheetState.get(this).owner; const t = o && aGet(o, 'title'); return t === null || t === '' ? null : t; }
-    get media() { const st = sheetState.get(this); const el = st.owner; return mediaList(() => (el ? aGet(el, 'media') : st.media) || ''); }
+    get media() { const st = sheetState.get(this); const el = st.owner; return mediaList(() => (el ? aGet(el, 'media') : st.media) || '', (v) => { if (el) aSet(el, 'media', v); else st.media = v; }); }
+    set media(v) { this.media.mediaText = v; } // [PutForwards=mediaText]
     get disabled() { return sheetState.get(this).disabled; }
     set disabled(v) {
       const st = sheetState.get(this);
@@ -5844,13 +5894,13 @@
       if (sheetCrossOrigin(this)) throw domError('SecurityError', `Failed to ${method === 'cssRules' || method === 'rules' ? 'read' : 'execute'} the '${method}' ${method === 'cssRules' || method === 'rules' ? 'property from' : 'on'} 'CSSStyleSheet': Cannot access rules`);
       return sheetRules(this);
     }
-    get cssRules() { return ruleList(this[$$rules]('cssRules')); }
-    get rules() { return ruleList(this[$$rules]('rules')); }
+    get cssRules() { return ruleList(hm(this, $$rules).call(this, 'cssRules')); }
+    get rules() { return ruleList(hm(this, $$rules).call(this, 'rules')); }
     get ownerRule() { return null; }
-    insertRule(rule, index = 0) { const i = insertInto(this[$$rules]('insertRule'), String(rule), index, this, null); resyncAdopters(this); return i; }
-    deleteRule(index) { deleteFrom(this[$$rules]('deleteRule'), index); resyncAdopters(this); }
+    insertRule(rule, index = 0) { const i = insertInto(hm(this, $$rules).call(this, 'insertRule'), String(rule), index, this, null); resyncAdopters(this); return i; }
+    deleteRule(index) { deleteFrom(hm(this, $$rules).call(this, 'deleteRule'), index); resyncAdopters(this); }
     addRule(selector = 'undefined', style = 'undefined', index) {
-      const list = this[$$rules]('addRule');
+      const list = hm(this, $$rules).call(this, 'addRule');
       insertInto(list, `${selector} { ${style} }`, index === undefined ? list.length : index, this, null);
       resyncAdopters(this);
       return -1;
@@ -5858,8 +5908,8 @@
     removeRule(index = 0) { this.deleteRule(index); }
   }
   class StyleSheetList {
-    get length() { return this[$$list]().length; }
-    item(i) { return this[$$list]()[i >>> 0] || null; }
+    get length() { return hm(this, $$list).call(this).length; }
+    item(i) { return hm(this, $$list).call(this)[i >>> 0] || null; }
     [$$list]() {
       const out = [];
       for (const el of qsa(document, 'link, style')) {
@@ -5868,14 +5918,14 @@
       }
       return out;
     }
-    *[Symbol.iterator]() { yield* this[$$list](); }
+    *[Symbol.iterator]() { yield* hm(this, $$list).call(this); }
   }
   const styleSheetList = new Proxy(Object.create(StyleSheetList.prototype), {
     get(t, k, recv) {
-      if (typeof k === 'string' && /^\d+$/.test(k)) return t[$$list]()[Number(k)];
+      if (typeof k === 'string' && /^\d+$/.test(k)) return hm(t, $$list).call(t)[Number(k)];
       return Reflect.get(t, k, recv);
     },
-    has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? Number(k) < t[$$list]().length : Reflect.has(t, k); },
+    has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? Number(k) < hm(t, $$list).call(t).length : Reflect.has(t, k); },
   });
   for (const C of [CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSPageRule,
     CSSKeyframesRule, CSSKeyframeRule, CSSRuleList, CSSStyleDeclaration, MediaList, StyleSheet, CSSStyleSheet, StyleSheetList]) {
@@ -5953,13 +6003,21 @@
       return f;
     }
     get family() { return FFD(this).family; }
+    set family(v) { FFD(this).family = String(v); }
     get style() { return FFD(this).style; }
+    set style(v) { FFD(this).style = String(v); }
     get weight() { return FFD(this).weight; }
+    set weight(v) { FFD(this).weight = String(v); }
     get stretch() { return FFD(this).stretch; }
+    set stretch(v) { FFD(this).stretch = String(v); }
     get unicodeRange() { return FFD(this).unicodeRange; }
+    set unicodeRange(v) { FFD(this).unicodeRange = String(v); }
     get variant() { return FFD(this).variant; }
+    set variant(v) { FFD(this).variant = String(v); }
     get featureSettings() { return FFD(this).featureSettings; }
+    set featureSettings(v) { FFD(this).featureSettings = String(v); }
     get display() { return FFD(this).display; }
+    set display(v) { FFD(this).display = String(v); }
     get status() { return FFD(this).status; }
     get loaded() { return FFD(this).loaded; }
     load() {
@@ -6006,7 +6064,7 @@
   const addedFaces = new Set();
   function allFaces() {
     const out = [];
-    for (const sh of styleSheetList[$$list]()) {
+    for (const sh of hm(styleSheetList, $$list).call(styleSheetList)) {
       const src = sheetState.get(sh).source;
       const base = typeof src === 'string' ? document.baseURI : src.url;
       try { collectFaces(sheetRules(sh), base, out); } catch (e) { /* unreadable sheet */ }
@@ -6099,7 +6157,7 @@
       return matchFaces(font, String(text), 'check').every((f) => FFD(f).status === 'loaded');
     }
   }
-  for (const k of ['onloading', 'onloadingdone', 'onloadingerror']) FontFaceSet.prototype[k] = null;
+  // (Event handler attributes: defined once `handlerAttributes` is, below.)
   const fonts = Object.create(FontFaceSet.prototype);
   for (const C of [FontFace, FontFaceSet]) {
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
@@ -6224,7 +6282,7 @@
       const total = this[$$total] || 0;
       this.dispatchEvent(new ProgressEvent(type, { loaded: this[$$loaded] || 0, total, lengthComputable: total > 0 }));
     }
-    [$$state](n) { this.readyState = n; this[$$event]('readystatechange'); }
+    [$$state](n) { this.readyState = n; hm(this, $$event).call(this, 'readystatechange'); }
     open(method, url, async) {
       this.abort();
       this[$$gen]++;
@@ -6234,7 +6292,7 @@
       this[$$text] = '';
       this[$$headers] = null;
       this.responseURL = '';
-      this[$$state](1);
+      hm(this, $$state).call(this, 1);
     }
     setRequestHeader(k, v) {
       if (this.readyState !== 1 || this[$$id] !== null) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError');
@@ -6248,17 +6306,17 @@
       // withCredentials: cookies on cross-origin requests too (XHR §3.5.4).
       this[$$id] = H('netStart', req.method, req.url, headerPairs(req.headers), ...wireBody(b), this.withCredentials ? 'include' : 'same-origin', req.async ? 'xhr' : 'xhrsync');
       const gen = this[$$gen];
-      if (!req.async) { this[$$deliver](gen); return; }
-      this[$$event]('loadstart');
+      if (!req.async) { hm(this, $$deliver).call(this, gen); return; }
+      hm(this, $$event).call(this, 'loadstart');
       if (this.timeout > 0) {
         addTimer(() => {
           if (gen !== this[$$gen] || this.readyState === 4) return;
           this[$$gen]++;
           if (this[$$id] !== null) { H('netAbort', this[$$id]); this[$$id] = null; }
-          this[$$finish](null, 'timeout');
+          hm(this, $$finish).call(this, null, 'timeout');
         }, this.timeout, [], false);
       }
-      whenArrived(this[$$id], () => this[$$deliver](gen));
+      whenArrived(this[$$id], () => hm(this, $$deliver).call(this, gen));
     }
     [$$deliver](gen) {
       const id = this[$$id];
@@ -6270,16 +6328,16 @@
         this[$$id] = null;
         if (!r || r[0] === 0) {
           if (r && r[1]) H('log', 'error', r[1]);
-          this[$$finish](null, 'error');
+          hm(this, $$finish).call(this, null, 'error');
           return;
         }
-        this[$$head](r);
+        hm(this, $$head).call(this, r);
         this[$$text] = r[4];
         this[$$raw] = r[5] == null ? null : r[5];
         this[$$loaded] = this[$$raw] != null ? this[$$raw].length : new TextEncoder().encode(this[$$text]).length;
-        this[$$state](3);
-        this[$$event]('progress');
-        this[$$finish](r, 'load');
+        hm(this, $$state).call(this, 3);
+        hm(this, $$event).call(this, 'progress');
+        hm(this, $$finish).call(this, r, 'load');
         return;
       }
       // XHR §3.6.1 "process response": HEADERS_RECEIVED at the headers,
@@ -6290,10 +6348,10 @@
       if (!h || h[0] === 0) {
         this[$$id] = null;
         if (h && h[1]) H('log', 'error', h[1]);
-        this[$$finish](null, 'error');
+        hm(this, $$finish).call(this, null, 'error');
         return;
       }
-      this[$$head](h);
+      hm(this, $$head).call(this, h);
       const decode = this.responseType === '' || this.responseType === 'text' || this.responseType === 'json';
       const decoder = new TextDecoder();
       let bin = '';
@@ -6302,8 +6360,8 @@
       const progress = () => {
         lastProgress = performance.now();
         reported = bin.length;
-        this[$$state](3);
-        this[$$event]('progress');
+        hm(this, $$state).call(this, 3);
+        hm(this, $$event).call(this, 'progress');
       };
       const pump = () => {
         if (gen !== this[$$gen]) return;
@@ -6316,7 +6374,7 @@
         if (r[1] === 2) {
           this[$$id] = null;
           if (r[2]) H('log', 'error', r[2]);
-          this[$$finish](null, 'error');
+          hm(this, $$finish).call(this, null, 'error');
           return;
         }
         if (r[1] === 1) {
@@ -6326,7 +6384,7 @@
           // Bytes a throttled event left unreported get one at the end,
           // as Chrome's throttle sends its deferred event.
           if (this.readyState !== 3 || bin.length !== reported) progress();
-          this[$$finish](h, 'load');
+          hm(this, $$finish).call(this, h, 'load');
           return;
         }
         if (r[0].length && performance.now() - lastProgress >= 50) progress();
@@ -6344,14 +6402,14 @@
       this[$$text] = '';
       this[$$raw] = null;
       this[$$loaded] = 0;
-      this[$$state](2);
+      hm(this, $$state).call(this, 2);
     }
     [$$finish](r, kind) {
       if (kind !== 'load') { this.status = 0; this.statusText = ''; this[$$text] = ''; this[$$headers] = null; }
-      this[$$state](4);
+      hm(this, $$state).call(this, 4);
       if (this[$$req] && !this[$$req].async && kind === 'error') throw new DOMException('Failed to execute \'send\' on \'XMLHttpRequest\'.', 'NetworkError');
-      this[$$event](kind);
-      this[$$event]('loadend');
+      hm(this, $$event).call(this, kind);
+      hm(this, $$event).call(this, 'loadend');
     }
     abort() {
       const active = this.readyState >= 1 && this.readyState < 4 && this[$$id] !== null;
@@ -6360,9 +6418,9 @@
       this[$$id] = null;
       if (active) {
         this.status = 0;
-        this[$$state](4);
-        this[$$event]('abort');
-        this[$$event]('loadend');
+        hm(this, $$state).call(this, 4);
+        hm(this, $$event).call(this, 'abort');
+        hm(this, $$event).call(this, 'loadend');
       }
       if (this.readyState === 4) this.readyState = 0;
     }
@@ -6388,8 +6446,8 @@
     get responseXML() { return null; }
   }
   for (const [k, v] of Object.entries({ UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 })) {
-    Object.defineProperty(XMLHttpRequest, k, { value: v });
-    Object.defineProperty(XMLHttpRequest.prototype, k, { value: v });
+    Object.defineProperty(XMLHttpRequest, k, { value: v, enumerable: true });
+    Object.defineProperty(XMLHttpRequest.prototype, k, { value: v, enumerable: true });
   }
 
   // ---- ranges and selection (DOM §5, Selection API) ---------------------------
@@ -6616,10 +6674,15 @@
     // (`window.origin`, `docOrigin`) is its creator's (HTML §7.3.1).
     get origin() { return this.protocol === 'file:' ? 'file://' : part('origin', 'null'); },
     get protocol() { return part('protocol', 'about:'); },
+    set protocol(v) { if (url) { const u = new URL(href); u.protocol = v; navigate(u.href); } },
     get host() { return part('host', ''); },
+    set host(v) { if (url) { const u = new URL(href); u.host = v; navigate(u.href); } },
     get hostname() { return part('hostname', ''); },
+    set hostname(v) { if (url) { const u = new URL(href); u.hostname = v; navigate(u.href); } },
     get port() { return part('port', ''); },
+    set port(v) { if (url) { const u = new URL(href); u.port = v; navigate(u.href); } },
     get pathname() { return part('pathname', 'blank'); },
+    set pathname(v) { if (url) { const u = new URL(href); u.pathname = v; navigate(u.href); } },
     get search() { return part('search', ''); },
     set search(v) { if (url) { const u = new URL(href); u.search = v; navigate(u.href); } },
     get hash() { return part('hash', ''); },
@@ -7917,7 +7980,7 @@
     start() {
       if (this[$$started]) return;
       this[$$started] = true;
-      this[$$flush]();
+      hm(this, $$flush).call(this);
     }
     [$$flush]() {
       if (!this[$$started] || this[$$closed]) return;
@@ -7937,7 +8000,7 @@
       const o = this[$$other];
       if (!o) return;
       o[$$queue].push([clone(data), transferredPorts(transfer)]);
-      o[$$flush]();
+      hm(o, $$flush).call(o);
     }
     close() {
       this[$$closed] = true;
@@ -8477,16 +8540,16 @@
     // File API §3.3.4: the bytes as a stream of Uint8Array chunks.
     stream() { const b = this[$$bytes].slice(); return new ReadableStream({ start(c) { if (b.length) c.enqueue(b); c.close(); } }); }
     bytes() { return Promise.resolve(this[$$bytes].slice()); }
-    get [Symbol.toStringTag]() { return 'Blob'; }
   }
+  Object.defineProperty(Blob.prototype, Symbol.toStringTag, { value: 'Blob', configurable: true });
   class File extends Blob {
     constructor(parts, name, opts) {
       super(parts, opts);
       this.name = String(name);
       this.lastModified = opts && opts.lastModified !== undefined ? Number(opts.lastModified) : Date.now();
     }
-    get [Symbol.toStringTag]() { return 'File'; }
   }
+  Object.defineProperty(File.prototype, Symbol.toStringTag, { value: 'File', configurable: true });
   // FormData (XHR §5): name/value entries, a value a string or a File.
   // Built from a <form> with HTML §4.10.21.4 "construct the entry list";
   // sent as multipart/form-data (HTML §4.10.21.8).
@@ -8566,7 +8629,7 @@
     keys() { return fdState(this, 'keys').map(([n]) => n)[Symbol.iterator](); }
     values() { return fdState(this, 'values').map(([, v]) => v)[Symbol.iterator](); }
   }
-  FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
+  Object.defineProperty(FormData.prototype, Symbol.iterator, { value: FormData.prototype.entries, writable: true, configurable: true });
   idl(FormData);
   // HTML §4.10.21.8 multipart/form-data: [body bytes, boundary].
   function multipart(fd) {
@@ -8614,10 +8677,10 @@
         ET.dispatchEvent.call(this, new Event('loadend'));
       }, 0, [], false);
     }
-    readAsText(b) { this[$$read](b, 'text'); }
-    readAsArrayBuffer(b) { this[$$read](b, 'buffer'); }
-    readAsBinaryString(b) { this[$$read](b, 'binary'); }
-    readAsDataURL(b) { this[$$read](b, 'url'); }
+    readAsText(b) { hm(this, $$read).call(this, b, 'text'); }
+    readAsArrayBuffer(b) { hm(this, $$read).call(this, b, 'buffer'); }
+    readAsBinaryString(b) { hm(this, $$read).call(this, b, 'binary'); }
+    readAsDataURL(b) { hm(this, $$read).call(this, b, 'url'); }
     abort() { this.readyState = 2; this.result = null; }
   }
   FileReader.EMPTY = 0;
@@ -8703,13 +8766,13 @@
       return timeRanges(flatRanges(H('mseRanges', nid(this[$$source][$$el]), this[$$id])));
     }
     get mode() { return this[$$mode]; }
-    set mode(v) { if (v === 'segments' || v === 'sequence') { this[$$check]('mode'); this[$$mode] = v; } }
+    set mode(v) { if (v === 'segments' || v === 'sequence') { hm(this, $$check).call(this, 'mode'); this[$$mode] = v; } }
     get timestampOffset() { return this[$$offset]; }
-    set timestampOffset(v) { v = Number(v); if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'timestampOffset' property on 'SourceBuffer': The provided double value is non-finite."); this[$$check]('timestampOffset'); this[$$offset] = v; }
+    set timestampOffset(v) { v = Number(v); if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'timestampOffset' property on 'SourceBuffer': The provided double value is non-finite."); hm(this, $$check).call(this, 'timestampOffset'); this[$$offset] = v; }
     get appendWindowStart() { return this[$$windowStart]; }
-    set appendWindowStart(v) { this[$$check]('appendWindowStart'); this[$$windowStart] = Number(v); }
+    set appendWindowStart(v) { hm(this, $$check).call(this, 'appendWindowStart'); this[$$windowStart] = Number(v); }
     get appendWindowEnd() { return this[$$windowEnd]; }
-    set appendWindowEnd(v) { this[$$check]('appendWindowEnd'); this[$$windowEnd] = Number(v); }
+    set appendWindowEnd(v) { hm(this, $$check).call(this, 'appendWindowEnd'); this[$$windowEnd] = Number(v); }
     // §3.5: not removed, not updating; an ended source opens again.
     [$$check](what) {
       const ms = this[$$source];
@@ -8740,13 +8803,13 @@
     appendBuffer(data) {
       const u8 = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
       if (!u8) throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': parameter 1 is not of type 'ArrayBuffer'.");
-      this[$$check]('appendBuffer');
+      hm(this, $$check).call(this, 'appendBuffer');
       const el = this[$$source][$$el];
       // The prepare append algorithm (§3.5.4): coded frame eviction, and
       // QuotaExceededError if the buffer is still full.
       if (H('msePrepare', nid(el), this[$$id], u8.length) === false) throw domError('QuotaExceededError', "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.");
       const bytes = bytesToStr(u8);
-      this[$$run](() => {
+      hm(this, $$run).call(this, () => {
         const e = H('mseAppend', nid(el), this[$$id], bytes, this[$$offset]);
         if (mediaLog) H('log', 'info', `[media] append ${u8.length}B -> ${e || 'ok'} buffered=${JSON.stringify(H('mseRanges', nid(el), this[$$id]))}`);
         if (!e) watchMedia(el);
@@ -8756,9 +8819,9 @@
     remove(start, end) {
       start = Number(start); end = Number(end);
       if (!(start >= 0) || !(end > start)) throw new TypeError("Failed to execute 'remove' on 'SourceBuffer': The start or end provided is invalid.");
-      this[$$check]('remove');
+      hm(this, $$check).call(this, 'remove');
       const el = this[$$source][$$el];
-      this[$$run](() => { H('mseRemove', nid(el), this[$$id], start, end === Infinity ? 1e18 : end); return null; });
+      hm(this, $$run).call(this, () => { H('mseRemove', nid(el), this[$$id], start, end === Infinity ? 1e18 : end); return null; });
     }
     abort() {
       const ms = this[$$source];
@@ -8775,7 +8838,7 @@
     changeType(type) {
       const t = sourceType(type);
       if (!t || t.video !== this[$$video]) throw domError('NotSupportedError', `Failed to execute 'changeType' on 'SourceBuffer': The type provided ('${type}') is not supported.`);
-      this[$$check]('changeType');
+      hm(this, $$check).call(this, 'changeType');
     }
   }
   const sourceKey = {};
@@ -8802,7 +8865,7 @@
     set duration(v) {
       v = Number(v);
       if (v < 0 || Number.isNaN(v)) throw new TypeError("Failed to set the 'duration' property on 'MediaSource': The provided double value is invalid.");
-      this[$$open]('duration');
+      hm(this, $$open).call(this, 'duration');
       this[$$duration] = v;
       H('mseState', nid(this[$$el]), v === Infinity ? 1e18 : v, false);
     }
@@ -8836,7 +8899,7 @@
       queueEvent(this[$$buffers], 'removesourcebuffer');
     }
     endOfStream(error) {
-      this[$$open]('endOfStream');
+      hm(this, $$open).call(this, 'endOfStream');
       this[$$state] = 'ended';
       queueEvent(this, 'sourceended');
       const el = this[$$el];
@@ -9160,6 +9223,10 @@
     }
   }
   handlerAttributes(WebSocket, ['open', 'error', 'close', 'message'], wsState);
+  {
+    const fontSetHandlers = new WeakMap();
+    handlerAttributes(FontFaceSet, ['loading', 'loadingdone', 'loadingerror'], (o) => fontSetHandlers.get(o) || (fontSetHandlers.set(o, { handlers: {} }), fontSetHandlers.get(o)));
+  }
   idl(WebSocket);
 
   const esStates = new WeakMap();
@@ -9876,6 +9943,7 @@
     get adoptedStyleSheets() { return adoptedOf(this); }
     set adoptedStyleSheets(v) { setAdopted(this, v); }
     get fullscreenElement() { return null; }
+    set fullscreenElement(v) {} // [LegacyLenientSetter]
     get pointerLockElement() { return null; }
     get pictureInPictureElement() { return null; }
     elementFromPoint(x, y) { return document.elementFromPoint(x, y); }
@@ -10370,8 +10438,8 @@
       }
       return null;
     }
-    firstChild() { return this[$$children](true); }
-    lastChild() { return this[$$children](false); }
+    firstChild() { return hm(this, $$children).call(this, true); }
+    lastChild() { return hm(this, $$children).call(this, false); }
     [$$siblings](next) {
       let n = this.currentNode;
       if (n === this.root) return null;
@@ -10389,8 +10457,8 @@
         if (traversalFilter(this, n) === 1) return null;
       }
     }
-    nextSibling() { return this[$$siblings](true); }
-    previousSibling() { return this[$$siblings](false); }
+    nextSibling() { return hm(this, $$siblings).call(this, true); }
+    previousSibling() { return hm(this, $$siblings).call(this, false); }
     previousNode() {
       let n = this.currentNode;
       while (n !== this.root) {
@@ -10444,7 +10512,7 @@
       return out;
     }
     [$$step](forward) {
-      const all = this[$$order]();
+      const all = hm(this, $$order).call(this);
       let i = all.indexOf(this.referenceNode);
       if (i < 0) i = 0;
       let before = this.pointerBeforeReferenceNode;
@@ -10457,8 +10525,8 @@
         if (traversalFilter(this, n) === 1) return n;
       }
     }
-    nextNode() { return this[$$step](true); }
-    previousNode() { return this[$$step](false); }
+    nextNode() { return hm(this, $$step).call(this, true); }
+    previousNode() { return hm(this, $$step).call(this, false); }
     detach() {}
   }
   Object.assign(Document.prototype, {
@@ -10510,7 +10578,7 @@
         observedAt = vnow;
         for (const w of [...sizeObservers]) {
           const o = w.deref();
-          if (o) o[$$check](); else sizeObservers.delete(w);
+          if (o) hm(o, $$check).call(o); else sizeObservers.delete(w);
         }
       }
       scheduleObservers();
@@ -10862,7 +10930,7 @@
     item(i) { i >>>= 0; return i < this[$$a].length ? this[$$a][i] : null; }
     contains(s) { return this[$$a].includes(String(s)); }
   }
-  DOMStringList.prototype[Symbol.iterator] = Array.prototype.values;
+  Object.defineProperty(DOMStringList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
   idl(DOMStringList);
   function idbNames(names) {
     const l = Object.create(DOMStringList.prototype);
@@ -12364,6 +12432,49 @@
     delete g[Symbol.toStringTag]; // QuickJS's own "global"; the prototype's applies
   }
 
+  // Web IDL operations, attributes and constants are enumerable (Web IDL
+  // §3.7.3–3.7.6); these were defined as class members or plain values,
+  // which are not.
+  for (const [owner, names] of [
+    ['AbortSignal', 'abort any timeout'],
+    ['CSSRule.prototype', 'CHARSET_RULE FONT_FACE_RULE IMPORT_RULE KEYFRAMES_RULE KEYFRAME_RULE MARGIN_RULE MEDIA_RULE NAMESPACE_RULE PAGE_RULE STYLE_RULE SUPPORTS_RULE'],
+    ['CanvasGradient.prototype', 'addColorStop'],
+    ['CanvasPattern.prototype', 'setTransform'],
+    ['CanvasRenderingContext2D.prototype', 'arc arcTo beginPath bezierCurveTo canvas clearRect clip closePath createConicGradient createImageData createLinearGradient createPattern createRadialGradient drawFocusIfNeeded drawImage ellipse fill fillRect fillText getContextAttributes getImageData getLineDash getTransform isContextLost isPointInPath isPointInStroke lineTo measureText moveTo putImageData quadraticCurveTo rect reset resetTransform restore rotate roundRect save scale setLineDash setTransform stroke strokeRect strokeText transform translate'],
+    ['DOMMatrix.prototype', 'invertSelf multiplySelf preMultiplySelf rotateSelf scaleSelf setMatrixValue translateSelf'],
+    ['DOMMatrixReadOnly', 'fromFloat32Array fromFloat64Array fromMatrix'],
+    ['DOMMatrixReadOnly.prototype', 'flipX flipY inverse is2D isIdentity multiply rotate scale skewX skewY toFloat32Array toFloat64Array toJSON toString transformPoint translate'],
+    ['DOMPointReadOnly', 'fromPoint'],
+    ['DOMPointReadOnly.prototype', 'matrixTransform toJSON w x y z'],
+    ['DOMRect', 'fromRect'],
+    ['DOMRectReadOnly', 'fromRect'],
+    ['HTMLCanvasElement.prototype', 'captureStream getContext toBlob toDataURL transferControlToOffscreen'],
+    ['IDBKeyRange', 'bound lowerBound only upperBound'],
+    ['ImageBitmap.prototype', 'close height width'],
+    ['ImageData.prototype', 'colorSpace data height width'],
+    ['MediaError.prototype', 'MEDIA_ERR_ABORTED MEDIA_ERR_DECODE MEDIA_ERR_NETWORK MEDIA_ERR_SRC_NOT_SUPPORTED code message'],
+    ['MediaSource', 'canConstructInDedicatedWorker isTypeSupported'],
+    ['Path2D.prototype', 'addPath'],
+    ['PerformanceObserver', 'supportedEntryTypes'],
+    ['Response', 'error json redirect'],
+    ['URL', 'canParse parse'],
+    ['WebGLContextEvent.prototype', 'statusMessage'],
+    ['WebKitCSSMatrix.prototype', 'invertSelf multiplySelf preMultiplySelf rotateSelf scaleSelf setMatrixValue translateSelf'],
+    ['XMLHttpRequest', 'DONE HEADERS_RECEIVED LOADING OPENED UNSENT'],
+    ['XMLHttpRequest.prototype', 'DONE HEADERS_RECEIVED LOADING OPENED UNSENT'],
+  ]) {
+    const [iface, proto] = owner.split('.');
+    // (Not the ones canvas.js defines when first used: it does the same.)
+    const gd = Object.getOwnPropertyDescriptor(g, iface);
+    if (!gd || !('value' in gd) || !gd.value) continue;
+    const o = proto ? gd.value.prototype : gd.value;
+    if (!o) continue;
+    for (const n of names.split(' ')) {
+      const d = Object.getOwnPropertyDescriptor(o, n);
+      if (d && !d.enumerable && d.configurable) Object.defineProperty(o, n, Object.assign(d, { enumerable: true }));
+    }
+  }
+
   // Hooks for the host's script runner (non-enumerable).
   // The pointer (UI Events §3.4, Pointer Events §4): the element under it,
   // its last position (for movementX/Y), the pressed element and click
@@ -12678,7 +12789,7 @@
       const n = (listenersOf(p) && listenersOf(p).message ? listenersOf(p).message.length : 0) + (p[$$onmessage] ? 1 : 0);
       H('msgTrace', `port ${ch}:${end} message to ${n} listener(s)${p[$$started] ? '' : ', port not started (queued)'}`);
       p[$$queue].push([m.data, m.ports]);
-      p[$$flush]();
+      hm(p, $$flush).call(p);
     },
     // A user submission of form `id` (submitter `sub` or null).
     __submit(id, sub) { submitSteps(wrap(id), sub === null ? null : wrap(sub)); },
@@ -12902,7 +13013,7 @@
         for (const t of types) if (supportedEntryTypes.includes(t)) st.types.add(t);
         observers.add(this);
         if (options.buffered) for (const e of performance.getEntries()) if (st.types.has(e.entryType)) this[S].buffer.push(e);
-        if (st.buffer.length) this[$$queue]();
+        if (st.buffer.length) hm(this, $$queue).call(this);
       }
       disconnect() { const st = state(this); observers.delete(this); st.types.clear(); st.buffer = []; }
       takeRecords() { const st = state(this); const r = st.buffer; st.buffer = []; return r; }
@@ -12920,8 +13031,9 @@
       static get supportedEntryTypes() { return supportedEntryTypes; }
     }
     idl(PerformanceObserver);
+    Object.defineProperty(PerformanceObserver, 'supportedEntryTypes', Object.assign(Object.getOwnPropertyDescriptor(PerformanceObserver, 'supportedEntryTypes'), { enumerable: true }));
     perfNotify = (e) => {
-      for (const o of observers) if (o[S].types.has(e.entryType)) { o[S].buffer.push(e); o[$$queue](); }
+      for (const o of observers) if (o[S].types.has(e.entryType)) { o[S].buffer.push(e); hm(o, $$queue).call(o); }
     };
     Object.assign(expose, { PerformanceObserver, PerformanceObserverEntryList });
 
@@ -13269,7 +13381,7 @@
         removeAttributeNode: method(function removeAttributeNode(a) { aRemove(this, a.name); return a; }),
         getElementsByTagNameNS: method(function getElementsByTagNameNS(_, n) { return this.getElementsByTagName(n); }),
         prefix: accessor(function () { return null; }),
-        part: accessor(function () { return new DOMTokenList(this, 'part'); }),
+        part: accessor(function () { return new DOMTokenList(this, 'part'); }, function (v) { aSet(this, 'part', String(v)); }),
         getHTML: method(function getHTML() { return this.innerHTML; }),
         setHTMLUnsafe: method(function setHTMLUnsafe(html) { this.innerHTML = html; }),
         setHTML: method(function setHTML(html) { this.innerHTML = html; }),
@@ -13374,11 +13486,12 @@
         xmlVersion: accessor(function () { return null; }, function () {}),
         xmlStandalone: accessor(function () { return false; }, function () {}),
         rootElement: accessor(function () { return null; }),
-        fullscreen: accessor(function () { return false; }),
-        fullscreenEnabled: accessor(function () { return policyAllows('fullscreen'); }),
+        // [LegacyLenientSetter]: assigning does nothing, and does not throw in strict mode.
+        fullscreen: accessor(function () { return false; }, function () {}),
+        fullscreenEnabled: accessor(function () { return policyAllows('fullscreen'); }, function () {}),
         featurePolicy: accessor(function () { return policyOf(this); }),
         timeline: accessor(function () { return timelineOf(this); }),
-        fullscreenElement: accessor(function () { return null; }),
+        fullscreenElement: accessor(function () { return null; }, function () {}),
         webkitIsFullScreen: accessor(function () { return false; }),
         webkitFullscreenEnabled: accessor(function () { return false; }),
         webkitFullscreenElement: accessor(function () { return null; }),
@@ -13965,6 +14078,23 @@
       if (fixed.has(k)) d.configurable = false;
       delete g[k];
       Object.defineProperty(g, k, d);
+    }
+  }
+
+  // (Not the interfaces canvas.js defines when first used: looking at one
+  // would load it, and its helpers are its own.)
+  const lazyNames = new Set(lazyCanvas.filter((a) => a[0] === g).map((a) => a[1]));
+  for (const k of Object.getOwnPropertyNames(g)) {
+    if (!/^[A-Z]/.test(k) || lazyNames.has(k)) continue;
+    const d = Object.getOwnPropertyDescriptor(g, k);
+    const proto = d && typeof d.value === 'function' && d.value.prototype;
+    if (!proto || typeof proto !== 'object') continue;
+    for (const sym of HIDDEN) {
+      const m = Object.getOwnPropertyDescriptor(proto, sym);
+      if (!m || typeof m.value !== 'function' || !m.configurable) continue;
+      if (!HM.has(proto)) HM.set(proto, {});
+      HM.get(proto)[sym] = m.value;
+      delete proto[sym];
     }
   }
 

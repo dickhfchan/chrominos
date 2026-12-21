@@ -838,6 +838,11 @@
     captureStream() { throw domError('NotSupportedError', "Failed to execute 'captureStream' on 'HTMLCanvasElement': Not supported."); },
     transferControlToOffscreen() { throw domError('NotSupportedError', "Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Not supported."); },
   });
+  if (g.HTMLCanvasElement) {
+    for (const k of ['getContext', 'toDataURL', 'toBlob', 'captureStream', 'transferControlToOffscreen']) {
+      Object.defineProperty(g.HTMLCanvasElement.prototype, k, Object.assign(Object.getOwnPropertyDescriptor(g.HTMLCanvasElement.prototype, k), { enumerable: true }));
+    }
+  }
 
   // createImageBitmap(source[, sx, sy, sw, sh][, options]) (§8.11.4): the
   // pixels copied into a detached canvas.
@@ -881,6 +886,17 @@
     ImageBitmap, createImageBitmap,
   })) {
     define(k, { value: v, writable: true, configurable: true, enumerable: k === 'createImageBitmap' });
+  }
+  // Web IDL operations and attributes are enumerable, statics too (Web IDL
+  // §3.7.3–3.7.6); class members are not.
+  for (const C of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, ImageBitmap]) {
+    for (const o of [C, C.prototype]) {
+      for (const k of Object.getOwnPropertyNames(o)) {
+        if (/^(constructor|prototype|length|name|__.*)$/.test(k)) continue;
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        if (!d.enumerable && d.configurable) Object.defineProperty(o, k, Object.assign(d, { enumerable: true }));
+      }
+    }
   }
   // Interfaces that pages may not construct.
   for (const C of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, TextMetrics, ImageBitmap]) {

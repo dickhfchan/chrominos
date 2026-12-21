@@ -49,6 +49,7 @@
     get statusMessage() { return priv.get(this).statusMessage; }
   }
   Object.defineProperty(WebGLContextEvent.prototype, Symbol.toStringTag, { value: 'WebGLContextEvent', configurable: true });
+  Object.defineProperty(WebGLContextEvent.prototype, 'statusMessage', Object.assign(Object.getOwnPropertyDescriptor(WebGLContextEvent.prototype, 'statusMessage'), { enumerable: true }));
 
   // ---- helpers ------------------------------------------------------------------------------
   const S = (cx) => {

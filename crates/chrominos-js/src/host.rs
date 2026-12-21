@@ -1079,6 +1079,14 @@ impl Host {
                 }
                 HostValue::Undefined
             }
+            // frameDoc(iframe): a same-origin frame's document held in this
+            // tree (ADR-0070), as [document, URL], or null.
+            "frameDoc" => match self.node(arg(0)).and_then(|n| self.doc.frame_documents.get(&n)) {
+                Some(f) => HostValue::Array(vec![id(f.root), HostValue::String(f.url.clone())]),
+                None => HostValue::Null,
+            },
+            // Whether same-origin frames are reachable (V8 only, ADR-0070).
+            "frameAccess" => HostValue::Bool(crate::same_origin_frames()),
             "url" => HostValue::String(self.base.as_ref().map_or_else(|| "about:blank".to_owned(), ToString::to_string)),
             "ua" => HostValue::String(chrominos_net::USER_AGENT.to_owned()),
             "viewport" => HostValue::Array(vec![HostValue::Number(self.viewport.0), HostValue::Number(self.viewport.1)]),
@@ -1724,25 +1732,7 @@ fn parse_selectors(src: &str) -> Option<Vec<Selector>> {
 
 /// Copies `node` (and its subtree) from `src` into `dst`, detached.
 fn import(src: &Document, node: NodeId, dst: &mut Document) -> NodeId {
-    let copy = match &src.node(node).data {
-        NodeData::Element(e) => dst.create_foreign_element(&e.local_name, e.attributes.clone()),
-        NodeData::Text(t) => dst.create_text(t),
-        NodeData::Comment(t) => dst.create_comment(t),
-        NodeData::Doctype { name } => dst.create_doctype(name),
-        NodeData::Document => dst.create_element(FRAGMENT, Vec::new()),
-    };
-    for c in src.children(node).collect::<Vec<_>>() {
-        let cc = import(src, c, dst);
-        dst.append_child(copy, cc);
-    }
-    if let Some(content) = src.template_content_of(node) {
-        let into = dst.template_content(copy);
-        for c in src.children(content).collect::<Vec<_>>() {
-            let cc = import(src, c, dst);
-            dst.append_child(into, cc);
-        }
-    }
-    copy
+    dst.import_node(src, node)
 }
 
 fn clone_node(doc: &mut Document, node: NodeId, deep: bool) -> NodeId {

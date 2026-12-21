@@ -61,6 +61,14 @@ const THREAD_STACK: usize = 16 * 1024 * 1024;
 /// The engine scripts run on: V8, or QuickJS with
 /// `CHROMINOS_JS_ENGINE=quickjs` in a build with the `quickjs` feature
 /// (ADR-0030, ADR-0069).
+/// Whether a page's scripts reach the documents of its same-origin frames
+/// (ADR-0070, FR-FRAME-2): with V8, the default engine; QuickJS keeps
+/// every frame isolated, as before.
+#[must_use]
+pub fn same_origin_frames() -> bool {
+    std::env::var_os("CHROMINOS_JS_ENGINE").is_none_or(|v| v != "quickjs")
+}
+
 fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
     if std::env::var_os("CHROMINOS_JS_ENGINE").is_some_and(|v| v == "quickjs") {
         #[cfg(feature = "quickjs")]

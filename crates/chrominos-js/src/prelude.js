@@ -98,6 +98,8 @@
   delete g.__newHTMLDDA;
   const newRealm = g.__newRealm;
   delete g.__newRealm;
+  // Whether same-origin frames' documents are reachable (ADR-0070).
+  const frameAccess = H('frameAccess') === true;
   const realmRun = g.__realmRun; // V8 only: a classic script in a realm
   delete g.__realmRun;
   const newNamedProperties = g.__newNamedProperties; // V8 only (ADR-0063)
@@ -6198,26 +6200,43 @@
   // document is not rendered.
   let platformGlobals = [];
   let nativeToString = null; // set when the prelude ends
-  const blankWindows = new WeakMap();
+  const blankWindows = new WeakMap(); // el → [window, the adopted document's id or null]
   const blankFrame = (el) => !aHas(el, 'srcdoc') && /^(about:blank)?$/i.test((aGet(el, 'src') || '').trim());
-  function blankWindow(el) {
-    let w = blankWindows.get(el);
-    if (w) return w;
+  // A same-origin frame whose document this page's scripts reach
+  // (ADR-0070): [document id, URL] when the engine has put the frame's
+  // document into this tree (V8 only), else null.
+  const adoptedFrame = (el) => (frameAccess ? H('frameDoc', nid(el)) : null);
+  // The window of a blank frame, or of an adopted same-origin frame
+  // (`adopted`: [document id, URL]), whose document is the frame's own.
+  function blankWindow(el, adopted) {
+    const key = adopted ? adopted[0] : null;
+    const known = blankWindows.get(el);
+    if (known && known[1] === key) return known[0];
     // With no realm ready (a script may take only a few at a time), the
     // window is an object with the page's own built-ins.
-    w = (newRealm && newRealm()) || {};
+    const w = (newRealm && newRealm()) || {};
     delete w[Symbol.toStringTag];
-    const doc = document.implementation.createHTMLDocument('');
-    for (const t of doc.querySelectorAll('title')) t.remove();
-    const loc = {
-      protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
-      get href() { return 'about:blank'; },
-      set href(u) { aSet(el, 'src', String(u)); },
-      assign(u) { aSet(el, 'src', String(u)); },
-      replace(u) { aSet(el, 'src', String(u)); },
-      reload() {},
-      toString() { return 'about:blank'; },
-    };
+    let doc, loc, href = 'about:blank';
+    const navigate = (u) => aSet(el, 'src', String(u));
+    if (adopted) {
+      doc = wrap(adopted[0]);
+      href = adopted[1];
+      const u = new URL(href);
+      loc = { ancestorOrigins: [], assign: navigate, replace: navigate, reload() {}, toString: () => href, get href() { return href; }, set href(v) { navigate(v); } };
+      for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) Object.defineProperty(loc, k, { get: () => u[k], set(v) { const n = new URL(href); n[k] = v; navigate(n.href); }, enumerable: true });
+    } else {
+      doc = document.implementation.createHTMLDocument('');
+      for (const t of doc.querySelectorAll('title')) t.remove();
+      loc = {
+        protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
+        get href() { return 'about:blank'; },
+        set href(u) { navigate(u); },
+        assign: navigate,
+        replace: navigate,
+        reload() {},
+        toString() { return 'about:blank'; },
+      };
+    }
     const own = {
       window: w, self: w, frames: w, parent: g, top: g.top, frameElement: el, document: doc, location: loc, length: 0, closed: false, opener: null,
       name: aGet(el, 'name') || '', event: undefined,
@@ -6234,22 +6253,32 @@
     for (const [k, v] of Object.entries(own)) Object.defineProperty(w, k, { value: v, writable: true, configurable: true, enumerable: true });
     Object.setPrototypeOf(w, g.Window.prototype);
     if (nativeToString && w.Function) w.Function.prototype.toString = nativeToString(w.Function.prototype.toString);
-    for (const [k, v] of [['defaultView', w], ['location', loc], ['URL', 'about:blank'], ['documentURI', 'about:blank'], ['readyState', 'complete']]) {
+    for (const [k, v] of [['defaultView', w], ['location', loc], ['URL', href], ['documentURI', href], ['readyState', 'complete']]) {
       Object.defineProperty(doc, k, { get: () => v, set(u) { if (k === 'location') loc.href = u; }, configurable: true });
     }
-    blankWindows.set(el, w);
+    blankWindows.set(el, [w, key]);
     return w;
   }
+  // The frame's window and document as script reaches them: a blank or
+  // adopted same-origin frame's own, else (another origin, or a frame
+  // with scripts of its own) the proxy of ADR-0011, with no document.
   function frameWindow(el) {
     if (!el.isConnected) {
       blankWindows.delete(el); // a frame put back in gets a new window
       return null;
     }
+    const adopted = adoptedFrame(el);
+    if (adopted) return blankWindow(el, adopted);
     return (blankFrame(el) && blankWindow(el)) || remoteWindow('frame', nid(el));
   }
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentWindow', { get() { return frameWindow(this); }, configurable: true });
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentDocument', {
-    get() { return this.isConnected && blankFrame(this) ? (blankWindow(this) || {}).document || null : null; },
+    get() {
+      if (!this.isConnected) return null;
+      const adopted = adoptedFrame(this);
+      if (adopted) return blankWindow(this, adopted).document;
+      return blankFrame(this) ? (blankWindow(this) || {}).document || null : null;
+    },
     configurable: true,
   });
 

@@ -1770,6 +1770,16 @@ impl Page {
     fn refresh_stylesheets(&mut self) {
         self.stylesheets = gather_stylesheets(&self.document, self.url.as_ref(), &mut self.sheet_memo);
     }
+
+    /// Draws `doc` in place of the page's document: a frame whose document
+    /// its parent's scripts hold and changed (ADR-0070).
+    pub(crate) fn replace_document(&mut self, doc: Document) {
+        self.settle_scripts();
+        self.document = doc;
+        self.focus = None;
+        self.refresh_stylesheets();
+        self.update_rendering();
+    }
 }
 
 /// The author stylesheets of `doc` in document order, parsing each

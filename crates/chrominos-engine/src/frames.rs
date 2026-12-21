@@ -32,9 +32,13 @@ const MAX_DEPTH: usize = 3;
 
 /// One `<iframe>`'s browsing context.
 pub(crate) struct Frame {
-    /// The URL loaded (or being loaded).
+    /// The URL of the `<iframe>`'s `src` the frame was loaded for (a
+    /// navigation inside the frame keeps it: only a new `src` reloads).
     url: Url,
     pub(crate) state: FrameState,
+    /// For a frame whose document the page's scripts hold (ADR-0070): the
+    /// held document as the frame last drew it, to tell when it changed.
+    shown: Option<String>,
 }
 
 pub(crate) enum FrameState {
@@ -106,8 +110,14 @@ impl Page {
                     let nav = frame_nav(self.url.as_ref(), true);
                     let name = self.frame_name(n);
                     let parent = self.url.clone();
-                    self.frames
-                        .insert(n, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
+                    self.frames.insert(
+                        n,
+                        Frame {
+                            url: url.clone(),
+                            state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)),
+                            shown: None,
+                        },
+                    );
                 }
             }
         }
@@ -115,7 +125,8 @@ impl Page {
 
     /// Loads `url` into the frame of `<iframe>` `node` (navigation inside
     /// the frame).
-    fn navigate_frame(&mut self, node: NodeId, url: Url) {
+    pub(crate) fn navigate_frame(&mut self, node: NodeId, url: Url) {
+        trace(|| format!("frame navigates to {}", url.as_str().chars().take(160).collect::<String>()));
         let (size, initiator) = match self.frames.get(&node).map(|f| &f.state) {
             Some(FrameState::Ready(p)) => (p.viewport(), p.url().cloned()),
             _ => (Viewport::new(300, 150), None),
@@ -124,7 +135,14 @@ impl Page {
         let nav = frame_nav(initiator.as_ref(), false);
         let name = self.frame_name(node);
         let parent = self.url.clone();
-        self.frames.insert(node, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
+        let src = self.frames.get(&node).map_or_else(|| url.clone(), |f| f.url.clone());
+        if self.document.frame_documents.contains_key(&node) {
+            // The document the scripts held goes with the navigation.
+            self.settle_scripts();
+            self.document.frame_documents.remove(&node);
+        }
+        self.frames
+            .insert(node, Frame { url: src, state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)), shown: None });
     }
 
     /// Advances the frames' loads and event loops. Returns whether
@@ -149,6 +167,8 @@ impl Page {
                         format!("frame ready: {} (scripts live: {})", page.url().map_or("?", Url::as_str), page.script_wake().is_some())
                     });
                     frame.state = FrameState::Ready(Box::new(page));
+                } else {
+                    trace(|| format!("frame failed to load: {}", frame.url.as_str().chars().take(160).collect::<String>()));
                 }
                 loaded.push(node);
                 changed = true;
@@ -170,6 +190,8 @@ impl Page {
             changed = true;
         }
         for node in loaded {
+            // Before the `load` event, so its listeners reach the document.
+            self.adopt_frame(node);
             let _ = self.script_input(chrominos_js::UserInput::FrameLoaded { target: node });
         }
         for (node, url) in navigations {
@@ -478,6 +500,91 @@ fn short(data: &str) -> String {
 pub(crate) fn trace(line: impl FnOnce() -> String) {
     if std::env::var_os("CHROMINOS_MSG_LOG").is_some_and(|v| v != "0") {
         eprintln!("[msg {}] {}", chrominos_js::clock(), line().chars().take(300).collect::<String>());
+    }
+}
+
+/// Same-origin frames whose documents the page's scripts reach (ADR-0070,
+/// FR-FRAME-2). The frame's document is copied into the page's tree as an
+/// inert document when it loads ([`chrominos_dom::Document::frame_documents`]);
+/// script reads and changes it there, and the frame's own page is drawn
+/// from a fresh copy after each change. Phase 1: frames without scripts of
+/// their own, with V8 (QuickJS keeps every frame isolated).
+impl Page {
+    /// Whether the document of `page`, loaded in one of this page's
+    /// frames, is to be held in this page's tree.
+    fn holds_document_of(&self, page: &Page) -> bool {
+        chrominos_js::same_origin_frames()
+            && page.script.is_none()
+            && self.frame_depth == 0
+            && match (self.url.as_ref(), page.url()) {
+                (Some(a), Some(b)) => matches!(a.scheme(), "http" | "https") && a.origin() == b.origin(),
+                _ => false,
+            }
+    }
+
+    /// Copies the document of `<iframe>` `node`'s frame, just loaded, into
+    /// the page's tree if the page's scripts may reach it.
+    fn adopt_frame(&mut self, node: NodeId) {
+        match self.frames.get(&node) {
+            Some(Frame { state: FrameState::Ready(page), .. }) if self.holds_document_of(page) => {}
+            _ => return,
+        }
+        // The page's document must be here, not lent to a script task.
+        self.settle_scripts();
+        let Some(Frame { state: FrameState::Ready(page), shown, .. }) = self.frames.get_mut(&node) else { return };
+        let src = &page.document;
+        let root = self.document.create_element(chrominos_dom::INERT_DOCUMENT, Vec::new());
+        for c in src.children(src.root()).collect::<Vec<_>>() {
+            let n = self.document.import_node(src, c);
+            self.document.append_child(root, n);
+        }
+        let url = page.url().map(ToString::to_string).unwrap_or_default();
+        trace(|| format!("frame document held by the page: {url}"));
+        *shown = Some(chrominos_js::outer_html(&self.document, root));
+        self.document.frame_documents.insert(node, chrominos_dom::FrameDocument { root, url });
+    }
+
+    /// After the page's scripts changed its document: draws again each
+    /// frame whose held document changed. Returns whether any did.
+    pub(crate) fn sync_held_frames(&mut self) -> bool {
+        if self.document.frame_documents.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let held: Vec<(NodeId, NodeId)> = self.document.frame_documents.iter().map(|(&n, f)| (n, f.root)).collect();
+        for (node, root) in held {
+            let Some(Frame { state: FrameState::Ready(page), shown, .. }) = self.frames.get_mut(&node) else {
+                self.document.frame_documents.remove(&node);
+                continue;
+            };
+            let now = chrominos_js::outer_html(&self.document, root);
+            if shown.as_ref() == Some(&now) {
+                continue;
+            }
+            let mut doc = chrominos_dom::Document::new();
+            doc.quirks_mode = page.document.quirks_mode;
+            let top = doc.root();
+            for c in self.document.children(root).collect::<Vec<_>>() {
+                let n = doc.import_node(&self.document, c);
+                doc.append_child(top, n);
+            }
+            page.replace_document(doc);
+            *shown = Some(now);
+            changed = true;
+        }
+        changed
+    }
+
+    /// The `<iframe>` whose held document `node` is in, if any.
+    pub(crate) fn held_frame_of(&self, node: NodeId) -> Option<NodeId> {
+        if self.document.frame_documents.is_empty() {
+            return None;
+        }
+        let mut top = node;
+        while let Some(p) = self.document.node(top).parent() {
+            top = p;
+        }
+        self.document.frame_documents.iter().find(|(_, f)| f.root == top).map(|(&n, _)| n)
     }
 }
 

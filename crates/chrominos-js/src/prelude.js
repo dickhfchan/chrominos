@@ -124,28 +124,35 @@
   // node script still reaches from another of its tree keeps its wrapper
   // with what script stored on it (ADR-0075).
   const cache = new Map(); // node id → wrapper, for the document's tree
-  const weak = typeof WeakRef === 'function' && typeof FinalizationRegistry === 'function';
+  const weak = typeof WeakRef === 'function';
   const loose = new Map(); // node id → WeakRef to the wrapper, in another tree
   const groupOf = new WeakMap(); // wrapper → its tree's group (a Set of wrappers)
   const groups = new Map(); // owner root id → WeakRef to its group
-  const looseGone = weak ? new FinalizationRegistry((id) => { const r = loose.get(id); if (r && !r.deref()) loose.delete(id); }) : null;
-  const groupGone = weak ? new FinalizationRegistry((root) => { const r = groups.get(root); if (r && !r.deref()) groups.delete(root); }) : null;
+  // The two maps drop their dead entries when they have doubled since the
+  // last sweep: V8 runs FinalizationRegistry callbacks only when idle, and
+  // a busy page never is (YouTube kept 69,000 dead entries).
+  let looseSwept = 1024, groupsSwept = 1024;
+  function sweep(map, size) {
+    if (map.size < size) return size;
+    for (const [k, r] of map) if (!r.deref()) map.delete(k);
+    return Math.max(1024, map.size * 2);
+  }
   // Puts `w`, the wrapper of node `id`, where a node under `root` belongs.
   function place(id, w, root) {
     const old = groupOf.get(w);
     if (!weak || root === 0) {
-      if (old) { old.delete(w); groupOf.delete(w); loose.delete(id); looseGone.unregister(w); }
+      if (old) { old.delete(w); groupOf.delete(w); loose.delete(id); }
       cache.set(id, w);
       return;
     }
     let grp = groups.has(root) ? groups.get(root).deref() : undefined;
-    if (!grp) { grp = new Set(); groups.set(root, new WeakRef(grp)); groupGone.register(grp, root); }
+    if (!grp) { grp = new Set(); groups.set(root, new WeakRef(grp)); groupsSwept = sweep(groups, groupsSwept); }
     if (old === grp) return;
     if (old) old.delete(w);
     grp.add(w);
     groupOf.set(w, grp);
     if (cache.get(id) === w) cache.delete(id);
-    if (!old) { loose.set(id, new WeakRef(w)); looseGone.register(w, id, w); }
+    if (!old) { loose.set(id, new WeakRef(w)); looseSwept = sweep(loose, looseSwept); }
   }
   // The wrapper made for `id`, if script still holds it.
   function known(id) {
@@ -497,6 +504,14 @@
         regs.push({ mo: this, o });
         this.__nodes.push(weak ? new WeakRef(key) : key);
         moObserving++;
+        // An observer that observes new nodes for the page's lifetime
+        // drops the collected ones when its list has doubled.
+        if (weak && this.__nodes.length >= (this.__swept || 64)) {
+          const live = this.__nodes.filter((r) => r.deref());
+          moObserving -= this.__nodes.length - live.length;
+          this.__nodes = live;
+          this.__swept = Math.max(64, live.length * 2);
+        }
       }
     }
     disconnect() {

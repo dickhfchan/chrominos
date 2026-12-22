@@ -32,8 +32,10 @@ it in any way.
   `WeakMap`) and the group holds every member. Script reaching any
   member keeps them all; when none is reachable the group and its
   members are collected together. `loose` maps the ids to `WeakRef`s, so
-  `wrap(id)` finds a live wrapper, and a `FinalizationRegistry` drops the
-  dead entries.
+  `wrap(id)` finds a live wrapper. The two maps drop their dead entries
+  when they have doubled since the last sweep (and a MutationObserver its
+  collected nodes likewise): V8 runs `FinalizationRegistry` callbacks only
+  when idle, and in a YouTube session 69,000 dead entries had piled up.
 * **Script mutations move wrappers between groups.** After an insertion
   (when the top changed), `removeChild`, and the replacement of children
   by `textContent`/`innerHTML`, every wrapped node of the moved subtree

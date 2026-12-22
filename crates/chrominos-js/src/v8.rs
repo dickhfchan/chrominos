@@ -24,9 +24,21 @@ const INTERRUPTED: &str = "InternalError: interrupted: script deadline passed";
 /// `run_jobs` can run the foreground tasks posted to an isolate.
 static PLATFORM: std::sync::OnceLock<v8::SharedRef<v8::Platform>> = std::sync::OnceLock::new();
 
+static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Sets V8 flags (as `CHROMINOS_V8_FLAGS` does) for the process; only
+/// before the first page's script runs.
+pub fn set_flags(flags: &str) {
+    let _ = FLAGS.set(flags.to_owned());
+}
+
 fn initialize() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
+        // V8 flags for tests and debugging (`--expose-gc` for the gc suite).
+        if let Some(flags) = FLAGS.get().cloned().or_else(|| std::env::var("CHROMINOS_V8_FLAGS").ok()) {
+            v8::V8::set_flags_from_string(&flags);
+        }
         let platform = v8::new_default_platform(0, false).make_shared();
         v8::V8::initialize_platform(platform.clone());
         let _ = PLATFORM.set(platform);

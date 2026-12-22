@@ -618,6 +618,10 @@ impl Host {
             }),
             "hasShadows" => HostValue::Bool(self.doc.has_shadow_trees()),
             "shadowRoot" => opt(self.node(arg(0)).and_then(|n| self.doc.shadow_root(n))),
+            // ownerRoot(node) and ownedNodes(node): the wrappers' tree
+            // groups (ADR-0075).
+            "ownerRoot" => self.node(arg(0)).map_or(HostValue::Null, |n| id(self.doc.owner_root(n))),
+            "ownedNodes" => self.node(arg(0)).map_or(HostValue::Null, |n| ids(self.doc.owned_nodes(n))),
             "shadowHost" => opt(self.node(arg(0)).and_then(|n| self.doc.shadow_host(n))),
             "templateContent" => self.node(arg(0)).map_or(HostValue::Null, |n| id(self.doc.template_content(n))),
             "assignedNodes" => self.node(arg(0)).map_or(HostValue::Null, |n| ids(self.doc.assigned_nodes(n))),

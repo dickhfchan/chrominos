@@ -114,7 +114,58 @@
   const resolvedPromise = Promise.resolve();
 
   // ---- wrappers -----------------------------------------------------------
-  const cache = new Map();
+  // One wrapper per node. A node in the document's tree keeps its wrapper
+  // (`cache`). The wrappers of a tree whose top is not the document
+  // (`ownerRoot`: a removed subtree, a fragment, a node never inserted, a
+  // created document) are a group that lives while script can reach any
+  // of them, and is freed with them: each member holds the group, the
+  // group holds its members, and the id finds them through `loose`, a
+  // weak reference. So removed content is collected, as in Chrome, and a
+  // node script still reaches from another of its tree keeps its wrapper
+  // with what script stored on it (ADR-0075).
+  const cache = new Map(); // node id → wrapper, for the document's tree
+  const weak = typeof WeakRef === 'function' && typeof FinalizationRegistry === 'function';
+  const loose = new Map(); // node id → WeakRef to the wrapper, in another tree
+  const groupOf = new WeakMap(); // wrapper → its tree's group (a Set of wrappers)
+  const groups = new Map(); // owner root id → WeakRef to its group
+  const looseGone = weak ? new FinalizationRegistry((id) => { const r = loose.get(id); if (r && !r.deref()) loose.delete(id); }) : null;
+  const groupGone = weak ? new FinalizationRegistry((root) => { const r = groups.get(root); if (r && !r.deref()) groups.delete(root); }) : null;
+  // Puts `w`, the wrapper of node `id`, where a node under `root` belongs.
+  function place(id, w, root) {
+    const old = groupOf.get(w);
+    if (!weak || root === 0) {
+      if (old) { old.delete(w); groupOf.delete(w); loose.delete(id); looseGone.unregister(w); }
+      cache.set(id, w);
+      return;
+    }
+    let grp = groups.has(root) ? groups.get(root).deref() : undefined;
+    if (!grp) { grp = new Set(); groups.set(root, new WeakRef(grp)); groupGone.register(grp, root); }
+    if (old === grp) return;
+    if (old) old.delete(w);
+    grp.add(w);
+    groupOf.set(w, grp);
+    if (cache.get(id) === w) cache.delete(id);
+    if (!old) { loose.set(id, new WeakRef(w)); looseGone.register(w, id, w); }
+  }
+  // The wrapper made for `id`, if script still holds it.
+  function known(id) {
+    const w = cache.get(id);
+    if (w) return w;
+    const r = loose.get(id);
+    return r ? r.deref() : undefined;
+  }
+  // After a change to the tree `node` is in: its wrapped nodes go to the
+  // group of their new top. `before` is the top it had, if known.
+  function regroup(node, before) {
+    if (!weak) return;
+    const n = typeof node === 'number' ? node : nid(node);
+    const root = H('ownerRoot', n);
+    if (root === before) return;
+    for (const id of H('ownedNodes', n)) {
+      const w = known(id);
+      if (w) place(id, w, root);
+    }
+  }
   // Custom element definitions by name and by constructor; an element's
   // custom element state is kept under `CE` (see "custom elements").
   const ceDefs = new Map();
@@ -124,7 +175,7 @@
   let shadowSlots = false; // set once a shadow root exists
   function wrap(id) {
     if (id === null || id === undefined) return null;
-    let w = cache.get(id);
+    let w = known(id);
     if (w) return w;
     const t = H('type', id);
     if (t === 1) { const name = H('name', id); w = new (elementClasses[name] || HTMLElement)(id); if (name === 'select') w = selectProxy(w); }
@@ -134,7 +185,7 @@
     else if (t === 9) w = new HTMLDocument(id);
     else if (t === 10) w = new DocumentType(id);
     else w = new Node(id);
-    cache.set(id, w);
+    place(id, w, weak ? H('ownerRoot', id) : 0);
     return w;
   }
   const list = (ids) => {
@@ -148,20 +199,34 @@
   // moves on after the current task's microtasks, since the embedder may
   // change the document between tasks.
   let collectionEpoch = 0, epochQueued = false;
+  // The collections that computed their members in this epoch. When it
+  // ends their members are dropped, not kept until the next read: a
+  // collection a page holds (`el.childNodes`) must not keep the nodes
+  // since removed from it alive (ADR-0075).
+  let epochHolders = [];
   const epochNow = () => {
-    if (!epochQueued) { epochQueued = true; Promise.resolve().then(() => { epochQueued = false; collectionEpoch++; }); }
+    if (!epochQueued) {
+      epochQueued = true;
+      Promise.resolve().then(() => {
+        epochQueued = false;
+        collectionEpoch++;
+        for (const h of epochHolders) h.items = null;
+        epochHolders = [];
+      });
+    }
     return collectionEpoch;
   };
   // `compute` cached until the DOM changes.
   function liveItems(compute) {
-    let gen = -1, ep = -1, items = null;
+    const st = { gen: -1, items: null };
     return () => {
-      if (items === null || gen !== layoutGeneration || ep !== collectionEpoch) {
-        items = compute();
-        gen = layoutGeneration;
-        ep = epochNow();
+      if (st.items === null || st.gen !== layoutGeneration) {
+        st.items = compute();
+        st.gen = layoutGeneration;
+        epochNow();
+        epochHolders.push(st);
       }
-      return items;
+      return st.items;
     };
   }
   // An array index property name's value (Web IDL "is an array index"), or -1.
@@ -340,7 +405,11 @@
   // Every DOM change made through this prelude queues a record for the
   // observers registered on the node or (with `subtree`) an ancestor; the
   // records are delivered in a microtask. Free when nothing observes.
-  const moRegs = []; // { mo, node, o }
+  // Registrations live on the observed node, as in Chrome: an observer
+  // does not keep the nodes it observes alive (ADR-0075), and a change
+  // looks only at its node's and its ancestors' registrations.
+  const moNodeRegs = new WeakMap(); // node → [{ mo, o }]
+  let moObserving = 0; // registrations made and not yet disconnected
   const moPending = new Set();
   let moScheduled = false;
   class MutationRecord {
@@ -360,8 +429,10 @@
   function moQueue(type, target, f) {
     const hit = new Map(); // observer -> wants the old value
     for (let n = target, self = true; n; n = n.parentNode, self = false) {
-      for (const r of moRegs) {
-        if (nid(r.node) !== nid(n) || (!self && !r.o.subtree)) continue;
+      const regs = moNodeRegs.get(n);
+      if (!regs) continue;
+      for (const r of regs) {
+        if (!self && !r.o.subtree) continue;
         const o = r.o;
         if (type === 'childList' && !o.childList) continue;
         if (type === 'characterData' && !o.characterData) continue;
@@ -394,7 +465,7 @@
     moQueue('childList', parent, { removedNodes: [child], previousSibling: child.previousSibling, nextSibling: child.nextSibling });
   // Records a replacement of `node`'s children done by `change()`.
   function moReplaceChildren(node, change) {
-    if (!moRegs.length) return change();
+    if (!moObserving) return change();
     const removed = list(H('children', nid(node)));
     const r = change();
     const added = list(H('children', nid(node)));
@@ -406,6 +477,7 @@
       if (typeof cb !== 'function') throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'.");
       this.__cb = cb;
       this.__records = [];
+      this.__nodes = []; // a WeakRef to each node observed
     }
     observe(node, options) {
       idOf(node);
@@ -416,11 +488,26 @@
         throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
       }
       if (o.attributeFilter) o.attributeFilter = [...o.attributeFilter].map((a) => String(a).toLowerCase());
-      const r = moRegs.find((x) => x.mo === this && nid(x.node) === nid(node));
-      if (r) r.o = o; else moRegs.push({ mo: this, node, o });
+      const key = wrap(nid(node));
+      let regs = moNodeRegs.get(key);
+      if (!regs) moNodeRegs.set(key, (regs = []));
+      const r = regs.find((x) => x.mo === this);
+      if (r) r.o = o;
+      else {
+        regs.push({ mo: this, o });
+        this.__nodes.push(weak ? new WeakRef(key) : key);
+        moObserving++;
+      }
     }
     disconnect() {
-      for (let i = moRegs.length - 1; i >= 0; i--) if (moRegs[i].mo === this) moRegs.splice(i, 1);
+      for (const ref of this.__nodes) {
+        const n = weak ? ref.deref() : ref;
+        const regs = n && moNodeRegs.get(n);
+        const i = regs ? regs.findIndex((x) => x.mo === this) : -1;
+        if (i >= 0) regs.splice(i, 1);
+        moObserving--;
+      }
+      this.__nodes = [];
       this.__records = [];
     }
     takeRecords() {
@@ -434,7 +521,7 @@
     let added = null;
     idOf(child);
     const isFrag = nType(child) === 11;
-    if (moRegs.length) {
+    if (moObserving) {
       added = isFrag ? nKids(child) : [child];
       const old = isFrag ? null : nParent(child);
       if (old) moRemoval(old, child);
@@ -442,9 +529,11 @@
     const inserted = isFrag ? nKids(child) : [child];
     // Moving a connected custom element disconnects it first.
     const moved = ceDefs.size && !isFrag && nParent(child) && nRoot(child, true) instanceof Document ? ceWalk(child) : null;
+    const before = weak ? H('ownerRoot', nid(child)) : null;
     if (!H('insert', nid(parent), idOf(child), ref ? idOf(ref) : null)) {
       throw domError('HierarchyRequestError', 'The new child element contains the parent.');
     }
+    if (weak) for (const n of inserted) regroup(n, before);
     if (moved) for (const el of moved) ceCallback(el, 'disconnectedCallback', []);
     if (ceDefs.size && nRoot(parent, true) instanceof Document) for (const n of inserted) ceConnected(n);
     slotChangeAfter(slotChangeBefore(parent, null));
@@ -1057,25 +1146,28 @@
       v = v === null ? '' : String(v);
       if (this.nodeType === 3 || this.nodeType === 8) { this.nodeValue = v; return; }
       const gone = ceRemovalSet(this);
+      const olds = weak ? H('children', nid(this)) : [];
       moReplaceChildren(this, () => H('setTextContent', nid(this), v));
+      for (const id of olds) regroup(id, null);
       ceDisconnected(gone);
     }
     get nodeValue() { return this.nodeType === 3 || this.nodeType === 8 ? H('textContent', nid(this)) : null; }
     set nodeValue(v) {
       if (this.nodeType !== 3 && this.nodeType !== 8) return;
-      const old = moRegs.length ? H('textContent', nid(this)) : null;
+      const old = moObserving ? H('textContent', nid(this)) : null;
       H('setTextContent', nid(this), String(v));
-      if (moRegs.length) moQueue('characterData', this, { oldValue: old });
+      if (moObserving) moQueue('characterData', this, { oldValue: old });
     }
     hasChildNodes() { return H('firstChild', nid(this)) !== null; }
     appendChild(c) { return insert(this, c, null); }
     insertBefore(c, ref) { return insert(this, c, ref || null); }
     removeChild(c) {
       if (!c || typeof nid(c) !== 'number' || nParent(c) !== this) throw domError('NotFoundError', 'The node to be removed is not a child of this node.');
-      if (moRegs.length) moRemoval(this, c);
+      if (moObserving) moRemoval(this, c);
       const gone = ceDefs.size && this.isConnected ? ceWalk(c) : null;
       const slotHost = slotChangeBefore(this, c);
       H('remove', nid(c));
+      regroup(c, null);
       ceDisconnected(gone);
       slotChangeAfter(slotHost);
       return c;
@@ -1290,10 +1382,10 @@
   const aHas = (el, n) => aGet(el, n) !== null;
   function aSet(el, n, v) {
     const ce = ceObserves(el, n);
-    const old = moRegs.length || ce ? aGet(el, n) : null;
+    const old = moObserving || ce ? aGet(el, n) : null;
     H('setAttr', idOf(el), String(n), String(v));
     if (ce) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, String(v), null]);
-    if (moRegs.length) moQueue('attributes', el, { attributeName: String(n).toLowerCase(), oldValue: old });
+    if (moObserving) moQueue('attributes', el, { attributeName: String(n).toLowerCase(), oldValue: old });
     if (/^(href|rel)$/i.test(n)) startLinkLoad(el);
     mediaAttr(el, n);
     handlerAttr(el, n, true);
@@ -1301,7 +1393,7 @@
   function aRemove(el, n) {
     const ce = ceObserves(el, n);
     const held = attrCache.get(el)?.has(String(n).toLowerCase());
-    const old = moRegs.length || ce || held ? aGet(el, n) : null;
+    const old = moObserving || ce || held ? aGet(el, n) : null;
     H('removeAttr', idOf(el), String(n));
     if (held && old !== null) attrDetach(el, String(n).toLowerCase(), old);
     if (ce && old !== null) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, null, null]);
@@ -1488,7 +1580,9 @@
     get innerHTML() { return H('innerHTML', nid(this)); }
     set innerHTML(v) {
       const gone = ceRemovalSet(this);
+      const olds = weak ? H('children', nid(this)) : [];
       moReplaceChildren(this, () => H('setInnerHTML', nid(this), v === null ? '' : String(v)));
+      for (const id of olds) regroup(id, null);
       ceDisconnected(gone);
       if (this.localName !== 'template') ceAfterParse(this);
       startLinkLoads(this);
@@ -1626,7 +1720,7 @@
       }
       const made = H('create', def.localName);
       super(made);
-      cache.set(made, this);
+      place(made, this, weak ? H('ownerRoot', made) : 0);
       this[CE] = { state: 'custom', def };
       if (def.isName) this.__is = def.isName;
     }
@@ -7726,7 +7820,9 @@
     get innerHTML() { return H('innerHTML', nid(this)); }
     set innerHTML(v) {
       const gone = ceRemovalSet(this);
+      const olds = weak ? H('children', nid(this)) : [];
       moReplaceChildren(this, () => H('setInnerHTML', nid(this), v === null ? '' : String(v)));
+      for (const id of olds) regroup(id, null);
       ceDisconnected(gone);
       ceAfterParse(this);
       startLinkLoads(this);
@@ -8135,6 +8231,24 @@
       scheduleObservers();
     }, 16, [], false);
   }
+  // An observer's targets and the state of each (IntersectionObserver,
+  // ResizeObserver), held weakly as Chrome holds them: observing a node
+  // does not keep it alive, and a target collected is no longer observed
+  // (ADR-0075).
+  class ObservedTargets {
+    constructor() { this.m = new Map(); } // node id → [target or a WeakRef to it, state]
+    has(t) { return this.m.has(nid(t)); }
+    set(t, v) { const e = this.m.get(nid(t)); if (e) e[1] = v; else this.m.set(nid(t), [weak ? new WeakRef(t) : t, v]); }
+    delete(t) { this.m.delete(nid(t)); }
+    clear() { this.m.clear(); }
+    get size() { return this.m.size; }
+    *[Symbol.iterator]() {
+      for (const [id, e] of this.m) {
+        const t = weak ? e[0].deref() : e[0];
+        if (t) yield [t, e[1]]; else this.m.delete(id);
+      }
+    }
+  }
   class ResizeObserverSize {
     constructor(inline, block) { this.inlineSize = inline; this.blockSize = block; Object.freeze(this); }
   }
@@ -8156,7 +8270,7 @@
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'ResizeObserverCallback'.");
       this.__cb = callback;
-      this.__targets = new Map();
+      this.__targets = new ObservedTargets();
     }
     observe(target) {
       if (!(target instanceof Element)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
@@ -8183,7 +8297,7 @@
     constructor(callback, options = {}) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'IntersectionObserverCallback'.");
       this.__cb = callback;
-      this.__targets = new Map();
+      this.__targets = new ObservedTargets();
       this.root = options.root || null;
       this.rootMargin = options.rootMargin || '0px 0px 0px 0px';
       const t = options.threshold === undefined ? [0] : [].concat(options.threshold);

@@ -72,6 +72,9 @@ def main():
     layout = DIR.startswith(ENGINE_TESTS)
     with open(os.path.join(DIR, "cases.js"), encoding="utf-8") as f:
         cases_js = f.read()
+    # A suite may need Chrome flags of its own (gc: --js-flags=--expose-gc).
+    flags_file = os.path.join(DIR, "flags.txt")
+    extra = open(flags_file, encoding="utf-8").read().split() if os.path.isfile(flags_file) else []
     tmp = tempfile.mkdtemp(prefix="intl-oracle-")
     page = os.path.join(tmp, "page.html")
     with open(page, "w", encoding="utf-8") as f:
@@ -79,7 +82,7 @@ def main():
     try:
         html = subprocess.run(
             [find_chrome(), "--headless"] + ([] if "--gpu" in sys.argv else ["--disable-gpu"]) + ["--lang=en-US", "--virtual-time-budget=10000", "--allow-file-access-from-files", f"--user-data-dir={tmp}/profile"]
-            + (["--window-size=800,687", "--hide-scrollbars"] if layout else []) + ["--dump-dom", "file://" + page],
+            + (["--window-size=800,687", "--hide-scrollbars"] if layout else []) + extra + ["--dump-dom", "file://" + page],
             capture_output=True, text=True, timeout=300, env={**os.environ, "TZ": "UTC", "LANG": "en_US.UTF-8"}).stdout
     finally:
         # The scratch profile goes too (Chrome has exited, or was killed at the timeout).

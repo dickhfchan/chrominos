@@ -226,6 +226,8 @@ pub struct Document {
     /// `<template>` contents (HTML §4.12.3): a [`FRAGMENT`] per template,
     /// outside the tree, so its nodes neither render nor match.
     template_contents: std::collections::HashMap<NodeId, NodeId>,
+    // Content fragment → its `<template>` (`owner_root`).
+    template_owners: std::collections::HashMap<NodeId, NodeId>,
     /// Names `customElements.define` registered: `:defined` matches
     /// elements with these names (and every non-custom element).
     pub defined_custom_elements: std::collections::HashSet<String>,
@@ -305,6 +307,7 @@ impl Document {
             shadow_roots: std::collections::HashMap::new(),
             shadow_hosts: std::collections::HashMap::new(),
             template_contents: std::collections::HashMap::new(),
+            template_owners: std::collections::HashMap::new(),
             defined_custom_elements: std::collections::HashSet::new(),
             open_popovers: std::collections::HashSet::new(),
             adopted_sheets: std::collections::HashMap::new(),
@@ -507,6 +510,45 @@ impl Document {
         n
     }
 
+    /// The node at the top of everything that holds `node`: its tree's
+    /// root, then through a shadow root to its host and through a
+    /// template's contents to the `<template>`, up to the document or a
+    /// detached node. Script frees the wrappers of a tree whose top is not
+    /// the document together (ADR-0075).
+    #[must_use]
+    pub fn owner_root(&self, node: NodeId) -> NodeId {
+        let mut n = node;
+        loop {
+            let r = self.tree_root(n);
+            if let Some(h) = self.shadow_host(r) {
+                n = h;
+            } else if let Some(&t) = self.template_owners.get(&r) {
+                n = t;
+            } else {
+                return r;
+            }
+        }
+    }
+
+    /// `node` and every node it holds: descendants, shadow trees and
+    /// templates' contents, in no particular order (ADR-0075).
+    #[must_use]
+    pub fn owned_nodes(&self, node: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![node];
+        while let Some(n) = stack.pop() {
+            out.push(n);
+            stack.extend(self.children(n));
+            if let Some(r) = self.shadow_root(n) {
+                stack.push(r);
+            }
+            if let Some(&f) = self.template_contents.get(&n) {
+                stack.push(f);
+            }
+        }
+        out
+    }
+
     /// The shadow root whose tree contains `node`, if any.
     #[must_use]
     pub fn containing_shadow_root(&self, node: NodeId) -> Option<NodeId> {
@@ -545,6 +587,7 @@ impl Document {
         }
         let f = self.create_element(FRAGMENT, Vec::new());
         self.template_contents.insert(template, f);
+        self.template_owners.insert(f, template);
         f
     }
 

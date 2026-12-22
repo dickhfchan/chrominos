@@ -51,6 +51,16 @@ const CASES = [
   "S('a {}', (s) => { s.disabled = true; return s.disabled; })",
   "S('a {}', (s) => s.cssRules.item(0) === s.cssRules[0] && s.cssRules.item(5) === null)",
   "typeof document.body.style", "document.body.style instanceof CSSStyleDeclaration", "String(document.body.style)",
+  // Two sheets of the same text (their contents shared) keep rules of their own.
+  "S('a { color: red } @media print { b {} } c {}', (s) => S('a { color: red } @media print { b {} } c {}', (t) => [s.cssRules[2] === t.cssRules[2], s.cssRules[2] === s.cssRules[2], t.cssRules[0].parentStyleSheet === t, s.cssRules[1].cssRules[0].parentStyleSheet === s].join()))",
+  "S('a {} b {} c {}', (s) => S('a {} b {} c {}', (t) => { t.cssRules[1].selectorText = 'x'; t.cssRules[0].style.color = 'red'; return texts(s.cssRules).join('|') + ' / ' + texts(t.cssRules).join('|'); }))",
+  "S('a {} b {} c {}', (s) => { const late = s.cssRules[2]; s.deleteRule(0); s.insertRule('z {}', 1); return [texts(s.cssRules).join('|'), s.cssRules[2] === late, s.cssRules.length].join(' '); })",
+  "S('a {} b {} c { }', (s) => [s.cssRules.length, Object.keys(s.cssRules).join(), 1 in s.cssRules, 9 in s.cssRules, s.cssRules[9]].join(' '))",
+  // Comments between, inside and after rules; in strings; unterminated.
+  "S('/* x */ a /* y */ { color: /* z */ red } /* w */ b { margin: 1px /* v */ } /* end', (s) => texts(s.cssRules).join('|'))",
+  "S('@media /* m */ print { /* in */ a { color: red } } c { content: \"/* not */\" }', (s) => texts(s.cssRules).join('|'))",
+  "S('a{color:red}/*1*/b{color:blue}/*2*//*3*/c{}', (s) => [s.cssRules.length, s.cssRules[1].selectorText, s.cssRules[2].selectorText].join())",
+  "S('a {} b {}', (s) => { const out = []; for (const r of s.cssRules) out.push(r.selectorText); return out.join() + ' ' + Array.prototype.indexOf.call(s.cssRules, s.cssRules[1]); })",
 ];
 
 if (typeof module !== 'undefined') module.exports = CASES;

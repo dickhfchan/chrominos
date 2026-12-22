@@ -4214,7 +4214,7 @@
       H('touch'); // the sheet can now apply: restyle
       // A network error or an error status fails the load (HTML §4.2.4.5).
       const ok = !!(r && r[0] >= 200 && r[0] < 300);
-      if (ok) linkSheets.set(el, { url: r[2], text: r[4] });
+      if (ok) linkSheets.set(el, { url: r[2], text: sharedSheetText(r[2], r[4]) });
       else linkSheets.delete(el);
       const fire = () => el.dispatchEvent(new Event(ok ? 'load' : 'error'));
       if (immediate) addTimer(fire, 0, [], false); else fire();
@@ -4222,6 +4222,20 @@
     if (sync || immediate) done(); else whenArrived(id, done);
   }
   const linkSheets = new WeakMap(); // element → { url, text } of its loaded sheet
+  // Pages link one stylesheet from many places (YouTube, in each
+  // component's shadow root). Chrome keeps one copy of a sheet's
+  // contents for them all; here the sheets with the same URL and text
+  // share one string, so their rules (slices of it) do not each keep a
+  // copy of a sheet that may be megabytes long alive.
+  const sheetTexts = new Map(); // URL → text, the most recent 64
+  function sharedSheetText(url, text) {
+    const known = sheetTexts.get(url);
+    if (known === text) return known;
+    sheetTexts.delete(url);
+    sheetTexts.set(url, text);
+    if (sheetTexts.size > 64) sheetTexts.delete(sheetTexts.keys().next().value);
+    return text;
+  }
 
   // CSSOM (CSSOM §6): `link.sheet`, `style.sheet`, `document.styleSheets`.
   // A sheet object reads its rules from the source text (rules are listed,
@@ -4243,11 +4257,54 @@
     }
     return sh;
   }
-  // The sheet's rules, parsed on first use.
+  // The sheet's rules, split on first use. Sheets with the same source
+  // share its split (as Chrome shares a sheet's contents between the
+  // elements that load it), and a sheet makes each of its rule objects
+  // when it is first reached, so a page linking one large sheet from
+  // many shadow roots does not hold its rules once per link.
   function sheetRules(sh) {
     const st = sheetState.get(sh);
-    if (st.rules === null) st.rules = parseRules(String(typeof st.source === 'string' ? st.source : st.source.text), sh, null);
+    if (st.rules === null) st.rules = lazyRules(sh, contentsOf(String(typeof st.source === 'string' ? st.source : st.source.text)));
     return st.rules;
+  }
+  const sheetContents = new Map(); // source → its rule texts, the most recent 16
+  function contentsOf(src) {
+    let texts = sheetContents.get(src);
+    if (!texts) {
+      texts = splitRules(src).filter(isRuleText);
+      if (sheetContents.size >= 16) sheetContents.delete(sheetContents.keys().next().value);
+      sheetContents.set(src, texts);
+    }
+    return texts;
+  }
+  // Whether `makeRule` makes a rule of `text` (it gives null otherwise).
+  function isRuleText(text) {
+    const brace = text.indexOf('{');
+    const head = (brace < 0 ? text.replace(/;$/, '') : text.slice(0, brace)).trim();
+    return /^@[-\w]+/.test(head) || (brace >= 0 && head !== '');
+  }
+  // An array of the sheet's rules that makes rule `i` when it is first
+  // read; any change to the array makes them all first, so that it can
+  // be edited as a plain array (`insertRule`, `deleteRule`).
+  function lazyRules(sh, texts) {
+    const arr = new Array(texts.length);
+    let whole = texts.length === 0;
+    const index = (k) => typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) && Number(k) < texts.length;
+    const fill = (k) => { if (!whole && index(k) && arr[k] === undefined) arr[k] = makeRule(texts[k], sh, null); };
+    const fillAll = () => {
+      if (whole) return;
+      for (let i = 0; i < texts.length; i++) fill(String(i));
+      whole = true;
+    };
+    return new Proxy(arr, {
+      get(o, k) { fill(k); return Reflect.get(o, k); },
+      has(o, k) { return (!whole && index(k)) || Reflect.has(o, k); },
+      getOwnPropertyDescriptor(o, k) { fill(k); return Reflect.getOwnPropertyDescriptor(o, k); },
+      ownKeys(o) { fillAll(); return Reflect.ownKeys(o); },
+      set(o, k, v) { fillAll(); return Reflect.set(o, k, v); },
+      deleteProperty(o, k) { fillAll(); return Reflect.deleteProperty(o, k); },
+      defineProperty(o, k, d) { fillAll(); return Reflect.defineProperty(o, k, d); },
+    });
   }
   function sheetCrossOrigin(sh) {
     const src = sheetState.get(sh).source;
@@ -4259,14 +4316,20 @@
   // Splits CSS source into top-level rules (CSS Syntax §5.4.1, without
   // interpreting declarations): comments dropped, strings and nested
   // blocks kept whole.
+  // A comment is a space in the rule's text. The source is never
+  // rebuilt without it: that copied the whole sheet once per comment.
   function splitRules(src) {
     const out = [];
-    let i = 0, start = 0, depth = 0;
+    // The current rule is `cur` (its text before the last comment, the
+    // comments made spaces) and then `src` from `seg`.
+    let i = 0, seg = 0, cur = '', depth = 0;
+    const take = (end) => { const t = cur + src.slice(seg, end); cur = ''; return t; };
     while (i < src.length) {
       const c = src[i];
       if (c === '/' && src[i + 1] === '*') {
         const e = src.indexOf('*/', i + 2);
-        src = src.slice(0, i) + ' ' + src.slice(e < 0 ? src.length : e + 2);
+        cur += src.slice(seg, i) + ' ';
+        i = seg = e < 0 ? src.length : e + 2;
         continue;
       }
       if (c === '"' || c === "'") {
@@ -4277,17 +4340,22 @@
       }
       if (c === '{') depth++;
       else if (c === '}') {
-        if (depth > 0 && --depth === 0) { out.push(src.slice(start, i + 1).trim()); start = i + 1; }
+        if (depth > 0 && --depth === 0) { out.push(take(i + 1).trim()); seg = i + 1; }
       } else if (c === ';' && depth === 0) {
-        const t = src.slice(start, i).trim();
+        const t = take(i).trim();
         if (t.startsWith('@')) out.push(t + ';');
-        start = i + 1;
+        seg = i + 1;
       }
       i++;
     }
     return out.filter((r) => r && r !== ';' && !/^(<!--|-->)$/.test(r));
   }
   const ws = (t) => t.replace(/\s+/g, ' ').trim();
+  // A copy of `t` that does not point into the string it was cut from.
+  // V8 makes a substring of 13 or more characters a slice that keeps the
+  // whole of its parent alive; a rule kept by script must not keep its
+  // sheet's source text (megabytes, and one per version of the sheet).
+  const own = (t) => (t.length < 13 ? t : JSON.parse(JSON.stringify(t)));
   function declText(body) {
     const parts = [];
     let depth = 0, start = 0, q = null;
@@ -4300,7 +4368,7 @@
       else if ((c === ';' || c === undefined) && depth <= 0) {
         const d = body.slice(start, i).trim();
         const k = d.indexOf(':');
-        if (k > 0) parts.push(`${ws(d.slice(0, k)).toLowerCase()}: ${ws(d.slice(k + 1))};`);
+        if (k > 0) parts.push(own(`${ws(d.slice(0, k)).toLowerCase()}: ${ws(d.slice(k + 1))};`));
         start = i + 1;
       }
     }
@@ -4317,7 +4385,7 @@
   const RULE_TYPES = { style: 1, charset: 2, import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, keyframe: 8, namespace: 10, supports: 12 };
   function makeRule(text, sheet, parent) {
     const brace = text.indexOf('{');
-    const head = ws(brace < 0 ? text.replace(/;$/, '') : text.slice(0, brace));
+    const head = own(ws(brace < 0 ? text.replace(/;$/, '') : text.slice(0, brace)));
     const body = brace < 0 ? '' : text.slice(brace + 1, text.lastIndexOf('}'));
     let r;
     const at = /^@([-\w]+)\s*(.*)$/.exec(head);
@@ -4331,7 +4399,7 @@
     const prelude = at[2];
     if (name === 'media' || name === 'supports') {
       r = Object.create(name === 'media' ? CSSMediaRule.prototype : CSSSupportsRule.prototype);
-      ruleData.set(r, { type: RULE_TYPES[name], sheet, parent, prelude, rules: null, body });
+      ruleData.set(r, { type: RULE_TYPES[name], sheet, parent, prelude, rules: null, body: own(body) });
     } else if (name === 'import') {
       r = Object.create(CSSImportRule.prototype);
       const m = /^(?:url\(\s*)?(["']?)([^"')\s]*)\1\s*\)?\s*(.*)$/.exec(prelude) || [];
@@ -4341,10 +4409,10 @@
       ruleData.set(r, { type: RULE_TYPES[name], sheet, parent, prelude, decls: declText(body) });
     } else if (name === 'keyframes') {
       r = Object.create(CSSKeyframesRule.prototype);
-      ruleData.set(r, { type: 7, sheet, parent, prelude, rules: null, body });
+      ruleData.set(r, { type: 7, sheet, parent, prelude, rules: null, body: own(body) });
     } else {
       r = Object.create(CSSRule.prototype);
-      ruleData.set(r, { type: RULE_TYPES[name] || 0, sheet, parent, prelude, raw: ws(text) });
+      ruleData.set(r, { type: RULE_TYPES[name] || 0, sheet, parent, prelude, raw: own(ws(text)) });
     }
     ruleData.get(r).name = name;
     return r;
@@ -4358,7 +4426,7 @@
         d.rules = splitRules(d.body).map((t) => {
           const k = Object.create(CSSKeyframeRule.prototype);
           const b = t.indexOf('{');
-          ruleData.set(k, { type: 8, sheet: d.sheet, parent: r, selector: ws(t.slice(0, b)), decls: declText(t.slice(b + 1, t.lastIndexOf('}'))) });
+          ruleData.set(k, { type: 8, sheet: d.sheet, parent: r, selector: own(ws(t.slice(0, b))), decls: declText(t.slice(b + 1, t.lastIndexOf('}'))) });
           return k;
         });
       } else d.rules = parseRules(d.body, d.sheet, r);

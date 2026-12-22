@@ -1,5 +1,5 @@
 {
- "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+ "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
  "results": [
   "function",
   "function",
@@ -67,6 +67,14 @@
   true,
   "object",
   true,
-  "[object CSSStyleDeclaration]"
+  "[object CSSStyleDeclaration]",
+  "false,true,true,true",
+  "a { }|b { }|c { } / a { color: red; }|x { }|c { }",
+  "b { }|z { }|c { } true 3",
+  "3 0,1,2 true false ",
+  "a { color: red; }|b { margin: 1px; }",
+  "@media print {\n  a { color: red; }\n}|c { content: \"/* not */\"; }",
+  "3,b,c",
+  "a,b 1"
  ]
 }

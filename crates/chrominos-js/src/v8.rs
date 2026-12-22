@@ -109,6 +109,8 @@ pub struct V8 {
     shared: Rc<Shared>,
     isolate: v8::OwnedIsolate,
     watchdog: Option<std::thread::JoinHandle<()>>,
+    // Heap snapshots written (`heap_snapshot`), in 300 MB steps.
+    snapshots: usize,
 }
 
 impl V8 {
@@ -164,7 +166,7 @@ impl V8 {
                 }
             })
             .map_err(|e| ScriptError(format!("V8: {e}")))?;
-        Ok(Self { context, shared, isolate, watchdog: Some(watchdog) })
+        Ok(Self { context, shared, isolate, watchdog: Some(watchdog), snapshots: 0 })
     }
 
     /// Runs `f` in the page's context with script allowed until
@@ -188,7 +190,30 @@ impl V8 {
         let terminated = self.isolate.is_execution_terminating();
         self.isolate.cancel_terminate_execution();
         drop(running);
+        self.heap_snapshot();
         if terminated { Err(ScriptError(INTERRUPTED.to_owned())) } else { result }
+    }
+
+    /// With `CHROMINOS_HEAP_SNAPSHOT=<dir>`, writes a heap snapshot each
+    /// time the used heap first passes another 300 MB, for finding what
+    /// a page keeps alive.
+    fn heap_snapshot(&mut self) {
+        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let Some(dir) = DIR.get_or_init(|| std::env::var_os("CHROMINOS_HEAP_SNAPSHOT").map(Into::into)) else { return };
+        let used = self.isolate.get_heap_statistics().used_heap_size();
+        let step = used / (300 << 20);
+        if step <= self.snapshots {
+            return;
+        }
+        self.snapshots = step;
+        let path = dir.join(format!("heap-{}-{}.heapsnapshot", std::process::id(), step * 300));
+        let Ok(mut file) = std::fs::File::create(&path) else { return };
+        let mut ok = true;
+        self.isolate.take_heap_snapshot(|chunk| {
+            ok &= std::io::Write::write_all(&mut file, chunk).is_ok();
+            ok
+        });
+        eprintln!("[heap] {} MB used: snapshot {} ({})", used >> 20, path.display(), if ok { "written" } else { "failed" });
     }
 }
 

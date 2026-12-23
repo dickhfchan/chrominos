@@ -119,6 +119,13 @@ impl Default for TreeBuilder {
 }
 
 impl TreeBuilder {
+    /// Whether the builder still refers to `node` (an open element, or
+    /// the `html`, `head` or `body` it inserts into).
+    #[must_use]
+    pub fn holds(&self, node: NodeId) -> bool {
+        self.open.contains(&node) || [self.html, self.head, self.body].contains(&Some(node))
+    }
+
     /// Creates a builder with an empty document.
     #[must_use]
     pub fn new() -> Self {

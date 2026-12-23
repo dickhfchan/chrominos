@@ -660,6 +660,18 @@ impl Canvases {
         }
     }
 
+    /// Drops the canvases and decoded images of nodes script can no longer
+    /// reach (`releaseTree`, ADR-0076).
+    pub(crate) fn release(&mut self, nodes: &[usize]) {
+        for n in nodes {
+            self.surfaces.remove(n);
+            self.images.remove(n);
+            self.dirty.remove(n);
+            self.dirty_images.remove(n);
+            self.gl.remove(n);
+        }
+    }
+
     /// Decodes an `<img>` element's image (`imgTake`/`imgBytes`), giving
     /// its natural size.
     pub(crate) fn decode_image(&mut self, node: usize, bytes: &[u8], tainted: bool) -> HostValue {

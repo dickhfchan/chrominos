@@ -201,13 +201,62 @@ pub const SHADOW_ROOT: &str = "#shadow-root";
 /// create (`document.implementation.createHTMLDocument`).
 pub const INERT_DOCUMENT: &str = "#document";
 
+/// The arena's nodes in blocks of [`Nodes::BLOCK`], each shared between
+/// the document's copies until one of them writes to a node in it. A
+/// long-running page's arena only grows (removed nodes stay), and the page
+/// copies its document for every script task: with blocks a copy costs
+/// 1/256 of a count per node, and a task copies only the blocks it wrote.
+#[derive(Clone)]
+struct Nodes {
+    blocks: Vec<std::sync::Arc<Vec<std::sync::Arc<Node>>>>,
+    len: usize,
+}
+
+impl Nodes {
+    const BLOCK: usize = 256;
+
+    fn with_root(root: std::sync::Arc<Node>) -> Self {
+        let mut n = Self { blocks: Vec::new(), len: 0 };
+        n.push(root);
+        n
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, node: std::sync::Arc<Node>) {
+        if self.len.is_multiple_of(Self::BLOCK) {
+            self.blocks.push(std::sync::Arc::new(Vec::with_capacity(Self::BLOCK)));
+        }
+        if let Some(last) = self.blocks.last_mut() {
+            std::sync::Arc::make_mut(last).push(node);
+        }
+        self.len += 1;
+    }
+}
+
+impl std::ops::Index<usize> for Nodes {
+    type Output = std::sync::Arc<Node>;
+    fn index(&self, i: usize) -> &Self::Output {
+        &self.blocks[i / Self::BLOCK][i % Self::BLOCK]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Nodes {
+    fn index_mut(&mut self, i: usize) -> &mut Self::Output {
+        &mut std::sync::Arc::make_mut(&mut self.blocks[i / Self::BLOCK])[i % Self::BLOCK]
+    }
+}
+
 /// An HTML document: the arena that owns every node.
 #[derive(Clone)]
 pub struct Document {
     /// Shared with the document's copies until one of them changes a
     /// node (the page keeps a copy to show while a script task has the
-    /// document, NFR-PERF-17): copying costs a count per node.
-    nodes: Vec<std::sync::Arc<Node>>,
+    /// document, NFR-PERF-17), in shared blocks: copying costs a count
+    /// per block of nodes, not per node (NFR-PERF-31).
+    nodes: Nodes,
     /// Counts the changes made through `&mut` methods (see
     /// [`Document::version`]).
     version: u64,
@@ -298,7 +347,7 @@ impl Document {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            nodes: vec![std::sync::Arc::new(Node::new(NodeData::Document))],
+            nodes: Nodes::with_root(std::sync::Arc::new(Node::new(NodeData::Document))),
             version: 0,
             interaction: Interaction::default(),
             quirks_mode: false,
@@ -547,6 +596,38 @@ impl Document {
             }
         }
         out
+    }
+
+    /// Frees what the document keeps for the nodes of a tree script can no
+    /// longer reach (ADR-0076): `root` must be detached and hold itself
+    /// (its [`Document::owner_root`]). Their decoded images, canvases and
+    /// other per-node state are dropped and their data emptied; the ids
+    /// stay allocated. Gives the nodes released, none if `root` is not
+    /// such a tree.
+    pub fn release_tree(&mut self, root: NodeId) -> Vec<NodeId> {
+        if root == self.root() || self.owner_root(root) != root {
+            return Vec::new();
+        }
+        let nodes = self.owned_nodes(root);
+        for &n in &nodes {
+            self.canvases.remove(&n);
+            self.images.remove(&n);
+            self.open_popovers.remove(&n);
+            self.adopted_sheets.remove(&n);
+            self.option_selectedness.remove(&n);
+            self.selects_without_selection.remove(&n);
+            if let Some(r) = self.shadow_roots.remove(&n) {
+                self.shadow_hosts.remove(&r);
+            }
+            if let Some(f) = self.template_contents.remove(&n) {
+                self.template_owners.remove(&f);
+            }
+            if !matches!(self.nodes[n.index()].data, NodeData::Comment(ref c) if c.is_empty()) {
+                std::sync::Arc::make_mut(&mut self.nodes[n.index()]).data = NodeData::Comment(String::new());
+            }
+        }
+        self.version += 1;
+        nodes
     }
 
     /// The shadow root whose tree contains `node`, if any.

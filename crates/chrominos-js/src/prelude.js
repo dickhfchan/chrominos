@@ -131,12 +131,15 @@
   // The two maps drop their dead entries when they have doubled since the
   // last sweep: V8 runs FinalizationRegistry callbacks only when idle, and
   // a busy page never is (YouTube kept 69,000 dead entries).
-  let looseSwept = 1024, groupsSwept = 1024;
-  function sweep(map, size) {
+  // A dead group's tree is unreachable from script: the engine frees what
+  // it keeps for those nodes, decoded images first (ADR-0076).
+  let looseSwept = 1024, groupsSwept = 256;
+  function sweep(map, size, dead) {
     if (map.size < size) return size;
-    for (const [k, r] of map) if (!r.deref()) map.delete(k);
-    return Math.max(1024, map.size * 2);
+    for (const [k, r] of map) if (!r.deref()) { map.delete(k); if (dead) dead(k); }
+    return Math.max(256, map.size * 2);
   }
+  const releaseTree = (root) => H('releaseTree', root);
   // Puts `w`, the wrapper of node `id`, where a node under `root` belongs.
   function place(id, w, root) {
     const old = groupOf.get(w);
@@ -146,7 +149,7 @@
       return;
     }
     let grp = groups.has(root) ? groups.get(root).deref() : undefined;
-    if (!grp) { grp = new Set(); groups.set(root, new WeakRef(grp)); groupsSwept = sweep(groups, groupsSwept); }
+    if (!grp) { grp = new Set(); groups.set(root, new WeakRef(grp)); groupsSwept = sweep(groups, groupsSwept, releaseTree); }
     if (old === grp) return;
     if (old) old.delete(w);
     grp.add(w);
@@ -168,10 +171,13 @@
     const n = typeof node === 'number' ? node : nid(node);
     const root = H('ownerRoot', n);
     if (root === before) return;
+    let any = false;
     for (const id of H('ownedNodes', n)) {
       const w = known(id);
-      if (w) place(id, w, root);
+      if (w) { place(id, w, root); any = true; }
     }
+    // A removed tree script never reached is unreachable at once.
+    if (!any && root === n) releaseTree(n);
   }
   // Custom element definitions by name and by constructor; an element's
   // custom element state is kept under `CE` (see "custom elements").

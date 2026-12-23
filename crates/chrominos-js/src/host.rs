@@ -181,6 +181,29 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    /// Whether the engine still refers to a node of the detached tree at
+    /// `root` though script cannot reach it: the running or a waiting
+    /// script, a node the parser inserts into, or a media element with a
+    /// player. Such a tree is not released (`releaseTree`).
+    fn holds_tree(&self, root: NodeId) -> bool {
+        let scripts: Vec<NodeId> = self
+            .current_script
+            .iter()
+            .chain(&self.pending)
+            .chain(&self.parser_pending)
+            .chain(&self.parser_deferred)
+            .chain(&self.parser_async)
+            .chain(&self.inline_ready)
+            .copied()
+            .collect();
+        let players = self.media.as_ref();
+        self.doc.owned_nodes(root).into_iter().any(|n| {
+            scripts.contains(&n)
+                || self.parser.as_ref().is_some_and(|p| p.holds(n))
+                || players.is_some_and(|m| m.has(n.index()))
+        })
+    }
+
     /// The attribute name a script's `name` means on `node`: lower case on
     /// an HTML element, as written on an SVG one (DOM §4.9 "set an
     /// attribute value": `viewBox` is not `viewbox`). The document keeps no
@@ -618,6 +641,24 @@ impl Host {
             }),
             "hasShadows" => HostValue::Bool(self.doc.has_shadow_trees()),
             "shadowRoot" => opt(self.node(arg(0)).and_then(|n| self.doc.shadow_root(n))),
+            // releaseTree(root): a detached tree whose wrappers are all
+            // collected, or that never had any (ADR-0076).
+            "releaseTree" => {
+                if let Some(n) = self.node(arg(0))
+                    && !self.holds_tree(n)
+                {
+                    let gone = self.doc.release_tree(n);
+                    let ix: Vec<usize> = gone.iter().map(|n| n.index()).collect();
+                    self.canvas.release(&ix);
+                    for g in &gone {
+                        self.computed.remove(g);
+                        self.svg_made.remove(g);
+                        self.scrolls.remove(g);
+                    }
+                    return HostValue::Number(gone.len() as f64);
+                }
+                HostValue::Null
+            }
             // ownerRoot(node) and ownedNodes(node): the wrappers' tree
             // groups (ADR-0075).
             "ownerRoot" => self.node(arg(0)).map_or(HostValue::Null, |n| id(self.doc.owner_root(n))),

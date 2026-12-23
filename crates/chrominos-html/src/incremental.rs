@@ -45,6 +45,12 @@ pub struct IncrementalParser {
 }
 
 impl IncrementalParser {
+    /// Whether the parser will still insert into or past `node`.
+    #[must_use]
+    pub fn holds(&self, node: chrominos_dom::NodeId) -> bool {
+        !self.finished && self.builder.holds(node)
+    }
+
     /// A parser for a whole document's source.
     #[must_use]
     pub fn new(src: &str, scripting: bool) -> Self {

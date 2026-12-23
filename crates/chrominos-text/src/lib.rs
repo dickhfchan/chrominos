@@ -117,6 +117,42 @@ struct LoadedFace {
     source: Option<(&'static [u8], u32)>,
 }
 
+/// A font file's bytes: mapped from the file, or read into memory.
+enum FontBytes {
+    Mapped(memmap2::Mmap),
+    Read(Vec<u8>),
+}
+
+impl FontBytes {
+    /// The bytes, kept for the process lifetime (fonts are interned,
+    /// ADR-0004).
+    fn keep(self) -> &'static [u8] {
+        match self {
+            FontBytes::Mapped(m) => Box::leak(Box::new(m)),
+            FontBytes::Read(v) => Box::leak(v.into_boxed_slice()),
+        }
+    }
+}
+
+/// Maps a font file (ADR-0078): the fallback fonts are hundreds of
+/// megabytes, of which a page uses a few glyphs, so the system pages in
+/// only those instead of the process holding a copy of every file.
+/// `None` when the file cannot be mapped (it is read instead).
+#[allow(unsafe_code)]
+fn map_font_file(path: &std::path::Path) -> Option<memmap2::Mmap> {
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    // SAFETY: the map is read-only and outlives every face made from it
+    // (it is never unmapped). Font files are not changed in place: system
+    // fonts sit on the sealed system volume, and installers and font
+    // updates replace a file (a new inode, while the map keeps the old
+    // one). A file truncated in place while mapped would fault on the
+    // next read of its glyphs; ADR-0078 accepts that risk.
+    unsafe { memmap2::Mmap::map(&file) }.ok()
+}
+
 impl LoadedFace {
     /// Units per em from the `head` table (rustybuzz shadows this with an
     /// `i32` accessor, so go through ttf-parser explicitly).
@@ -130,6 +166,8 @@ struct Inner {
     faces: Vec<Arc<LoadedFace>>,
     by_db_id: HashMap<fontdb::ID, FaceId>,
     data_by_path: HashMap<PathBuf, &'static [u8]>,
+    /// Bytes of font files read into memory rather than mapped.
+    read_bytes: usize,
     /// Keyed by the [`WebFonts`] id too (0 = none).
     query_cache: HashMap<(Vec<FamilyName>, u16, bool, u64), FaceId>,
     /// Downloaded faces by content hash, so re-loads share one face.
@@ -216,25 +254,35 @@ impl FontContext {
             _ => None,
         };
 
-        // The file is read without the lock: text in fonts already loaded
-        // is shaped meanwhile.
+        // The file is mapped (or read) without the lock: text in fonts
+        // already loaded is shaped meanwhile.
         let known = path.as_ref().and_then(|p| self.inner.read().ok()?.data_by_path.get(p).copied());
-        let read = if known.is_none() { Some(self.db.with_face_data(db_id, |d, _| d.to_vec())?) } else { None };
+        let got = match (known, &path) {
+            (Some(_), _) => None,
+            (None, Some(p)) => match map_font_file(p) {
+                Some(m) => Some(FontBytes::Mapped(m)),
+                None => Some(FontBytes::Read(self.db.with_face_data(db_id, |d, _| d.to_vec())?)),
+            },
+            (None, None) => Some(FontBytes::Read(self.db.with_face_data(db_id, |d, _| d.to_vec())?)),
+        };
         let mut inner = self.inner.write().ok()?;
         // Another thread may have loaded the face since the read check;
         // re-check under the write lock so each face gets exactly one id.
         if let Some(&id) = inner.by_db_id.get(&db_id) {
             return Some(id);
         }
-        let data: &'static [u8] = match (path.as_ref().and_then(|p| inner.data_by_path.get(p).copied()), read) {
+        let data: &'static [u8] = match (path.as_ref().and_then(|p| inner.data_by_path.get(p).copied()), got) {
             (Some(d), _) => d,
             (None, Some(bytes)) => {
-                // Interned for the process lifetime (ADR-0004).
-                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                if let Some(p) = path {
-                    inner.data_by_path.insert(p, leaked);
+                // Kept for the process lifetime (ADR-0004).
+                if let FontBytes::Read(v) = &bytes {
+                    inner.read_bytes += v.len();
                 }
-                leaked
+                let kept = bytes.keep();
+                if let Some(p) = path {
+                    inner.data_by_path.insert(p, kept);
+                }
+                kept
             }
             (None, None) => return None,
         };
@@ -674,6 +722,27 @@ impl skrifa::outline::OutlinePen for Pen<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn font_files_are_mapped_not_read() {
+        // NFR-PERF-32 (ADR-0078): installed fonts are mapped, and the
+        // mapped bytes are the file's.
+        let ctx = FontContext::with_system_fonts();
+        let mut loaded = 0;
+        for family in platform::FALLBACK_FAMILIES {
+            let q = fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() };
+            if let Some(id) = ctx.db.query(&q)
+                && ctx.load(id).is_some()
+            {
+                loaded += 1;
+            }
+        }
+        assert!(loaded > 0, "no fallback font installed");
+        let inner = ctx.inner.read().expect("lock");
+        assert_eq!(inner.read_bytes, 0, "font bytes copied into memory");
+        let (path, data) = inner.data_by_path.iter().next().expect("a font file");
+        assert_eq!(*data, std::fs::read(path).expect("font file").as_slice());
+    }
+
     use super::*;
 
     fn ctx() -> &'static FontContext {

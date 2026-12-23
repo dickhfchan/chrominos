@@ -1785,6 +1785,7 @@ pub(crate) fn gather_stylesheets(
     let base = base.as_ref();
     use std::hash::{Hash, Hasher};
     let mut sheets = Vec::new();
+    let mut inline_used = std::collections::HashSet::new();
     for n in doc.descendants(doc.root()) {
         let Some(el) = doc.node(n).as_element() else { continue };
         let key = match el.local_name.as_str() {
@@ -1798,6 +1799,7 @@ pub(crate) fn gather_stylesheets(
                     push_with_imports(&mut parsed, Stylesheet::parse(&text), base, 0);
                     memo.insert(key.clone(), parsed);
                 }
+                inline_used.insert(key.clone());
                 key
             }
             "link" if el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))) => {
@@ -1813,6 +1815,9 @@ pub(crate) fn gather_stylesheets(
         };
         sheets.extend(memo[&key].iter().cloned());
     }
+    // A `<style>` text no longer in the document is parsed again if it
+    // comes back: a page that rewrites its styles kept every version.
+    memo.retain(|k, _| matches!(k, SheetKey::Linked(_)) || inline_used.contains(k));
     sheets
 }
 
@@ -2305,6 +2310,23 @@ fn push_with_imports(out: &mut Vec<std::sync::Arc<Stylesheet>>, mut sheet: Style
 mod tests {
     use super::*;
     use chrominos_layout::Fragment;
+
+    #[test]
+    fn rewritten_style_texts_leave_the_sheet_memo() {
+        // NFR-PERF-32: only `<style>` texts still in the document are kept.
+        let mut doc = chrominos_html::parse("<!doctype html><style>p { color: red }</style>");
+        let style = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "style")).expect("style");
+        let mut memo = HashMap::new();
+        for i in 0..20 {
+            let text = doc.first_child(style).expect("text");
+            if let chrominos_dom::NodeData::Text(t) = doc.data_mut(text) {
+                *t = format!("p {{ margin: {i}px }}");
+            }
+            let sheets = gather_stylesheets(&doc, None, &mut memo);
+            assert_eq!(sheets.len(), 1);
+        }
+        assert_eq!(memo.len(), 1, "one entry for the one <style>");
+    }
 
     fn page(html: &str) -> Page {
         Page::from_html(html, None, Viewport::new(800, 600))

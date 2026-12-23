@@ -289,7 +289,10 @@ pub struct StyleCache {
     /// The index of the document's rules, the same while the key is.
     index: Option<Arc<RuleIndex>>,
     features: chrominos_css::ContextFeatures,
-    entries: Vec<Option<CacheEntry>>,
+    /// By node index, boxed: a slot per node the document ever made
+    /// costs a pointer, and only elements of the last pass hold an entry
+    /// (the others are dropped every [`Self::SWEEP`] passes).
+    entries: Vec<Option<Box<CacheEntry>>>,
     /// The number of the last pass; an entry counts only if it is from it.
     pass: u64,
     root_font_size: f32,
@@ -302,6 +305,10 @@ pub struct StyleCache {
 }
 
 impl StyleCache {
+    /// How many passes the entries of elements a pass did not reach
+    /// (removed ones, mostly) are kept at most.
+    const SWEEP: u64 = 16;
+
     /// The [`chrominos_css::selectors::state`] bits the last pass's
     /// stylesheets test (`:hover`, `:focus`, …): a change of any other
     /// changes no style. All of them when the pass kept nothing.
@@ -912,7 +919,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 children(&mut stack, &mut host_tree, &style, true);
             }
             if let Some(c) = cache.as_deref_mut() {
-                c.entries[node.index()] = Some(CacheEntry {
+                c.entries[node.index()] = Some(Box::new(CacheEntry {
                     pass: last_pass + 1,
                     own,
                     shown_to_others,
@@ -926,7 +933,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                     rendered: false,
                     placeholder: None,
                     generated: [None, None],
-                });
+                }));
                 c.computed += 1;
             }
             continue;
@@ -985,12 +992,22 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         }
         children(&mut stack, &mut host_tree, &style, false);
         if let Some(c) = cache.as_deref_mut() {
-            c.entries[node.index()] = Some(entry);
+            c.entries[node.index()] = Some(Box::new(entry));
             c.computed += 1;
         }
     }
     if let Some(c) = cache {
         c.pass = last_pass + 1;
+        // Elements this pass did not reach can never reuse their entries,
+        // which hold their styles: removed elements' would stay forever.
+        if c.pass.is_multiple_of(StyleCache::SWEEP) {
+            let pass = c.pass;
+            for slot in &mut c.entries {
+                if slot.as_ref().is_some_and(|e| e.pass != pass) {
+                    *slot = None;
+                }
+            }
+        }
     }
     resolve_counters(doc, &mut map);
     map
@@ -1031,24 +1048,54 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// Parses stylesheet text, remembering recent results: shadow trees
-/// stamped from one component repeat the same `<style>`.
+/// Parses stylesheet text, remembering results: shadow trees stamped
+/// from one component repeat the same `<style>`, and every style pass
+/// asks again for each sheet in use. The memo has two generations: a
+/// text asked for is kept in the current one; when that one is full
+/// ([`SHEET_MEMO_BYTES`]) it becomes the old one and the previous old one
+/// is dropped. Sheets still in use move back on their next request, so a
+/// page whose sheets fit is never parsed again, while the versions of a
+/// sheet a page keeps replacing are dropped.
 fn parsed_sheet(text: &str) -> Arc<Stylesheet> {
-    thread_local! {
-        static SHEETS: std::cell::RefCell<HashMap<String, Arc<Stylesheet>>> = std::cell::RefCell::new(HashMap::new());
-    }
-    if let Some(s) = SHEETS.with_borrow(|m| m.get(text).cloned()) {
-        return s;
-    }
-    let sheet = Arc::new(Stylesheet::parse(text));
     SHEETS.with_borrow_mut(|m| {
-        if m.len() > 512 {
-            m.clear();
+        if let Some(s) = m.current.get(text) {
+            return Arc::clone(s);
         }
-        m.insert(text.to_owned(), Arc::clone(&sheet));
-    });
-    sheet
+        let sheet = match m.old.remove_entry(text) {
+            Some((_, s)) => s,
+            None => {
+                m.parsed += 1;
+                Arc::new(Stylesheet::parse(text))
+            }
+        };
+        if m.bytes + text.len() > SHEET_MEMO_BYTES {
+            m.old = std::mem::take(&mut m.current);
+            m.bytes = 0;
+        }
+        m.bytes += text.len();
+        m.current.insert(text.to_owned(), Arc::clone(&sheet));
+        sheet
+    })
 }
+
+/// [`parsed_sheet`]'s two generations, by text.
+#[derive(Default)]
+struct SheetMemo {
+    current: HashMap<String, Arc<Stylesheet>>,
+    old: HashMap<String, Arc<Stylesheet>>,
+    /// The size of the current generation's texts.
+    bytes: usize,
+    /// How many texts were parsed (for tests).
+    parsed: u64,
+}
+
+thread_local! {
+    static SHEETS: std::cell::RefCell<SheetMemo> = std::cell::RefCell::new(SheetMemo::default());
+}
+
+/// The most stylesheet text a generation of [`parsed_sheet`] keeps, per
+/// thread (one text larger than this fills a generation by itself).
+const SHEET_MEMO_BYTES: usize = 16 << 20;
 
 /// Every shadow root's stylesheets: its `<style>` elements in tree order
 /// (not those of nested shadow trees), then its adopted sheets.
@@ -2630,6 +2677,54 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removed_elements_leave_the_style_cache() {
+        // NFR-PERF-32: the cache's entries hold their elements' styles; an
+        // element no pass reaches again (removed) loses its entry.
+        let mut doc = chrominos_html_for_tests::parse("<html><body><div id=a></div></body></html>");
+        let body = doc.body().expect("body");
+        let sheets = [Arc::new(Stylesheet::parse("p { color: red } .x { margin: 1px }"))];
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let mut cache = StyleCache::default();
+        for _ in 0..(StyleCache::SWEEP * 3) {
+            let p = doc.create_element("p", vec![chrominos_dom::Attribute::new("class", "x")]);
+            doc.append_child(body, p);
+            let _ = compute_styles_cached(&doc, &ctx, &mut cache);
+            doc.detach(p);
+        }
+        let _ = compute_styles_cached(&doc, &ctx, &mut cache);
+        let held = cache.entries.iter().filter(|e| e.is_some()).count();
+        let live = doc.descendants(doc.root()).filter(|&n| doc.node(n).as_element().is_some()).count();
+        assert!(held <= live + StyleCache::SWEEP as usize, "{held} entries for {live} elements");
+    }
+
+    #[test]
+    fn the_sheet_memo_is_bounded() {
+        // A page replacing a large sheet: the memo keeps a bounded amount.
+        let big = "a { color: red }\n".repeat(SHEET_MEMO_BYTES / 4 / 17);
+        for i in 0..40 {
+            let _ = parsed_sheet(&format!("{big}.v{i} {{ color: blue }}"));
+        }
+        let bytes: usize = SHEETS.with_borrow(|m| m.current.keys().chain(m.old.keys()).map(String::len).sum());
+        assert!(bytes <= 2 * SHEET_MEMO_BYTES, "{bytes} bytes of sheet text kept");
+    }
+
+    #[test]
+    fn sheets_in_use_are_not_parsed_again() {
+        // Every style pass asks for the sheets in use: if they fit, none is
+        // parsed twice, however many other texts come and go.
+        let used: Vec<String> = (0..3).map(|i| format!("{}.u{i} {{ color: blue }}", "b { color: red }\n".repeat(SHEET_MEMO_BYTES / 5 / 17))).collect();
+        let start = SHEETS.with_borrow(|m| m.parsed);
+        for pass in 0..30 {
+            for t in &used {
+                let _ = parsed_sheet(t);
+            }
+            let _ = parsed_sheet(&format!("{}.once{pass} {{ color: green }}", "i { color: red }\n".repeat(SHEET_MEMO_BYTES / 8 / 17)));
+        }
+        let parsed = SHEETS.with_borrow(|m| m.parsed) - start;
+        assert_eq!(parsed, 3 + 30, "each sheet in use parsed once");
+    }
+
     use super::*;
     use chrominos_css::properties::{FontFamily, TextAlign};
 

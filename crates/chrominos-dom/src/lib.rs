@@ -201,6 +201,10 @@ pub const SHADOW_ROOT: &str = "#shadow-root";
 /// create (`document.implementation.createHTMLDocument`).
 pub const INERT_DOCUMENT: &str = "#document";
 
+/// What a released node's slot holds ([`Document::release_tree`]).
+static RELEASED: std::sync::LazyLock<std::sync::Arc<Node>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(Node::new(NodeData::Comment(String::new()))));
+
 /// The arena's nodes in blocks of [`Nodes::BLOCK`], each shared between
 /// the document's copies until one of them writes to a node in it. A
 /// long-running page's arena only grows (removed nodes stay), and the page
@@ -601,8 +605,8 @@ impl Document {
     /// Frees what the document keeps for the nodes of a tree script can no
     /// longer reach (ADR-0076): `root` must be detached and hold itself
     /// (its [`Document::owner_root`]). Their decoded images, canvases and
-    /// other per-node state are dropped and their data emptied; the ids
-    /// stay allocated. Gives the nodes released, none if `root` is not
+    /// other per-node state are dropped, and each becomes an empty comment
+    /// with no links; the ids stay allocated. Gives the nodes released, none if `root` is not
     /// such a tree.
     pub fn release_tree(&mut self, root: NodeId) -> Vec<NodeId> {
         if root == self.root() || self.owner_root(root) != root {
@@ -622,9 +626,9 @@ impl Document {
             if let Some(f) = self.template_contents.remove(&n) {
                 self.template_owners.remove(&f);
             }
-            if !matches!(self.nodes[n.index()].data, NodeData::Comment(ref c) if c.is_empty()) {
-                std::sync::Arc::make_mut(&mut self.nodes[n.index()]).data = NodeData::Comment(String::new());
-            }
+            // One shared, empty, unlinked node stands for every released
+            // one: a slot then costs a pointer.
+            self.nodes[n.index()] = std::sync::Arc::clone(&RELEASED);
         }
         self.version += 1;
         nodes

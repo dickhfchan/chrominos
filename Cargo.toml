@@ -46,6 +46,8 @@ chrominos-devtools = { path = "crates/chrominos-devtools" }
 # Third-party crates
 clap = { version = "4.6", features = ["derive"] }
 fontdb = "0.24"
+# Font files are mapped, not read (ADR-0078).
+memmap2 = "0.9"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 miniz_oxide = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

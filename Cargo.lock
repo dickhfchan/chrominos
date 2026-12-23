@@ -738,6 +738,7 @@ name = "chrominos-text"
 version = "0.1.0"
 dependencies = [
  "fontdb",
+ "memmap2",
  "miniz_oxide 0.8.9",
  "rustybuzz",
  "skrifa",

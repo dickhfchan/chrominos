@@ -695,7 +695,7 @@ impl Browser {
             && sy != before
         {
             h.send(move |p, _| {
-                p.set_viewport_scroll(0.0, sy);
+                p.wheel_viewport_scroll(before, sy);
                 PageAction::Ignored
             });
         }

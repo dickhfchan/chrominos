@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<!-- Scroll anchoring (CSS Scroll Anchoring 1): the viewport's offset
+     follows what is in view when content above it changes size, is
+     removed or added; not at offset zero, and not for content under
+     `overflow-anchor: none`. -->
+<html><head><title>scrollanchor</title><style>body{margin:0}.p{height:300px;border-bottom:1px solid #999;box-sizing:border-box}</style></head><body>
+<div id=head class=p style="background:#fdd">top</div>
+<div id=list></div>
+<script>
+for(let i=0;i<20;i++){const d=document.createElement('div');d.className='p';d.id='p'+i;d.textContent='post '+i;list.append(d)}
+// The view is scrolled by script where that works (Chrome), and by the
+// test's embedder on seeing the title otherwise.
+const go=(y)=>new Promise(r=>{scrollTo(0,y);document.title='scroll:'+y;const w=()=>Math.round(scrollY)===y?r():setTimeout(w,5);w()});
+const out=[];
+const step=(name,f)=>new Promise(r=>{f();requestAnimationFrame(()=>requestAnimationFrame(()=>{out.push(name+' | scrollY='+Math.round(scrollY)+' | p8.top='+Math.round(p8.getBoundingClientRect().top));r()}))});
+// Started by a click, so that the steps run in the live page (each
+// rendered before the next).
+document.addEventListener('click',async()=>{
+ await go(2800);
+ await step('scrolled',()=>{});
+ await step('shrink above',()=>{p2.style.height='100px'});
+ await step('grow above',()=>{p3.style.height='900px'});
+ await step('remove above',()=>{p4.remove()});
+ await step('insert above',()=>{const d=document.createElement('div');d.className='p';list.prepend(d)});
+ await step('change below',()=>{p15.style.height='50px'});
+ await step('anchor opted out',()=>{list.style.overflowAnchor='none';p5.style.height='10px'});
+ list.style.overflowAnchor='';
+ await step('opted in again',()=>{p6.style.height='10px'});
+ await go(0);
+ await step('at top',()=>{});
+ await step('grow at top',()=>{head.style.height="500px"});
+ document.body.insertAdjacentHTML('beforeend','<pre id=out></pre>');document.getElementById('out').textContent=out.join('\n');document.title='done';
+},{once:true});
+document.title='ready';
+</script>
+</body></html>

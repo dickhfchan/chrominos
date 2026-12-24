@@ -27,6 +27,14 @@ pub(crate) struct Inputs {
     base: Option<Url>,
     viewport: Viewport,
     viewport_scroll: (f32, f32),
+    /// What the page's view is held to (scroll anchoring), from its
+    /// layout when the task began; and where that put the viewport at
+    /// the scripts' last layout, when it moved it. Scripts that change
+    /// the content above the view and measure in the same task see the
+    /// view where the page will put it, as in Chrome, not thousands of
+    /// pixels off (Facebook paused the video in view on that).
+    anchor: Option<crate::anchor::Anchor>,
+    anchored: Option<f32>,
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
     /// Natural sizes of the images the engine loaded (scripts' own are in
     /// the document).
@@ -63,6 +71,8 @@ impl Shared {
             base,
             viewport,
             viewport_scroll: (0.0, 0.0),
+            anchor: None,
+            anchored: None,
             scroll_offsets: HashMap::new(),
             generation: 0,
             images: ImageSizes::new(),
@@ -103,7 +113,10 @@ impl Inputs {
         scroll_offsets: &HashMap<NodeId, (f32, f32)>,
         images: &ImageSizes,
         web_fonts: &Arc<WebFonts>,
+        anchor: Option<crate::anchor::Anchor>,
     ) {
+        self.anchor = anchor;
+        self.anchored = None;
         let same = self.live
             && self.viewport == viewport
             && self.viewport_scroll == viewport_scroll
@@ -210,6 +223,15 @@ impl chrominos_js::LayoutProvider for Shared {
                 doc.len(),
             );
         }
+        // The viewport moves with the page's anchor.
+        i.anchored = None;
+        if let (Some(a), Some(root)) = (&i.anchor, &result.root)
+            && let Ok(by) = a.moved(root)
+            && by.abs() >= 0.5
+        {
+            i.anchored = Some((i.viewport_scroll.1 + by).clamp(0.0, (result.document_height - h).max(0.0)));
+        }
+        let viewport_scroll = (i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1));
         Box::new(Laid {
             result,
             styles,
@@ -217,7 +239,7 @@ impl chrominos_js::LayoutProvider for Shared {
             fragments: std::sync::OnceLock::new(),
             scroll_offsets: offsets,
             viewport: (w, h),
-            viewport_scroll: i.viewport_scroll,
+            viewport_scroll,
             web_fonts: Arc::clone(&i.web_fonts),
             transition_starts,
             wants_transitions,
@@ -225,7 +247,8 @@ impl chrominos_js::LayoutProvider for Shared {
     }
 
     fn viewport_scroll(&self) -> (f32, f32) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).viewport_scroll
+        let i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1))
     }
 
     fn viewport_size(&self) -> Option<(f32, f32)> {

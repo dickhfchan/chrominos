@@ -402,6 +402,9 @@ pub struct ComputedStyle {
     pub max_height: LengthPercentageAuto,
     /// `box-sizing`
     pub box_sizing: BoxSizing,
+    /// `overflow-anchor: none` (CSS Scroll Anchoring 1 §3): the box and
+    /// its descendants are not scroll anchors.
+    pub overflow_anchor_none: bool,
     /// The element's own `text-decoration-line` (not inherited).
     pub text_decoration_line: TextDecorationLine,
     /// `float` (forced to `none` for absolutely positioned boxes).
@@ -680,6 +683,7 @@ impl ComputedStyle {
             max_width: LengthPercentageAuto::Auto,
             max_height: LengthPercentageAuto::Auto,
             box_sizing: BoxSizing::ContentBox,
+            overflow_anchor_none: false,
             text_decoration_line: TextDecorationLine::NONE,
             float: Float::None,
             clear: Clear::None,

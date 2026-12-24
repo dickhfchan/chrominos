@@ -67,6 +67,7 @@ pub use chrominos_js::clock as log_clock;
 /// wake when some arrives.
 pub use chrominos_js::set_mail_waker as set_script_waker;
 
+mod anchor;
 mod animations;
 mod computed_style;
 mod devtools;
@@ -670,8 +671,43 @@ impl Page {
             cache: Some(&self.layout_cache),
         };
         let (styles, layout, timings) = style_and_layout(&self.document, &ctx, &lctx, &mut self.container_sizes, &mut self.style_cache);
-        (self.styles, self.layout) = (styles, layout);
+        let before = std::mem::replace(&mut self.layout, layout);
+        self.styles = styles;
+        // What the user is looking at, to hold in place (scroll anchoring,
+        // FR-LAYOUT-22).
+        let anchor = before.root.as_ref().and_then(|r| {
+            let now = |f: &BoxFragment| f.node.and_then(|n| self.styles.get(n)).map_or_else(|| Arc::clone(&f.style), Arc::clone);
+            anchor::Anchor::choose(r, self.viewport_scroll.1, h, &now)
+        });
         (self.timings.style, self.timings.layout) = timings;
+        let (was, y) = (before.document_height, self.viewport_scroll.1);
+        let moved = match (&anchor, self.layout.root.as_ref()) {
+            (Some(a), Some(root)) => a.moved(root),
+            _ => Err(if y <= 0.0 { "at the top" } else { "nothing in view to anchor to" }),
+        };
+        if let Ok(by) = moved {
+            let to = (y + by).clamp(0.0, (self.layout.document_height - h).max(0.0));
+            if (to - y).abs() >= 0.5 {
+                self.set_viewport_scroll_inner(self.viewport_scroll.0, to);
+                self.scroll_request = Some(to);
+            }
+        }
+        if (self.layout.document_height - was).abs() >= 200.0 || moved.is_ok_and(|by| by.abs() >= 0.5) {
+            crate::frames::trace(|| {
+                let tag = |n: NodeId| self.document.node(n).as_element().map_or("?", |e| e.local_name.as_str()).to_owned();
+                format!(
+                    "anchor: height {was:.0} -> {:.0}, y {y:.0} -> {:.0}; {}",
+                    self.layout.document_height,
+                    self.viewport_scroll.1,
+                    match (&anchor, moved) {
+                        (Some(a), Ok(by)) => format!("<{}> node {} at {:.0} moved {by:.0}", tag(a.describe().0), a.describe().0.index(), a.describe().1),
+                        (Some(a), Err(why)) => format!("not adjusted: {why} (<{}> node {} at {:.0})", tag(a.describe().0), a.describe().0.index(), a.describe().1),
+                        (None, Ok(_)) => String::new(),
+                        (None, Err(why)) => format!("not adjusted: {why}"),
+                    }
+                )
+            });
+        }
         let base = doc_base(&self.document, self.url.as_ref());
         self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref(), base.as_ref(), !script::interactive_loads(), Some(self.web_fonts.as_ref()));
         self.images.request_css(self.layout.root.as_ref(), self.url.as_ref(), !script::interactive_loads());
@@ -958,6 +994,30 @@ impl Page {
     /// Tells the page where the embedder scrolled its viewport to
     /// (`window.scrollX`/`scrollY`, and what scripts measure against).
     pub fn set_viewport_scroll(&mut self, x: f32, y: f32) {
+        self.set_viewport_scroll_inner(x, y);
+    }
+
+    /// The embedder's wheel moved the viewport from `before` to `to`. A
+    /// page that moved itself meanwhile (scroll anchoring) is not where
+    /// the embedder thinks: the turn is applied to where the page is, and
+    /// the embedder is told the result. Sending it to `to` showed what lay
+    /// thousands of pixels on for a moment whenever a wheel turn crossed
+    /// an anchoring adjustment.
+    pub fn wheel_viewport_scroll(&mut self, before: f32, to: f32) {
+        let at = self.viewport_scroll.1;
+        if (at - before).abs() < 0.5 {
+            self.set_viewport_scroll(0.0, to);
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let h = self.viewport.height as f32;
+        let y = (at + to - before).clamp(0.0, (self.layout.document_height - h).max(0.0));
+        crate::frames::trace(|| format!("a wheel turn {before:.0} -> {to:.0} meets a page at {at:.0}: now {y:.0}"));
+        self.set_viewport_scroll_inner(0.0, y);
+        self.scroll_request = Some(y);
+    }
+
+    fn set_viewport_scroll_inner(&mut self, x: f32, y: f32) {
         if self.viewport_scroll != (x, y) {
             self.viewport_scroll = (x, y);
             self.wake_for_viewport();
@@ -968,7 +1028,9 @@ impl Page {
     /// before a script task (FR-JS-5).
     pub(crate) fn share_layout_inputs(&self) {
         if let Some(shared) = &self.script_layout {
-            shared.update(|i| i.set(self.viewport, self.viewport_scroll, &self.scroll_offsets, &self.images.sizes, &self.web_fonts));
+            #[allow(clippy::cast_precision_loss)]
+            let anchor = self.layout.root.as_ref().and_then(|r| anchor::Anchor::choose(r, self.viewport_scroll.1, self.viewport.height as f32, &|f| Arc::clone(&f.style)));
+            shared.update(|i| i.set(self.viewport, self.viewport_scroll, &self.scroll_offsets, &self.images.sizes, &self.web_fonts, anchor));
         }
     }
 

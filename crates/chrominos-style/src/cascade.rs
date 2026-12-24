@@ -2298,6 +2298,7 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::MaxWidth, V::LengthPercentageAuto(l)) => style.max_width = ctx.non_negative_lpa(l, fs),
         (P::MaxHeight, V::LengthPercentageAuto(l)) => style.max_height = ctx.non_negative_lpa(l, fs),
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
+        (P::OverflowAnchor, V::OverflowAnchor(none)) => style.overflow_anchor_none = *none,
         (P::FontFamily, V::FontFamily(f)) => style.font_family = Arc::from(f.clone()),
         (P::FontSize, V::FontSize(size)) => {
             let parent_size = ctx.parent.font_size;
@@ -2556,6 +2557,7 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::MaxWidth => style.max_width = from.max_width,
         P::MaxHeight => style.max_height = from.max_height,
         P::BoxSizing => style.box_sizing = from.box_sizing,
+        P::OverflowAnchor => style.overflow_anchor_none = from.overflow_anchor_none,
         P::FontFamily => style.font_family = Arc::clone(&from.font_family),
         P::FontSize => {
             style.font_size = from.font_size;

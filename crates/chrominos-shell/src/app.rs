@@ -991,8 +991,12 @@ impl App {
         }
         // A scroll the page asked for applies to its tab, active or not.
         if let PageEvent::ScrollTo(y) = event {
+            // With the page's new frame, not the compositor's last one
+            // moved: a page scrolls itself with a change to its content
+            // (scroll anchoring), and the old frame at the new offset is
+            // other content altogether.
             if self.browser.scroll_page_to(host, y) {
-                self.viewport_scrolled();
+                self.refresh();
             }
             return;
         }

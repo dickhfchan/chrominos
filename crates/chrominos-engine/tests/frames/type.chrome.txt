@@ -1,0 +1,23 @@
+page window blur
+focus value= trusted=true view=true hasFocus=true
+keydown a value= trusted=true view=true hasFocus=true
+keypress a value= trusted=true view=true hasFocus=true
+input insertText a value=a trusted=true view=false hasFocus=true
+keyup a value=a trusted=true view=true hasFocus=true
+keydown b value=a trusted=true view=true hasFocus=true
+keypress b value=a trusted=true view=true hasFocus=true
+input insertText b value=ab trusted=true view=false hasFocus=true
+keyup b value=abX trusted=true view=true hasFocus=true
+keydown Backspace value=abX trusted=true view=true hasFocus=true
+input deleteContentBackward null value=ab trusted=true view=false hasFocus=true
+keyup Backspace value=abX trusted=true view=true hasFocus=true
+keydown c value=abX trusted=true view=true hasFocus=true
+keypress c value=abX trusted=true view=true hasFocus=true
+input insertText c value=abXc trusted=true view=false hasFocus=true
+keyup c value=abXc trusted=true view=true hasFocus=true
+keydown Enter value=abXc trusted=true view=true hasFocus=true
+keypress Enter value=abXc trusted=true view=true hasFocus=true
+change value=abXc trusted=true view=false hasFocus=true
+submit abXc submitter=button
+keyup Enter value=abXc trusted=true view=true hasFocus=true
+end: value=abXc echo=ABXC active=f top active=iframe

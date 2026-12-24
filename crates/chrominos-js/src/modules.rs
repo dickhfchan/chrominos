@@ -148,7 +148,7 @@ pub(crate) fn document_base(host: &Host) -> Option<Url> {
 /// # Errors
 /// What Chrome's console says of a module it could not load.
 pub(crate) fn fetch_module(url: &Url, json: bool) -> Result<String, String> {
-    let r = chrominos_net::fetch(url).map_err(|e| format!("Failed to load module script {url}: {e}"))?;
+    let r = chrominos_net::observe::with_urgency("u=1", || chrominos_net::fetch(url)).map_err(|e| format!("Failed to load module script {url}: {e}"))?;
     if !(200..300).contains(&r.status) {
         return Err(format!("Failed to load module script {url}: the server responded with a status of {}", r.status));
     }
@@ -156,8 +156,8 @@ pub(crate) fn fetch_module(url: &Url, json: bool) -> Result<String, String> {
     Ok(r.text())
 }
 
-/// HTML §8.1.4.2 "fetch a single module script": strict MIME type
-/// checking, with Chrome's message.
+/// A module script's MIME type checked as Chrome checks it: a JavaScript
+/// one, or a JSON one for a JSON module.
 fn module_mime_ok(mime: &str, json: bool) -> Result<(), String> {
     let ok = if json {
         mime == "application/json" || mime == "text/json" || mime.ends_with("+json")

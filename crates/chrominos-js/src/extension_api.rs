@@ -64,9 +64,11 @@ thread_local! {
 
 /// The browser tab whose documents this thread loads (the embedder's
 /// loader thread sets it before loading): content scripts' messages carry
-/// it as `sender.tab`.
+/// it as `sender.tab`. DevTools' Network panel lists the thread's
+/// requests under the same tab (ADR-0072).
 pub fn set_thread_tab(tab: Option<u64>) {
     THREAD_TAB.with(|t| t.set(tab));
+    chrominos_net::observe::set_context(tab);
 }
 
 /// Records context `ctx` (a document at `url`, or a worker); returns the

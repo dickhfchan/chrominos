@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<!-- ADR-0070 / FR-FRAME-2, FR-JS-*: identity, realms, descriptors and
+     natives of same-origin frames' windows made each way a page makes
+     them (markup, createElement, srcdoc, about:blank, javascript: URL;
+     data: is cross-origin), seen from the frame's realm and from the
+     parent's, then after the frame is reloaded and navigated. The
+     battery is realms-battery.js; Chrome's lines are realms.chrome.txt. -->
+<html><head><title>realms</title><script src="realms-battery.js"></script></head><body>
+<iframe id=m src="realm-frame.html?m"></iframe>
+<pre id="out"></pre>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(name + '=' + v); };
+const show = () => { document.getElementById('out').textContent = out.join('\n'); };
+const run = (label, w) => { try { out.push(w.eval('(' + battery + ')')(label, window)); } catch (e) { out.push(label + '=throws ' + e.name); } show(); };
+// (A frame that never loads does not stop the rest: after 2 s it is
+// taken as it is.)
+const onload = (el) => Promise.race([new Promise((resolve) => el.addEventListener('load', () => resolve(el), { once: true })), new Promise((r) => setTimeout(() => r(el), 2000))]);
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+const add = (attrs) => { const el = document.createElement('iframe'); Object.assign(el, attrs); const p = onload(el); document.body.appendChild(el); return p; };
+// The top window itself, compared with itself.
+out.push(battery('top', window));
+show();
+addEventListener('load', async () => {
+  const m = document.getElementById('m');
+  const mw = m.contentWindow;
+  t('m.atParse', () => mw.atParse);
+  run('m', mw);
+  // From the parent's realm, on the frame's window.
+  t('m.fromParent.desc', () => ['document', 'location', 'top', 'window'].map((k) => { const d = Object.getOwnPropertyDescriptor(mw, k); return k + ':' + (d ? [!!d.get, !!d.set, d.enumerable, d.configurable].join('/') : 'none'); }).join(' '));
+  t('m.fromParent.getterRealm', () => [Object.getOwnPropertyDescriptor(mw, 'document').get === Object.getOwnPropertyDescriptor(window, 'document').get, Object.getOwnPropertyDescriptor(mw, 'document').get.call(mw) === mw.document].join());
+  t('m.fromParent.crossGetter', () => { try { return Object.getOwnPropertyDescriptor(window, 'document').get.call(mw) === mw.document; } catch (e) { return 'throws ' + e.name; } });
+  t('m.fromParent.tag', () => [Object.prototype.toString.call(mw), String(mw), mw + ''].join());
+  t('m.fromParent.proto', () => Object.getPrototypeOf(mw) === mw.Window.prototype);
+  t('m.fromParent.setProto', () => { try { Object.setPrototypeOf(mw, {}); return 'set'; } catch (e) { return 'throws ' + e.name; } });
+  t('m.fromParent.defineTop', () => { try { Object.defineProperty(mw, 'top', { value: 1 }); return 'defined'; } catch (e) { return 'throws ' + e.name; } });
+  t('m.fromParent.deleteDocument', () => [delete mw.document, typeof mw.document].join());
+  t('m.fromParent.assignDocument', () => { mw.document = 1; return typeof mw.document; });
+  t('m.fromParent.expando', () => { mw.expando = 1; return [mw.expando, Object.prototype.hasOwnProperty.call(mw, 'expando')].join(); });
+  t('m.fromParent.selfReplaceable', () => { mw.eval('self = 5'); return [mw.self, mw.eval('self')].join(); });
+  t('m.fromParent.frameElement', () => [mw.frameElement === m, m.contentDocument === mw.document, mw.document.defaultView === mw].join());
+  t('m.fromParent.equal', () => [window.frames[0] === mw, frames[0] === m.contentWindow, mw === mw.window, mw.parent === window, mw.top === window].join());
+  // createElement + src.
+  const c = await add({ id: 'c', src: 'realm-frame.html?c' });
+  const cw = c.contentWindow;
+  t('c.atParse', () => cw.atParse);
+  run('c', cw);
+  // srcdoc.
+  const s = await add({ id: 's', srcdoc: '<p id=p>srcdoc</p><script>window.atParse = [document.readyState, document.URL, parent === top, location.href, document.baseURI.replace(/127\\.0\\.0\\.1:\\d+/, "H")].join()<\/script>' });
+  const sw = s.contentWindow;
+  t('s.atParse', () => sw.atParse);
+  run('s', sw);
+  // A blank frame made by script.
+  const b = document.createElement('iframe');
+  b.id = 'b';
+  document.body.appendChild(b);
+  run('b', b.contentWindow);
+  // src=about:blank.
+  const a = await add({ id: 'a', src: 'about:blank' });
+  t('a.URL', () => a.contentDocument.URL);
+  run('a', a.contentWindow);
+  // A javascript: URL's result becomes the frame's document.
+  const j = await add({ id: 'j', src: "javascript:'<p id=jp>from js</p>'" });
+  t('j.doc', () => { const d = j.contentDocument; return d ? [d.URL, d.getElementById('jp') && d.getElementById('jp').textContent, d.readyState].join() : 'null'; });
+  run('j', j.contentWindow);
+  // data: is opaque: another origin.
+  const d = await add({ id: 'd', src: 'data:text/html,<p>data</p>' });
+  const dw = d.contentWindow;
+  t('d.contentDocument', () => String(d.contentDocument));
+  t('d.document', () => dw.document);
+  t('d.location.href', () => dw.location.href);
+  t('d.length', () => dw.length);
+  t('d.parent', () => dw.parent === window);
+  t('d.top', () => dw.top === window);
+  t('d.closed', () => dw.closed);
+  t('d.frames===self', () => dw.frames === dw && dw.self === dw && dw.window === dw);
+  t('d.toString', () => Object.prototype.toString.call(dw));
+  t('d.keys', () => Object.keys(dw).join());
+  t('d.names', () => Object.getOwnPropertyNames(dw).sort().join());
+  t('d.proto', () => Object.getPrototypeOf(dw));
+  t('d.desc.location', () => { const x = Object.getOwnPropertyDescriptor(dw, 'location'); return x && [!!x.get, !!x.set, x.enumerable, x.configurable].join(); });
+  t('d.desc.postMessage', () => { const x = Object.getOwnPropertyDescriptor(dw, 'postMessage'); return x && [typeof x.value, x.writable, x.enumerable, x.configurable].join(); });
+  t('d.postMessage', () => typeof dw.postMessage);
+  t('d.foo', () => dw.foo);
+  t('d.frameElement', () => dw.frameElement);
+  t('d.origin', () => dw.origin);
+  // Reloaded: the same WindowProxy, a new global and document.
+  const mdoc = mw.document;
+  mw.mark = 'before';
+  const ArrayBefore = mw.Array;
+  const r = onload(m);
+  mw.location.reload();
+  await r;
+  t('reload.sameProxy', () => m.contentWindow === mw);
+  t('reload.newDoc', () => m.contentDocument !== mdoc);
+  t('reload.mark', () => String(mw.mark));
+  t('reload.newArray', () => mw.Array !== ArrayBefore);
+  t('reload.parseCount', () => mw.parseCount);
+  t('reload.atParse', () => mw.atParse);
+  t('reload.oldDoc', () => [mdoc.defaultView, mdoc.URL.replace(/^http:\/\/127\.0\.0\.1:\d+/, ''), mdoc.readyState].join());
+  t('reload.history', () => mw.history.length);
+  t('reload.frames0', () => frames[0] === mw);
+  run('reload', mw);
+  // Navigated to another same-origin page: the same WindowProxy again.
+  const cdoc = c.contentDocument;
+  const n = onload(c);
+  c.src = 'plain.html';
+  await n;
+  t('nav.sameProxy', () => c.contentWindow === cw);
+  t('nav.title', () => cw.document.title);
+  t('nav.oldDoc', () => [cdoc.defaultView, cdoc.title].join());
+  t('nav.history', () => [cw.history.length, history.length].join());
+  t('nav.location', () => cw.location.pathname);
+  // A frame removed and put back gets a new window.
+  const cw2 = c.contentWindow;
+  c.remove();
+  t('removed', () => [c.contentWindow, cw2.closed, cw2.parent, cw2.top, cw2.frameElement, cw2.length, typeof cw2.document].join());
+  t('removed.eval', () => cw2.eval('1+1'));
+  t('removed.array', () => Array.isArray(new cw2.Array(1)));
+  const back = onload(c);
+  document.body.appendChild(c);
+  await back;
+  t('back', () => [c.contentWindow === cw2, c.contentWindow.closed, c.contentWindow.location.pathname].join());
+  t('frames.length', () => [frames.length, length].join());
+  t('frames.order', () => Array.from({ length: frames.length }, (_, i) => { const f = frames[i]; try { return f.frameElement ? f.frameElement.id : '?'; } catch (e) { return 'x'; } }).join());
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+});
+</script>
+</body></html>

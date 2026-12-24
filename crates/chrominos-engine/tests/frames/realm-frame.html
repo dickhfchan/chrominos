@@ -1,0 +1,8 @@
+<!doctype html><html><head><title>realm-frame</title></head><body style="margin:0"><p id=p>realm frame</p>
+<script>
+// What the frame's own script sees as it is parsed (realms.html).
+window.atParse = [document.readyState, document.currentScript && document.currentScript.tagName, typeof parent.battery, parent === top, frameElement && frameElement.tagName,
+  Object.prototype.toString.call(window), location.search, history.length, document.scripts.length].join();
+window.parseCount = (window.parseCount || 0) + 1;
+</script>
+</body></html>

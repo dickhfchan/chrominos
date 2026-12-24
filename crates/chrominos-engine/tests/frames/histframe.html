@@ -1,0 +1,10 @@
+<!DOCTYPE html><html><head><title>frame</title></head><body><p>frame</p>
+<script>
+let n = 0;
+setTimeout(() => { n++; document.title = 'timers ' + n; }, 0);
+setTimeout(() => { n++; document.title = 'timers ' + n; parent.postMessage('hi', '*'); }, 10);
+document.addEventListener('click', () => {});
+document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+window.callParent = () => { window.lastPush = parent.pushFromFrame(); };
+</script>
+</body></html>

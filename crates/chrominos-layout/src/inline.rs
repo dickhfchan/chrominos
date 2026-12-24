@@ -43,6 +43,9 @@ pub(crate) struct InlineLayout<'b> {
     pub oof: Vec<OofCandidate<'b>>,
     /// Whether any line box has in-flow content.
     pub has_lines: bool,
+    /// With `-webkit-line-clamp` (crate::clamp): the bottom of the clamp's
+    /// last line, if it is one of these lines.
+    pub clamp_height: Option<f32>,
 }
 
 impl InlineLayout<'_> {
@@ -195,11 +198,24 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                             (Atomic::Measured(min), max)
                         }
                     };
-                    // Soft wrap opportunities exist before and after atomics.
-                    if let Some(prev) = self.pieces.last_mut()
-                        && !matches!(prev.kind, PieceKind::Open(_))
-                    {
-                        prev.break_after = prev.style.white_space.wraps();
+                    // Soft wrap opportunities exist before and after atomics,
+                    // where lines wrap in the box the atomic sits in: an
+                    // atomic is one character of its parent's text, so its
+                    // own `white-space` (which applies inside it) has no say
+                    // (CSS Text 3 §5.1; a `nowrap` carousel row of
+                    // `white-space: normal` cards stays one line in Blink).
+                    let parent_wraps = self.enclosing.last().copied().unwrap_or(true);
+                    if let Some(prev) = self.pieces.last_mut() {
+                        match prev.kind {
+                            PieceKind::Open(_) => {}
+                            // An atomic before decided its break from its own
+                            // parent when it was pushed.
+                            PieceKind::Atomic(_) => {}
+                            // After an inline box ends, the line may wrap
+                            // if it wraps in that box or in the one around.
+                            PieceKind::Close(_) => prev.break_after = prev.style.white_space.wraps() || parent_wraps,
+                            _ => prev.break_after = prev.style.white_space.wraps(),
+                        }
                     }
                     self.atomics.push(atomic);
                     self.push(Piece {
@@ -207,7 +223,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                         style: Arc::clone(&child.style),
                         width,
                         trailing: 0.0,
-                        break_after: child.style.white_space.wraps(),
+                        break_after: parent_wraps,
                     });
                     self.prev_space = false;
                 }
@@ -714,10 +730,17 @@ pub(crate) fn layout<'b>(
     let mut first_baseline = None;
     let mut last_baseline = None;
     let mut has_lines = false;
+    let mut clamp_height = None;
     // Inline boxes open at the end of the previous line.
     let mut carried: Vec<&LayoutBox> = Vec::new();
     // Floats that did not fit on the line where they appeared.
     let mut deferred: Vec<usize> = Vec::new();
+
+    // `text-indent` (CSS Text 3 §8.1): the first line starts this far in
+    // from its start edge (back out when negative), and has that much less
+    // (or more) room.
+    let indent = container.text_indent.resolve(avail);
+    let indented = |(left, room): (f32, f32), first: bool| if first { (left + indent, room - indent) } else { (left, room) };
 
     let n = pieces.len();
     let mut i = 0;
@@ -725,7 +748,8 @@ pub(crate) fn layout<'b>(
         for f in std::mem::take(&mut deferred) {
             fp.place(f, y);
         }
-        let (mut line_left, mut line_avail) = fp.opportunity(y, line_height_estimate);
+        let first_line = !has_lines;
+        let (mut line_left, mut line_avail) = indented(fp.opportunity(y, line_height_estimate), first_line);
 
         // --- break one line -------------------------------------------------
         let start = i;
@@ -746,7 +770,7 @@ pub(crate) fn layout<'b>(
                     let used = width + chunk;
                     if used <= 0.0 || used + fp.items[k].width <= line_avail + EPSILON {
                         fp.place(k, y);
-                        (line_left, line_avail) = fp.opportunity(y, line_height_estimate);
+                        (line_left, line_avail) = indented(fp.opportunity(y, line_height_estimate), first_line);
                     } else {
                         deferred.push(k);
                     }
@@ -994,6 +1018,17 @@ pub(crate) fn layout<'b>(
         box_frags.sort_by_key(|(depth, _)| *depth);
         fragments.extend(box_frags.into_iter().map(|(_, f)| Fragment::Box(f)));
         fragments.extend(text_frags);
+        if crate::clamp::counting()
+            && crate::clamp::line(
+                origin.1 + line_top,
+                origin.1 + line_bottom,
+                origin.1 + baseline,
+                origin.0 + line_left + line_avail,
+                container,
+            )
+        {
+            clamp_height = Some(line_bottom);
+        }
         y += above + below;
         // A `<br>` with `clear` (`<br clear=all>`): the next line starts
         // below the floats it clears (CSS 2 §9.5.2).
@@ -1009,7 +1044,7 @@ pub(crate) fn layout<'b>(
     }
     fragments.append(&mut fp.fragments);
     oof.append(&mut fp.oof);
-    InlineLayout { fragments, height: y, first_baseline, last_baseline, oof, has_lines }
+    InlineLayout { fragments, height: y, first_baseline, last_baseline, oof, has_lines, clamp_height }
 }
 
 /// Whether a line contains anything that makes it non-empty (CSS Inline 3
@@ -1048,7 +1083,10 @@ pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox], contain
         }
     };
     let (mut min, mut max) = (0.0f32, 0.0f32);
-    let (mut line, mut chunk) = (0.0f32, 0.0f32);
+    // The first line starts `text-indent` in; a percentage counts as zero
+    // here, as Chrome sizes it (CSS Sizing 3 §5.2.1, cyclic percentages).
+    let indent = container.text_indent.resolve(0.0);
+    let (mut line, mut chunk) = (indent, indent);
     let mut at_line_start = true;
     for p in &b.pieces {
         if matches!(p.kind, PieceKind::ForcedBreak) {

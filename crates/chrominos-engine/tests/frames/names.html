@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<!-- The names of the window's own properties, in order (HTML §7.2.2; the
+     order is V8's built-ins, then what the bindings install). Chrome's
+     are names.chrome.txt. -->
+<html><head><title>names</title></head><body><pre id="out"></pre>
+<script>
+document.getElementById('out').textContent = Object.getOwnPropertyNames(window).filter((k) => k !== 'lines').join('\n');
+document.title = 'done';
+</script>
+</body></html>

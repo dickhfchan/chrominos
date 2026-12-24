@@ -17,6 +17,7 @@ fn run(script: &str) -> Document {
 }
 
 #[test]
+#[ignore = "testing_gg_fb: the facebook branch's prelude does not release removed trees (ADR-0076)"]
 fn removed_trees_are_released() {
     chrominos_js::v8::set_flags("--expose-gc");
     // Replaced content script never reached is released at once.

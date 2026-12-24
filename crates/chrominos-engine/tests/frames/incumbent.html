@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<!-- HTML §8.1.4.4, §9.3.3: a message's `source` is the incumbent window,
+     the realm of the script that called `postMessage` (not the window
+     whose `postMessage` it is, nor the realm the embedder entered).
+     Chrome's lines are incumbent.chrome.txt. -->
+<html><head><title>incumbent</title></head><body><pre id="out"></pre>
+<iframe id=f srcdoc="<script>
+  window.callParent = (m) => parent.postMessage(m, '*');
+  window.callTop = (m) => top.postMessage(m, '*');
+  window.viaParentFn = (m) => parent.postFromParent(m);
+  window.postSelf = (m) => postMessage(m, '*');
+  window.callWith = (f, m) => f(m);
+  addEventListener('message', (e) => { window.got = (window.got || '') + e.data + ':' + (e.source === parent ? 'parent' : e.source === window ? 'frame' : String(e.source)) + ' '; });
+</script>"></iframe>
+<script>
+const out = [];
+const got = [];
+const name = (w) => (w === window ? 'top' : w === frames[0] ? 'frame' : w === null ? 'null' : String(w));
+addEventListener('message', (e) => got.push(e.data + ':' + name(e.source)));
+window.postFromParent = (m) => postMessage(m, '*');
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+addEventListener('load', async () => {
+  const w = frames[0];
+  try { w.callParent('frameCode'); } catch (e) { got.push('threw ' + e.name + ' ' + "w.callParent('frameCode');"); }
+  try { w.callTop('frameTop'); } catch (e) { got.push('threw ' + e.name + ' ' + "w.callTop('frameTop');"); }
+  try { w.viaParentFn('parentFnCalledByFrame'); } catch (e) { got.push('threw ' + e.name + ' ' + "w.viaParentFn('parentFnCalledB"); }
+  try { w.eval('parent.postMessage("frameEval", "*")'); } catch (e) { got.push('threw ' + e.name + ' ' + 'w.eval(\'parent.postMessage("fr'); }
+  try { w.callWith(postFromParent, 'parentFnPassed'); } catch (e) { got.push('threw ' + e.name + ' ' + "w.callWith(postFromParent, 'pa"); }
+  try { w.callWith((m) => postMessage(m, '*'), 'parentArrow'); } catch (e) { got.push('threw ' + e.name + ' ' + 'w.callWith((m) => postMessage('); }
+  try { postMessage.call(window, 'callSelf', '*'); } catch (e) { got.push('threw ' + e.name + ' ' + "postMessage.call(window, 'call"); }
+  try { w.postMessage.call(window, 'frameFnOnTop', '*'); } catch (e) { got.push('threw ' + e.name + ' ' + "w.postMessage.call(window, 'fr"); }
+  try { window.postMessage.call(w, 'topFnOnFrame', '*'); } catch (e) { got.push('threw ' + e.name + ' ' + "window.postMessage.call(w, 'to"); }
+  try { w.postMessage('toFrame', '*'); } catch (e) { got.push('threw ' + e.name + ' ' + "w.postMessage('toFrame', '*');"); }
+  try { w.postSelf('frameSelf'); } catch (e) { got.push('threw ' + e.name + ' ' + "w.postSelf('frameSelf');"); }
+  try { w.setTimeout(() => postMessage('parentFnInFrameTimer', '*'), 0); } catch (e) { got.push('threw ' + e.name + ' ' + 'w.setTimeout(() => postMessage'); }
+  try { setTimeout(w.callParent, 0, 'frameFnInTopTimer'); } catch (e) { got.push('threw ' + e.name + ' ' + "setTimeout(w.callParent, 0, 'f"); }
+  try { Promise.resolve('frameFnInMicrotask').then(w.callParent); } catch (e) { got.push('threw ' + e.name + ' ' + "Promise.resolve('frameFnInMicr"); }
+  const bound = w.callParent.bind(null, 'bound');
+  try { bound(); } catch (e) { got.push('threw ' + e.name + ' ' + 'bound();'); }
+  try { Reflect.apply(w.postMessage, w, ['reflect', '*']); } catch (e) { got.push('threw ' + e.name + ' ' + 'Reflect.apply(w.postMessage, w'); }
+  await later(100);
+  out.push('top=' + got.join(' '));
+  out.push('frame=' + w.got);
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+});
+</script>
+</body></html>

@@ -1,0 +1,13 @@
+a GET /popup-frame.html body="" type=- origin=- referer=http://127.0.0.1:PORT/popup.html
+a GET /popup-frame.html?via=open body="" type=- origin=- referer=http://127.0.0.1:PORT/popup.html
+a GET /popup.html body="" type=- origin=- referer=-
+x GET /popup-win.html?n=1 body="" type=- origin=- referer=http://127.0.0.1:PORT/
+x GET /popup-win.html?n=2 body="" type=- origin=- referer=http://127.0.0.1:PORT/
+x GET /popup-win.html?n=3 body="" type=- origin=- referer=http://127.0.0.1:PORT/
+x GET /popup-win.html?n=4 body="" type=- origin=- referer=http://127.0.0.1:PORT/
+x GET /popup-win.html?n=5 body="" type=- origin=- referer=-
+x GET /popup-win.html?n=6 body="" type=- origin=- referer=http://127.0.0.1:PORT/
+x GET /popup-xframe.html body="" type=- origin=- referer=http://127.0.0.1:PORT/
+x GET /popup-xframe.html?via=open body="" type=- origin=- referer=http://127.0.0.1:PORT/
+x GET /report?n=4&said=hello%20n%3D4%20name%3D%20opener%3Dfalse%20referrer%3Dhttp%3A%2F%2F127.0.0.1%3AP%2F%20history%3D1%20parent%3Dtrue%20top%3Dtrue body="" type=- origin=- referer=http://127.0.0.1:XPORT/popup-win.html?n=4
+x GET /report?n=5&said=hello%20n%3D5%20name%3Dother%20opener%3Dfalse%20referrer%3D%20history%3D1%20parent%3Dtrue%20top%3Dtrue body="" type=- origin=- referer=http://127.0.0.1:XPORT/popup-win.html?n=5

@@ -677,6 +677,7 @@
 // ---- second part: dates, collation, text services, the namespace ----------
 (function (g) {
   'use strict';
+  const [$$input, $$s] = [Symbol.for('chrominos.input'), Symbol.for('chrominos.s')];
   const C = g.__intlCore;
   delete g.__intlCore;
   const { toOptions, getOpt, getNum, brand, resolveLocale, supportedLocalesOf, canonicalList, canonicalTag, parseTag, tag, hidden, NumberFormat, nfFormat, formatParts, join, toObjects, PluralRules, pluralOf, Locale, CURRENCIES, SIMPLE_UNITS, H } = C;
@@ -1318,13 +1319,13 @@
     return out;
   }
   class Segments {
-    constructor(s, input) { this.__s = s; this.__input = input; }
+    constructor(s, input) { this[$$s] = s; this[$$input] = input; }
     containing(i) {
       i = i === undefined ? 0 : Math.trunc(Number(i)) || 0;
-      if (i < 0 || i >= this.__input.length) return undefined;
-      return segmentList(this.__s, this.__input).find((x) => i >= x.index && i < x.index + x.segment.length);
+      if (i < 0 || i >= this[$$input].length) return undefined;
+      return segmentList(this[$$s], this[$$input]).find((x) => i >= x.index && i < x.index + x.segment.length);
     }
-    [Symbol.iterator]() { return segmentList(this.__s, this.__input)[Symbol.iterator](); }
+    [Symbol.iterator]() { return segmentList(this[$$s], this[$$input])[Symbol.iterator](); }
   }
 
   // ---- Intl.DisplayNames ----------------------------------------------------------------
@@ -1446,6 +1447,10 @@
   hidden(g, { Intl });
 
   // ---- locale-sensitive methods of the built-ins ------------------------------------------
+  // The stub may ask for the methods instead of having them defined (V8:
+  // each is a data property made when first read).
+  const defer = g.__intlDefer;
+  const install = defer ? (o, m) => { for (const k of Object.keys(m)) defer.push([o, k, m[k]]); } : hidden;
   const cache = new Map();
   const cached = (key, make) => { let v = cache.get(key); if (!v) { v = make(); cache.set(key, v); } return v; };
   const thisNumber = (v) => {
@@ -1453,20 +1458,20 @@
     if (v instanceof Number) return v.valueOf();
     throw new TypeError('Number.prototype.toLocaleString requires that \'this\' be a Number');
   };
-  hidden(Number.prototype, {
+  install(Number.prototype, {
     toLocaleString: function toLocaleString() {
       const x = thisNumber(this);
       if (arguments[0] === undefined && arguments[1] === undefined) return cached('n', () => new NumberFormat()).format(x);
       return new NumberFormat(arguments[0], arguments[1]).format(x);
     },
   });
-  hidden(BigInt.prototype, {
+  install(BigInt.prototype, {
     toLocaleString: function toLocaleString() {
       const x = BigInt.prototype.valueOf.call(this);
       return new NumberFormat(arguments[0], arguments[1]).format(x);
     },
   });
-  hidden(String.prototype, {
+  install(String.prototype, {
     localeCompare: function localeCompare(that) {
       if (this === undefined || this === null) throw new TypeError('String.prototype.localeCompare called on null or undefined');
       const s = String(this);
@@ -1485,6 +1490,6 @@
   };
   const methods = { toLocaleString: dateMethod('s', 'any', 'all'), toLocaleDateString: dateMethod('d', 'date', 'date'), toLocaleTimeString: dateMethod('t', 'time', 'time') };
   for (const [name, fn] of Object.entries(methods)) Object.defineProperty(fn, 'name', { value: name, configurable: true });
-  hidden(Date.prototype, methods);
+  install(Date.prototype, methods);
   void pluralOf; void PluralRules; void nfFormat;
 })(globalThis);

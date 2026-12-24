@@ -1,0 +1,26 @@
+<!DOCTYPE html><html><head><title>pmorder</title></head><body><pre id=out></pre><script>
+// The order of a cross-origin frame's `load` and its messages: the frame's
+// script posts to this window as it is parsed, this window answers that
+// and posts in the frame's onload, and a MessageChannel goes both ways.
+const log = [];
+const f = document.createElement('iframe');
+f.src = '{{X}}/pmorder-frame.html';
+addEventListener('message', e => {
+  log.push('top got ' + JSON.stringify(e.data) + ' from=' + e.origin.replace(/\d+$/, 'P') + ' srcIsFrame=' + (e.source === f.contentWindow) + ' ports=' + e.ports.length);
+  if (e.data === 'hello') {
+    e.source.postMessage('ack', e.origin);
+    const ch = new MessageChannel();
+    ch.port1.onmessage = m => log.push('top port got ' + JSON.stringify(m.data));
+    f.contentWindow.postMessage({type: 'port'}, '*', [ch.port2]);
+  }
+});
+f.onload = () => { log.push('iframe load'); f.contentWindow.postMessage('fromTopOnLoad', '{{X}}'); };
+document.body.append(f);
+// Done when all five lines are in, then a while more for any extra.
+let tries = 0;
+const end = () => {
+  if (log.length < 5 && ++tries < 400) { setTimeout(end, 25); return; }
+  setTimeout(() => { document.getElementById('out').textContent = log.join('\n'); document.title = 'done'; }, 300);
+};
+end();
+</script></body></html>

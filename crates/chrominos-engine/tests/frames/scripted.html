@@ -1,0 +1,19 @@
+<!doctype html><html><head><title>scripted</title></head><body style="margin:0"><p id=p>scripted</p>
+<script>
+var childVar = 'child';
+function childFn(n) { return new Array(n); }
+window.seen = [typeof parent.parentVar === 'undefined' ? 'none' : parent.parentVar, parent === top, frameElement && frameElement.id,
+  location.pathname, document.body instanceof HTMLElement, document.body instanceof parent.HTMLElement, window.length,
+  typeof navigator.webdriver, document.readyState].join(',');
+const made = document.createElement('div');
+made.id = 'made';
+made.textContent = 'made by the frame';
+document.body.appendChild(made);
+addEventListener('load', () => { window.loadedFired = document.readyState; });
+setTimeout(() => { window.timerRan = true; }, 10);
+addEventListener('message', (e) => {
+  window.got = [e.data, e.source === parent, e.origin === location.origin].join(',');
+  e.source.postMessage('pong', '*');
+});
+</script>
+</body></html>

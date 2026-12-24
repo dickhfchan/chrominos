@@ -1,0 +1,148 @@
+{
+ "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+ "results": [
+  "none",
+  "none",
+  "circle(0px)",
+  "circle()",
+  "circle(10px)",
+  "circle(50%)",
+  "circle()",
+  "circle(farthest-side at 0% 0%)",
+  "circle(10px at 20px 30%)",
+  "circle(at calc(100% - 10px) 80%)",
+  "circle(at 50% 50%)",
+  "circle(at 0% 50%)",
+  "circle(at 50% 0%)",
+  "circle(16px at 16px 32px)",
+  "circle(calc(5% + 10px))",
+  "none",
+  "ellipse()",
+  "ellipse(10px 20px)",
+  "ellipse(closest-side farthest-side at 10% 20%)",
+  "none",
+  "ellipse(at 5px 6px)",
+  "polygon(0px 0px, 100% 0px, 0px 100%)",
+  "polygon(evenodd, 0px 0px, 10px 0px, 0px 10px)",
+  "polygon(0px 0px, 10px 0px, 0px 10px)",
+  "polygon(16px 32px)",
+  "none",
+  "inset(10px)",
+  "inset(10px 20px)",
+  "inset(1px 2px 3px)",
+  "inset(1px 2px 3px 4px)",
+  "inset(1px)",
+  "inset(10% round 5px)",
+  "inset(10px round 5px 10px)",
+  "inset(10px round 5px / 10px)",
+  "inset(10px round 5px / 2px)",
+  "inset(0px)",
+  "inset(20px calc(100% - 40px) calc(100% - 60px) 10px)",
+  "inset(20% calc(70% - 10px) calc(80% - 40px) 10px round 5px)",
+  "inset(10px calc(100% - 50px) calc(100% - 60px) 5px)",
+  "inset(0%)",
+  "inset(10px 0% calc(100% - 60px) 5px round 3px)",
+  "path(\"M 0 0 L 10 0 L 10 10 Z\")",
+  "path(evenodd, \"M 0 0 H 10 V 10 Z\")",
+  "path(\"M 0 0 C 10 0 10 10 0 10 Z\")",
+  "path(\"M 0 0 A 5 5 0 0 1 10 10\")",
+  "none",
+  "path(\"M 5 5 H 15 V 15 L 18 19 C 19 21 21 23 23 25 S 24 26 25 27 Q 26 28 27 29 T 30 32 A 1 2 3 0 1 34 36 Z M 6 6 L 8 8\")",
+  "path(\"M 5 5 L 10 10 M 20 20 L 30 30\")",
+  "path(\"M 5 5 L 15 15\")",
+  "path(\"M 0.5 1.25 L 100 3\")",
+  "ellipse()",
+  "ellipse(closest-side 10px)",
+  "circle(at 10px 50%)",
+  "circle(at 10px 20px) margin-box",
+  "inset(-10px)",
+  "inset(10px)",
+  "inset(10px round 5px 6px 7px 8px)",
+  "inset(10px round 5px 5px 7px)",
+  "polygon(calc(1% + 10px) 0px, 1px 1px)",
+  "inset(10% 80% 70% 40%)",
+  "inset(0px 0% 0% 0px)",
+  "none",
+  "circle(at 10px 5px)",
+  "circle(at calc(100% - 5px) calc(100% - 10px))",
+  "circle(at 10px 100%)",
+  "circle(10px)",
+  "inset(3px)",
+  "inset(1px)",
+  "ellipse(10px 20px) stroke-box",
+  "circle(10px)",
+  "circle(10px) padding-box",
+  "circle(10px) content-box",
+  "margin-box",
+  "border-box",
+  "fill-box",
+  "stroke-box",
+  "view-box",
+  "url(\"#foo\")",
+  "none",
+  "none",
+  "inset(10px) margin-box",
+  [
+   "h1",
+   "HTML",
+   "HTML",
+   "h1"
+  ],
+  [
+   "HTML",
+   "HTML"
+  ],
+  [
+   "h3",
+   "HTML",
+   "h3"
+  ],
+  [
+   "HTML",
+   "HTML",
+   "h4",
+   "HTML",
+   "HTML"
+  ],
+  [
+   "h5",
+   "HTML",
+   "h5"
+  ],
+  [
+   "h6",
+   "HTML",
+   "h6"
+  ],
+  [
+   "h7",
+   "HTML",
+   "HTML"
+  ],
+  [
+   "h8",
+   "HTML",
+   "HTML"
+  ],
+  [
+   "h9",
+   "HTML",
+   "h9"
+  ],
+  [
+   "HTML",
+   "HTML"
+  ],
+  [
+   "lbl",
+   "lbl"
+  ],
+  [
+   600,
+   0,
+   60,
+   60
+  ],
+  "circle(0px)"
+ ]
+}

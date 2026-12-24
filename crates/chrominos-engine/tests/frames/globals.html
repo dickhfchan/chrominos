@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<!-- The names a page finds: the window's own properties and the members
+     of every interface (statics and prototype), by interface, with what
+     kind of property each is. Chrome's lines are globals.chrome.txt; the
+     names we lack are globals.missing.txt, grouped by specification in
+     the SRS backlog. -->
+<html><head><title>globals</title></head><body><script>
+const own = (o) => Reflect.ownKeys(o).map((k) => {
+  const d = Object.getOwnPropertyDescriptor(o, k);
+  const kind = d.get || d.set ? (d.get ? 'g' : '') + (d.set ? 's' : '') : typeof d.value === 'function' ? 'f' : 'v';
+  return (typeof k === 'symbol' ? '@' + k.description.replace('Symbol.', '') : k) + ':' + kind + (d.enumerable ? 'e' : '');
+}).sort();
+const lines = [];
+const mine = new Set(['own', 'lines', 'mine', 'out']);
+const names = Object.getOwnPropertyNames(window).filter((n) => !mine.has(n));
+lines.push('window=' + own(window).join(' '));
+for (const n of names.slice().sort()) {
+  let v;
+  try { v = window[n]; } catch (e) { continue; }
+  if (/^[A-Z]/.test(n) && typeof v === 'function') {
+    lines.push(n + '=' + own(v).filter((k) => !/^(length|name|arguments|caller):/.test(k)).join(' '));
+    if (v.prototype) lines.push(n + '.prototype=' + own(v.prototype).join(' '));
+  } else if (v && typeof v === 'object' && v !== window && !/^(document|top|parent|self|frames|window|globalThis|external|event|chrome|opener|frameElement)$/.test(n)) {
+    lines.push(n + '=' + own(v).join(' '));
+  }
+}
+const out = document.createElement('pre');
+out.id = 'out';
+out.textContent = lines.join('\n');
+document.body.appendChild(out);
+document.title = 'done';
+</script></body></html>

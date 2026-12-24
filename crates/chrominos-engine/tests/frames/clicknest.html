@@ -1,0 +1,22 @@
+<!DOCTYPE html><html><head><title>clicknest</title><style>body{margin:0} iframe{border:0;width:400px;height:200px;display:block}</style></head>
+<body><iframe src="clicknest-mid.html"></iframe><pre id=out></pre>
+<script>
+// Clicks and typing in a frame inside a same-origin frame (both held by
+// this page's runtime, ADR-0070): the test clicks the inner frame's
+// button at (40, 70), clicks its field at (40, 110), types x and y, then
+// clicks the middle frame's button at (40, 20). `flog` is the frames' log.
+window.flog = [];
+addEventListener('blur', () => flog.push('top window blur'));
+addEventListener('focus', (e) => { if (e.target === window) flog.push('top window focus'); });
+window.ready = 0;
+window.mark = () => { if (++window.ready === 2) document.title = 'ready'; };
+document.querySelector('iframe').addEventListener('load', () => window.mark());
+window.finish = () => {
+  const mid = document.querySelector('iframe').contentDocument;
+  const inner = mid.querySelector('iframe').contentDocument;
+  flog.push('end: field=' + inner.getElementById('f').value + ' inner active=' + inner.activeElement.id + ' mid active=' + mid.activeElement.localName + (mid.activeElement.id ? '#' + mid.activeElement.id : '') + ' top active=' + document.activeElement.localName
+    + ' inner hasFocus=' + inner.hasFocus() + ' mid hasFocus=' + mid.hasFocus());
+  document.getElementById('out').textContent = flog.join('\n');
+  document.title = 'done';
+};
+</script></body></html>

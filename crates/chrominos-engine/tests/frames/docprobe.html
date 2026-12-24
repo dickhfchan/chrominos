@@ -1,0 +1,106 @@
+<!DOCTYPE html><html><body>
+<iframe id=f src="docframe.html?x=1#h"></iframe>
+<pre id=out></pre>
+<script>
+document.cookie = 'top=1; path=/';
+const f = document.getElementById('f');
+const out = [];
+const t = (k, fn) => { let v; try { v = fn(); if (typeof v === 'object' && v !== null) v = Object.prototype.toString.call(v); } catch (e) { v = 'throws ' + e.name; } out.push(k + '=' + v); };
+f.addEventListener('load', () => {
+  const w = f.contentWindow, d = f.contentDocument;
+  t('d===w.document', () => d === w.document);
+  t('URL', () => d.URL); t('documentURI', () => d.documentURI); t('baseURI', () => d.baseURI);
+  t('referrer', () => d.referrer); t('cookie', () => d.cookie); t('domain', () => d.domain);
+  t('readyState', () => d.readyState); t('title', () => d.title); t('characterSet', () => d.characterSet);
+  t('contentType', () => d.contentType); t('compatMode', () => d.compatMode); t('doctype', () => d.doctype && d.doctype.name);
+  t('lastModifiedType', () => typeof d.lastModified); t('dir', () => JSON.stringify(d.dir)); t('lang', () => d.documentElement.lang);
+  t('hidden', () => d.hidden); t('visibilityState', () => d.visibilityState); t('hasFocus', () => d.hasFocus());
+  t('activeElement', () => d.activeElement && d.activeElement.tagName); t('designMode', () => d.designMode);
+  t('styleSheets', () => d.styleSheets.length); t('pColor', () => w.getComputedStyle(d.getElementById('p')).color);
+  t('scripts', () => d.scripts.length); t('forms', () => d.forms.length); t('images', () => d.images.length);
+  t('children', () => d.documentElement.children.length); t('bodyText', () => d.body.textContent);
+  t('loc.href', () => w.location.href); t('loc.search', () => w.location.search); t('loc.hash', () => w.location.hash);
+  t('loc.origin', () => w.location.origin); t('loc.ancestorOrigins', () => w.location.ancestorOrigins.length);
+  t('w.origin', () => w.origin); t('w.name', () => JSON.stringify(w.name)); t('history.length', () => w.history.length);
+  t('w.length', () => w.length); t('w.opener', () => w.opener); t('w.closed', () => w.closed);
+  t('w.frameElement===f', () => w.frameElement === f); t('w.top===top', () => w.top === window);
+  t('w.isSecureContext', () => w.isSecureContext); t('w.crossOriginIsolated', () => w.crossOriginIsolated);
+  t('perf.timeOrigin>top', () => w.performance.timeOrigin > performance.timeOrigin);
+  t('perf.nav', () => w.performance.getEntriesByType('navigation').length);
+  t('perf.navName', () => { const e = w.performance.getEntriesByType('navigation')[0]; return e && e.name; });
+  t('perf.navType', () => { const e = w.performance.getEntriesByType('navigation')[0]; return e && e.type; });
+  t('perf.resources', () => w.performance.getEntriesByType('resource').length);
+  t('top.perf.iframeEntry', () => performance.getEntriesByType('resource').filter(e => /docframe\.html/.test(e.name)).map(e => e.initiatorType).join(','));
+  t('top.perf.iframeName', () => performance.getEntriesByType('resource').filter(e => e.initiatorType === 'iframe').map(e => e.name).join(','));
+  t('top.perf.iframeShape', () => { const e = performance.getEntriesByType('resource').find(e => e.initiatorType === 'iframe'); return e && [Object.prototype.toString.call(e), e.entryType, e.startTime > 0, e.duration >= 0, e.responseEnd >= e.startTime, typeof e.toJSON().name].join(','); });
+  t('w.scrollY', () => w.scrollY); t('w.devicePixelRatio', () => w.devicePixelRatio);
+  t('w.innerWidth', () => w.innerWidth); t('d.body.clientWidth', () => d.body.clientWidth);
+  t('d.fullscreenEnabled', () => d.fullscreenEnabled); t('d.featurePolicy', () => typeof d.featurePolicy);
+  t('d.wasDiscarded', () => d.wasDiscarded); t('d.prerendering', () => d.prerendering);
+  t('d.fonts.status', () => d.fonts.status); t('d.timeline', () => typeof d.timeline);
+  t('w.localStorage===localStorage', () => w.localStorage === localStorage);
+  t('w.sessionStorage.length', () => w.sessionStorage.length);
+  t('w.navigator.cookieEnabled', () => w.navigator.cookieEnabled);
+  t('w.screen.width==screen.width', () => w.screen.width === screen.width);
+  t('w.matchMedia', () => w.matchMedia('(min-width: 100px)').matches);
+  t('w.getSelection', () => String(w.getSelection()));
+  t('w.document.defaultView===w', () => d.defaultView === w);
+  t('postMessageEcho', () => typeof w.postMessage);
+  // Style and layout inside the frame: its own sheets, its viewport.
+  const p = d.getElementById('p');
+  t('p.rect', () => { const r = p.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(','); });
+  t('p.offset', () => [p.offsetLeft, p.offsetTop, p.offsetWidth, p.offsetHeight].join(','));
+  t('p.client', () => [p.clientWidth, p.clientHeight].join(','));
+  t('p.display', () => w.getComputedStyle(p).display);
+  t('p.marginTop', () => w.getComputedStyle(p).marginTop);
+  t('body.margin', () => w.getComputedStyle(d.body).marginLeft);
+  t('body.width', () => w.getComputedStyle(d.body).width);
+  t('body.offsetHeight', () => d.body.offsetHeight);
+  t('html.clientWidth', () => d.documentElement.clientWidth);
+  t('html.clientHeight', () => d.documentElement.clientHeight);
+  t('html.scrollHeight', () => d.documentElement.scrollHeight);
+  t('w.innerHeight', () => w.innerHeight);
+  t('w.matchMedia.max', () => w.matchMedia('(max-width: 299px)').matches);
+  t('w.matchMedia.width', () => w.matchMedia('(width: 300px)').matches);
+  t('elementFromPoint', () => { const e = d.elementFromPoint(10, 20); return e && e.tagName; });
+  t('p.instanceofW', () => w.getComputedStyle(p) instanceof w.CSSStyleDeclaration);
+  t('sheet.rules', () => d.styleSheets[0].cssRules[0].cssText);
+  t('sheet.owner', () => d.styleSheets[0].ownerNode === d.querySelector('style'));
+  t('f.rect', () => { const r = f.getBoundingClientRect(); return [r.width, r.height].join(','); });
+  t('visualViewport', () => [w.visualViewport.width, w.visualViewport.height].join(','));
+  t('outer', () => [w.outerWidth === outerWidth, w.screenX === screenX].join(','));
+  t('html.rect', () => { const r = d.documentElement.getBoundingClientRect(); return [r.width, r.height].join(','); });
+  t('body.rects', () => d.body.getClientRects().length);
+  t('p.checkVisibility', () => p.checkVisibility());
+  t('p.font', () => { const cs = w.getComputedStyle(p); return [cs.fontSize, cs.display, cs.width].join(','); });
+  t('d.scrollingElement', () => d.scrollingElement === d.documentElement);
+  // Changes made from here are seen at once.
+  t('restyled', () => { d.styleSheets[0].insertRule('p { color: rgb(1, 2, 3); width: 100px }', 1); return w.getComputedStyle(p).color + ' ' + p.getBoundingClientRect().width; });
+  t('styledByParent', () => { p.style.marginLeft = '20px'; return p.getBoundingClientRect().x; });
+  t('newElement', () => { const q = d.createElement('div'); q.style.height = '50px'; d.body.appendChild(q); return q.getBoundingClientRect().y + ',' + d.documentElement.scrollHeight; });
+  t('resized', () => { f.style.width = '500px'; f.style.height = '200px'; return [w.innerWidth, w.innerHeight, d.documentElement.clientWidth, w.matchMedia('(min-width: 400px)').matches].join(','); });
+  // The same members read on the frame and on this page.
+  t('loc.ancestorOrigins.0', () => w.location.ancestorOrigins[0]);
+  t('loc.ancestorOrigins.type', () => Object.prototype.toString.call(w.location.ancestorOrigins));
+  t('top.ancestorOrigins', () => location.ancestorOrigins.length);
+  t('top.referrer', () => document.referrer);
+  t('top.navName', () => performance.getEntriesByType('navigation')[0].name);
+  t('top.fullscreenEnabled', () => document.fullscreenEnabled);
+  t('top.featurePolicy.fullscreen', () => document.featurePolicy.allowsFeature('fullscreen'));
+  t('d.featurePolicy.fullscreen', () => d.featurePolicy.allowsFeature('fullscreen'));
+  t('d.featurePolicy.ctor', () => d.featurePolicy.constructor.name);
+  t('d.featurePolicy.features', () => d.featurePolicy.features().length + ',' + d.featurePolicy.allowedFeatures().length);
+  t('d.featurePolicy.allowlist', () => JSON.stringify(d.featurePolicy.getAllowlistForFeature('fullscreen')) + JSON.stringify(d.featurePolicy.getAllowlistForFeature('camera')));
+  t('d.featurePolicy.denied', () => d.featurePolicy.features().filter((x) => !d.featurePolicy.allowsFeature(x)).join(' '));
+  t('top.featurePolicy.denied', () => document.featurePolicy.features().filter((x) => !document.featurePolicy.allowsFeature(x)).join(' '));
+  t('d.featurePolicy.unknown', () => d.featurePolicy.allowsFeature('no-such-feature'));
+  t('top.featurePolicy.allowlist', () => JSON.stringify(document.featurePolicy.getAllowlistForFeature('fullscreen')));
+  t('loc.keys', () => Object.keys(w.location).join(' '));
+  t('d.timeline.ctor', () => d.timeline.constructor.name);
+  t('d.timeline.time', () => typeof d.timeline.currentTime);
+  t('d.timeline===d.timeline', () => d.timeline === d.timeline);
+  t('top.timeline!==d.timeline', () => document.timeline !== d.timeline);
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+});
+</script></body></html>

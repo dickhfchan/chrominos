@@ -1,0 +1,106 @@
+null blank document=about:blank
+null blank window=object,,true
+null blank set=ok
+null srcdoc document=about:srcdoc
+null srcdoc window=object,1,true
+null srcdoc set=ok
+null url document=http://H/plain.html
+null url window=object,,true
+null url set=ok
+"" blank document=null
+"" blank window=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"" blank set=throws SecurityError: Failed to set a named property 'foo' on 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"" srcdoc document=null
+"" srcdoc window=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"" srcdoc set=throws SecurityError: Failed to set a named property 'foo' on 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"" url document=null
+"" url window=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"" url set=throws SecurityError: Failed to set a named property 'foo' on 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"allow-scripts" blank document=null
+"allow-scripts" blank window=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"allow-scripts" blank set=throws SecurityError: Failed to set a named property 'foo' on 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"allow-scripts" srcdoc document=null
+"allow-scripts" srcdoc window=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"allow-scripts" srcdoc set=throws SecurityError: Failed to set a named property 'foo' on 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"allow-scripts" url document=null
+"allow-scripts" url window=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"allow-scripts" url set=throws SecurityError: Failed to set a named property 'foo' on 'Window': Blocked a frame with origin "http://H" from accessing a cross-origin frame.
+"allow-same-origin" blank document=about:blank
+"allow-same-origin" blank window=object,,true
+"allow-same-origin" blank set=ok
+"allow-same-origin" srcdoc document=about:srcdoc
+"allow-same-origin" srcdoc window=object,,true
+"allow-same-origin" srcdoc set=ok
+"allow-same-origin" url document=http://H/plain.html
+"allow-same-origin" url window=object,,true
+"allow-same-origin" url set=ok
+" ALLOW-SAME-ORIGIN\tallow-Scripts " blank document=about:blank
+" ALLOW-SAME-ORIGIN\tallow-Scripts " blank window=object,,true
+" ALLOW-SAME-ORIGIN\tallow-Scripts " blank set=ok
+" ALLOW-SAME-ORIGIN\tallow-Scripts " srcdoc document=about:srcdoc
+" ALLOW-SAME-ORIGIN\tallow-Scripts " srcdoc window=object,1,true
+" ALLOW-SAME-ORIGIN\tallow-Scripts " srcdoc set=ok
+" ALLOW-SAME-ORIGIN\tallow-Scripts " url document=http://H/plain.html
+" ALLOW-SAME-ORIGIN\tallow-Scripts " url window=object,,true
+" ALLOW-SAME-ORIGIN\tallow-Scripts " url set=ok
+[allow-scripts] null
+[allow-scripts] to the parent's origin only
+[allow-scripts] null
+[allow-scripts] origin=null,
+[allow-scripts] parent=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "null" from accessing a cross-origin frame.
+[allow-scripts] cookie=throws SecurityError: Failed to set the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts] cookie.read=throws SecurityError: Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts] local=throws SecurityError: Failed to read the 'localStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts] session=throws SecurityError: Failed to read the 'sessionStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts] idb=throws SecurityError: Failed to execute 'open' on 'IDBFactory': access to the Indexed Database API is denied in this context.
+[allow-scripts] fetch=throws TypeError: Failed to fetch
+[allow-scripts] nested.blank=true
+[allow-scripts] nested.srcdoc=n null null
+[allow-scripts] nested.wider=w null null
+[allow-scripts] open=null
+[allow-scripts] top=throws SecurityError: Failed to set a named property 'href' on 'Location': The current window does not have permission to navigate the target frame to 'http://H/plain.html?top'.
+[allow-scripts] worker=null
+[allow-scripts allow-same-origin] same
+[allow-scripts allow-same-origin] to the parent's origin only
+[allow-scripts allow-same-origin] same
+[allow-scripts allow-same-origin] origin=http://H,127.0.0.1
+[allow-scripts allow-same-origin] parent=sandbox
+[allow-scripts allow-same-origin] cookie=true
+[allow-scripts allow-same-origin] cookie.read=string
+[allow-scripts allow-same-origin] local=object
+[allow-scripts allow-same-origin] session=object
+[allow-scripts allow-same-origin] idb=object
+[allow-scripts allow-same-origin] fetch=true
+[allow-scripts allow-same-origin] nested.blank=false
+[allow-scripts allow-same-origin] nested.srcdoc=n http://H http://H
+[allow-scripts allow-same-origin] nested.wider=w http://H http://H
+[allow-scripts allow-same-origin] open=null
+[allow-scripts allow-same-origin] top=throws SecurityError: Failed to set the 'href' property on 'Location': The current window does not have permission to navigate the target frame to 'http://H/plain.html?top'.
+[allow-scripts allow-same-origin] worker=http://H
+[allow-scripts allow-forms] null
+[allow-scripts allow-forms] to the parent's origin only
+[allow-scripts allow-forms] null
+[allow-scripts allow-forms] origin=null,
+[allow-scripts allow-forms] parent=throws SecurityError: Failed to read a named property 'document' from 'Window': Blocked a frame with origin "null" from accessing a cross-origin frame.
+[allow-scripts allow-forms] cookie=throws SecurityError: Failed to set the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts allow-forms] cookie.read=throws SecurityError: Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts allow-forms] local=throws SecurityError: Failed to read the 'localStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts allow-forms] session=throws SecurityError: Failed to read the 'sessionStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.
+[allow-scripts allow-forms] idb=throws SecurityError: Failed to execute 'open' on 'IDBFactory': access to the Indexed Database API is denied in this context.
+[allow-scripts allow-forms] fetch=throws TypeError: Failed to fetch
+[allow-scripts allow-forms] nested.blank=true
+[allow-scripts allow-forms] nested.srcdoc=n null null
+[allow-scripts allow-forms] nested.wider=w null null
+[allow-scripts allow-forms] open=null
+[allow-scripts allow-forms] top=throws SecurityError: Failed to set a named property 'href' on 'Location': The current window does not have permission to navigate the target frame to 'http://H/plain.html?top'.
+[allow-scripts allow-forms] worker=null
+[allow-scripts allow-forms] null
+[allow-scripts allow-forms] submitted
+no scripts=,
+lifted=true
+lifted, loaded again=false
+added=false
+added, loaded again=true
+lifted blank=true
+added blank=false
+messages=star

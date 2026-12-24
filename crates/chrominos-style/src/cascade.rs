@@ -527,7 +527,8 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     }
     let ua_rules = rules.len();
     // The document's author sheets, then sheets it adopted.
-    let adopted_doc: Vec<Arc<Stylesheet>> = doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
+    let adopted_doc: Vec<Arc<Stylesheet>> =
+        doc.adopted_sheets.get(&doc.root()).map(|t| t.iter().map(|t| parsed_sheet(t)).collect()).unwrap_or_default();
     // Extensions' injected sheets come first: the page's rules win at
     // equal specificity, as in Chrome.
     let injected: Vec<Arc<Stylesheet>> = doc.injected_sheets.iter().map(|t| parsed_sheet(t)).collect();
@@ -893,7 +894,10 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         let mut style = compute(&winners, parent, root_font_size, &env);
         style.flex_or_grid_item = parent.is_some_and(|p| {
             use chrominos_css::properties::Display;
-            matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+            matches!(
+                p.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::WebkitBox | Display::WebkitInlineBox
+            )
         }) && !matches!(style.position, crate::Position::Absolute | crate::Position::Fixed);
         // Author backgrounds and borders turn off a control's native look
         // (Blink's `LayoutTheme::IsControlStyled`).
@@ -1108,7 +1112,7 @@ fn shadow_tree_sheets(doc: &Document) -> Vec<(NodeId, Vec<Arc<Stylesheet>>)> {
             let mut sheets: Vec<Arc<Stylesheet>> = doc
                 .descendants(r)
                 .filter(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "style"))
-                .map(|n| parsed_sheet(&doc.text_content(n)))
+                .map(|n| parsed_sheet(&doc.style_sheet_text(n)))
                 .collect();
             if let Some(texts) = doc.adopted_sheets.get(&r) {
                 sheets.extend(texts.iter().map(|t| parsed_sheet(t)));
@@ -1536,6 +1540,7 @@ fn blockify(d: Display) -> Display {
     match d {
         Display::Inline | Display::InlineBlock | Display::Contents => Display::Block,
         Display::InlineFlex => Display::Flex,
+        Display::WebkitInlineBox => Display::WebkitBox,
         Display::InlineGrid => Display::Grid,
         Display::InlineTable => Display::Table,
         Display::TableRowGroup
@@ -1595,6 +1600,68 @@ impl Ctx<'_> {
 
     /// A position edge as an offset from the start: `right 10px` is
     /// `calc(100% - 10px)`.
+    /// The computed `clip-path` (CSS Masking 1 §5.1): lengths absolute,
+    /// positions as offsets from the top left, `xywh()` and `rect()` as
+    /// `inset()`.
+    fn clip_path(&self, v: &chrominos_css::shapes::ClipPathValue, fs: f32) -> Option<Arc<crate::computed::ClipPath>> {
+        use crate::computed::{BasicShape as B, ClipPath, ShapeRadius as R};
+        use chrominos_css::shapes::{BasicShape as S, ClipPathValue, GeometryBox, ShapeRadius};
+        let lp = |v: &values::LengthPercentage| self.lp(v, fs);
+        let radius = |r: &ShapeRadius| match r {
+            ShapeRadius::ClosestSide => R::ClosestSide,
+            ShapeRadius::FarthestSide => R::FarthestSide,
+            ShapeRadius::Length(l) => R::Length(self.non_negative_lp(l, fs)),
+        };
+        let radii = |r: &chrominos_css::shapes::ShapeRadii| r.clone().map(|(h, v)| (self.non_negative_lp(&h, fs), self.non_negative_lp(&v, fs)));
+        let at = |a: &Option<chrominos_css::background::BgPosition>| a.as_ref().map(|p| self.bg_position(p, fs));
+        // `100% - a - b`, the far inset of an edge `a + b` from the start.
+        let rest = |parts: &[LengthPercentage]| {
+            let (mut px, mut percent) = (0.0, 100.0);
+            for p in parts {
+                match *p {
+                    LengthPercentage::Px(v) => px -= v,
+                    LengthPercentage::Percent(v) => percent -= v,
+                    LengthPercentage::Calc { px: x, percent: q } => {
+                        px -= x;
+                        percent -= q;
+                    }
+                    LengthPercentage::Expr(e) => px -= e.resolve(0.0),
+                }
+            }
+            if px == 0.0 { LengthPercentage::Percent(percent) } else { LengthPercentage::Calc { px, percent } }
+        };
+        Some(Arc::new(match v {
+            ClipPathValue::None => return None,
+            ClipPathValue::Url(u) => ClipPath::Url(Arc::from(u.as_str())),
+            ClipPathValue::Shape { shape, reference } => {
+                let shape = shape.as_ref().map(|s| match s {
+                    S::Circle { radius: r, at: a } => B::Circle { radius: radius(r), at: at(a) },
+                    S::Ellipse { rx, ry, at: a } => B::Ellipse { rx: radius(rx), ry: radius(ry), at: at(a) },
+                    S::Polygon { evenodd, points } => {
+                        B::Polygon { evenodd: *evenodd, points: points.iter().map(|(x, y)| (lp(x), lp(y))).collect() }
+                    }
+                    S::Inset { sides, radii: r } => B::Inset { sides: sides.clone().map(|v| lp(&v)), radii: radii(r) },
+                    S::Xywh { rect, radii: r } => {
+                        let [x, y, w, h] = rect.clone().map(|v| lp(&v));
+                        B::Inset { sides: [y, rest(&[x, w]), rest(&[y, h]), x], radii: radii(r) }
+                    }
+                    S::Rect { edges, radii: r } => {
+                        let [t, rr, b, l] = edges.clone().map(|e| e.map(|v| lp(&v)));
+                        let start = |e: Option<LengthPercentage>| e.unwrap_or(LengthPercentage::Percent(0.0));
+                        let end = |e: Option<LengthPercentage>| e.map_or(LengthPercentage::Percent(0.0), |v| rest(&[v]));
+                        B::Inset { sides: [start(t), end(rr), end(b), start(l)], radii: radii(r) }
+                    }
+                    S::Path { evenodd, segments } => B::Path { evenodd: *evenodd, segments: segments.clone() },
+                });
+                let reference = match (shape.is_some(), reference) {
+                    (true, Some(GeometryBox::BorderBox)) => None,
+                    (_, r) => *r,
+                };
+                ClipPath::Shape { shape, reference }
+            }
+        }))
+    }
+
     fn bg_position(&self, p: &chrominos_css::background::BgPosition, fs: f32) -> (LengthPercentage, LengthPercentage) {
         let edge = |e: &chrominos_css::background::BgEdge| {
             let v = self.lp(&e.offset, fs);
@@ -1762,6 +1829,14 @@ fn compute(
             w.floor()
         };
     }
+    // A vertical `-webkit-box` with `-webkit-line-clamp` is a block
+    // container that clamps its lines (CSS Overflow 4 §5.2): Chrome
+    // computes its `display` to `flow-root` (`inline-block` for the
+    // inline box).
+    if style.legacy_box.vertical && style.line_clamp.is_some() && style.is_legacy_box() {
+        style.display = if style.display == Display::WebkitInlineBox { Display::InlineBlock } else { Display::FlowRoot };
+        style.clamps = true;
+    }
     // CSS 2.1 §9.7: absolute positioning wins over float, and floated or
     // absolutely positioned boxes are blockified.
     if style.is_absolutely_positioned() {
@@ -1771,7 +1846,12 @@ fn compute(
         style.positioned_from_inline = style.is_absolutely_positioned()
             && matches!(
                 style.display,
-                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+                Display::Inline
+                    | Display::InlineBlock
+                    | Display::InlineFlex
+                    | Display::InlineGrid
+                    | Display::InlineTable
+                    | Display::WebkitInlineBox
             );
         style.display = blockify(style.display);
     }
@@ -1787,15 +1867,21 @@ fn compute(
         style.overflow_y = fix(style.overflow_y);
     }
     // Flex and grid items are blockified and do not float (CSS Flexbox §4,
-    // CSS Grid 1 §6.1).
-    if parent.is_some_and(|p| p.is_flex_container() || p.is_grid_container()) && style.display != Display::Contents {
+    // CSS Grid 1 §6.1). A `-webkit-box`'s children are not: Chrome keeps
+    // their `display`, and inline-level ones go into anonymous items.
+    if parent.is_some_and(|p| p.is_legacy_box()) && style.display != Display::Contents {
+        style.float = chrominos_css::properties::Float::None;
+    } else if parent.is_some_and(|p| p.is_flex_container() || p.is_grid_container()) && style.display != Display::Contents {
         style.float = chrominos_css::properties::Float::None;
         style.display = blockify(style.display);
     }
     // Text decorations propagate to descendants, but not into floats,
     // absolutely positioned boxes or atomic inlines (CSS 2 §16.3.1).
     if style.is_out_of_flow()
-        || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
+        || matches!(
+            style.display,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::WebkitInlineBox
+        )
     {
         style.applied_text_decorations = chrominos_css::properties::TextDecorationLine::NONE;
     }
@@ -1946,9 +2032,16 @@ fn presentational_hints(doc: &Document, node: NodeId, el: &chrominos_dom::Elemen
     // SVG presentation attributes (SVG 2 §6.6) map to their properties;
     // the outer `<svg>`'s `width`/`height` size its box (SVG 2 §8.1).
     if SVG_ELEMENTS.contains(&el.local_name.as_str()) {
-        for prop in ["fill", "stroke", "stroke-width"] {
+        for prop in ["fill", "stroke", "stroke-width", "opacity", "visibility"] {
             if let Some(v) = el.attr(prop) {
                 css.push_str(&format!("{prop}:{};", v.replace([';', '{', '}'], "")));
+            }
+        }
+        // Text's (a number alone is in user units), and `display`.
+        for prop in ["display", "font-family", "font-size", "font-style", "font-weight", "letter-spacing"] {
+            if let Some(v) = el.attr(prop).map(str::trim).filter(|v| !v.is_empty()) {
+                let px = if matches!(prop, "font-size" | "letter-spacing") && v.parse::<f32>().is_ok() { "px" } else { "" };
+                css.push_str(&format!("{prop}:{}{px};", v.replace([';', '{', '}'], "")));
             }
         }
         if el.local_name == "svg" {
@@ -2299,6 +2392,7 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::MaxHeight, V::LengthPercentageAuto(l)) => style.max_height = ctx.non_negative_lpa(l, fs),
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
         (P::OverflowAnchor, V::OverflowAnchor(none)) => style.overflow_anchor_none = *none,
+        (P::ObjectFit, V::ObjectFit(fit)) => style.object_fit = *fit,
         (P::FontFamily, V::FontFamily(f)) => style.font_family = Arc::from(f.clone()),
         (P::FontSize, V::FontSize(size)) => {
             let parent_size = ctx.parent.font_size;
@@ -2405,6 +2499,30 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::BreakBefore, V::ColumnFill(b)) => style.break_column.0 = *b,
         (P::BreakAfter, V::ColumnFill(b)) => style.break_column.1 = *b,
         (P::WordSpacing, V::LengthPercentage(l)) => style.word_spacing = ctx.lp(l, fs).resolve(0.0),
+        (P::TextIndent, V::LengthPercentage(l)) => style.text_indent = ctx.lp(l, fs),
+        (P::WebkitLineClamp, V::ColumnCount(n)) => style.line_clamp = *n,
+        (P::WebkitBoxOrient, V::Names(k)) => style.legacy_box.vertical = k.first().is_some_and(|k| k == "vertical"),
+        (P::WebkitBoxDirection, V::Names(k)) => style.legacy_box.reverse = k.first().is_some_and(|k| k == "reverse"),
+        (P::WebkitBoxPack, V::Names(k)) => {
+            style.legacy_box.pack = match k.first().map(String::as_str) {
+                Some("end") => crate::computed::BoxPack::End,
+                Some("center") => crate::computed::BoxPack::Center,
+                Some("justify") => crate::computed::BoxPack::Justify,
+                _ => crate::computed::BoxPack::Start,
+            }
+        }
+        (P::WebkitBoxAlign, V::Names(k)) => {
+            style.legacy_box.align = match k.first().map(String::as_str) {
+                Some("start") => crate::computed::BoxAlign::Start,
+                Some("end") => crate::computed::BoxAlign::End,
+                Some("center") => crate::computed::BoxAlign::Center,
+                Some("baseline") => crate::computed::BoxAlign::Baseline,
+                _ => crate::computed::BoxAlign::Stretch,
+            }
+        }
+        (P::WebkitBoxFlex, V::Number(n)) => style.legacy_box.flex = *n,
+        #[allow(clippy::cast_sign_loss)]
+        (P::WebkitBoxOrdinalGroup, V::Integer(n)) => style.legacy_box.ordinal_group = (*n).max(1) as u32,
         (P::LetterSpacing, V::LengthPercentage(l)) => style.letter_spacing = ctx.lp(l, fs).resolve(0.0),
         (P::ContentVisibility, V::ColumnFill(b)) => style.content_hidden = *b,
         (P::FontVariantCaps, V::ColumnFill(b)) => style.small_caps = *b,
@@ -2416,7 +2534,7 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::CounterReset, V::Counters(c)) => style.counter_reset.clone_from(c),
         (P::CounterIncrement, V::Counters(c)) => style.counter_increment.clone_from(c),
         (P::CounterSet, V::Counters(c)) => style.counter_set.clone_from(c),
-        (P::ClipPath, V::ClipInset(r)) => style.clip_path = r.as_ref().map(|r| [0, 1, 2, 3].map(|i| ctx.lp(&r[i], fs))),
+        (P::ClipPath, V::ClipPath(v)) => style.clip_path = ctx.clip_path(v, fs),
         (P::Clip, V::ClipRect(r)) => style.clip = r.as_ref().map(|r| r.clone().map(|l| l.map(|l| ctx.length(&l, fs)))),
         (P::FlexDirection, V::FlexDirection(d)) => style.flex_direction = *d,
         (P::FlexWrap, V::FlexWrap(w)) => style.flex_wrap = *w,
@@ -2558,6 +2676,7 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::MaxHeight => style.max_height = from.max_height,
         P::BoxSizing => style.box_sizing = from.box_sizing,
         P::OverflowAnchor => style.overflow_anchor_none = from.overflow_anchor_none,
+        P::ObjectFit => style.object_fit = from.object_fit,
         P::FontFamily => style.font_family = Arc::clone(&from.font_family),
         P::FontSize => {
             style.font_size = from.font_size;
@@ -2582,7 +2701,7 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::Inset(s) => style.inset[s as usize] = from.inset[s as usize],
         P::ZIndex => style.z_index = from.z_index,
         P::Clip => style.clip = from.clip,
-        P::ClipPath => style.clip_path = from.clip_path,
+        P::ClipPath => style.clip_path.clone_from(&from.clip_path),
         P::CaptionSide => style.caption_bottom = from.caption_bottom,
         P::AspectRatio => style.aspect_ratio = from.aspect_ratio,
         P::ColumnWidth => {
@@ -2605,6 +2724,14 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::BreakBefore => style.break_column.0 = from.break_column.0,
         P::BreakAfter => style.break_column.1 = from.break_column.1,
         P::WordSpacing => style.word_spacing = from.word_spacing,
+        P::TextIndent => style.text_indent = from.text_indent,
+        P::WebkitLineClamp => style.line_clamp = from.line_clamp,
+        P::WebkitBoxOrient => style.legacy_box.vertical = from.legacy_box.vertical,
+        P::WebkitBoxDirection => style.legacy_box.reverse = from.legacy_box.reverse,
+        P::WebkitBoxPack => style.legacy_box.pack = from.legacy_box.pack,
+        P::WebkitBoxAlign => style.legacy_box.align = from.legacy_box.align,
+        P::WebkitBoxFlex => style.legacy_box.flex = from.legacy_box.flex,
+        P::WebkitBoxOrdinalGroup => style.legacy_box.ordinal_group = from.legacy_box.ordinal_group,
         P::LetterSpacing => style.letter_spacing = from.letter_spacing,
         P::ContentVisibility => style.content_hidden = from.content_hidden,
         P::FontVariantCaps => style.small_caps = from.small_caps,
@@ -2733,7 +2860,13 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+        };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -2746,7 +2879,13 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse("<html><body><p id=\"t\">T</p><p id=\"u\">U</p></body></html>");
         doc.injected_sheets.push("#t { color: rgb(255, 0, 0) } #u { color: rgb(255, 0, 0) !important }".into());
         let sheets = [Arc::new(Stylesheet::parse("#t { color: rgb(0, 0, 255) } #u { color: rgb(0, 0, 255) }"))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+        };
         let map = compute_styles(&doc, &ctx);
         assert_eq!(by_id(&doc, &map, "t").color, chrominos_css::values::Rgba { r: 0, g: 0, b: 255, a: 255 });
         assert_eq!(by_id(&doc, &map, "u").color, chrominos_css::values::Rgba { r: 255, g: 0, b: 0, a: 255 });
@@ -3039,7 +3178,13 @@ mod tests {
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
         let sheets = [Arc::new(Stylesheet::parse("noscript { display: block !important }"))];
         for (scripting, shown) in [(false, true), (true, false)] {
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting, undisplayed: false, container_sizes: None };
+            let ctx = StyleContext {
+                author_sheets: &sheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+                scripting,
+                undisplayed: false,
+                container_sizes: None,
+            };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
         }
     }
@@ -3054,7 +3199,13 @@ mod tests {
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
         ))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+        };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");
@@ -3070,7 +3221,13 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse(&format!("<html><body>{html}</body></html>"));
         doc.quirks_mode = quirks;
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+        };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -3353,7 +3510,13 @@ mod tests {
                         None => doc.append_text(n, "t"),
                     },
                 }
-                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+                let ctx = StyleContext {
+                    author_sheets: &sheets,
+                    viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+                    scripting: false,
+                    undisplayed,
+                    container_sizes: Some(&sizes),
+                };
                 let full = compute_styles(&doc, &ctx);
                 let cached = compute_styles_cached(&doc, &ctx, &mut cache);
                 if let Some(d) = difference(&doc, &full, &cached) {
@@ -3363,7 +3526,13 @@ mod tests {
                 computed += cache.computed;
             }
             // Nothing changed: nothing is computed.
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+            let ctx = StyleContext {
+                author_sheets: &sheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+                scripting: false,
+                undisplayed,
+                container_sizes: Some(&sizes),
+            };
             let again = compute_styles_cached(&doc, &ctx, &mut cache);
             assert!(difference(&doc, &compute_styles(&doc, &ctx), &again).is_none());
             assert_eq!(cache.computed, 0, "seed {seed}");

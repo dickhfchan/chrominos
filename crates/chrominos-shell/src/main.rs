@@ -15,6 +15,7 @@ mod devtools;
 mod dock;
 mod downloads;
 mod history;
+mod icon;
 mod bookmarks;
 mod dialogs;
 mod extensions;
@@ -177,7 +178,7 @@ fn main() -> ExitCode {
                 chrominos_net::enable_cookie_store(&file);
                 // localStorage beside the cookies, kept or not with them.
                 chrominos_engine::enable_local_storage(&file.with_file_name("Local Storage.json"));
-                // IndexedDB databases too, one file per origin.
+                // IndexedDB too: a file per origin (ADR-0071).
                 chrominos_engine::enable_indexed_db(&file.with_file_name("IndexedDB"));
             }
             // The download list beside them too (none in Incognito).

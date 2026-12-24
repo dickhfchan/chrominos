@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="0.5">
+<title>Inline SVG: opacity and visibility from author CSS on shapes</title>
+<style>
+  body { margin: 10px; font: 14px sans-serif; }
+  svg { width: 120px; height: 60px; margin-right: 10px; background: #f4f4f4; }
+  /* Google's Material select arrow: two polygons, one hidden by class. */
+  .arrow { width: 50px; height: 25px; fill: #444; }
+  .up { opacity: 0; }
+  .half { opacity: .5; }
+  .gone { visibility: hidden; }
+  .back { visibility: visible; }
+  .open .up { opacity: 1; }
+  .open .down { opacity: 0; }
+</style>
+</head>
+<body>
+<p>Material select arrow, closed then open:
+<svg class="arrow" viewBox="7 10 10 5"><polygon class="down" points="7 10 12 15 17 10"/><polygon class="up" points="7 15 12 10 17 15"/></svg>
+<span class="open"><svg class="arrow" viewBox="7 10 10 5"><polygon class="down" points="7 10 12 15 17 10"/><polygon class="up" points="7 15 12 10 17 15"/></svg></span></p>
+<p>
+<svg><rect class="half" x="10" y="10" width="100" height="40" fill="#36c"/></svg>
+<svg><g class="gone"><rect x="10" y="10" width="40" height="40" fill="#c33"/><rect class="back" x="60" y="10" width="40" height="40" fill="#3a3"/></g></svg>
+<svg><rect x="10" y="10" width="100" height="40" fill="#36c" opacity="0" style="opacity: 1"/></svg>
+</p>
+</body>
+</html>

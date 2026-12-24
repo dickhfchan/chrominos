@@ -1,0 +1,9 @@
+dcl readyState=interactive sheets=0 color=rgb(0, 0, 0)
+timer 0 readyState=interactive sheets=0 color=rgb(0, 0, 0)
+timer 100 readyState=interactive sheets=0 color=rgb(0, 0, 0)
+timer 300 readyState=interactive sheets=0 color=rgb(0, 0, 0)
+timer 600 readyState=interactive sheets=0 color=rgb(0, 0, 0)
+link load readyState=interactive sheets=1 color=rgb(0, 0, 255)
+load after>=800 true readyState=complete sheets=1 color=rgb(0, 0, 255)
+timer after load readyState=complete sheets=1 color=rgb(0, 0, 255)
+raf interactive

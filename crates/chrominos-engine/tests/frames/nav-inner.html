@@ -1,0 +1,24 @@
+<!DOCTYPE html><title>inner</title><script>
+// A frame inside a same-origin frame, with scripts of its own: once
+// loaded, submits a form to the navigable its mode names.
+const m = new URLSearchParams(location.search).get('m');
+const forms = {
+  parent: ['_parent', 'post', 'echo?via=deepParent'],
+  sibling: ['fr_deepSiblingTarget', 'get', 'nav-t.html'],
+  top: ['_top', 'post', 'echo?via=top'],
+};
+// It waits for the page to have seen its frame's and its target's first
+// load (the page keeps a promise for each in `loaded`).
+const waits = [];
+const L = top.loaded || {};
+try { if (L[parent.frameElement.name]) waits.push(L[parent.frameElement.name]); } catch (e) { /* no page */ }
+if (m === 'sibling' && L.fr_deepSiblingTarget) waits.push(L.fr_deepSiblingTarget);
+addEventListener('load', () => Promise.all(waits).then(() => setTimeout(() => {
+  const [target, method, action] = forms[m];
+  const f = document.createElement('form');
+  f.target = target; f.method = method; f.action = action;
+  const i = document.createElement('input'); i.name = 'via'; i.value = 'deep-' + m; f.append(i);
+  document.body.append(f);
+  f.submit();
+}, 300)));
+</script>

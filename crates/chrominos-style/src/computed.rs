@@ -104,6 +104,77 @@ pub enum VerticalAlign {
     Shift(LengthPercentage),
 }
 
+/// A computed `clip-path` value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipPath {
+    /// `url(…)`: an SVG `<clipPath>` element, as written.
+    Url(Arc<str>),
+    /// A basic shape in a reference box, or the reference box itself.
+    Shape {
+        /// The shape (`None`: the box itself).
+        shape: Option<BasicShape>,
+        /// The reference box as written (`border-box` with a shape is
+        /// dropped, as Chrome serialises it).
+        reference: Option<chrominos_css::shapes::GeometryBox>,
+    },
+}
+
+/// A computed `<shape-radius>`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeRadius {
+    /// `closest-side`.
+    ClosestSide,
+    /// `farthest-side`.
+    FarthestSide,
+    /// A length (percentages of the reference box's normalised diagonal
+    /// for `circle()`, of its width or height for `ellipse()`).
+    Length(LengthPercentage),
+}
+
+/// A computed basic shape (CSS Shapes 1 §3.1); `xywh()` and `rect()`
+/// compute to `inset()`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BasicShape {
+    /// `circle()`; `at` is `None` when not given (the centre).
+    Circle {
+        /// Radius.
+        radius: ShapeRadius,
+        /// Centre.
+        at: Option<(LengthPercentage, LengthPercentage)>,
+    },
+    /// `ellipse()`.
+    Ellipse {
+        /// Horizontal radius.
+        rx: ShapeRadius,
+        /// Vertical radius.
+        ry: ShapeRadius,
+        /// Centre.
+        at: Option<(LengthPercentage, LengthPercentage)>,
+    },
+    /// `polygon()`.
+    Polygon {
+        /// `evenodd` fill rule.
+        evenodd: bool,
+        /// Vertices.
+        points: Arc<[(LengthPercentage, LengthPercentage)]>,
+    },
+    /// `inset()`: top, right, bottom, left, and the corner radii
+    /// (horizontal, vertical; top-left first).
+    Inset {
+        /// Insets.
+        sides: [LengthPercentage; 4],
+        /// Corner radii.
+        radii: [(LengthPercentage, LengthPercentage); 4],
+    },
+    /// `path()`, in the reference box's coordinates.
+    Path {
+        /// `evenodd` fill rule.
+        evenodd: bool,
+        /// Absolute commands.
+        segments: Arc<[chrominos_css::shapes::PathSegment]>,
+    },
+}
+
 impl LengthPercentage {
     /// Zero pixels.
     pub const ZERO: Self = Self::Px(0.0);
@@ -405,6 +476,9 @@ pub struct ComputedStyle {
     /// `overflow-anchor: none` (CSS Scroll Anchoring 1 §3): the box and
     /// its descendants are not scroll anchors.
     pub overflow_anchor_none: bool,
+    /// `object-fit` (CSS Images 3 §5.5): 0 `fill`, 1 `contain`, 2 `cover`,
+    /// 3 `none`, 4 `scale-down`.
+    pub object_fit: u8,
     /// The element's own `text-decoration-line` (not inherited).
     pub text_decoration_line: TextDecorationLine,
     /// `float` (forced to `none` for absolutely positioned boxes).
@@ -503,10 +577,9 @@ pub struct ComputedStyle {
     /// right, bottom, left; `None` = that border edge), or `None` for
     /// `auto`. Only absolutely positioned boxes are clipped.
     pub clip: Option<[Option<f32>; 4]>,
-    /// `clip-path: inset()`: how far the clip is inside the border box's
-    /// top, right, bottom and left edges; `None` for `none`. The box and
+    /// `clip-path` (CSS Masking 1 §5.1); `None` for `none`. The box and
     /// everything inside it are clipped, and it forms a stacking context.
-    pub clip_path: Option<[LengthPercentage; 4]>,
+    pub clip_path: Option<Arc<ClipPath>>,
     /// `width: min-content | max-content | fit-content`; `width` is then
     /// `auto` and layout takes the width from the content.
     pub width_keyword: Option<chrominos_css::properties::SizeKeyword>,
@@ -536,8 +609,21 @@ pub struct ComputedStyle {
     pub break_column: (bool, bool),
     /// `word-spacing` in px (inherited).
     pub word_spacing: f32,
+    /// `text-indent` (inherited): how far the first line of a block
+    /// container starts from its line's start edge; percentages are of the
+    /// containing block's width.
+    pub text_indent: LengthPercentage,
     /// `letter-spacing` in px (inherited).
     pub letter_spacing: f32,
+    /// `-webkit-line-clamp` (`None` = `none`).
+    pub line_clamp: Option<u32>,
+    /// Whether the box clamps its lines: `display: -webkit-box` (or
+    /// `-webkit-inline-box`), `-webkit-box-orient: vertical` and a
+    /// `-webkit-line-clamp`, which Chrome computes to `flow-root` (or
+    /// `inline-block`) and lays out as a block container.
+    pub clamps: bool,
+    /// The `-webkit-box-*` properties (the 2009 flexbox draft).
+    pub legacy_box: LegacyBox,
     /// `content-visibility: hidden`: the box is laid out as if empty.
     pub content_hidden: bool,
     /// `font-variant-caps: small-caps` (inherited).
@@ -684,6 +770,7 @@ impl ComputedStyle {
             max_height: LengthPercentageAuto::Auto,
             box_sizing: BoxSizing::ContentBox,
             overflow_anchor_none: false,
+            object_fit: 0,
             text_decoration_line: TextDecorationLine::NONE,
             float: Float::None,
             clear: Clear::None,
@@ -745,7 +832,11 @@ impl ComputedStyle {
             column_span_all: false,
             break_column: (false, false),
             word_spacing: 0.0,
+            text_indent: LengthPercentage::ZERO,
             letter_spacing: 0.0,
+            line_clamp: None,
+            clamps: false,
+            legacy_box: LegacyBox::default(),
             content_hidden: false,
             small_caps: false,
             counter_reset: Vec::new(),
@@ -786,6 +877,7 @@ impl ComputedStyle {
             small_caps: self.small_caps,
             orphans_widows: self.orphans_widows,
             word_spacing: self.word_spacing,
+            text_indent: self.text_indent,
             letter_spacing: self.letter_spacing,
             white_space: self.white_space,
             overflow_wrap: self.overflow_wrap,
@@ -856,10 +948,17 @@ impl ComputedStyle {
         self.border_radius.iter().any(|&(h, v)| h != LengthPercentage::ZERO && v != LengthPercentage::ZERO)
     }
 
-    /// Whether the box is a flex container.
+    /// Whether the box is a flex container (`-webkit-box` too, which
+    /// Chrome lays out with its flexbox code).
     #[must_use]
     pub fn is_flex_container(&self) -> bool {
-        matches!(self.display, Display::Flex | Display::InlineFlex)
+        matches!(self.display, Display::Flex | Display::InlineFlex | Display::WebkitBox | Display::WebkitInlineBox)
+    }
+
+    /// Whether the box is a `-webkit-box` (or `-webkit-inline-box`).
+    #[must_use]
+    pub fn is_legacy_box(&self) -> bool {
+        matches!(self.display, Display::WebkitBox | Display::WebkitInlineBox)
     }
 
     /// Whether the box is a grid container (CSS Grid 1 §5).
@@ -910,5 +1009,55 @@ impl ComputedStyle {
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self::initial()
+    }
+}
+
+/// `-webkit-box-pack`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(missing_docs)]
+pub enum BoxPack {
+    #[default]
+    Start,
+    End,
+    Center,
+    Justify,
+}
+
+/// `-webkit-box-align`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(missing_docs)]
+pub enum BoxAlign {
+    #[default]
+    Stretch,
+    Start,
+    End,
+    Center,
+    Baseline,
+}
+
+/// The `-webkit-box-*` properties: how a `-webkit-box` lays out its
+/// children (Chrome maps them onto flexbox: orient and direction onto
+/// `flex-direction`, pack onto `justify-content`, align onto
+/// `align-items`, flex onto both `flex-grow` and `flex-shrink`, the
+/// ordinal group onto `order`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegacyBox {
+    /// `-webkit-box-orient: vertical`.
+    pub vertical: bool,
+    /// `-webkit-box-direction: reverse`.
+    pub reverse: bool,
+    #[allow(missing_docs)]
+    pub pack: BoxPack,
+    #[allow(missing_docs)]
+    pub align: BoxAlign,
+    /// `-webkit-box-flex`.
+    pub flex: f32,
+    /// `-webkit-box-ordinal-group`.
+    pub ordinal_group: u32,
+}
+
+impl Default for LegacyBox {
+    fn default() -> Self {
+        Self { vertical: false, reverse: false, pack: BoxPack::Start, align: BoxAlign::Stretch, flex: 0.0, ordinal_group: 1 }
     }
 }

@@ -1,0 +1,45 @@
+<!doctype html>
+<!-- ADR-0070 / FR-FRAME-2: a same-origin frame's document is the parent's
+     scripts' to read and change; another origin's is not. The log goes to
+     the title; the oracle is Chrome's (see same_origin_frames in the
+     engine's tests). -->
+<html><head><title></title></head>
+<body style="margin:0">
+<iframe id=f src="child.html" width=200 height=100 frameborder=0 style="display:block"></iframe>
+<iframe id=x width=200 height=100 frameborder=0 style="display:block"></iframe>
+<script>
+const log = [];
+const f = document.getElementById('f'), x = document.getElementById('x');
+x.src = location.href.replace('127.0.0.1', 'localhost').replace('parent.html', 'child.html');
+let loads = 0, xloads = 0;
+x.onload = () => {
+  xloads++;
+  log.push('x:' + [x.contentDocument === null, typeof x.contentWindow].join(','));
+  done();
+};
+f.onload = () => {
+  loads++;
+  const d = f.contentDocument, w = f.contentWindow;
+  if (loads === 1) {
+    log.push('f:' + [d !== null, d === w.document, w.location.pathname, d.getElementById('p').textContent, d.title,
+      w.frameElement === f, w.parent === window, d.defaultView === w, d.URL.endsWith('/child.html'), d.readyState,
+      d.body.contains(d.getElementById('p')), document.contains(d.body)].join(','));
+    // Facebook's referer frame: content written into the frame document,
+    // and a blank iframe appended there whose load event submits a form.
+    d.body.innerHTML = '<form method=GET id=theform action="child2.html"><input type=hidden name=a value=1></form>';
+    const inner = d.createElement('iframe');
+    let innerLoads = 0;
+    inner.onload = () => { innerLoads++; };
+    d.body.appendChild(inner);
+    log.push('inner:' + innerLoads + ',' + d.body.children.length + ',' + (d.getElementById('theform').action.endsWith('/child2.html')));
+    setTimeout(() => { log.push('later:' + innerLoads); d.getElementById('theform').submit(); }, 50);
+  } else {
+    log.push('nav:' + [d.title, w.location.pathname + w.location.search, d.body.textContent].join(','));
+    done();
+  }
+};
+function done() {
+  if (xloads && loads > 1) document.title = log.join(' | ');
+}
+</script>
+</body></html>

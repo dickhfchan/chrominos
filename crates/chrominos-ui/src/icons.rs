@@ -76,10 +76,20 @@ pub fn globe(dl: &mut DisplayList, r: RectF, c: Color) {
     line(dl, vec![(cx - 7.0, cy), (cx + 7.0, cy)], 1.2, c);
 }
 
-/// Loading indicator: a partial ring.
+/// Loading indicator: a partial ring, turning once a second (the shell
+/// repaints while a tab loads, see `UserEvent::SpinnerTick`).
 pub fn spinner(dl: &mut DisplayList, r: RectF, c: Color) {
     let (cx, cy) = center(r);
-    line(dl, arc(cx, cy, 6.5, -90.0, 270.0, 24), 2.0, c);
+    line(dl, arc(cx, cy, 6.5, spinner_angle() - 90.0, 270.0, 24), 2.0, c);
+}
+
+/// The spinner's rotation now, in degrees.
+fn spinner_angle() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() % 1000;
+    #[allow(clippy::cast_precision_loss)]
+    let a = ms as f32 * 0.36;
+    a
 }
 
 /// Page info "ⓘ".

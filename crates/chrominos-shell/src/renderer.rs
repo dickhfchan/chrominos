@@ -34,6 +34,8 @@ pub enum PageEvent {
     /// The page asked to be scrolled to this offset (a fragment,
     /// `scrollTo`).
     ScrollTo(f32),
+    /// Windows the page opened, navigated or closed (any tab's).
+    Popups(Vec<chrominos_engine::popup::PopupRequest>),
     /// What is under the pointer, for its cursor.
     Cursor {
         /// A link.
@@ -61,6 +63,12 @@ pub fn no_sink() -> Sink {
 pub struct PageView {
     /// The document's URL.
     pub url: Option<Url>,
+    /// The document that asked for the page's last navigation, when not
+    /// the page's own (a frame's form targeting `_top`).
+    pub navigation_initiator: Option<Url>,
+    /// Whether the user used the page within the last 5 s: a navigation it
+    /// asks for now is theirs.
+    pub user_active: bool,
     /// Its title.
     pub title: String,
     /// The document's height and whether the viewport scrolls it.
@@ -84,6 +92,8 @@ impl PageView {
     fn of(page: &Page) -> Self {
         Self {
             url: page.url().cloned(),
+            navigation_initiator: page.navigation_initiator().cloned(),
+            user_active: page.user_active(),
             title: page.title(),
             document_height: page.document_height(),
             viewport_scrolls: page.viewport_scrolls(),
@@ -312,16 +322,31 @@ fn run(mut page: Page, rx: &mpsc::Receiver<Msg>, ctx: &Ctx, view: &Mutex<Arc<Pag
             match a {
                 PageAction::Repaint => repaint = true,
                 PageAction::Ignored => {}
-                other => ctx.post(PageEvent::Action(other)),
+                other => {
+                    if matches!(other, PageAction::Navigate(_) | PageAction::Post { .. }) {
+                        // The view says which document asked (the referrer)
+                        // before the browser starts the navigation.
+                        *view.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(PageView::of(&page));
+                    }
+                    ctx.post(PageEvent::Action(other));
+                }
             }
         }
-        if let Some(y) = page.take_scroll_request() {
-            ctx.post(PageEvent::ScrollTo(y));
+        let scroll_to = page.take_scroll_request();
+        let popups = page.take_popup_requests();
+        if !popups.is_empty() {
+            ctx.post(PageEvent::Popups(popups));
         }
         let list = page.shared_display_list();
         let changed = !Arc::ptr_eq(&list, &shown);
-        if ran || repaint || changed {
+        if ran || repaint || changed || scroll_to.is_some() {
             *view.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(PageView::of(&page));
+        }
+        // After the view: the window clamps the position to the document
+        // height it reads there, and a page that has just grown (a closed
+        // overlay's page restored) was sent back to the top by the old one.
+        if let Some(y) = scroll_to {
+            ctx.post(PageEvent::ScrollTo(y));
         }
         if repaint || changed {
             shown = list;

@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title></title></head><body>
+<script src="dexie.js"></script>
+<script src="suite.js"></script>
+<script>
+// Dexie in the window, then in a classic and a module worker; the lines
+// end up in the title.
+const sections = [];
+const inWorker = (url, opts) => new Promise((resolve) => {
+  const w = new Worker(url, opts);
+  const timer = setTimeout(() => resolve('timeout'), 20000);
+  w.onmessage = (e) => { if (String(e.data).startsWith('unhandled')) { sections.push('(' + e.data + ')'); return; } clearTimeout(timer); resolve(e.data); };
+  w.onerror = (e) => { e.preventDefault(); clearTimeout(timer); resolve('error ' + e.message); };
+});
+(async () => {
+  sections.push('window ' + await dexieSuite(Dexie, 'window'));
+  sections.push('classic ' + await inWorker('worker.js'));
+  sections.push('module ' + await inWorker('worker-module.js', { type: 'module' }));
+  document.title = sections.join(' | ');
+})();
+</script>
+</body></html>

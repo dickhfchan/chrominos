@@ -278,7 +278,10 @@ pub(crate) fn layout_block<'b>(
     // below every float and adds none.
     let floats = space.len();
     let alone = |space: &crate::float::ExclusionSpace, top: f32| input.bfc_root || (space.len() == floats && space.all_above(top));
-    let Some((cache, (n, print))) = ctx.cache.filter(|_| input.clearance_y.is_none()).and_then(|c| Some((c, c.keeps(b)?))) else {
+    // Inside a clamping box every line must be reported (crate::clamp).
+    let Some((cache, (n, print))) =
+        ctx.cache.filter(|_| input.clearance_y.is_none() && !crate::clamp::counting()).and_then(|c| Some((c, c.keeps(b)?)))
+    else {
         return crate::block::layout_block_fresh(ctx, b, input, space);
     };
     let given = given(&input);

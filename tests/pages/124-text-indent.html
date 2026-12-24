@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="chrominos-max-mismatch" content="3">
+<title>text-indent: lengths, percentages, negative, inheritance, image replacement</title>
+<style>
+  body { margin: 10px; font: 14px sans-serif; width: 600px; }
+  p { margin: 0 0 10px; background: #eef; }
+  .px { text-indent: 40px; }
+  .pct { text-indent: 10%; }
+  .neg { text-indent: -20px; padding-left: 30px; }
+  .em { text-indent: 2em; }
+  .center { text-indent: 60px; text-align: center; }
+  .right { text-indent: 60px; text-align: right; }
+  .inherit { text-indent: 30px; }
+  .inherit span { display: block; background: #fde; }
+  .float { width: 80px; height: 40px; float: left; background: #9c9; }
+  /* Wikipedia's search button: the label is pushed far left, out of its
+     fixed-size box, so only the background shows. */
+  .button { background: #36c; padding: 8px 16px; display: inline-block; }
+  .hide { display: inline-block; width: 22px; height: 22px; background: #fc3; text-indent: -9999px; overflow: hidden; vertical-align: middle; }
+  .shrink { display: inline-block; text-indent: 50px; background: #cfc; }
+</style>
+</head>
+<body>
+<p class="px">Forty pixels in on the first line only; the lines that wrap after it start at the left edge as usual, which is what this sentence checks.</p>
+<p class="pct">Ten percent of the 600px containing block, so sixty pixels in on the first line, and nothing on the lines after it.</p>
+<p class="neg">A negative indent hangs the first line out to the left, into the padding, while the following lines stay at the padding edge.</p>
+<p class="em">Two em of the paragraph's own font size.</p>
+<p class="center">Centred, after the indent.</p>
+<p class="right">Right-aligned: the indent still takes room at the start.</p>
+<div class="inherit">Inherited by the block inside:<span>this block's first line is indented too, since text-indent inherits.</span></div>
+<p class="px"><span class="float"></span>Beside a float, the indent starts from the float's edge.</p>
+<p>Image replacement: <span class="button"><i class="hide">Search</i></span></p>
+<p>Shrink-to-fit counts the indent: <span class="shrink">abc</span></p>
+</body>
+</html>

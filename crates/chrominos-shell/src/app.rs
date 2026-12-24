@@ -25,6 +25,28 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 /// Events posted to the UI thread.
+/// Whether a tab's loading spinner is turning: the spinner thread sends
+/// [`UserEvent::SpinnerTick`] 20 times a second while it is.
+static SPINNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the spinner thread (once): it ticks while [`SPINNING`] and
+/// checks back every half second otherwise.
+fn start_spinner(proxy: &EventLoopProxy<UserEvent>) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let proxy = proxy.clone();
+    STARTED.call_once(move || {
+        let _ = std::thread::Builder::new().name("tab-spinner".into()).spawn(move || {
+            loop {
+                let spinning = SPINNING.load(std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(if spinning { 50 } else { 250 }));
+                if spinning && proxy.send_event(UserEvent::SpinnerTick).is_err() {
+                    return;
+                }
+            }
+        });
+    });
+}
+
 pub enum UserEvent {
     /// A navigation finished.
     Loaded {
@@ -45,6 +67,8 @@ pub enum UserEvent {
     ChooseDownloadDir,
     /// A second passed with the Task manager open: sample it again.
     TaskManagerTick,
+    /// A frame of the tabs' loading spinner: repaint while a tab loads.
+    SpinnerTick,
     /// Tab `tab`'s print preview ended (ADR-0049).
     Print {
         /// The tab printed.
@@ -93,6 +117,11 @@ pub enum UserEvent {
     },
     /// A tab's docked DevTools drew a new picture.
     DevToolsFrame {
+        /// The tab.
+        tab: u64,
+    },
+    /// The ✕ of a tab's docked DevTools was pressed.
+    DevToolsClose {
         /// The tab.
         tab: u64,
     },
@@ -400,7 +429,7 @@ impl App {
         let Some(url) = tab.page.as_ref().and_then(|h| h.view().favicon_url.clone()) else { return };
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let Ok(res) = chrominos_net::fetch(&url) else { return };
+            let Ok(res) = chrominos_net::observe::with_urgency("u=1, i", || chrominos_net::fetch(&url)) else { return };
             if !(200..300).contains(&res.status) {
                 return;
             }
@@ -438,6 +467,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.browser.background_hidden_tabs();
         let active = self.browser.active;
         if let Some(tab) = self.browser.tabs.get_mut(active) {
             tab.sync_url_from_page();
@@ -469,6 +499,10 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        // Keep the tab spinners turning while anything loads.
+        if self.browser.tabs.iter().any(|t| t.loading) && !SPINNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            start_spinner(&self.proxy);
+        }
         let (w, h) = self.css_size();
         let scale = self.scale();
         let Some(state) = &mut self.state else { return };
@@ -632,6 +666,7 @@ impl App {
             }
             UiAction::CloseTab(i) => {
                 if !self.browser.close_tab(i) {
+                    eprintln!("[app] quitting: the last tab was closed");
                     event_loop.exit();
                 }
                 None
@@ -989,12 +1024,17 @@ impl App {
             self.popup_event(event);
             return;
         }
+        // Windows any tab's page opened become tabs of their own.
+        if let PageEvent::Popups(requests) = event {
+            self.popups(requests);
+            return;
+        }
         // A scroll the page asked for applies to its tab, active or not.
         if let PageEvent::ScrollTo(y) = event {
             // With the page's new frame, not the compositor's last one
             // moved: a page scrolls itself with a change to its content
-            // (scroll anchoring), and the old frame at the new offset is
-            // other content altogether.
+            // (scroll anchoring, a restored position), and the old frame
+            // at the new offset is other content altogether.
             if self.browser.scroll_page_to(host, y) {
                 self.refresh();
             }
@@ -1037,8 +1077,32 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 let _ = frames;
             }
-            PageEvent::ScrollTo(_) => {}
+            PageEvent::ScrollTo(_) | PageEvent::Popups(_) => {}
         }
+    }
+
+    /// Opens, navigates or closes the tabs of windows pages opened.
+    fn popups(&mut self, requests: Vec<chrominos_engine::popup::PopupRequest>) {
+        use chrominos_engine::popup::PopupRequest;
+        for r in requests {
+            match r {
+                PopupRequest::Open { id, url, referrer, activated } => {
+                    let req = self.browser.new_popup_tab(id, url, referrer, activated);
+                    self.start(req);
+                }
+                PopupRequest::Navigate { id, url, referrer, activated } => {
+                    if let Some(req) = self.browser.navigate_popup(id, url, referrer, activated) {
+                        self.start(req);
+                    }
+                }
+                PopupRequest::Close { id } => {
+                    if let Some(i) = self.browser.popup_tab(id) {
+                        let _ = self.browser.close_tab(i);
+                    }
+                }
+            }
+        }
+        self.refresh();
     }
 
     /// Starts the navigation a form submission asked for. Returns whether
@@ -1975,6 +2039,7 @@ impl App {
                         return;
                     }
                     "q" => {
+                        eprintln!("[app] quitting: ⌘Q");
                         event_loop.exit();
                         return;
                     }
@@ -2390,6 +2455,7 @@ impl App {
                             if let Some(i) = self.browser.tabs.iter().position(|t| t.id == id)
                                 && !self.browser.close_tab(i)
                             {
+                                eprintln!("[app] quitting: an extension closed the last tab");
                                 event_loop.exit();
                             }
                         }
@@ -2450,6 +2516,7 @@ impl App {
             // `chrome.windows.remove`: the window closes with its tabs.
             "windowRemove" => {
                 (r.done)(Ok(serde_json::Value::Null));
+                eprintln!("[app] quitting: an extension removed the window");
                 event_loop.exit();
                 return;
             }
@@ -2467,8 +2534,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let attrs = Window::default_attributes()
             .with_title("Chrominos")
+            .with_window_icon(crate::icon::window_icon())
             .with_inner_size(LogicalSize::new(1200.0, 860.0))
             .with_min_inner_size(LogicalSize::new(400.0, 300.0));
+        #[cfg(target_os = "macos")]
+        crate::icon::set_dock_icon();
         // Like Chrome on macOS: no separate title bar; the tab strip extends
         // under the (transparent) title bar, beside the traffic lights.
         #[cfg(target_os = "macos")]
@@ -2553,6 +2623,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Print { tab, outcome } => self.end_print(tab, outcome),
             UserEvent::TaskManagerTick => self.sample_tasks(),
+            UserEvent::SpinnerTick => {
+                let loading = self.browser.tabs.iter().any(|t| t.loading);
+                SPINNING.store(loading, std::sync::atomic::Ordering::Relaxed);
+                if loading && let Some(s) = &self.state {
+                    s.window.request_redraw();
+                }
+            }
             UserEvent::Extensions => self.refresh(),
             UserEvent::LoadUnpacked => {
                 let start = std::env::var_os("HOME").map_or_else(|| std::path::PathBuf::from("/"), std::path::PathBuf::from);
@@ -2659,6 +2736,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            UserEvent::DevToolsClose { tab } => {
+                if self.dock.close(tab) {
+                    self.update_viewport();
+                    self.refresh();
+                }
+            }
             UserEvent::Refresh { tab_id, nav_id, url } => {
                 if let Some(req) = self.browser.follow_refresh(tab_id, nav_id, url) {
                     self.start(req);
@@ -2667,13 +2750,22 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Every way out passes here, the app menu's Quit and the system's
+        // requests included; the paths that decide to quit say why first.
+        eprintln!("[app] the event loop is exiting");
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.task_manager.as_ref().is_some_and(|t| t.window.id() == id) {
             self.task_manager_event(&event);
             return;
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                eprintln!("[app] quitting: the window was asked to close");
+                event_loop.exit();
+            }
             WindowEvent::Resized(PhysicalSize { .. }) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.update_viewport();
                 self.refresh();

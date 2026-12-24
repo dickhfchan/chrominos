@@ -57,6 +57,9 @@ pub struct LoadRequest {
     pub post: Option<String>,
     /// What started the navigation (its `Referer` and Fetch Metadata).
     pub context: chrominos_engine::NavigationContext,
+    /// The window the tab is, when script or a link opened it
+    /// (`chrominos_engine::popup`).
+    pub popup: Option<u64>,
 }
 
 /// Why a load gave no page.
@@ -95,7 +98,7 @@ pub fn execute_progressive(req: &LoadRequest, first_paint: impl FnMut(Page) + Se
     if req.url.scheme() == "chrominos" {
         return Ok(internal_page(&req.url, req.viewport));
     }
-    Page::load_navigation(&req.url, req.post.as_deref(), &req.context, req.viewport, first_paint).map_err(|e| match e {
+    Page::load_navigation_in(&req.url, req.post.as_deref(), &req.context, req.popup, req.viewport, first_paint).map_err(|e| match e {
         chrominos_engine::EngineError::Net(chrominos_net::NetError::Download(id)) => Failure::Download(id),
         e => Failure::Error(e.to_string()),
     })
@@ -152,6 +155,8 @@ pub struct Tab {
     pub scroll_y: f32,
     /// Whether a navigation is in flight.
     pub loading: bool,
+    /// The window this tab is, when script or a link opened it.
+    pub popup: Option<u64>,
     pending_nav: u64,
     /// Where the load under way is going.
     pending_url: Option<Url>,
@@ -232,6 +237,8 @@ pub struct Browser {
     next_id: u64,
     /// Where pages' threads send their events.
     sink: Sink,
+    /// The tab last shown ([`Browser::background_hidden_tabs`]).
+    shown: Option<u64>,
 }
 
 /// Chrome's zoom levels (`kPresetZoomFactors`).
@@ -241,13 +248,30 @@ impl Browser {
     /// Creates a browser with no tabs; call [`Browser::new_tab`].
     #[must_use]
     pub fn new(viewport: Viewport) -> Self {
-        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, default_zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink() }
+        Self { tabs: Vec::new(), active: 0, viewport, zoom: 1.0, default_zoom: 1.0, next_id: 1, sink: crate::renderer::no_sink(), shown: None }
     }
 
     /// Sends pages' events (from their threads) to `sink`, for pages
     /// loaded from now on.
     pub fn set_sink(&mut self, sink: Sink) {
         self.sink = sink;
+    }
+
+    /// When another tab is shown, the one shown before goes to the
+    /// background: its page drops its decoded images and their scaled
+    /// copies, decoded again if it is shown again (ADR-0073, NFR-MEM-2), as
+    /// Chrome's renderers of background tabs do. Returns the tab sent to
+    /// the background, if any.
+    pub fn background_hidden_tabs(&mut self) -> Option<u64> {
+        let now = self.tabs.get(self.active).map(|t| t.id);
+        let before = std::mem::replace(&mut self.shown, now);
+        let hidden = before.filter(|b| Some(*b) != now)?;
+        let page = self.tabs.iter().find(|t| t.id == hidden)?.page.as_ref()?;
+        page.send(|p, _| {
+            p.discard_decoded_images();
+            PageAction::Ignored
+        });
+        Some(hidden)
     }
 
     /// The tab whose page is on host `id`.
@@ -279,15 +303,61 @@ impl Browser {
     /// Opens a tab navigating to `url` and activates it.
     pub fn new_tab(&mut self, url: Url) -> LoadRequest {
         let id = self.alloc_id();
-        self.tabs.push(Tab { id, page: None, history: Vec::new(), index: 0, scroll_y: 0.0, loading: false, pending_nav: 0, pending_url: None, previewing: false, favicon: None, favicon_nav: 0, printing: None });
+        self.tabs.push(Tab {
+            id,
+            page: None,
+            history: Vec::new(),
+            index: 0,
+            scroll_y: 0.0,
+            loading: false,
+            popup: None,
+            pending_nav: 0,
+            pending_url: None,
+            previewing: false,
+            favicon: None,
+            favicon_nav: 0,
+            printing: None,
+        });
         self.active = self.tabs.len() - 1;
         self.navigate(url)
+    }
+
+    /// Opens window `popup`, which a page opened (`window.open`, a link's
+    /// `target`), as a new tab loading `url`, `referrer` the document
+    /// that asked.
+    pub fn new_popup_tab(&mut self, popup: u64, url: Url, referrer: Option<Url>, activated: bool) -> LoadRequest {
+        let mut req = self.new_tab(url);
+        self.tabs[self.active].popup = Some(popup);
+        req.popup = Some(popup);
+        req.context = chrominos_engine::NavigationContext { scripted: !activated, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
+        req
+    }
+
+    /// Navigates window `popup`'s tab to `url`, if it is open.
+    pub fn navigate_popup(&mut self, popup: u64, url: Url, referrer: Option<Url>, activated: bool) -> Option<LoadRequest> {
+        let i = self.tabs.iter().position(|t| t.popup == Some(popup))?;
+        let active = self.active;
+        self.active = i;
+        let mut req = self.navigate(url);
+        self.active = active;
+        req.context = chrominos_engine::NavigationContext { scripted: !activated, ..chrominos_engine::NavigationContext::from_page(referrer.as_ref()) };
+        Some(req)
+    }
+
+    /// The tab of window `popup`, if open.
+    #[must_use]
+    pub fn popup_tab(&self, popup: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.popup == Some(popup))
     }
 
     /// Closes tab `i`. Returns `false` if it was the last tab.
     pub fn close_tab(&mut self, i: usize) -> bool {
         if i >= self.tabs.len() {
             return true;
+        }
+        // A window a page opened: its opener sees it `closed`.
+        if let Some(id) = self.tabs[i].popup {
+            chrominos_engine::popup::close(id);
         }
         if self.tabs[i].printing.is_some() {
             crate::print::end();
@@ -313,7 +383,7 @@ impl Browser {
         tab.previewing = false;
         tab.pending_nav = nav_id;
         tab.pending_url = Some(url.clone());
-        LoadRequest { tab_id: tab.id, nav_id, url, viewport, post: None, context: chrominos_engine::NavigationContext::default() }
+        LoadRequest { tab_id: tab.id, nav_id, url, viewport, post: None, context: chrominos_engine::NavigationContext::default(), popup: tab.popup }
     }
 
     /// Follows a page's `<meta http-equiv=refresh>` once its delay is over:
@@ -379,26 +449,39 @@ impl Browser {
         let Some(tab) = self.tab_of_host(id) else { return false };
         let Some(host) = tab.page.as_ref() else { return false };
         let v = host.view();
-        let max = if v.viewport_scrolls { (v.document_height - vh).max(0.0) } else { 0.0 };
+        // Script and fragments scroll the viewport even where the user
+        // cannot (`overflow: hidden`), as in Chrome.
+        let max = (v.document_height - vh).max(0.0);
         let before = tab.scroll_y;
         tab.scroll_y = y.clamp(0.0, max);
         let sy = tab.scroll_y;
+        // A page that scrolled itself (script, a wheel from DevTools) is
+        // there already, and may have moved on since: only a page still
+        // where the tab was (a fragment, find) is moved.
         host.send(move |p, _| {
-            p.set_viewport_scroll(0.0, sy);
+            if p.viewport_scroll().1 == before {
+                p.set_viewport_scroll(0.0, sy);
+            }
             PageAction::Ignored
         });
         active == Some(tab.id) && sy != before
     }
 
-    /// Navigates the active tab as the user asked from its page (a link
-    /// or a form): the page is the navigation's initiator.
+    /// Navigates the active tab as its page asked (a link, a form, a
+    /// script): the page is the navigation's initiator, and the navigation
+    /// the user's if they used the page just before.
     pub fn navigate_from_page(&mut self, url: Url, post: Option<String>) -> LoadRequest {
-        let initiator = self.tabs[self.active].page.as_ref().and_then(|h| h.view().url.clone());
+        if std::env::var_os("CHROMINOS_NAV_LOG").is_some() {
+            eprintln!("[nav] the page navigates the tab to {}{} (post: {})", url.host_str().unwrap_or(""), url.path(), post.is_some());
+        }
+        let view = self.tabs[self.active].page.as_ref().map(PageHost::view);
+        let initiator = view.as_ref().and_then(|v| v.navigation_initiator.clone().or_else(|| v.url.clone()));
+        let active = view.is_some_and(|v| v.user_active);
         let mut req = match post {
             Some(body) => self.navigate_post(url, body),
             None => self.navigate(url),
         };
-        req.context = chrominos_engine::NavigationContext::from_page(initiator.as_ref());
+        req.context = chrominos_engine::NavigationContext { scripted: !active, ..chrominos_engine::NavigationContext::from_page(initiator.as_ref()) };
         req
     }
 
@@ -445,7 +528,11 @@ impl Browser {
     }
 
     /// Reloads the active tab.
+    #[track_caller]
     pub fn reload(&mut self) -> Option<LoadRequest> {
+        if std::env::var_os("CHROMINOS_NAV_LOG").is_some() {
+            eprintln!("[nav] reload asked at {}", std::panic::Location::caller());
+        }
         let url = self.active_tab().url()?.clone();
         Some(self.request(url))
     }
@@ -869,6 +956,43 @@ mod tests {
         assert_eq!(title, "https://invalid.example/");
     }
 
+    /// NFR-MEM-2: the tab sent to the background drops its decoded
+    /// images; the one shown keeps them.
+    #[test]
+    fn a_background_tab_drops_its_decoded_images() {
+        let image = "<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='50'%3E%3Crect width='50' height='50' fill='red'/%3E%3C/svg%3E\">";
+        let mut b = Browser::new(Viewport::new(800, 600));
+        let decoded = |b: &Browser, i: usize| {
+            b.tabs[i].page.as_ref().unwrap().call(|p| {
+                let bitmaps: Vec<bool> = p
+                    .display_list()
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        chrominos_gfx::DisplayItem::Image { bitmap, .. } => Some(bitmap.is_discardable() && bitmap.is_decoded()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(bitmaps.len(), 1, "the page draws its image");
+                bitmaps[0]
+            })
+        };
+        for _ in 0..2 {
+            let r = b.new_tab(url("https://a.test/"));
+            let page = Page::from_html(image, Some(r.url.clone()), r.viewport);
+            assert!(b.complete(r.tab_id, r.nav_id, Ok(page), &r.url));
+        }
+        let (first, second) = (b.tabs[0].id, b.tabs[1].id);
+        assert_eq!(b.background_hidden_tabs(), None, "the first tab shown");
+        b.select(0);
+        assert_eq!(b.background_hidden_tabs(), Some(second));
+        assert_eq!(decoded(&b, 1), Some(false), "hidden");
+        assert_eq!(decoded(&b, 0), Some(true), "shown");
+        b.select(1);
+        assert_eq!(b.background_hidden_tabs(), Some(first));
+        assert_eq!(decoded(&b, 0), Some(false));
+    }
+
     #[test]
     fn closing_tabs_keeps_valid_active_index() {
         let mut b = Browser::new(Viewport::new(800, 600));
@@ -892,6 +1016,7 @@ mod tests {
             viewport: Viewport::new(800, 600),
             post: None,
             context: chrominos_engine::NavigationContext::default(),
+            popup: None,
         };
         assert_eq!(execute(&req).unwrap().title(), "New Tab");
     }

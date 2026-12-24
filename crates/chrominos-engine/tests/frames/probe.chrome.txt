@@ -1,0 +1,114 @@
+loadSync=true
+cw=object
+cw!==window=true
+cw.window===cw=true
+cw.self===cw=true
+cw.parent===window=true
+cw.top===window=true
+cw.frameElement===f=true
+frames.length=1
+frames[0]===cw=true
+doc=[object HTMLDocument]
+doc===cw.document=true
+doc.defaultView===cw=true
+doc.URL=about:blank
+doc.readyState=complete
+doc.body=[object HTMLBodyElement]
+location=about:blank
+ownFunction=true
+ownArray=true
+ownObject=true
+typeof cw.Function=function
+fnToString=function setTimeout() { [native code] }
+crossToString=function setTimeout() { [native code] }
+evalInFrame=2
+frameArrayIsArray=true
+instanceofCross=false
+nav=false
+nav.ua=true
+nav.webdriver=false
+nav.platform=true
+nav.languages=true
+screen=true
+innerWidth=300
+innerHeight=150
+devicePixelRatio=true
+cw.chrome=object
+window.chrome=object
+cw.document.createElement=[object HTMLDivElement]
+cw.HTMLElement!==HTMLElement=true
+div instanceof cw.HTMLElement=true
+div instanceof HTMLElement=false
+cw.postMessage=function
+cw.length=0
+cw.name=""
+cw.origin=true
+cw.isSecureContext=true
+cw.performance=object
+cw.crypto=function
+cw.localStorage=object
+cw.indexedDB=object
+cw.Symbol=true
+cw.Date=number
+keys=true
+docWrite=hi
+afterRemove=null
+oldWinClosed=true
+oldWinDoc=object
+plain.doc=[object HTMLDocument]
+plain.doc===cw.document=true
+plain.title=plain
+plain.text=plain text
+plain.pathname=/plain.html
+plain.URL=true
+plain.readyState=complete
+plain.parent=true
+plain.top=true
+plain.frameElement=true
+plain.defaultView=true
+plain.ownHTMLElement=true
+plain.body instanceof cw.HTMLElement=true
+plain.body instanceof HTMLElement=false
+plain.nav=true
+plain.innerWidth=300
+plain.innerHeight=150
+plain.origin=true
+plain.write=w
+plain.adopt=true,true,true
+plain.created=true,true
+plain.fnToString=function createElement() { [native code] }
+plain.length=1
+plain.frames[0]=true
+scripted.childVar=child
+scripted.seen=parent,true,scripted,/scripted.html,true,false,0,boolean,loading
+scripted.fn=,
+scripted.fnRealm=true
+scripted.pathname=/scripted.html
+scripted.ownLocation=true
+scripted.doc=made by the frame
+scripted.loaded=complete
+scripted.readyState=complete
+scripted.length=2
+scripted.frames[1]=true
+scripted.chrome=object
+scripted.webdriver=false
+scripted.keys=true
+message.toFrame=ping,true,true
+scripted.timer=boolean
+message.fromFrame=pong:true:true
+clone.ownRealm=true
+clone.callerRealm=true
+clone.object=true,false
+instanceof.array=false,true
+instanceof.event=false
+crossEvent=1
+crossToString=function fetch() { [native code] }
+nested.length=1
+nested.inner=true
+nested.parent=true
+nested.top=true
+nested.title=plain
+nested.blank=true,true,2
+removed.contentWindow=null
+removed.closed=true
+removed.length=2

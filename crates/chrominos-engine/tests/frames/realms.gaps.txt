@@ -1,0 +1,7 @@
+m.keysFirst=window self document name location customElements history locationbar
+c.keysFirst=window self document name location customElements history locationbar
+s.keysFirst=window self document name location customElements history locationbar
+b.keysFirst=window self document name location customElements history locationbar
+a.keysFirst=window self document name location customElements history locationbar
+j.keysFirst=window self document name location customElements history locationbar
+reload.keysFirst=window self document name location customElements history locationbar

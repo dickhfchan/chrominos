@@ -39,20 +39,22 @@ mod canvas;
 mod compression;
 mod crypto;
 pub mod engine;
+pub mod extension_api;
+pub mod extensions;
 mod host;
 mod idb;
 mod layout;
 mod mail;
 mod modules;
 mod net;
-mod websocket;
-mod storage;
-pub mod webui;
-pub mod extensions;
-pub mod extension_api;
+pub mod popup;
 #[cfg(feature = "quickjs")]
 pub mod quickjs;
+mod sandbox;
+mod storage;
 pub mod v8;
+mod websocket;
+pub mod webui;
 
 /// Stack size of the thread scripts run on: the engines' recursion caps
 /// (V8's default, QuickJS's 4 MB) plus room for host calls, the prelude
@@ -62,14 +64,34 @@ const THREAD_STACK: usize = 16 * 1024 * 1024;
 /// The engine scripts run on: V8, or QuickJS with
 /// `CHROMINOS_JS_ENGINE=quickjs` in a build with the `quickjs` feature
 /// (ADR-0030, ADR-0069).
-fn new_engine() -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
+/// V8 flags to start V8 with (`--expose-gc` for tests), if set before
+/// the first script runs.
+pub(crate) static V8_FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Passes `flags` to V8 when it starts (before the first script of the
+/// process; later calls do nothing). For tests: `--expose-gc`.
+pub fn set_v8_flags(flags: &str) {
+    let _ = V8_FLAGS.set(flags.to_owned());
+}
+
+/// Whether a page's scripts reach the documents of its same-origin frames
+/// (ADR-0070, FR-FRAME-2): with V8, the default engine; QuickJS keeps
+/// every frame isolated, as before.
+#[must_use]
+pub fn same_origin_frames() -> bool {
+    // Off on this branch (`testing_gg_fb`): ADR-0070 is left out, so every
+    // frame keeps a script thread of its own, as before it.
+    false
+}
+
+fn new_engine(window: bool) -> Result<Box<dyn engine::ScriptEngine>, engine::ScriptError> {
     if std::env::var_os("CHROMINOS_JS_ENGINE").is_some_and(|v| v == "quickjs") {
         #[cfg(feature = "quickjs")]
         return Ok(Box::new(quickjs::QuickJs::new()?));
         #[cfg(not(feature = "quickjs"))]
         return Err(engine::ScriptError("CHROMINOS_JS_ENGINE=quickjs needs a build with the `quickjs` feature".into()));
     }
-    Ok(Box::new(v8::V8::new()?))
+    Ok(Box::new(v8::V8::new(window)?))
 }
 #[cfg(feature = "quickjs")]
 pub use bytecode::enable_bytecode_cache;
@@ -78,8 +100,8 @@ pub use bytecode::enable_bytecode_cache;
 /// to keep and this does nothing.
 #[cfg(not(feature = "quickjs"))]
 pub fn enable_bytecode_cache(_dir: Option<&std::path::Path>) {}
-pub use idb::{enable_indexed_db, save_indexed_db};
 pub use storage::{enable_local_storage, save_local_storage};
+pub use idb::{enable_indexed_db, save_indexed_db};
 /// `localStorage` by time, for Delete browsing data.
 pub mod local_storage {
     pub use crate::storage::{delete_since, origins_since};
@@ -97,6 +119,7 @@ static DEVICE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 pub fn set_device_scale(scale: f32) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     DEVICE_SCALE.store((scale.clamp(1.0, 4.0) * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    chrominos_css::media::set_device_scale(scale.clamp(1.0, 4.0));
 }
 
 pub(crate) fn device_scale() -> f64 {
@@ -104,7 +127,7 @@ pub(crate) fn device_scale() -> f64 {
 }
 pub(crate) mod worker;
 
-pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
+pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, SheetLoader, TransitionStart};
 pub use mail::{clock, set_mail_waker};
 pub use worker::WorkerInit;
 
@@ -115,6 +138,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use url::Url;
+
+pub use sandbox::Sandbox;
 
 /// Limits and environment for running a document's scripts.
 #[derive(Clone, Debug)]
@@ -138,10 +163,20 @@ pub struct ScriptOptions {
     pub framed: bool,
     /// `window.name`: in a frame, the `<iframe>`'s `name` attribute.
     pub window_name: String,
+    /// The window this document is in, when script or a link opened it
+    /// ([`popup`]): its name and opener come from there.
+    pub popup: Option<u64>,
+    /// `document.referrer` (the `Referer` its request was sent with).
+    pub referrer: Option<String>,
     /// In a frame: the embedding page's origin (serialised). When it is
     /// the frame's own origin, `parent` offers the standard built-ins;
     /// otherwise other members throw SecurityError, as across origins.
     pub parent_origin: Option<String>,
+    /// The document's sandboxing flags (`<iframe sandbox>`).
+    pub sandbox: Sandbox,
+    /// The document's URL when it is not the base URL it was given:
+    /// `about:srcdoc`.
+    pub document_url: Option<String>,
     /// The context is a dedicated worker (HTML §10.2), not a window: its
     /// global is a `DedicatedWorkerGlobalScope` and the document's URL is
     /// the worker's script URL.
@@ -174,14 +209,37 @@ pub struct ScriptOptions {
     /// preload scanner). Without it, the parsed document is revealed
     /// script by script instead.
     pub source: Option<std::sync::Arc<str>>,
+    /// The embedder loads the document's frames once the session has run
+    /// (`<iframe src>` of `http`, `https`, `data` and `file` URLs): the
+    /// window's `load` then waits for them (HTML §4.8.5: a frame's load
+    /// delays its parent's), and the embedder fires it with
+    /// [`UserInput::WindowLoad`] once they have loaded
+    /// ([`ScriptReport::load_deferred`]).
+    pub frames_delay_load: bool,
     /// A page in the window (SRS NFR-PERF-27): the session is handed over
     /// once the document is parsed and `DOMContentLoaded` has fired, and
     /// the page is used while the rest loads. Scripts are waited for only
     /// when their turn to run comes, `async` ones not at all; `load` is
-    /// left to the embedder ([`ScriptReport::early`]), which sends
-    /// [`UserInput::WindowLoad`] once its images are here. Needs
-    /// [`ScriptOptions::source`].
+    /// always left to the embedder ([`ScriptReport::load_deferred`]),
+    /// which sends [`UserInput::WindowLoad`] once its images are here.
+    /// Needs [`ScriptOptions::source`].
     pub early: bool,
+}
+
+/// Whether `doc` has `<iframe>`s whose documents the embedder loads (a
+/// `srcdoc`, or a `src` of an `http`, `https`, `data` or `file` URL), which
+/// delay the window's `load`.
+fn loading_frames(doc: &Document, base: Option<&Url>) -> bool {
+    doc.descendants(doc.root()).any(|n| {
+        let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "iframe") else { return false };
+        // (`srcdoc` documents need a base URL to inherit.)
+        if el.attr("srcdoc").is_some() {
+            return base.is_some();
+        }
+        let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else { return false };
+        let url = base.map_or_else(|| Url::parse(src), |b| b.join(src));
+        url.is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "data" | "file"))
+    })
 }
 
 /// A callback for [`ScriptOptions::progress`].
@@ -208,7 +266,11 @@ impl Default for ScriptOptions {
             echo_console: false,
             framed: false,
             parent_origin: None,
+            sandbox: Sandbox::default(),
+            document_url: None,
             window_name: String::new(),
+            popup: None,
+            referrer: None,
             worker: None,
             time_zone: None,
             layout: None,
@@ -216,6 +278,7 @@ impl Default for ScriptOptions {
             worker_budgets: None,
             progress: None,
             source: None,
+            frames_delay_load: false,
             early: false,
         }
     }
@@ -226,9 +289,16 @@ impl Default for ScriptOptions {
 pub struct ScriptReport {
     /// Scripts executed (parser-inserted and dynamically inserted).
     pub scripts_run: usize,
-    /// The page was handed over before its `load` ([`ScriptOptions::early`]):
-    /// the embedder sends [`UserInput::WindowLoad`] when its images are here.
+    /// The window's `load` was not fired: it waits for the document's
+    /// frames ([`ScriptOptions::frames_delay_load`]).
+    pub load_deferred: bool,
+    /// The page was handed over before its `load` ([`ScriptOptions::early`]).
     pub early: bool,
+    /// Windows script opened, navigated or closed during the load.
+    pub popups: Vec<popup::PopupRequest>,
+    /// `window.name` set by script during the load (see
+    /// [`InputOutcome::names`]).
+    pub names: Vec<(Option<NodeId>, String)>,
     /// Uncaught errors, formatted `Name: message (frame)`.
     pub errors: Vec<String>,
     /// Console output and uncaught errors, in order.
@@ -255,6 +325,11 @@ pub struct ScriptReport {
     pub event_time: Duration,
     /// The slowest scripts to evaluate, slowest first (at most 5).
     pub slowest: Vec<(String, Duration)>,
+    /// How long the load held virtual time for responses in flight (at
+    /// most [`LOAD_NETWORK_WAIT`]).
+    pub network_hold: Duration,
+    /// How long host calls waited for the network (synchronous requests).
+    pub network_wait: Duration,
 }
 
 impl ScriptReport {
@@ -264,13 +339,15 @@ impl ScriptReport {
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let slow: Vec<String> = self.slowest.iter().take(3).map(|(n, d)| format!("{} {:.0} ms", short_name(n), ms(*d))).collect();
         format!(
-            "{} scripts, {} timers, {} errors; fetch {:.0} ms, eval {:.0} ms, events+timers {:.0} ms; layouts for script {} ({:.0} ms); slowest: {}",
+            "{} scripts, {} timers, {} errors; fetch {:.0} ms, eval {:.0} ms, events+timers {:.0} ms, network hold {:.0} ms, network wait {:.0} ms; layouts for script {} ({:.0} ms); slowest: {}",
             self.scripts_run,
             self.timers_run,
             self.errors.len(),
             ms(self.fetch_time),
             ms(self.eval_time),
             ms(self.event_time),
+            ms(self.network_hold),
+            ms(self.network_wait),
             host::SCRIPT_LAYOUTS.load(std::sync::atomic::Ordering::Relaxed),
             Duration::from_micros(host::SCRIPT_LAYOUT_MICROS.load(std::sync::atomic::Ordering::Relaxed)).as_secs_f64() * 1000.0,
             slow.join(", ")
@@ -294,6 +371,8 @@ pub(crate) const INTL: &str = include_str!("intl.js");
 /// Canvas 2D (FR-CANVAS-1): loaded by the prelude on first use through the
 /// host op `canvasSource`; the source evaluates to an installer function.
 pub(crate) const CANVAS: &str = include_str!("canvas.js");
+/// XPath and XML serialization (`xpath.js`), loaded by the prelude on first use.
+pub(crate) const XPATH: &str = include_str!("xpath.js");
 /// WebGL 1 and 2 (`webgl.js`, FR-WEBGL-1), loaded by canvas.js on first use.
 pub(crate) const WEBGL: &str = include_str!("webgl.js");
 /// WebGPU (`webgpu.js`, FR-WEBGPU-1), loaded by canvas.js on first use.
@@ -404,19 +483,6 @@ fn script_source(doc: &Document, n: NodeId, base: Option<&Url>) -> Option<Result
     })
 }
 
-/// A script's MIME type and text, fetched as a subresource for `dest` in
-/// `mode` by `initiator` (the request metadata Chrome sends, Fetch
-/// §3.1.7): a worker's script, a script it imports. A response whose
-/// status is not ok fails.
-pub(crate) fn fetch_script_as(url: &Url, dest: &str, mode: &str, initiator: Option<&Url>) -> Result<(String, String), String> {
-    let sub = chrominos_net::Subresource { dest: dest.to_owned(), mode: mode.to_owned(), initiator: initiator.cloned() };
-    match chrominos_net::fetch_subresource(url, sub) {
-        Ok(r) if r.status == 0 || (200..300).contains(&r.status) => Ok((r.mime_type.clone(), r.text())),
-        Ok(r) => Err(format!("the server responded with a status of {}", r.status)),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
 /// A script's text. A response whose status is not ok fails, as a network
 /// error does (HTML §8.1.4.2 "fetch a classic script": the script gets
 /// `error` and does not run). Non-HTTP schemes have no status (0).
@@ -428,19 +494,39 @@ pub(crate) fn fetch(url: &Url) -> Result<String, String> {
     }
 }
 
+/// A script fetched as Chrome requests a worker's scripts: `Accept: */*`
+/// and the request metadata Chrome sends (Fetch §3.1.7, Fetch Metadata
+/// §2): `Sec-Fetch-Dest` (`worker`, `sharedworker` or `script`),
+/// `Sec-Fetch-Mode` and `Sec-Fetch-Site`, and `Referer` under the default
+/// policy (strict-origin-when-cross-origin) for `initiator`, the document
+/// or worker asking, through the HTTP cache as other subresources go (a
+/// cached response is used without a request). A server that checks
+/// these headers answers a navigation-style
+/// request with an error (here a `400`), and the worker never starts.
+/// Returns the response's MIME type and text; a status that is not ok
+/// fails, as in [`fetch`].
+pub(crate) fn fetch_script_as(url: &Url, dest: &str, mode: &str, initiator: Option<&Url>) -> Result<(String, String), String> {
+    let sub = chrominos_net::Subresource { dest: dest.to_owned(), mode: mode.to_owned(), initiator: initiator.cloned() };
+    match chrominos_net::fetch_subresource(url, sub) {
+        Ok(r) if r.status == 0 || (200..300).contains(&r.status) => Ok((r.mime_type.clone(), r.text())),
+        Ok(r) => Err(format!("the server responded with a status of {}", r.status)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Fetches slower than this are logged.
 const SLOW_FETCH: Duration = Duration::from_millis(1500);
 
 /// Fetches the external script at `url` on a thread of its own.
 fn fetch_external(url: Url) -> std::thread::JoinHandle<Source> {
-    std::thread::spawn(move || {
+    std::thread::spawn(chrominos_net::observe::carry(move || {
         let t = Instant::now();
         let r = fetch(&url);
         if t.elapsed() > SLOW_FETCH {
             eprintln!("[js] slow script fetch: {url} took {} ms", t.elapsed().as_millis());
         }
         Source::External(url, r)
-    })
+    }))
 }
 
 /// The sources of `scripts`, fetching external ones concurrently.
@@ -451,14 +537,14 @@ fn fetch_all(doc: &Document, scripts: &[NodeId], base: Option<&Url>) -> Vec<Sour
             .map(|&n| match script_source(doc, n, base) {
                 _ if matches!(script_kind(doc, n), ScriptKind::Module | ScriptKind::ImportMap) => scope.spawn(|| Source::Module),
                 Some(Err(())) => scope.spawn(|| Source::BadSrc),
-                Some(Ok(url)) => scope.spawn(move || {
+                Some(Ok(url)) => scope.spawn(chrominos_net::observe::carry(move || {
                     let t = Instant::now();
                     let r = fetch(&url);
                     if t.elapsed() > SLOW_FETCH {
                         eprintln!("[js] slow script fetch: {url} took {} ms", t.elapsed().as_millis());
                     }
                     Source::External(url.clone(), r)
-                }),
+                })),
                 None => {
                     let text = doc.text_content(n);
                     scope.spawn(move || Source::Inline(text))
@@ -504,7 +590,9 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
     let (d, base, opts) = (std::mem::take(doc), base.cloned(), opts.clone());
     let ctx = opts.worker.as_ref().map_or_else(mail::new_context, |w| w.context);
     extension_api::register(ctx, base.as_ref(), opts.framed, opts.worker.is_some());
-    let spawned = std::thread::Builder::new().name("chrominos-js".into()).stack_size(THREAD_STACK).spawn(move || {
+    // The page's network context goes with it (DevTools, ADR-0072).
+    let thread = std::thread::Builder::new().name("chrominos-js".into()).stack_size(THREAD_STACK);
+    let spawned = thread.spawn(chrominos_net::observe::carry(move || {
         let (doc, report, runner) = boot(d, base, opts, ctx);
         let live = runner.is_some();
         if init_tx.send((doc, report, live)).is_err() {
@@ -518,7 +606,7 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
                 };
             }
         }
-    });
+    }));
     if spawned.is_err() {
         mail::end_context(ctx);
         return (ScriptReport::default(), None);
@@ -551,6 +639,25 @@ pub enum Navigation {
     Download(Url, Option<String>),
     /// `window.print()`: the browser's print preview (ADR-0049).
     Print,
+    /// A same-origin frame's window navigated itself (its `location`):
+    /// the `<iframe>` and the URL (ADR-0070).
+    Frame(NodeId, Url),
+    /// A navigation of the navigable a target name chooses (HTML §7.3.1
+    /// "rules for choosing a navigable"): `window.open(url, name)`, a link
+    /// with a `target` (or `<base target>`). `from` is the `<iframe>` of
+    /// the same-origin frame window that asked (ADR-0070), `None` for
+    /// this page's own window.
+    Targeted {
+        /// The `<iframe>` whose window asked, if not the page's.
+        from: Option<NodeId>,
+        /// The target name (`_parent`, `_top`, a frame's name…).
+        target: String,
+        /// Where to.
+        url: Url,
+        /// The `<iframe>` of the window whose script asked (HTML's entry
+        /// settings object: the request's referrer), `None` for the page's.
+        by: Option<NodeId>,
+    },
 }
 
 /// A key for [`UserInput::KeyDown`] / [`UserInput::KeyUp`].
@@ -625,6 +732,39 @@ pub enum UserInput {
         /// Viewport y.
         y: f32,
     },
+    /// A wheel turn over `target` at document position `(x, y)` by
+    /// `(dx, dy)` CSS px (UI Events §5.2): a cancelable `wheel`; the
+    /// default action (scrolling) may run unless it was canceled.
+    Wheel {
+        /// The hit element.
+        target: NodeId,
+        /// Document x.
+        x: f32,
+        /// Document y.
+        y: f32,
+        /// `deltaX`.
+        dx: f32,
+        /// `deltaY`.
+        dy: f32,
+        /// The keys held, as DevTools' `modifiers` (Alt 1, Ctrl 2,
+        /// Meta 4, Shift 8).
+        modifiers: u8,
+    },
+    /// A frame on another thread named its window `name` (script set
+    /// `window.name`): `<iframe>` `frame`'s navigable has that name now.
+    FrameName {
+        /// The `<iframe>`.
+        frame: NodeId,
+        /// Its new name.
+        name: String,
+    },
+    /// The wheel turn sent as [`UserInput::Wheel`] has scrolled what it
+    /// scrolls: its `wheel`, if no listener on its path could cancel it,
+    /// fires now, as Chrome scrolls before such an event reaches the page.
+    WheelDone,
+    /// A link or form of the page opened a window, which uses up the
+    /// user's activation (HTML §6.4.4).
+    WindowOpened,
     /// `keydown` (and `keypress` for characters and Enter) at the focused
     /// element, or the body.
     KeyDown(Key),
@@ -653,12 +793,39 @@ pub enum UserInput {
         /// The control.
         target: NodeId,
     },
-    /// An early page's images have arrived ([`ScriptOptions::early`]):
-    /// `load` fires once the scripts on their way have run too.
+    /// The document's frames have loaded: the window's `load`, which the
+    /// session left for them ([`ScriptReport::load_deferred`]).
     WindowLoad,
     /// The document in `<iframe>` `target` finished loading (or failed):
     /// fires `load` at the element (HTML §4.8.5 "iframe load event steps").
     FrameLoaded {
+        /// The `<iframe>` element.
+        target: NodeId,
+    },
+    /// The embedder scrolled the viewport of the frame of `<iframe>`
+    /// `frame`, whose document the page holds (ADR-0070), to `(x, y)`.
+    FrameScroll {
+        /// The `<iframe>`.
+        frame: NodeId,
+        /// Horizontal offset (CSS px).
+        x: f32,
+        /// Vertical offset (CSS px).
+        y: f32,
+    },
+    /// A key went down (`down`) or up at `target`, the focused element of
+    /// a frame's document the page holds (ADR-0070).
+    KeyAt {
+        /// The focused element.
+        target: NodeId,
+        /// The key.
+        key: Key,
+        /// Down, else up.
+        down: bool,
+    },
+    /// The document in `<iframe>` `target`, held in the page's tree, has
+    /// arrived (ADR-0070): the frame's realm parses it, running its scripts
+    /// as the parser reaches them, before the frame's `load`.
+    FrameReady {
         /// The `<iframe>` element.
         target: NodeId,
     },
@@ -696,6 +863,14 @@ pub struct InputOutcome {
     pub default_allowed: bool,
     /// Navigation script requested, if any.
     pub navigation: Option<Navigation>,
+    /// Every navigation the task asked for, in order: frames' among them
+    /// each happen ([`InputOutcome::navigation`] is the last).
+    pub navigations: Vec<Navigation>,
+    /// Windows script opened, navigated or closed (`window.open`).
+    pub popups: Vec<popup::PopupRequest>,
+    /// `window.name` set by script: this window's (`None`) or a frame
+    /// realm's (by `<iframe>`), in order.
+    pub names: Vec<(Option<NodeId>, String)>,
     /// Focus moved by script: `Some(None)` blurred everything.
     pub focus: Option<Option<NodeId>>,
     /// Whether script changed the document (it must be re-rendered).
@@ -923,7 +1098,9 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     let sources = match (&opts.worker, &base) {
         (Some(WorkerInit { module: true, .. }), _) => vec![Source::Module],
         (Some(WorkerInit { source: Some(text), .. }), _) => vec![Source::Inline(text.clone())],
-        (Some(w), Some(url)) => vec![Source::External(url.clone(), fetch_script_as(url, "worker", "same-origin", w.owner_url.as_ref()).map(|(_, text)| text))],
+        (Some(w), Some(url)) => {
+            vec![Source::External(url.clone(), fetch_script_as(url, "worker", "same-origin", w.owner_url.as_ref()).map(|(_, text)| text))]
+        }
         (Some(_), None) => vec![Source::Inline(String::new())],
         // An early load waits for each script only when its turn comes.
         (None, _) if early => Vec::new(),
@@ -931,15 +1108,14 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     };
     report.fetch_time += t.elapsed();
 
-    let mut engine = match new_engine() {
+    let mut engine = match new_engine(opts.worker.is_none()) {
         Ok(e) => e,
         Err(e) => {
             report.errors.push(e.0);
             return (doc, report, None);
         }
     };
-    // External scripts fetched up front, by URL, for the incremental parse
-    // (in an early load, all of them on their way at once).
+    // External scripts fetched up front, by URL, for the incremental parse.
     let mut prefetched = Prefetched::new();
     let (doc, sources) = if incremental {
         for s in sources {
@@ -966,7 +1142,22 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     host.borrow_mut().limits = opts.worker_budgets.unwrap_or((opts.script_budget, opts.page_budget));
     host.borrow_mut().framed = opts.framed;
     host.borrow_mut().parent_origin = opts.parent_origin.clone();
+    host.borrow_mut().sandbox = opts.sandbox;
+    host.borrow_mut().net.opaque_origin = opts.sandbox.opaque_origin;
+    if opts.document_url.is_some() {
+        host.borrow_mut().doc_url.clone_from(&opts.document_url);
+    }
     host.borrow_mut().window_name.clone_from(&opts.window_name);
+    host.borrow_mut().referrer = opts.referrer.clone().unwrap_or_default();
+    if let Some(id) = opts.popup {
+        let origin = host.borrow().own_origin();
+        if let Some((name, opener)) = popup::bind(id, ctx, &origin) {
+            let mut h = host.borrow_mut();
+            h.window_name = name;
+            h.popup = Some(id);
+            h.opener = opener;
+        }
+    }
     host.borrow_mut().time_zone.clone_from(&opts.time_zone);
     host.borrow_mut().layout.clone_from(&opts.layout);
     host.borrow_mut().media.clone_from(&opts.media);
@@ -1001,7 +1192,11 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         }
         r
     }));
-    engine.install_modules(Box::new(modules::PageModules { host: Rc::clone(&host), deadline: engine.deadline_cell(), net_wait: Rc::clone(&net_wait) }));
+    engine.install_modules(Box::new(modules::PageModules {
+        host: Rc::clone(&host),
+        deadline: engine.deadline_cell(),
+        net_wait: Rc::clone(&net_wait),
+    }));
 
     // Parser-blocking scripts see the document as parsed up to themselves
     // (HTML §13.2.6.3 "prepare the script element": the parser pauses
@@ -1024,16 +1219,12 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     } else {
         ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n))
     };
-    // An early load is on the wall clock from its start: the page is in
-    // use while it loads.
-    let live_clock = early.then(|| (Instant::now(), 0.0));
-    host.borrow_mut().clock = live_clock;
     let mut run = Runner {
         engine,
         host: Rc::clone(&host),
         report,
         opts,
-        live_clock,
+        live_clock: early.then(|| (Instant::now(), 0.0)),
         handed_over: false,
         net_wait,
         load_net_waited: Duration::ZERO,
@@ -1041,7 +1232,9 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         early,
         load_due: false,
         last_progress: None,
+        parsing: true,
     };
+    host.borrow_mut().clock = run.live_clock;
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
     }
@@ -1055,6 +1248,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         run.inject(&injections, extensions::RunAt::DocumentStart);
         for (n, source) in blocking {
             parsing.parse_through(&mut run.host.borrow_mut().doc, Some(n));
+            run.parsing = parsing.holds_elements(&run.host.borrow().doc);
             if run.out_of_time() {
                 continue;
             }
@@ -1070,6 +1264,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
             run.progress();
         }
         parsing.parse_through(&mut run.host.borrow_mut().doc, None);
+        run.parsing = false;
         if !incremental {
             run.eval_hook("__fire('interactive')");
         }
@@ -1095,12 +1290,17 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         run.run_imports();
         run.inject(&injections, extensions::RunAt::DocumentIdle);
         if !early {
+            run.await_delaying_sheets();
             if let Some(layout) = run.opts.layout.clone() {
                 layout.0.before_load(&run.host.borrow().doc);
             }
-            run.eval_hook("__fire('load')");
-            run.run_timers();
         }
+        if early || (run.opts.frames_delay_load && loading_frames(&run.host.borrow().doc, run.host.borrow().base.as_ref())) {
+            run.report.load_deferred = true;
+        } else {
+            run.eval_hook("__fire('load')");
+        }
+        run.run_timers();
         // Debugging aid, like a DevTools console: `CHROMINOS_JS_PROBE`
         // runs after the page settles and its value is logged.
         if let Ok(code) = std::env::var("CHROMINOS_JS_PROBE") {
@@ -1118,12 +1318,17 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     }
     let doc = std::mem::take(&mut host.borrow_mut().doc);
     let mut report = std::mem::take(&mut run.report);
+    report.network_hold = run.load_net_waited;
+    report.network_wait = run.net_wait.get();
     report.console = std::mem::take(&mut host.borrow_mut().console);
     {
         let mut h = host.borrow_mut();
         report.navigation = h.navigation.take();
+        h.navigations.clear();
+        report.popups = std::mem::take(&mut h.popups);
+        report.names = std::mem::take(&mut h.names);
         report.messages = std::mem::take(&mut h.outbox);
-        report.scrolls = std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect();
+        report.scrolls = h.take_scrolls();
         h.url_change = None;
         h.focus_request = None;
         h.dirty = false;
@@ -1133,17 +1338,6 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
 
 /// External scripts fetched before the incremental parse, by URL.
 type Prefetched = std::collections::HashMap<String, std::collections::VecDeque<Fetched>>;
-
-/// A script inserted by script, or an `async` one of the parser, whose
-/// fetch holds nothing up.
-struct LoadingScript {
-    node: NodeId,
-    fetch: std::thread::JoinHandle<Source>,
-    /// `script.async = false`: such scripts run in the order they were
-    /// inserted (HTML §4.12.1.1 "list of scripts that will execute in
-    /// order as soon as possible").
-    ordered: bool,
-}
 
 /// A script fetched up front: here, or (in an early load) on its way.
 enum Fetched {
@@ -1158,6 +1352,17 @@ impl Fetched {
             Self::Coming(h) => h.is_finished(),
         }
     }
+}
+
+/// A script inserted by script, or an `async` one of the parser, whose
+/// fetch holds nothing up.
+struct LoadingScript {
+    node: NodeId,
+    fetch: std::thread::JoinHandle<Source>,
+    /// `script.async = false`: such scripts run in the order they were
+    /// inserted (HTML §4.12.1.1 "list of scripts that will execute in
+    /// order as soon as possible").
+    ordered: bool,
 }
 
 /// Whether a parser-inserted script runs after parsing: an external
@@ -1212,6 +1417,12 @@ impl ParserView {
         Self { pending }
     }
 
+    /// Whether elements are still held back: the parser has more of the
+    /// document to add than whitespace.
+    fn holds_elements(&self, doc: &Document) -> bool {
+        self.pending.iter().any(|&(n, _)| doc.node(n).as_element().is_some())
+    }
+
     /// Appends held-back nodes up to and including `node` (all of them for
     /// `None`) to their parents, as the parser inserts them: at the end of
     /// the parent, wherever a script has moved it.
@@ -1246,23 +1457,25 @@ struct Runner {
     /// After load, timers follow the wall clock: the instant the load
     /// ended and the virtual time it ended at.
     live_clock: Option<(Instant, f64)>,
+    /// The embedder has the page ([`Self::go_live`]).
+    handed_over: bool,
     /// Total time host calls spent waiting for the network.
     net_wait: Rc<std::cell::Cell<Duration>>,
     /// Time the load spent holding virtual time for the network.
     load_net_waited: Duration,
-    /// The embedder has the page ([`Self::go_live`]).
-    handed_over: bool,
-    /// Scripts inserted after load (in an early load, also the parser's
-    /// `async` ones still on their way at `DOMContentLoaded`), still being
-    /// fetched.
+    /// Scripts inserted after load (in an early load, from its start),
+    /// still being fetched.
     loading: Vec<LoadingScript>,
     /// Whether this is an early load ([`ScriptOptions::early`]).
     early: bool,
-    /// The embedder is ready for `load`: it fires once the scripts on
-    /// their way have run.
+    /// The embedder is ready for `load`: it fires once the scripts and
+    /// stylesheets that delay it are here.
     load_due: bool,
     /// When [`ScriptOptions::progress`] was last called.
     last_progress: Option<Instant>,
+    /// Whether the document is still being parsed: no progress snapshot
+    /// then (see [`Runner::progress`]).
+    parsing: bool,
 }
 
 /// The longest a page load holds virtual time for responses in flight;
@@ -1292,8 +1505,8 @@ impl Runner {
     /// Switches to the wall clock for timers (after load).
     fn go_live(&mut self) {
         self.handed_over = true;
+        self.host.borrow_mut().live = true;
         if self.early {
-            self.host.borrow_mut().live = true;
             return; // on the wall clock from its start
         }
         let now = match self.eval_hook("__vnow()") {
@@ -1344,7 +1557,7 @@ impl Runner {
         self.run_arrived_scripts();
         self.run_imports();
         self.run_timers_until(self.live_now());
-        self.fire_due_load(); // last: a timer may have inserted a script
+        self.fire_due_load(); // last: a timer may have taken what it waited for
         self.update_transitions();
         let ctx = self.host.borrow().ctx;
         // The next turn: now for mail; else the next timer, and no later
@@ -1368,13 +1581,16 @@ impl Runner {
         let outcome = InputOutcome {
             default_allowed: allowed,
             navigation: h.navigation.take(),
+            navigations: std::mem::take(&mut h.navigations),
+            popups: std::mem::take(&mut h.popups),
+            names: std::mem::take(&mut h.names),
             focus: h.focus_request.take(),
             dom_changed: std::mem::take(&mut h.dirty),
             url: h.url_change.take(),
             fragment_scroll: std::mem::take(&mut h.fragment_scroll),
             wake_in,
             messages: std::mem::take(&mut h.outbox),
-            scrolls: std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect(),
+            scrolls: h.take_scrolls(),
             devtools: std::mem::take(&mut h.devtools_out),
         };
         let h = &mut *h;
@@ -1421,6 +1637,18 @@ impl Runner {
                         self.host.borrow_mut().ext_queue.push_back(data);
                         "__extMail()".to_owned()
                     }
+                    mail::Mail::Window { data, origin, target_origin, kind, id, .. } => {
+                        let own = {
+                            let h = self.host.borrow();
+                            h.base.as_ref().filter(|_| !h.sandbox.opaque_origin).map(Url::origin)
+                        };
+                        let allowed = target_origin == "*"
+                            || Url::parse(&target_origin).is_ok_and(|t| own.as_ref().is_some_and(|o| *o == t.origin() && o.is_tuple()));
+                        if !allowed {
+                            continue;
+                        }
+                        format!("__message({}, {}, {}, {id})", js_string(&data), js_string(&origin), js_string(&kind))
+                    }
                 };
                 self.eval_hook(&hook);
             }
@@ -1453,21 +1681,18 @@ impl Runner {
         }
     }
 
-    /// Fires `load` in an early load once the embedder has its images and
-    /// the scripts on their way have run (HTML §8.4: they delay it).
+    /// Fires `load` in an early load, once the embedder has its images and
+    /// frames and nothing else delays it (HTML §8.4): inserted scripts and
+    /// stylesheets on their way.
     fn fire_due_load(&mut self) {
-        if self.load_due && self.loading.is_empty() {
+        if self.load_due && self.loading.is_empty() && self.eval_hook("__loadDelayed()") != HostValue::Bool(true) {
             self.load_due = false;
-            if self.opts.echo_console {
-                let at = self.live_clock.map_or(0, |(t, _)| t.elapsed().as_millis());
-                eprintln!("[js] load fired {at} ms after the load began");
-            }
             self.eval_hook("__fire('load')");
         }
     }
 
     /// Waits for a script the parser needs now. `async` and inserted
-    /// scripts that arrive meanwhile run, and timers come due, as in Chrome.
+    /// scripts that arrive meanwhile run, as in Chrome.
     fn wait_for(&mut self, fetched: Fetched, prefetched: &mut Prefetched) -> Source {
         let t = Instant::now();
         while !fetched.is_here() {
@@ -1484,36 +1709,6 @@ impl Runner {
         };
         self.report.fetch_time += t.elapsed();
         source
-    }
-
-    /// Whether the `async` script `n` can run without waiting for it.
-    fn async_is_here(&self, n: NodeId, prefetched: &Prefetched) -> bool {
-        let h = self.host.borrow();
-        match script_source(&h.doc, n, h.base.as_ref()) {
-            Some(Ok(url)) if script_kind(&h.doc, n) == ScriptKind::Classic => {
-                prefetched.get(url.as_str()).and_then(std::collections::VecDeque::front).is_none_or(Fetched::is_here)
-            }
-            _ => true,
-        }
-    }
-
-    /// Leaves the parser's `async` scripts still on their way to run when
-    /// they arrive, while the page is in use.
-    fn release_async(&mut self, prefetched: &mut Prefetched) {
-        let coming = std::mem::take(&mut self.host.borrow_mut().parser_async);
-        for n in coming {
-            let url = {
-                let h = self.host.borrow();
-                script_source(&h.doc, n, h.base.as_ref())
-            };
-            let Some(Ok(url)) = url else { continue };
-            let fetch = match prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front) {
-                Some(Fetched::Coming(h)) => h,
-                Some(Fetched::Here(s)) => std::thread::spawn(move || s),
-                None => fetch_external(url),
-            };
-            self.loading.push(LoadingScript { node: n, fetch, ordered: false });
-        }
     }
 
     /// Fires `input`'s DOM events; returns whether the default action may run.
@@ -1533,9 +1728,28 @@ impl Runner {
             }
             UserInput::PointerDown { target, x, y } => ("down", Some(*target), format!("{{{}}}", at(*x, *y))),
             UserInput::PointerUp { target, x, y } => ("up", Some(*target), format!("{{{}}}", at(*x, *y))),
-            UserInput::KeyDown(k) | UserInput::KeyUp(k) => (
-                if matches!(input, UserInput::KeyDown(_)) { "keydown" } else { "keyup" },
-                None,
+            UserInput::WheelDone => ("wheeldone", None, "{}".to_owned()),
+            UserInput::Wheel { target, x, y, dx, dy, modifiers: m } => (
+                "wheel",
+                Some(*target),
+                format!(
+                    "{{{},deltaX:{dx},deltaY:{dy},altKey:{},ctrlKey:{},metaKey:{},shiftKey:{}}}",
+                    at(*x, *y),
+                    m & 1 != 0,
+                    m & 2 != 0,
+                    m & 4 != 0,
+                    m & 8 != 0
+                ),
+            ),
+            UserInput::KeyDown(k) | UserInput::KeyUp(k) | UserInput::KeyAt { key: k, .. } => (
+                match input {
+                    UserInput::KeyDown(_) | UserInput::KeyAt { down: true, .. } => "keydown",
+                    _ => "keyup",
+                },
+                match input {
+                    UserInput::KeyAt { target, .. } => Some(*target),
+                    _ => None,
+                },
                 format!(
                     "{{key:{},code:{},shiftKey:{},ctrlKey:{},altKey:{},metaKey:{}}}",
                     js_string(&k.key),
@@ -1557,16 +1771,36 @@ impl Runner {
                 self.eval_hook(&format!("__fragment({})", js_string(url)));
                 return true;
             }
+            UserInput::FrameName { frame, name } => {
+                self.host.borrow_mut().frame_names.insert(*frame, name.clone());
+                return true;
+            }
+            UserInput::FrameScroll { frame, x, y } => {
+                self.host.borrow_mut().frame_scrolled_by_user(*frame, *x, *y);
+                return true;
+            }
             UserInput::DevTools(message) => {
                 self.devtools(message);
                 return true;
             }
-            UserInput::WindowLoad => {
-                self.load_due = true; // fired at the end of this task
+            UserInput::WindowOpened => {
+                self.eval_hook("__windowOpened()");
                 return true;
             }
             UserInput::FrameLoaded { target } => {
-                self.eval_hook(&format!("__scriptDone({}, true)", target.index()));
+                self.eval_hook(&format!("__frameLoaded({})", target.index()));
+                return true;
+            }
+            UserInput::WindowLoad => {
+                if self.early {
+                    self.load_due = true; // fired later in this task
+                } else {
+                    self.eval_hook("__fire('load')");
+                }
+                return true;
+            }
+            UserInput::FrameReady { target } => {
+                self.eval_hook(&format!("__frameReady({})", target.index()));
                 return true;
             }
             UserInput::Submit { form, submitter } => {
@@ -1589,11 +1823,20 @@ impl Runner {
     }
 
     /// Hands the document built so far to [`ScriptOptions::progress`],
-    /// during the load only and at most every [`PROGRESS_EVERY`]. Called
-    /// between tasks, never inside one.
+    /// during the load only and at most every [`PROGRESS_EVERY`], once the
+    /// parser is done. Called between tasks, never inside one.
+    ///
+    /// The window shows the whole document parsed without scripts first;
+    /// a snapshot from mid-parse (the parser waiting at a script in the
+    /// head) would take that away and show a blank page until the load
+    /// finished.
     fn progress(&mut self) {
         let Some(Progress(f)) = self.opts.progress.clone() else { return };
-        if self.handed_over || self.last_progress.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+        if self.handed_over
+            || self.parsing
+            || self.host.borrow().parser.as_ref().is_some_and(chrominos_html::IncrementalParser::has_start_tags_left)
+            || self.last_progress.is_some_and(|t| t.elapsed() < PROGRESS_EVERY)
+        {
             return;
         }
         let snapshot = {
@@ -1660,7 +1903,8 @@ impl Runner {
     /// Runs the content scripts due at `at` in their extensions' isolated
     /// worlds.
     fn inject(&mut self, injections: &[extension_api::Injection], at: extensions::RunAt) {
-        let due: Vec<serde_json::Value> = injections.iter().filter(|i| i.run_at == at).map(|i| serde_json::json!({"ext": i.ext, "js": i.js})).collect();
+        let due: Vec<serde_json::Value> =
+            injections.iter().filter(|i| i.run_at == at).map(|i| serde_json::json!({"ext": i.ext, "js": i.js})).collect();
         if !due.is_empty() {
             self.host.borrow_mut().ext_queue.push_back(serde_json::json!({"t": "inject", "scripts": due}).to_string());
             self.eval_hook("__extMail()");
@@ -1704,7 +1948,16 @@ impl Runner {
             };
             self.report_parser_insertions(mark);
             let chrominos_html::Pause::Script(n) = pause else { break };
-            self.host.borrow_mut().started.insert(n);
+            {
+                // Where its text is in the document: its errors' and
+                // stacks' lines and columns are the document's.
+                let mut h = self.host.borrow_mut();
+                h.started.insert(n);
+                let text = h.doc.text_content(n);
+                if let Some(at) = h.parser.as_ref().and_then(|p| p.script_position(&text)) {
+                    h.script_positions.insert(n, at);
+                }
+            }
             let (classic, deferred, async_) = {
                 let h = self.host.borrow();
                 let async_ = h.doc.node(n).as_element().is_some_and(|e| e.attr("async").is_some());
@@ -1719,7 +1972,11 @@ impl Runner {
             }
             if deferred {
                 let mut h = self.host.borrow_mut();
-                if async_ { h.parser_async.push(n) } else { h.parser_deferred.push(n) }
+                if async_ {
+                    h.parser_async.push(n)
+                } else {
+                    h.parser_deferred.push(n)
+                }
                 continue;
             }
             let mut waited = self.run_parser_blocking(n, prefetched);
@@ -1812,6 +2069,36 @@ impl Runner {
         }
     }
 
+    /// Whether the `async` script `n` can run without waiting for it.
+    fn async_is_here(&self, n: NodeId, prefetched: &Prefetched) -> bool {
+        let h = self.host.borrow();
+        match script_source(&h.doc, n, h.base.as_ref()) {
+            Some(Ok(url)) if script_kind(&h.doc, n) == ScriptKind::Classic => {
+                prefetched.get(url.as_str()).and_then(std::collections::VecDeque::front).is_some_and(Fetched::is_here)
+            }
+            _ => true,
+        }
+    }
+
+    /// Leaves the parser's `async` scripts still on their way to run when
+    /// they arrive, while the page is in use.
+    fn release_async(&mut self, prefetched: &mut Prefetched) {
+        let coming = std::mem::take(&mut self.host.borrow_mut().parser_async);
+        for n in coming {
+            let url = {
+                let h = self.host.borrow();
+                script_source(&h.doc, n, h.base.as_ref())
+            };
+            let Some(Ok(url)) = url else { continue };
+            let fetch = match prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front) {
+                Some(Fetched::Coming(h)) => h,
+                Some(Fetched::Here(s)) => std::thread::spawn(move || s),
+                None => fetch_external(url),
+            };
+            self.loading.push(LoadingScript { node: n, fetch, ordered: false });
+        }
+    }
+
     /// The source of a script the parser made: fetched up front if the
     /// first parse found it, else now (`document.write` added it).
     fn parser_source(&mut self, n: NodeId, prefetched: &mut Prefetched) -> Source {
@@ -1825,16 +2112,11 @@ impl Runner {
         match found {
             Err(text) => Source::Inline(text),
             Ok(Err(())) => Source::BadSrc,
-            Ok(Ok(url)) => match prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front) {
-                Some(fetched) => self.wait_for(fetched, prefetched),
-                None if self.early => self.wait_for(Fetched::Coming(fetch_external(url)), prefetched),
-                None => {
-                    let t = Instant::now();
-                    let r = fetch(&url);
-                    self.report.fetch_time += t.elapsed();
-                    Source::External(url, r)
-                }
-            },
+            Ok(Ok(url)) => {
+                let fetched = prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front);
+                let fetched = fetched.unwrap_or_else(|| Fetched::Coming(fetch_external(url)));
+                self.wait_for(fetched, prefetched)
+            }
         }
     }
 
@@ -1856,11 +2138,13 @@ impl Runner {
             self.eval_hook(&format!("__scriptDone({}, false)", n.index()));
             return;
         }
+        let inline = matches!(source, Source::Inline(_));
         let (name, text) = match source {
             Source::BadSrc | Source::Module => unreachable!("handled above"),
             Source::Inline(t) => (self.host.borrow().base.as_ref().map_or_else(|| "inline".to_owned(), ToString::to_string), Ok(t)),
             Source::External(url, r) => (url.to_string(), r),
         };
+        let (line, column) = if inline { self.host.borrow().script_positions.get(&n).copied().unwrap_or((0, 0)) } else { (0, 0) };
         let external = text.is_ok() && self.host.borrow().doc.node(n).as_element().is_some_and(|e| e.attr("src").is_some());
         if external {
             self.host.borrow_mut().ignore_destructive_writes += 1;
@@ -1871,11 +2155,22 @@ impl Runner {
                 let deadline = self.deadline();
                 let t = Instant::now();
                 let w0 = self.net_wait.get();
-                let r = self.engine.eval(&text, &name, deadline);
+                let r = self.engine.eval_script(&text, &name, line, column, deadline);
                 self.report.scripts_run += 1;
-                if let Err(e) = r {
-                    let line = syntax_error_line(&e.0, &text);
-                    self.error(e.0 + &line);
+                match r {
+                    Err(e) => {
+                        let line = syntax_error_line(&e.0, &text);
+                        self.error(e.0 + &line);
+                    }
+                    // Reported to the page (and logged) as uncaught.
+                    Ok(Some(e)) => {
+                        if let Some(id) = extension_api::owner(self.host.borrow().ctx) {
+                            extension_api::record_error(&id, &format!("Uncaught {}", e.0));
+                        }
+                        self.host.borrow_mut().log_entry("error", &format!("Uncaught {}", e.0));
+                        self.report.errors.push(e.0);
+                    }
+                    Ok(None) => {}
                 }
                 // HTML §8.1.4.4 "clean up after running script": the
                 // microtask checkpoint runs before "execute the script
@@ -2010,8 +2305,8 @@ impl Runner {
                 return;
             }
             if self.live_clock.is_some() {
-                // After load, an inserted script's fetch never holds up
-                // the task: it runs once it has arrived (a later poll).
+                // After load (in an early load, always), an inserted
+                // script's fetch never holds up the task: it runs once it has arrived (a later poll).
                 for n in batch {
                     let (found, kind) = {
                         let h = self.host.borrow();
@@ -2069,7 +2364,7 @@ impl Runner {
         let deadline = self.deadline();
         let t = Instant::now();
         let w0 = self.net_wait.get();
-        let r = match self.engine.eval(code, "chrominos:hook", deadline) {
+        let r = match self.engine.eval_hook(code, deadline) {
             Ok(v) => v,
             Err(e) => {
                 self.error(e.0);
@@ -2137,6 +2432,11 @@ impl Runner {
     /// §8.1.7.3): `resize` and `scroll` events for what the embedder
     /// changed since the last task (a resized window, a scroll).
     fn viewport_steps(&mut self) {
+        let frames = self.host.borrow_mut().take_frame_scroll_events();
+        if !frames.is_empty() {
+            let ids = frames.iter().map(|n| n.index().to_string()).collect::<Vec<_>>().join(",");
+            self.eval_hook(&format!("__framesScrolled([{ids}])"));
+        }
         let Some((resized, scrolled, elements)) = self.host.borrow_mut().viewport_changes() else { return };
         let ids = elements.iter().map(|n| n.index().to_string()).collect::<Vec<_>>().join(",");
         self.eval_hook(&format!("__viewportSteps({resized}, {scrolled}, [{ids}])"));
@@ -2175,6 +2475,40 @@ impl Runner {
             std::thread::sleep((end - Instant::now()).min(Duration::from_millis(1)));
         }
         true
+    }
+
+    /// Before the window's `load`: while stylesheets a script inserted
+    /// (and the sheets they import) are still loading, the event waits
+    /// (HTML §4.2.4 "delay the load event"), and the event loop runs
+    /// meanwhile: virtual time follows the wall clock, so the timers
+    /// that come due while the sheets load run before `load`, as in
+    /// Chrome. The wait shares the load's network cap
+    /// ([`LOAD_NETWORK_WAIT`]); what is left then is taken at `load`.
+    fn await_delaying_sheets(&mut self) {
+        if self.live_clock.is_some() || self.eval_hook("__loadDelayed()") != HostValue::Bool(true) {
+            return;
+        }
+        let num = |v: HostValue| if let HostValue::Number(n) = v { Some(n) } else { None };
+        let v0 = num(self.eval_hook("__vnow()")).unwrap_or(0.0);
+        let t = Instant::now();
+        while self.load_net_waited + t.elapsed() < LOAD_NETWORK_WAIT && !self.out_of_time() {
+            let now = v0 + t.elapsed().as_secs_f64() * 1000.0;
+            self.eval_hook(&format!("__setNow({now})"));
+            self.pump_workers();
+            self.deliver_mail();
+            self.run_imports();
+            while self.report.timers_run < self.opts.max_timer_runs
+                && !self.out_of_time()
+                && self.eval_hook(&format!("__runNextTimer({now})")) == HostValue::Bool(true)
+            {
+                self.report.timers_run += 1;
+            }
+            if self.eval_hook("__loadDelayed()") != HostValue::Bool(true) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.load_net_waited += t.elapsed();
     }
 
     fn run_timers_until(&mut self, limit: f64) {
@@ -3009,6 +3343,62 @@ document.getElementById('o').textContent = out.join(' | ');
         );
     }
 
+    /// No snapshot comes from mid-parse: the window shows the whole
+    /// document parsed without scripts first, and a snapshot taken while
+    /// the parser waited at a script in the head blanked it (liliputing.com
+    /// and google.com went blank, then came back, in a second tab).
+    #[test]
+    fn the_load_reports_no_half_parsed_document() {
+        for incremental in [false, true] {
+            half_parsed_case(incremental);
+        }
+    }
+
+    fn half_parsed_case(incremental: bool) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { continue };
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let body = "window.n = (window.n || 0) + 1; \
+                    if (window.n == 2) document.body.append(Object.assign(document.createElement('p'), { id: 'late' }));";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let html = format!(
+            "<head><script src='http://{addr}/head.js'></script><script>window.h = 1</script></head>\
+             <body><p id='content'>x</p><script>document.body.append(Object.assign(document.createElement('script'), \
+             {{ src: 'http://{addr}/late.js' }}));</script>"
+        );
+        let mut doc = chrominos_html::parse_with_scripting(&html, true);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let has =
+            |d: &Document, id: &str| d.descendants(d.root()).any(|n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id)));
+        let opts = ScriptOptions {
+            progress: Some(Progress(std::sync::Arc::new(move |d: Document| log.lock().unwrap().push((has(&d, "content"), has(&d, "late")))))),
+            source: incremental.then(|| std::sync::Arc::from(html.as_str())),
+            ..ScriptOptions::default()
+        };
+        let r = run_scripts(&mut doc, Some(&Url::parse(&format!("http://{addr}/")).unwrap()), &opts);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(has(&doc, "late"), "both scripts ran");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|(content, _)| *content), "a snapshot without the body (incremental {incremental}): {seen:?}");
+        assert!(seen.contains(&(true, false)), "the parsed document, while the late script loads (incremental {incremental}): {seen:?}");
+    }
+
     /// While a load waits for a script another script inserted, the
     /// embedder receives the document built so far, to paint (the window
     /// showed only the pre-script document until Taobao's 25 s load ended).
@@ -3123,7 +3513,10 @@ document.getElementById('o').textContent = out.join(' | ');
             assert!(r.errors.is_empty(), "{:?}", r.errors);
             assert_eq!(output(&doc), "undefined,,,false", "{web}");
         }
-        let (doc, _) = run_at("<body><script>try { history.replaceState(null, '', 'chrominos://settings/'); } catch (e) {} document.body.append(typeof chrominos)</script>", "https://example.test/");
+        let (doc, _) = run_at(
+            "<body><script>try { history.replaceState(null, '', 'chrominos://settings/'); } catch (e) {} document.body.append(typeof chrominos)</script>",
+            "https://example.test/",
+        );
         assert_eq!(output(&doc), "undefined");
     }
 
@@ -3437,9 +3830,12 @@ document.getElementById('o').textContent = out.join(' | ');
             document.getElementById('out').textContent = out.join(' ');
           </script>");
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // A frame's window has its own platform functions (ADR-0070, V8);
+        // QuickJS gives it the page's as they were before its scripts ran.
+        let own_fetch = if same_origin_frames() { "false" } else { "true" };
         assert_eq!(
             doc.text_content(by_id(&doc, "out")),
-            "true true true true true true true true false true objectundefined true true [object Window] <html><head></head><body><div><b>x</b></div></body></html> about:blank about:blank 0  true"
+            format!("true true true true true true true true false true objectundefined true {own_fetch} [object Window] <html><head></head><body><div><b>x</b></div></body></html> about:blank about:blank 0  true")
         );
     }
 
@@ -3516,6 +3912,17 @@ document.getElementById('o').textContent = out.join(' | ');
             "inserted, then removed"
         );
         assert_eq!(layouts(&format!("const d = document.createElement('div'); d.append(a); {again}")), 2, "moved out of the document");
+        // Images: only one in the document changes the layout, when it
+        // arrives and when it is given up for another.
+        let svg = |w: u32| format!("data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%22{w}%22 height=%224%22/>");
+        let (one, two) = (svg(4), svg(8));
+        let load = |before: &str| {
+            layouts(&format!(
+                "const m = new Image(); {before} {again} let n = 0; m.onload = () => {{ {again} if (++n === 1) {{ m.src = '{two}'; {again} }} else document.title = 'done' + m.naturalWidth; }}; m.src = '{one}'; {again}"
+            ))
+        };
+        assert_eq!(load(""), 1, "an image outside the document");
+        assert!(load("document.body.append(m);") >= 4, "an image in the document");
     }
 
     /// A layout provider whose inputs change only when the test says so.
@@ -4178,4 +4585,3 @@ out();
         assert_eq!(output(&doc), "RangeError|after");
     }
 }
-

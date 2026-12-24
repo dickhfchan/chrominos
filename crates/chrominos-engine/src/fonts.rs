@@ -90,7 +90,7 @@ fn load_url(url: &str) -> Option<FaceId> {
         return *hit;
     }
     let face =
-        Url::parse(url).ok().and_then(|u| chrominos_net::fetch(&u).ok()).and_then(|res| FontContext::global().load_web_font(&res.body));
+        Url::parse(url).ok().and_then(|u| chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Font, || chrominos_net::fetch(&u)).ok()).and_then(|res| FontContext::global().load_web_font(&res.body));
     if let Ok(mut c) = cache.lock() {
         c.insert(url.to_owned(), face);
     }
@@ -141,12 +141,12 @@ pub(crate) fn load_web_fonts(sheets: &[std::sync::Arc<Stylesheet>], env: &MediaE
         let handles: Vec<_> = rules
             .iter()
             .map(|rule| {
-                scope.spawn(move || {
+                scope.spawn(chrominos_net::observe::carry(move || {
                     rule.sources.iter().find_map(|src| match src {
                         FontFaceSource::Url { url, format } if worth_fetching(url, format.as_deref()) => load_url(url),
                         _ => None, // `local()` is not supported yet
                     })
-                })
+                }))
             })
             .collect();
         handles.into_iter().map(|h| h.join().ok().flatten()).collect()

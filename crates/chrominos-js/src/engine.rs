@@ -124,6 +124,30 @@ pub trait ScriptEngine {
     /// The uncaught exception, if any.
     fn eval(&mut self, source: &str, name: &str, deadline: std::time::Instant) -> Result<HostValue, ScriptError>;
 
+    /// Runs a classic script element's source, its text at `line` and
+    /// `column` (0-based) of the document named `name` (an external
+    /// script's are 0). `Ok(Some(error))`: it threw, and the error was
+    /// reported to the page as uncaught (HTML §8.1.4.6, `onerror` with the
+    /// place of the `throw`), which logged it; `Err`: it threw and was not
+    /// (an engine without the page's reporter, or the deadline).
+    ///
+    /// # Errors
+    /// The uncaught exception the page was not told of.
+    fn eval_script(&mut self, source: &str, name: &str, line: u32, column: u32, deadline: std::time::Instant) -> Result<Option<ScriptError>, ScriptError> {
+        let _ = (line, column);
+        self.eval(source, name, deadline).map(|_| None)
+    }
+
+    /// Runs one of the embedder's hooks: `code` is an expression calling a
+    /// function the prelude defined for the embedder, which page scripts
+    /// cannot see where the engine can hide it.
+    ///
+    /// # Errors
+    /// What the code throws, and interruption at the deadline.
+    fn eval_hook(&mut self, code: &str, deadline: std::time::Instant) -> Result<HostValue, ScriptError> {
+        self.eval(code, "chrominos:hook", deadline)
+    }
+
     /// Runs a classic script as DevTools' console does (ADR-0041): its
     /// `let`, `const` and `class` declarations stay in the global scope
     /// for later scripts, and its completion value, or the exception it

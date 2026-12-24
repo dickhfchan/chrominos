@@ -1,0 +1,20 @@
+setProperty keeps case | "--x-flexBasis: 110px;" | 110 | ["--x-flexBasis","--x-flexBasis","110px",""]
+attribute keeps case | "--x-flexBasis:110px" | 110 | ["--x-flexBasis","110px"]
+other property set after | "--x-flexBasis: 110px; color: red;" | 110 | 2
+cssText | "--x-flexBasis: 110px; color: red;" | 110 | "--x-flexBasis: 110px; color: red;"
+two cases are two properties | "--aB: 1; --ab: 2;" | 0 | [2,"1","2"]
+remove by exact case | "" | 0 | ["",1,"1",0]
+remove from nothing | null | 0 | ""
+empty on nothing | null | 0 | 0
+priority | "--aB: 1 !important; color: red !important;" | 0 | ["important","","important","red","red","",2]
+priority replaced | "color: blue;" | 0 | ["","blue"]
+remove returns the value | "" | 0 | "red"
+standard names any case | "color: red;" | 0 | ["red","color"]
+undefined and null | "--u: undefined;" | 0 | ["red","","undefined"]
+data URL | "background-image: url(\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"); color: red; top: 1px;" | 0 | [true,"url(\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\")","red"]
+unquoted data URL | "background-image: url(data:image/gif;base64,R0lGODlhAQABAAAAACw=); color: red" | 0 | ["red",2]
+comment | "/* a; b */ color: red; /* c: d */ top: 1px" | 0 | ["color","top"]
+string with semicolon | "--s: \"a;b\"; color: red;" | 0 | [2,"\"a;b\""]
+iterate | "--aB: 1; color: red;" | 0 | [["--aB","color"],["--aB","color"],"function",true,""]
+computed | null | 0 | ["1","","inline"]
+rule | null | 0 | [["--aB","color"],"--aB","1","","2","",3,".zz { --aB: 1; color: red; --cD: 2; }"]

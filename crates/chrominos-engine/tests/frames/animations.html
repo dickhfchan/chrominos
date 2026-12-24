@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<!-- Web Animations as feature detection and timing see them: the
+     interfaces `document.timeline` implies (Animation, KeyframeEffect,
+     Element.animate), their states, promises and events on the page's
+     clock. Effects are not drawn here; nothing below reads a style. -->
+<html><head><title></title></head><body><div id=a></div><div id=b></div><pre id=out></pre>
+<script>
+const out = [];
+const t = (k, fn) => { let v; try { v = fn(); } catch (e) { v = 'throws ' + e.name; } out.push(k + '=' + v); };
+const a = document.getElementById('a'), b = document.getElementById('b');
+t('types', () => [typeof Animation, typeof KeyframeEffect, typeof AnimationEffect, typeof AnimationPlaybackEvent, typeof DocumentTimeline, typeof AnimationTimeline].join(','));
+t('proto', () => [Object.getPrototypeOf(KeyframeEffect) === AnimationEffect, Object.getPrototypeOf(Animation.prototype) === EventTarget.prototype, Object.getPrototypeOf(DocumentTimeline) === AnimationTimeline].join(','));
+t('animate.toString', () => Element.prototype.animate.toString());
+const fin = a.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 100, id: 'one' });
+t('animate', () => [Object.prototype.toString.call(fin), fin.id, fin.playState, fin.timeline === document.timeline, fin.effect.target === a, fin.playbackRate].join(','));
+t('effect', () => { const e = fin.effect; return [e.constructor.name, e.getTiming().duration, e.getTiming().iterations, e.getTiming().fill, e.getKeyframes().length, e.getKeyframes()[1].computedOffset, e.getComputedTiming().endTime, e.getComputedTiming().activeDuration].join(','); });
+t('getAnimations', () => [a.getAnimations().length, b.getAnimations().length, document.getAnimations().length, a.getAnimations()[0] === fin].join(','));
+const events = [];
+fin.onfinish = (e) => events.push('onfinish:' + e.constructor.name + ':' + e.type + ':' + (e.currentTime === 100));
+fin.addEventListener('finish', () => events.push('listener'));
+fin.finished.then((x) => events.push('finished:' + (x === fin)));
+fin.ready.then((x) => events.push('ready:' + (x === fin)));
+const made = new Animation(new KeyframeEffect(b, { transform: ['none', 'translateX(10px)'] }, 50), document.timeline);
+t('constructed', () => [made.playState, made.currentTime, made.startTime, made.effect.getKeyframes().length, made.effect.getKeyframes()[0].transform].join(','));
+made.play();
+t('played', () => [made.playState, typeof made.currentTime].join(','));
+made.pause();
+t('paused', () => [made.playState, made.startTime, typeof made.currentTime].join(','));
+made.currentTime = 25;
+t('seek', () => [made.currentTime, made.effect.getComputedTiming().progress].join(','));
+made.finish();
+t('finish()', () => [made.playState, made.currentTime].join(','));
+const cancelled = b.animate({ opacity: [1, 0] }, 1000);
+let rejected = 'no';
+cancelled.finished.catch((e) => { rejected = e.name; });
+cancelled.oncancel = (e) => events.push('oncancel:' + e.type);
+cancelled.cancel();
+t('cancel', () => [cancelled.playState, cancelled.currentTime, cancelled.startTime].join(','));
+const forever = a.animate({ opacity: [0, 1] }, { duration: 10, iterations: Infinity });
+t('infinite.finish', () => { forever.finish(); return 'ok'; });
+t('infinite.state', () => forever.playState);
+forever.cancel();
+t('bad.duration', () => a.animate({}, { duration: -1 }));
+t('bad.iterations', () => a.animate({}, { duration: 1, iterations: -1 }));
+t('no.args', () => a.animate());
+t('event', () => { const e = new AnimationPlaybackEvent('finish', { currentTime: 5, timelineTime: 7 }); return [e.currentTime, e.timelineTime, e.bubbles].join(','); });
+setTimeout(() => {
+  t('after.state', () => [fin.playState, fin.currentTime].join(','));
+  t('after.getAnimations', () => [a.getAnimations().length, document.getAnimations().length].join(','));
+  t('events', () => events.join(' '));
+  t('rejected', () => rejected);
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+}, 400);
+</script></body></html>

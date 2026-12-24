@@ -1,0 +1,13 @@
+errors=Uncaught TypeError: in listener|http://H/errors.html|42|54|object ; Uncaught RangeError: in handler|http://H/errors.html|43|33|object ; Uncaught TypeError: Cannot read properties of null (reading 'f')|http://H/errors.html|44|56|object ; Uncaught Error: in microtask|http://H/errors.html|50|33|object ; Uncaught Error: in observer|http://H/errors.html|55|46|object ; Uncaught Error: made here|http://H/errors.html|38|7|object ; Uncaught a string|http://H/errors.html|47|27|string ; Uncaught [object Object]|http://H/errors.html|48|23|object ; Uncaught SyntaxError: Failed to execute 'querySelector' on 'Document': '[[' is not a valid selector.|http://H/errors.html|52|31|object ; Uncaught InvalidCharacterError: Failed to execute 'createElement' on 'Document': The tag name provided ('1x') is not a valid name.|http://H/errors.html|53|31|object ; Uncaught Error: from ext|http://H/errors-ext.js|5|3|object ; Uncaught Error: from ext|http://H/errors-ext.js|5|3|object ; Uncaught Error: reported|http://H/errors.html|62|36|object
+errors.early=Uncaught SyntaxError: ext top level|http://H/errors-ext.js|11|18|object ; Uncaught Error: top level|http://H/errors.html|17|17|object ; Uncaught SyntaxError: Unexpected token ';'|http://H/errors.html|21|9|object
+stack.listener=Error: in x / at HTMLDivElement.<anonymous> (http://H/errors.html:67:117) / at http://H/errors.html:67:149 / at t (http://H/errors.html:25:43) / at http://H/errors.html:67:3
+stack.timer=Error: timer / at named (http://H/errors.html:69:87)
+stack.api=SyntaxError: Failed to execute 'querySelector' on 'Document': '[[' is not a valid selector. / at http://H/errors.html:71:41 / at t (http://H/errors.html:25:43) / at http://H/errors.html:71:3
+stack.forEach=Error: fe / at http://H/errors.html:72:90 / at NodeList.forEach (<anonymous>) / at http://H/errors.html:72:70 / at t (http://H/errors.html:25:43) / at http://H/errors.html:72:3
+stack.ext=Error: ext stack / at inner (http://H/errors-ext.js:8:37) / at extError (http://H/errors-ext.js:8:63) / at http://H/errors.html:73:32 / at t (http://H/errors.html:25:43) / at http://H/errors.html:73:3
+stack.captured=Error / at http://H/errors.html:74:51 / at t (http://H/errors.html:25:43) / at http://H/errors.html:74:3
+stack.limit=2
+prepare=Error: prep | 4 | inY:http://H/errors.html:81:51:false:false | :http://H/errors.html:82:8:false:false | t:http://H/errors.html:25:43:false:false | :http://H/errors.html:77:3:false:false
+prepare.value=number,42
+prepare.read=true,false
+stack.desc=function,undefined,,false,true

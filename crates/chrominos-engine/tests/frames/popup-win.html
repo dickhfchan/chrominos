@@ -1,0 +1,7 @@
+<!DOCTYPE html><title>popup-win</title>
+<script>
+const n = new URLSearchParams(location.search).get('n');
+const say = (s) => { if (opener) opener.postMessage(s, '*'); else fetch('/report?n=' + n + '&said=' + encodeURIComponent(s)); };
+addEventListener('message', (e) => { if (e.data === 'ping') e.source.postMessage('pong n=' + n + ' source is opener=' + (e.source === opener), '*'); else say('unexpected ' + e.data); });
+say('hello n=' + n + ' name=' + name + ' opener=' + (opener !== null) + ' referrer=' + document.referrer.replace(/\d+\//, 'P/') + ' history=' + history.length + ' parent=' + (parent === window) + ' top=' + (top === window));
+</script>

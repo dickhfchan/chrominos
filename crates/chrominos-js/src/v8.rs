@@ -35,8 +35,10 @@ pub fn set_flags(flags: &str) {
 fn initialize() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        // V8 flags for tests and debugging (`--expose-gc` for the gc suite).
-        if let Some(flags) = FLAGS.get().cloned().or_else(|| std::env::var("CHROMINOS_V8_FLAGS").ok()) {
+        // V8's own flags (`--expose-gc`, `--trace-gc`, …): a debugging aid
+        // (`CHROMINOS_V8_FLAGS`) and for tests (`crate::set_v8_flags`).
+        let flags = crate::V8_FLAGS.get().cloned().or_else(|| std::env::var("CHROMINOS_V8_FLAGS").ok());
+        if let Some(flags) = flags {
             v8::V8::set_flags_from_string(&flags);
         }
         let platform = v8::new_default_platform(0, false).make_shared();
@@ -75,6 +77,9 @@ struct Shared {
     watch: Arc<Watch>,
     /// The realms made for blank frames, alive as long as the page.
     realms: RefCell<Vec<v8::Global<v8::Context>>>,
+    /// The realm the host was last told calls come from (ADR-0070): 0 is
+    /// the page's, others are same-origin frames' (`__bootRealm`).
+    host_realm: Cell<u32>,
     /// Promises rejected with no handler yet (HTML §8.1.7.3), with what
     /// to report if none is added by the end of the microtask checkpoint.
     rejections: RefCell<Vec<(v8::Global<v8::Promise>, String)>>,
@@ -86,6 +91,54 @@ struct Shared {
     /// `import()` calls not started yet: they start in `run_imports`, as
     /// the tasks their fetches would be.
     imports: RefCell<Vec<DynamicImport>>,
+    /// What each realm's prelude gave the embedder.
+    embedded: RefCell<Vec<Embedded>>,
+    /// The class of window objects, made with the page's context.
+    window_class: RefCell<Option<v8::Global<v8::FunctionTemplate>>>,
+}
+
+/// What a realm's prelude gives the embedder and no script can reach.
+struct Embedded {
+    context: v8::Global<v8::Context>,
+    /// `__setStackFormatter`'s: V8's stack trace callback calls it for the
+    /// realm's errors, and the reporter of uncaught errors, for scripts
+    /// the embedder runs (`eval_script`).
+    formatter: Option<v8::Global<v8::Function>>,
+    reporter: Option<v8::Global<v8::Function>>,
+    /// `__setHooks`': the functions `eval_hook` code calls by name, and
+    /// the windows of the child frames by index (`window[0]`).
+    hooks: Option<v8::Global<v8::Object>>,
+    frames: Option<v8::Global<v8::Function>>,
+}
+
+impl Shared {
+    /// Changes what realm `context` gave the embedder.
+    fn embed(&self, scope: &mut v8::PinScope<'_, '_>, set: impl FnOnce(&mut Embedded)) {
+        let context = scope.get_current_context();
+        let mut all = self.embedded.borrow_mut();
+        let i = all.iter().position(|e| v8::Local::new(scope, &e.context) == context).unwrap_or_else(|| {
+            all.push(Embedded { context: v8::Global::new(scope, context), formatter: None, reporter: None, hooks: None, frames: None });
+            all.len() - 1
+        });
+        set(&mut all[i]);
+    }
+
+    /// One of the things realm `context` gave the embedder.
+    fn embedded<'s, T>(
+        &self,
+        scope: &v8::PinScope<'s, '_>,
+        context: v8::Local<'_, v8::Context>,
+        get: impl FnOnce(&Embedded) -> Option<&v8::Global<T>>,
+    ) -> Option<v8::Local<'s, T>> {
+        let all = self.embedded.borrow();
+        let found = all.iter().find(|e| v8::Local::new(scope, &e.context) == context)?;
+        get(found).map(|v| v8::Local::new(scope, v))
+    }
+
+    /// Forgets a realm that is gone, so that its context can be too.
+    fn unembed(&self, scope: &v8::PinScope<'_, '_>, context: v8::Local<'_, v8::Context>) {
+        self.embedded.borrow_mut().retain(|e| v8::Local::new(scope, &e.context) != context);
+    }
 }
 
 /// HTML §8.1.5 "module map": modules by URL (`json:` before the URL of a
@@ -126,11 +179,13 @@ pub struct V8 {
 }
 
 impl V8 {
-    /// Creates an isolate with a watchdog for the script deadline.
+    /// Creates an isolate with a watchdog for the script deadline. Its
+    /// global object is a window (see `window_class`) or, for a worker, a
+    /// plain one.
     ///
     /// # Errors
     /// If the watchdog thread cannot be started.
-    pub fn new() -> Result<Self, ScriptError> {
+    pub fn new(window: bool) -> Result<Self, ScriptError> {
         initialize();
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         // Microtasks run when `run_jobs` says so, as the event loop's
@@ -139,22 +194,33 @@ impl V8 {
         isolate.set_promise_reject_callback(on_rejection);
         isolate.set_host_import_module_dynamically_callback(import_dynamically);
         isolate.set_host_initialize_import_meta_object_callback(init_import_meta);
+        // Error stacks leave out the prelude's frames (see `prepare_stack`).
+        isolate.set_prepare_stack_trace_callback(prepare_stack);
         let watch = Arc::new(Watch { base: Instant::now(), deadline: AtomicU64::new(u64::MAX), running: Mutex::new(false), stop: AtomicBool::new(false) });
         let shared = Rc::new(Shared {
             host: RefCell::new(None),
             deadline: Rc::new(Cell::new(Instant::now())),
             watch: Arc::clone(&watch),
             realms: RefCell::default(),
+            host_realm: Cell::new(0),
             rejections: RefCell::default(),
             modules: RefCell::default(),
             module_host: RefCell::new(None),
             fetch_failed: RefCell::new(None),
             imports: RefCell::default(),
+            embedded: RefCell::default(),
+            window_class: RefCell::default(),
         });
         isolate.set_slot(Rc::clone(&shared));
         let context = {
             v8::scope!(let scope, &mut isolate);
-            let context = v8::Context::new(scope, v8::ContextOptions::default());
+            let mut options = v8::ContextOptions::default();
+            if window {
+                let class = window_class(scope);
+                options.global_template = Some(class.instance_template(scope));
+                *shared.window_class.borrow_mut() = Some(v8::Global::new(scope, class));
+            }
+            let context = v8::Context::new(scope, options);
             v8::Global::new(scope, context)
         };
         // The interpreter cannot be polled as QuickJS's is: a thread
@@ -197,6 +263,12 @@ impl V8 {
             let scope = &mut v8::ContextScope::new(scope, context);
             f(scope)
         };
+        // The embedder reads the host's fields as the page's own.
+        if self.shared.host_realm.replace(0) != 0
+            && let Some(host) = self.shared.host.borrow_mut().as_mut()
+        {
+            host("realmEnter", &[HostValue::Number(0.0)]);
+        }
         let mut running = watch.running.lock().unwrap_or_else(PoisonError::into_inner);
         *running = false;
         let terminated = self.isolate.is_execution_terminating();
@@ -241,6 +313,8 @@ impl Drop for V8 {
         self.shared.rejections.borrow_mut().clear();
         *self.shared.modules.borrow_mut() = ModuleMap::default();
         self.shared.imports.borrow_mut().clear();
+        self.shared.embedded.borrow_mut().clear();
+        *self.shared.window_class.borrow_mut() = None;
         *self.shared.module_host.borrow_mut() = None;
         *self.shared.host.borrow_mut() = None;
     }
@@ -251,11 +325,7 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
-                let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
-                global.set(scope, key.into(), function.into());
-            }
-            Ok(())
+            if install_natives(scope, global, 0) { Ok(()) } else { Err(ScriptError("out of memory".into())) }
         });
         if let Err(e) = installed {
             eprintln!("[js] cannot install the host function: {e}");
@@ -273,6 +343,65 @@ impl ScriptEngine for V8 {
                 Some(value) => Ok(to_host(tc, value)),
                 None => Err(caught(tc)),
             }
+        })
+    }
+
+    fn eval_hook(&mut self, code: &str, deadline: Instant) -> Result<HostValue, ScriptError> {
+        let shared = Rc::clone(&self.shared);
+        self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            let context = tc.get_current_context();
+            let (Some(source), Some(resource)) = (v8::String::new(tc, &format!("return ({code}\n)")), v8::String::new(tc, "chrominos:hook")) else {
+                return Err(ScriptError("RangeError: script too large".into()));
+            };
+            let origin = v8::ScriptOrigin::new(tc, resource.into(), 0, 0, false, 0, None, false, false, false, None);
+            let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+            let hooks: Vec<_> = shared.embedded(tc, context, |e| e.hooks.as_ref()).into_iter().collect();
+            let (options, reason) = (v8::script_compiler::CompileOptions::NoCompileOptions, v8::script_compiler::NoCacheReason::NoReason);
+            let receiver = context.global(tc).into();
+            let value = v8::script_compiler::compile_function(tc, &mut source, &[], &hooks, options, reason).and_then(|f| f.call(tc, receiver, &[]));
+            match value {
+                Some(value) => Ok(to_host(tc, value)),
+                None => Err(caught(tc)),
+            }
+        })
+    }
+
+    fn eval_script(&mut self, source: &str, name: &str, line: u32, column: u32, deadline: Instant) -> Result<Option<ScriptError>, ScriptError> {
+        let shared = Rc::clone(&self.shared);
+        self.run(deadline, |scope| {
+            v8::tc_scope!(let tc, scope);
+            let (Some(code), Some(resource)) = (v8::String::new(tc, source), v8::String::new(tc, name)) else {
+                return Err(ScriptError("RangeError: script too large".into()));
+            };
+            let (line, column) = (i32::try_from(line).unwrap_or(0), i32::try_from(column).unwrap_or(0));
+            let origin = v8::ScriptOrigin::new(tc, resource.into(), line, column, false, 0, None, false, false, false, None);
+            if v8::Script::compile(tc, code, Some(&origin)).and_then(|script| script.run(tc)).is_some() {
+                return Ok(None);
+            }
+            let error = caught(tc);
+            if tc.has_terminated() || !tc.can_continue() {
+                return Err(error);
+            }
+            // HTML §8.1.4.6 "report an exception", where it was thrown.
+            let exception = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            let place = thrown_at(tc);
+            tc.reset();
+            let context = tc.get_current_context();
+            let report = shared.embedded(tc, context, |e| e.reporter.as_ref());
+            let Some(report) = report else { return Err(error) };
+            let (file, line, column) = place.unwrap_or_default();
+            #[allow(clippy::cast_precision_loss)]
+            let args = [
+                exception,
+                v8::String::new(tc, &file).map_or_else(|| v8::undefined(tc).into(), Into::into),
+                v8::Number::new(tc, line as f64).into(),
+                v8::Number::new(tc, column as f64).into(),
+            ];
+            let recv = v8::undefined(tc).into();
+            report.call(tc, recv, &args);
+            tc.reset();
+            Ok(Some(error))
         })
     }
 
@@ -374,13 +503,36 @@ impl ScriptEngine for V8 {
             if tc.has_caught() && !tc.has_terminated() {
                 errors.push(caught(tc));
             }
+            // Rejections nobody handled by the end of the microtask
+            // checkpoint: `unhandledrejection` at the window of the
+            // promise's realm (HTML §8.1.7.4), a frame's own (ADR-0070);
+            // what no listener canceled goes to the console (Chrome's
+            // "Uncaught (in promise)").
+            for _ in 0..4 {
+                let pending = std::mem::take(&mut *shared.rejections.borrow_mut());
+                if pending.is_empty() {
+                    break;
+                }
+                for (promise, msg) in pending {
+                    if !notify_rejection(tc, &promise, &msg) {
+                        errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
+                    }
+                    if tc.has_terminated() {
+                        return Ok(());
+                    }
+                    tc.reset();
+                }
+                tc.perform_microtask_checkpoint();
+                if tc.has_caught() && !tc.has_terminated() {
+                    errors.push(caught(tc));
+                    tc.reset();
+                }
+            }
             Ok(())
         });
         if let Err(e) = ran {
             errors.push(e);
         }
-        // Rejections nobody handled by the end of the microtask checkpoint
-        // (Chrome's console: "Uncaught (in promise)").
         for (_, msg) in shared.rejections.borrow_mut().drain(..) {
             errors.push(ScriptError(format!("(in promise) {}", msg.strip_prefix("Uncaught ").unwrap_or(&msg))));
         }
@@ -439,6 +591,35 @@ impl ScriptEngine for V8 {
     }
 }
 
+/// Puts the natives the prelude takes into `global`: `__host` bound to
+/// realm `realm` (0 for the page's own), and the realm makers.
+fn install_natives(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<'_, v8::Object>, realm: u32) -> bool {
+    let data = v8::Integer::new_from_unsigned(scope, realm);
+    let host = v8::Function::builder(host_call).data(data.into()).build(scope);
+    let natives = [
+        ("__host", host),
+        ("__newRealm", v8::Function::new(scope, new_realm)),
+        ("__realmRun", v8::Function::new(scope, realm_run)),
+        ("__bootRealm", v8::Function::new(scope, boot_realm)),
+        ("__realmCall", v8::Function::new(scope, realm_call)),
+        ("__realmModule", v8::Function::new(scope, realm_module)),
+        ("__dropRealm", v8::Function::new(scope, drop_realm)),
+        ("__incumbent", v8::Function::new(scope, incumbent)),
+        ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)),
+        ("__newNamedProperties", v8::Function::new(scope, new_named_properties)),
+        ("__callCatching", v8::Function::new(scope, call_catching)),
+        ("__withIncumbent", v8::Function::new(scope, with_incumbent)),
+        ("__setStackFormatter", v8::Function::new(scope, set_stack_formatter)),
+        ("__setHooks", v8::Function::new(scope, set_hooks)),
+        ("__lazyProperty", v8::Function::new(scope, lazy_property)),
+    ];
+    for (name, function) in natives {
+        let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return false };
+        global.set(scope, key.into(), function.into());
+    }
+    true
+}
+
 /// `__host(op, ...args)`.
 ///
 /// A call made after the running script's deadline terminates it, as the
@@ -449,6 +630,15 @@ fn host_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     if Instant::now() > shared.deadline.get() {
         scope.terminate_execution();
         return;
+    }
+    // The realm the calling `__host` belongs to (ADR-0070): the host
+    // swaps in that realm's document and URL when it changes.
+    let realm = args.data().uint32_value(scope).unwrap_or(0);
+    if shared.host_realm.get() != realm {
+        shared.host_realm.set(realm);
+        if let Some(host) = shared.host.borrow_mut().as_mut() {
+            host("realmEnter", &[HostValue::Number(f64::from(realm))]);
+        }
     }
     let op = args.get(0).to_rust_string_lossy(scope);
     let values: Vec<HostValue> = (1..args.length()).map(|i| to_host(scope, args.get(i))).collect();
@@ -466,22 +656,52 @@ fn host_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     rv.set(from_host(scope, &result));
 }
 
-/// `__newRealm()`: the global object of a fresh realm that the page's
-/// scripts may reach into (HTML §7.3.1: a blank frame's window, with
-/// built-ins of its own), or undefined once the page has too many.
-fn new_realm(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+/// `__newRealm(reuse)`: the global object of a fresh realm that the
+/// page's scripts may reach into (HTML §7.3.1: a blank frame's window,
+/// with built-ins of its own), or undefined once the page has too many.
+///
+/// With `reuse`, the global object of a realm `__newRealm` made before (a
+/// frame's window whose document is being replaced), the new realm keeps
+/// that object: its old realm is detached from it and the new one gets
+/// it, so the frame's `WindowProxy` stays the same object across its
+/// documents, as HTML §7.2.3 has it (`contentWindow`, `frames[i]` and
+/// references script kept see the new document's window).
+fn new_realm(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
     let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
-    if shared.realms.borrow().len() >= MAX_REALMS {
+    let reuse = args.get(0);
+    let old = (reuse.is_object()).then(|| {
+        let realms = shared.realms.borrow();
+        realms.iter().position(|r| v8::Local::new(scope, r).global(scope).strict_equals(reuse))
+    });
+    let old = old.flatten();
+    if old.is_none() && shared.realms.borrow().len() >= MAX_REALMS {
         return;
     }
     let token = scope.get_current_context().get_security_token(scope);
-    let realm = v8::Context::new(scope, v8::ContextOptions::default());
+    let mut options = v8::ContextOptions::default();
+    if args.get(1).is_true()
+        && let Some(class) = shared.window_class.borrow().as_ref()
+    {
+        options.global_template = Some(v8::Local::new(scope, class).instance_template(scope));
+    }
+    if let Some(i) = old {
+        let context = v8::Local::new(scope, &shared.realms.borrow()[i]);
+        shared.unembed(scope, context);
+        context.detach_global();
+        // Detaching gives the old realm a security token of its own; its
+        // code (a closure a page kept, a listener) is still the page's
+        // origin and reaches the window as before.
+        context.set_security_token(token);
+        shared.realms.borrow_mut().remove(i);
+        options.global_object = Some(reuse);
+    }
+    let realm = v8::Context::new(scope, options);
     realm.set_security_token(token);
     shared.realms.borrow_mut().push(v8::Global::new(scope, realm));
     rv.set(realm.global(scope).into());
 }
 
-/// `__realmRun(global, source, name)`: runs `source` as a classic script
+/// `__realmRun(global, source, name, line, column, box)`: runs `source` as a classic script
 /// in the realm whose global object is `global` (one `__newRealm` made),
 /// so its top-level `let`, `const` and `class` declarations stay for the
 /// realm's later scripts, as across `<script>` elements: an extension's
@@ -492,11 +712,325 @@ fn realm_run(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     let target = args.get(0);
     let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
     let (Some(realm), Some(code), Some(name)) = (realm, args.get(1).to_string(scope), args.get(2).to_string(scope)) else { return };
+    // An inline script's place in its document: its errors' lines and
+    // columns are the document's.
+    let line = args.get(3).int32_value(scope).unwrap_or(0);
+    let column = args.get(4).int32_value(scope).unwrap_or(0);
+    let out = v8::Local::<v8::Object>::try_from(args.get(5)).ok();
     let scope = &mut v8::ContextScope::new(scope, realm);
-    let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, false, None);
-    if let Some(value) = v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)) {
+    let origin = v8::ScriptOrigin::new(scope, name.into(), line, column, false, 0, None, false, false, false, None);
+    let Some(out) = out else {
+        if let Some(value) = v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)) {
+            rv.set(value);
+        }
+        return;
+    };
+    // With `box`, what it throws is caught there, as `__callCatching` does.
+    v8::tc_scope!(let tc, scope);
+    match v8::Script::compile(tc, code, Some(&origin)).and_then(|script| script.run(tc)) {
+        Some(value) => rv.set(value),
+        None => catch_into(tc, out),
+    }
+}
+
+/// `__realmModule(global, source, url)`: runs a module script in the
+/// realm whose global object is `global` (a frame's window, ADR-0070):
+/// `source` for an inline one (`null` to fetch `url`). Returns the
+/// promise of its evaluation, or `false` when it could not be fetched; a
+/// parse or link error rejects the promise.
+fn realm_module(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let Some(realm) = realm else { return };
+    let source = (!args.get(1).is_null_or_undefined()).then(|| args.get(1).to_rust_string_lossy(scope));
+    let url = args.get(2).to_rust_string_lossy(scope);
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    v8::tc_scope!(let tc, scope);
+    *shared.fetch_failed.borrow_mut() = None;
+    let module = match source.as_deref() {
+        Some(text) => compile_module(tc, &shared, &url, text),
+        None => match load_module(tc, &shared, &url, false) {
+            Ok(m) => Some(m),
+            Err(LoadError::Fetch(_)) => {
+                rv.set(v8::Boolean::new(tc, false).into());
+                return;
+            }
+            Err(LoadError::Thrown) => None,
+        },
+    };
+    let promise = match module {
+        Some(m) if m.get_status() == v8::ModuleStatus::Errored => {
+            let e = m.get_exception();
+            tc.throw_exception(e);
+            None
+        }
+        Some(m) => m.instantiate_module(tc, resolve_module).filter(|ok| *ok).and_then(|_| m.evaluate(tc)),
+        None => None,
+    };
+    if shared.fetch_failed.borrow_mut().take().is_some() {
+        tc.reset();
+        rv.set(v8::Boolean::new(tc, false).into());
+        return;
+    }
+    let promise = match promise {
+        Some(p) => p,
+        None if tc.has_terminated() => return,
+        None => {
+            let e = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            tc.reset();
+            let Some(r) = v8::PromiseResolver::new(tc) else { return };
+            r.reject(tc, e);
+            r.get_promise(tc).into()
+        }
+    };
+    rv.set(promise);
+}
+
+/// `__bootRealm(global, key, world)`: makes the realm whose global object
+/// is `global` (one `__newRealm` made) a window of its own (ADR-0070):
+/// its natives, its `__host` bound to the host's realm `key`, `__world`
+/// set to `world` (what the realms of the page share), then the Intl stub
+/// and the prelude run in it. Returns true; an exception propagates.
+fn boot_realm(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let Some(realm) = realm else { return };
+    let key = args.get(1).uint32_value(scope).unwrap_or(0);
+    let world = args.get(2);
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    let global = realm.global(scope);
+    if !install_natives(scope, global, key) {
+        return;
+    }
+    let Some(name) = v8::String::new(scope, "__world") else { return };
+    global.set(scope, name.into(), world);
+    for (source, name) in [(crate::INTL_STUB, "chrominos:intl-stub.js"), (crate::PRELUDE, "chrominos:prelude.js")] {
+        let (Some(code), Some(name)) = (v8::String::new(scope, source), v8::String::new(scope, name)) else { return };
+        let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, false, None);
+        if v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)).is_none() {
+            return;
+        }
+    }
+    rv.set(v8::Boolean::new(scope, true).into());
+}
+
+/// `__realmCall(global, f, ...args)`: calls `f` with the realm whose
+/// global object is `global` entered, as the embedder enters a window's
+/// realm to run its tasks (a frame's timers, ADR-0070). Returns what `f`
+/// returns; an exception propagates.
+fn realm_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let realm = shared.realms.borrow().iter().map(|r| v8::Local::new(scope, r)).find(|c| c.global(scope).strict_equals(target));
+    let (Some(realm), Ok(f)) = (realm, v8::Local::<v8::Function>::try_from(args.get(1))) else { return };
+    let rest: Vec<v8::Local<'_, v8::Value>> = (2..args.length()).map(|i| args.get(i)).collect();
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    let recv = v8::undefined(scope).into();
+    if let Some(v) = f.call(scope, recv, &rest) {
+        rv.set(v);
+    }
+}
+
+/// `__callCatching(f, this, args, box)`: calls `f` as `this` with the
+/// array `args` and returns what it returns. What it throws is caught and
+/// put in `box` (`threw`, `error`, and where V8's message has the throw:
+/// `file`, `line`, `column`), so that an uncaught error a callback threw
+/// is reported with the place of its `throw` (HTML §8.1.4.6 "report an
+/// exception": `ErrorEvent`'s `filename`, `lineno` and `colno`), not where
+/// the `Error` was made. A terminated run stays terminated.
+fn call_catching(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let (Ok(f), Ok(out)) = (v8::Local::<v8::Function>::try_from(args.get(0)), v8::Local::<v8::Object>::try_from(args.get(3))) else { return };
+    let recv = args.get(1);
+    let list: Vec<v8::Local<'_, v8::Value>> = match v8::Local::<v8::Array>::try_from(args.get(2)) {
+        Ok(a) => (0..a.length()).filter_map(|i| a.get_index(scope, i)).collect(),
+        Err(_) => Vec::new(),
+    };
+    v8::tc_scope!(let tc, scope);
+    if let Some(v) = f.call(tc, recv, &list) {
+        rv.set(v);
+        return;
+    }
+    catch_into(tc, out);
+}
+
+/// What a `TryCatch` caught, into `out` as `__callCatching` puts it; a
+/// termination is thrown on.
+fn catch_into(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>, out: v8::Local<'_, v8::Object>) {
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return;
+    }
+    let error = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+    let place = thrown_at(tc);
+    tc.reset();
+    let set = |tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>, k: &str, v: v8::Local<'_, v8::Value>| {
+        if let Some(key) = v8::String::new(tc, k) {
+            out.set(tc, key.into(), v);
+        }
+    };
+    let yes = v8::Boolean::new(tc, true).into();
+    set(tc, "threw", yes);
+    set(tc, "error", error);
+    if let Some((file, line, column)) = place {
+        let file = v8::String::new(tc, &file).map_or_else(|| v8::undefined(tc).into(), Into::into);
+        set(tc, "file", file);
+        #[allow(clippy::cast_precision_loss)]
+        let (line, column) = (v8::Number::new(tc, line as f64).into(), v8::Number::new(tc, column as f64).into());
+        set(tc, "line", line);
+        set(tc, "column", column);
+    }
+}
+
+/// Where the exception a `TryCatch` holds was thrown, from V8's message:
+/// the script's name (empty for code `eval` ran), its line and column
+/// (1-based).
+fn thrown_at(tc: &v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> Option<(String, usize, usize)> {
+    tc.message().map(|m| {
+        let file = m.get_script_resource_name(tc).filter(|n| n.is_string()).map(|n| n.to_rust_string_lossy(tc)).unwrap_or_default();
+        (file, m.get_line_number(tc).unwrap_or(0), m.get_start_column() + 1)
+    })
+}
+
+/// `__withIncumbent(f, name, length)`: a native function `name` that
+/// calls `f(incumbent, ...args)` on its receiver, `incumbent` being the
+/// global object of the realm of the script that called it (HTML §8.1.4.4
+/// "incumbent settings object"; V8's incumbent context is the caller's
+/// when the callee is native code): `postMessage`'s `source` is the
+/// caller's window, also when a page's code calls another window's.
+fn with_incumbent(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Ok(f) = v8::Local::<v8::Function>::try_from(args.get(0)) else { return };
+    let name = args.get(1).to_string(scope);
+    let length = args.get(2).int32_value(scope).unwrap_or(0);
+    let Some(native) = v8::Function::builder(incumbent_call).data(f.into()).length(length).build(scope) else { return };
+    if let Some(name) = name {
+        native.set_name(name);
+    }
+    rv.set(native.into());
+}
+
+/// A function `__withIncumbent` made, called.
+fn incumbent_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Ok(f) = v8::Local::<v8::Function>::try_from(args.data()) else { return };
+    let incumbent = incumbent_context(scope).unwrap_or_else(|| scope.get_current_context());
+    let mut list = vec![incumbent.global(scope).into()];
+    list.extend((0..args.length()).map(|i| args.get(i)));
+    if let Some(v) = f.call(scope, args.this().into(), &list) {
+        rv.set(v);
+    }
+}
+
+/// `v8::Isolate::GetIncumbentContext()`, which the crate does not wrap:
+/// the C++ method is called by its symbol, as `new_html_dda` does. A
+/// `Local` is one pointer to its handle, returned in a register.
+#[allow(unsafe_code)]
+fn incumbent_context<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Context>> {
+    unsafe extern "C" {
+        /// `v8::Local<v8::Context> v8::Isolate::GetIncumbentContext()`.
+        #[link_name = "_ZN2v87Isolate19GetIncumbentContextEv"]
+        fn get_incumbent_context(this: *mut std::ffi::c_void) -> *const v8::Context;
+    }
+    // SAFETY: `UnsafeRawIsolatePtr` is a transparent `*mut` to the C++
+    // isolate, the method's `this`; the handle it returns is made in the
+    // current handle scope, which `'s` is.
+    unsafe {
+        let isolate: *mut std::ffi::c_void = std::mem::transmute(scope.as_raw_isolate_ptr());
+        let ptr = get_incumbent_context(isolate);
+        std::ptr::NonNull::new(ptr.cast_mut()).map(|nn| std::mem::transmute::<std::ptr::NonNull<v8::Context>, v8::Local<'s, v8::Context>>(nn))
+    }
+}
+
+/// `__setStackFormatter(f, report)`: the current realm's errors get their
+/// `stack` from `f(error, callSites)` (see `prepare_stack`), and what a
+/// script the embedder runs in it throws goes to `report(error, file,
+/// line, column)` (see `eval_script`).
+fn set_stack_formatter(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, _rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let Ok(f) = v8::Local::<v8::Function>::try_from(args.get(0)) else { return };
+    let report = v8::Local::<v8::Function>::try_from(args.get(1)).ok().map(|r| v8::Global::new(scope, r));
+    let f = v8::Global::new(scope, f);
+    shared.embed(scope, |e| {
+        e.formatter = Some(f);
+        e.reporter = report;
+    });
+}
+
+/// `__lazyProperty(object, name, enumerable, make)`: defines a data
+/// property whose value `make()` gives when it is first looked at, as
+/// Blink installs interface objects.
+fn lazy_property(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, _rv: v8::ReturnValue<'_>) {
+    let (Ok(object), Ok(name)) = (v8::Local::<v8::Object>::try_from(args.get(0)), v8::Local::<v8::Name>::try_from(args.get(1))) else { return };
+    let attributes = if args.get(2).is_true() { v8::PropertyAttribute::NONE } else { v8::PropertyAttribute::DONT_ENUM };
+    object.set_lazy_data_property_with_data(scope, name, make_lazy, args.get(3), attributes, v8::SideEffectType::HasSideEffect, v8::SideEffectType::HasSideEffect);
+}
+
+fn make_lazy<'s>(scope: &mut v8::PinScope<'s, '_>, _name: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) {
+    let Ok(make) = v8::Local::<v8::Function>::try_from(args.data()) else { return };
+    let receiver = v8::undefined(scope).into();
+    if let Some(value) = make.call(scope, receiver, &[]) {
         rv.set(value);
     }
+}
+
+/// `__setHooks(hooks, frames)`: the object whose functions the embedder
+/// calls in the current realm (`eval_hook`, `__rejection`), which no
+/// script can reach, and `frames(index)`, the window of a child frame, or
+/// the number of them when called with nothing (see `window_class`).
+fn set_hooks(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, _rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let hooks = v8::Local::<v8::Object>::try_from(args.get(0)).ok().map(|o| v8::Global::new(scope, o));
+    let frames = v8::Local::<v8::Function>::try_from(args.get(1)).ok().map(|f| v8::Global::new(scope, f));
+    shared.embed(scope, |e| {
+        e.hooks = hooks;
+        e.frames = frames;
+    });
+}
+
+/// V8's stack trace callback: an error's `stack` (and
+/// `Error.captureStackTrace`'s) from the formatter of the error's realm,
+/// which leaves out the call sites of Chrominos's own scripts (the
+/// prelude's, as Blink's bindings are native code with no frames of their
+/// own) and honours a page's `Error.prepareStackTrace`. A realm without
+/// one formats as V8 does.
+fn prepare_stack<'s>(scope: &mut v8::PinScope<'s, '_>, error: v8::Local<'s, v8::Value>, sites: v8::Local<'s, v8::Array>) -> v8::Local<'s, v8::Value> {
+    let context = scope.get_current_context();
+    let formatter = scope.get_slot::<Rc<Shared>>().cloned().and_then(|shared| shared.embedded(scope, context, |e| e.formatter.as_ref()));
+    if let Some(f) = formatter {
+        let recv = v8::undefined(scope).into();
+        if let Some(v) = f.call(scope, recv, &[error, sites.into()]) {
+            return v;
+        }
+    }
+    let mut text = error.to_string(scope).map_or_else(|| "<error>".to_owned(), |s| s.to_rust_string_lossy(scope));
+    for i in 0..sites.length() {
+        if let Some(site) = sites.get_index(scope, i).and_then(|s| s.to_string(scope)) {
+            text.push_str("\n    at ");
+            text.push_str(&site.to_rust_string_lossy(scope));
+        }
+    }
+    v8::String::new(scope, &text).map_or_else(|| v8::undefined(scope).into(), Into::into)
+}
+
+/// `__dropRealm(global)`: forgets the realm whose global object is
+/// `global` (a removed frame's window, ADR-0070), so it no longer counts
+/// against the page's limit; script that holds its objects keeps them.
+fn drop_realm(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, _rv: v8::ReturnValue<'_>) {
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return };
+    let target = args.get(0);
+    let mut realms = shared.realms.borrow_mut();
+    if let Some(i) = realms.iter().position(|r| v8::Local::new(scope, r).global(scope).strict_equals(target)) {
+        let context = realms.remove(i);
+        shared.unembed(scope, v8::Local::new(scope, &context));
+    }
+}
+
+/// `__incumbent()`: the global object of the realm whose script the
+/// embedder last entered (HTML's incumbent settings object, as near as
+/// V8's API gives it): a `postMessage` event's `source`.
+fn incumbent(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let context = scope.get_entered_or_microtask_context();
+    rv.set(context.global(scope).into());
 }
 
 /// `__newHTMLDDA(prototype, call)`: an object with the [[IsHTMLDDA]]
@@ -556,15 +1090,6 @@ fn new_named_properties(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCall
             .data(lookup.into())
             .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS),
     );
-    template.set_indexed_property_handler(
-        v8::IndexedPropertyHandlerConfiguration::new()
-            .getter(indexed_get)
-            .query(indexed_query)
-            .descriptor(indexed_descriptor)
-            .deleter(indexed_delete)
-            .definer(indexed_define)
-            .data(lookup.into()),
-    );
     template.set_immutable_proto();
     let (Some(tag), Some(name)) = (v8::String::new(scope, "WindowProperties"), v8::String::new(scope, "prototype")) else { return };
     let key = v8::Symbol::get_to_string_tag(scope);
@@ -583,11 +1108,6 @@ fn named_lookup<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Val
     let lookup = v8::Local::<v8::Function>::try_from(args.data()).ok()?;
     let receiver = v8::undefined(scope).into();
     lookup.call(scope, receiver, &[key]).filter(|v| !v.is_undefined())
-}
-
-/// An index as the property name `lookup` takes (child windows by index).
-fn index_key<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32) -> v8::Local<'s, v8::Value> {
-    v8::String::new(scope, &index.to_string()).map_or_else(|| v8::undefined(scope).into(), Into::into)
 }
 
 fn lookup_get<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
@@ -609,15 +1129,21 @@ fn lookup_query<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Val
     v8::Intercepted::kYes
 }
 
-fn lookup_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
-    let Some(value) = named_lookup(scope, key, args) else { return v8::Intercepted::kNo };
+/// A configurable data property's descriptor object.
+fn descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, value: v8::Local<'s, v8::Value>, writable: bool, enumerable: bool) -> Option<v8::Local<'s, v8::Object>> {
     let descriptor = v8::Object::new(scope);
-    let t: v8::Local<'_, v8::Value> = v8::Boolean::new(scope, true).into();
-    let f: v8::Local<'_, v8::Value> = v8::Boolean::new(scope, false).into();
-    for (k, v) in [("value", value), ("writable", t), ("enumerable", f), ("configurable", t)] {
-        let Some(k) = v8::String::new(scope, k) else { return v8::Intercepted::kNo };
+    let flag = |scope: &mut v8::PinScope<'s, '_>, b: bool| v8::Boolean::new(scope, b).into();
+    let (w, e, c) = (flag(scope, writable), flag(scope, enumerable), flag(scope, true));
+    for (k, v) in [("value", value), ("writable", w), ("enumerable", e), ("configurable", c)] {
+        let k = v8::String::new(scope, k)?;
         descriptor.set(scope, k.into(), v);
     }
+    Some(descriptor)
+}
+
+fn lookup_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Value>, args: &v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let Some(value) = named_lookup(scope, key, args) else { return v8::Intercepted::kNo };
+    let Some(descriptor) = descriptor(scope, value, true, false) else { return v8::Intercepted::kNo };
     rv.set(descriptor.into());
     v8::Intercepted::kYes
 }
@@ -659,25 +1185,115 @@ fn named_delete<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Nam
 fn named_define<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, _desc: &v8::PropertyDescriptor, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
     refuse_define(scope, key.into(), &args, rv)
 }
-fn indexed_get<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
-    let key = index_key(scope, index);
-    lookup_get(scope, key, &args, rv)
+/// The class of window objects, as Blink makes it: the prototype of an
+/// instance cannot be changed (Web IDL §3.7.1 "immutable prototype
+/// exotic object"), and child frames' windows are its own properties by
+/// index, before all others (HTML §7.2.3 `WindowProxy`'s internal
+/// methods), which script can neither set, define nor delete. Messages
+/// are Chrome's.
+fn window_class<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::FunctionTemplate> {
+    let class = v8::FunctionTemplate::new(scope, illegal_constructor);
+    if let Some(name) = v8::String::new(scope, "Window") {
+        class.set_class_name(name);
+    }
+    let template = class.instance_template(scope);
+    template.set_immutable_proto();
+    template.set_indexed_property_handler(
+        v8::IndexedPropertyHandlerConfiguration::new()
+            .getter(frame_get)
+            .setter(frame_set)
+            .query(frame_query)
+            .descriptor(frame_descriptor)
+            .deleter(frame_delete)
+            .enumerator(frame_enumerate)
+            .definer(frame_define),
+    );
+    class
 }
-fn indexed_query<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
-    let key = index_key(scope, index);
-    lookup_query(scope, key, &args, rv)
+
+fn illegal_constructor(scope: &mut v8::PinScope<'_, '_>, _args: v8::FunctionCallbackArguments<'_>, _rv: v8::ReturnValue<'_>) {
+    let error = type_error(scope, "Failed to construct 'Window': Illegal constructor");
+    scope.throw_exception(error);
 }
-fn indexed_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
-    let key = index_key(scope, index);
-    lookup_descriptor(scope, key, &args, rv)
+
+/// `frames(...args)` of the realm whose window `args.holder()` is.
+fn child_frame<'s>(scope: &mut v8::PinScope<'s, '_>, args: &v8::PropertyCallbackArguments<'s>, index: Option<u32>) -> Option<v8::Local<'s, v8::Value>> {
+    let shared = scope.get_slot::<Rc<Shared>>().cloned()?;
+    let context = args.holder().get_creation_context(scope)?;
+    let frames = shared.embedded(scope, context, |e| e.frames.as_ref())?;
+    let receiver = v8::undefined(scope).into();
+    let index = index.map(|i| v8::Integer::new_from_unsigned(scope, i).into());
+    frames.call(scope, receiver, index.as_slice()).filter(|v| !v.is_undefined())
 }
-fn indexed_delete<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
-    let key = index_key(scope, index);
-    lookup_delete(scope, key, &args, rv)
+
+fn frame_get<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let Some(frame) = child_frame(scope, &args, Some(index)) else { return v8::Intercepted::kNo };
+    rv.set(frame);
+    v8::Intercepted::kYes
 }
-fn indexed_define<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, _desc: &v8::PropertyDescriptor, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
-    let key = index_key(scope, index);
-    refuse_define(scope, key, &args, rv)
+
+fn frame_set<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    index: u32,
+    _value: v8::Local<'s, v8::Value>,
+    args: v8::PropertyCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'_, v8::Boolean>,
+) -> v8::Intercepted {
+    if args.should_throw_on_error() {
+        let error = type_error(scope, &format!("Failed to set an indexed property [{index}] on 'Window': Indexed property setter is not supported."));
+        scope.throw_exception(error);
+    }
+    v8::Intercepted::kYes
+}
+
+/// Read-only, enumerable and configurable.
+fn frame_query<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Integer>) -> v8::Intercepted {
+    if child_frame(scope, &args, Some(index)).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    rv.set_int32(1); // ReadOnly
+    v8::Intercepted::kYes
+}
+
+fn frame_descriptor<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) -> v8::Intercepted {
+    let Some(frame) = child_frame(scope, &args, Some(index)) else { return v8::Intercepted::kNo };
+    let Some(descriptor) = descriptor(scope, frame, false, true) else { return v8::Intercepted::kNo };
+    rv.set(descriptor.into());
+    v8::Intercepted::kYes
+}
+
+fn frame_delete<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Boolean>) -> v8::Intercepted {
+    if child_frame(scope, &args, Some(index)).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    if args.should_throw_on_error() {
+        let error = type_error(scope, &format!("Failed to delete an indexed property [{index}] on 'Window': Index property deleter is not supported."));
+        scope.throw_exception(error);
+        return v8::Intercepted::kYes;
+    }
+    rv.set_bool(false);
+    v8::Intercepted::kYes
+}
+
+fn frame_enumerate<'s>(scope: &mut v8::PinScope<'s, '_>, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Array>) {
+    let count = child_frame(scope, &args, None).and_then(|v| v.uint32_value(scope)).unwrap_or(0);
+    let indices: Vec<v8::Local<'_, v8::Value>> = (0..count).map(|i| v8::Integer::new_from_unsigned(scope, i).into()).collect();
+    rv.set(v8::Array::new_with_elements(scope, &indices));
+}
+
+/// As in Chrome, `Reflect.defineProperty` says it did.
+fn frame_define<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    index: u32,
+    _desc: &v8::PropertyDescriptor,
+    args: v8::PropertyCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'_, v8::Boolean>,
+) -> v8::Intercepted {
+    if args.should_throw_on_error() {
+        let error = type_error(scope, &format!("Failed to set an indexed property [{index}] on 'Window': Index property setter is not supported."));
+        scope.throw_exception(error);
+    }
+    v8::Intercepted::kYes
 }
 
 /// A call of `document.all(key)`: the function given to `__newHTMLDDA`.
@@ -688,6 +1304,25 @@ fn html_dda_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArg
     if let Some(result) = call.call(scope, receiver, &values) {
         rv.set(result);
     }
+}
+
+/// Calls `__rejection(promise, reason, text)` of the realm `promise` was
+/// made in (the prelude's hook: `unhandledrejection` at that window, as a
+/// task, and the console's line if no listener cancels it); returns
+/// whether the realm took the rejection.
+fn notify_rejection(scope: &mut v8::PinScope<'_, '_>, promise: &v8::Global<v8::Promise>, text: &str) -> bool {
+    let promise = v8::Local::new(scope, promise);
+    let Some(context) = promise.get_creation_context(scope) else { return false };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let global = context.global(scope);
+    let Some(shared) = scope.get_slot::<Rc<Shared>>().cloned() else { return false };
+    let Some(hooks) = shared.embedded(scope, context, |e| e.hooks.as_ref()) else { return false };
+    let Some(name) = v8::String::new(scope, "__rejection") else { return false };
+    let Some(hook) = hooks.get(scope, name.into()).and_then(|f| v8::Local::<v8::Function>::try_from(f).ok()) else { return false };
+    let reason = promise.result(scope);
+    let Some(text) = v8::String::new(scope, text) else { return false };
+    let receiver = global.into();
+    hook.call(scope, receiver, &[promise.into(), reason, text.into()]).is_some_and(|v| v.is_true())
 }
 
 /// V8 tells of a promise rejected with no handler, and of a handler added
@@ -752,7 +1387,10 @@ fn compile_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, 
 /// into it. A JSON module becomes a module whose default export is the
 /// parsed value.
 fn load_module<'s>(scope: &v8::PinScope<'s, '_>, shared: &Shared, url: &str, json: bool) -> Result<v8::Local<'s, v8::Module>, LoadError> {
-    let key = if json { format!("json:{url}") } else { url.to_owned() };
+    // Each realm has a module map of its own (HTML §8.1.5: a module map
+    // per global): its modules are its context's.
+    let context = scope.get_current_context().global(scope).get_identity_hash().get();
+    let key = if json { format!("{context}:json:{url}") } else { format!("{context}:{url}") };
     if let Some(m) = shared.modules.borrow().by_key.get(&key) {
         return Ok(v8::Local::new(scope, m));
     }

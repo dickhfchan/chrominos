@@ -83,6 +83,8 @@ pub enum PropertyId {
     BoxSizing,
     /// `overflow-anchor` (CSS Scroll Anchoring 1 §3).
     OverflowAnchor,
+    /// `object-fit` (CSS Images 3 §5.5).
+    ObjectFit,
     FontFamily,
     FontSize,
     FontWeight,
@@ -220,6 +222,25 @@ pub enum PropertyId {
     BreakAfter,
     /// `word-spacing` (CSS Text 3 §8.1).
     WordSpacing,
+    /// `text-indent` (inherited).
+    TextIndent,
+    /// `-webkit-line-clamp` (CSS Overflow 4 §5.2, the legacy form):
+    /// `none` or a positive integer.
+    WebkitLineClamp,
+    /// `-webkit-box-orient`: `horizontal` or `vertical` (`inline-axis` and
+    /// `block-axis` are their aliases).
+    WebkitBoxOrient,
+    /// `-webkit-box-direction`: `normal` or `reverse`.
+    WebkitBoxDirection,
+    /// `-webkit-box-pack`: `start`, `end`, `center` or `justify`.
+    WebkitBoxPack,
+    /// `-webkit-box-align`: `stretch`, `start`, `end`, `center` or
+    /// `baseline`.
+    WebkitBoxAlign,
+    /// `-webkit-box-flex`: a non-negative number.
+    WebkitBoxFlex,
+    /// `-webkit-box-ordinal-group`: a positive integer.
+    WebkitBoxOrdinalGroup,
     /// `letter-spacing` (CSS Text 3 §8.2).
     LetterSpacing,
     /// `content-visibility` (CSS Containment 2 §4): only whether it is
@@ -263,6 +284,7 @@ impl PropertyId {
                 | PropertyId::TextTransform
                 | PropertyId::FontVariantCaps
                 | PropertyId::WordSpacing
+                | PropertyId::TextIndent
                 | PropertyId::Orphans
                 | PropertyId::Widows
                 | PropertyId::LetterSpacing
@@ -361,6 +383,11 @@ pub enum Display {
     TableColumn,
     TableCaption,
     Contents,
+    /// `-webkit-box` (the 2009 flexbox draft, which Chrome lays out with
+    /// its flexbox code from the `-webkit-box-*` properties).
+    WebkitBox,
+    /// `-webkit-inline-box`.
+    WebkitInlineBox,
 }
 
 /// `border-*-style`.
@@ -1024,6 +1051,9 @@ pub enum PropertyValue {
     BoxSizing(BoxSizing),
     /// `overflow-anchor`: whether it is `none`.
     OverflowAnchor(bool),
+    /// `object-fit`: 0 `fill`, 1 `contain`, 2 `cover`, 3 `none`,
+    /// 4 `scale-down`.
+    ObjectFit(u8),
     Float(Float),
     Clear(Clear),
     /// `vertical-align`.
@@ -1040,9 +1070,8 @@ pub enum PropertyValue {
     /// `clip`: `None` for `auto`, else `rect()`'s top, right, bottom and
     /// left (`None` = `auto`).
     ClipRect(Option<[Option<Length>; 4]>),
-    /// `clip-path`: `None` for `none`, else `inset()`'s top, right, bottom
-    /// and left.
-    ClipInset(Option<[LengthPercentage; 4]>),
+    /// `clip-path` (CSS Masking 1 §5.1).
+    ClipPath(crate::shapes::ClipPathValue),
     /// `caption-side`: whether the caption is below the table (`bottom`).
     CaptionBottom(bool),
     /// `aspect-ratio`: whether `auto` is given (a replaced element's own
@@ -1370,6 +1399,7 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
     }
     // `border-<side>-<part>`; other `border-*` names (`border-collapse`,
     // `border-spacing`) are looked up below.
+    // Corner radii (`border-top-left-radius`) fall through to the table.
     if let Some(rest) = name.strip_prefix("border-")
         && let Some((side, what)) = rest.split_once('-')
         && let Some(side) = side_from(side)
@@ -1403,6 +1433,7 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "max-height" => P::MaxHeight,
         "box-sizing" => P::BoxSizing,
         "overflow-anchor" => P::OverflowAnchor,
+        "object-fit" => P::ObjectFit,
         "font-family" => P::FontFamily,
         "font-size" => P::FontSize,
         "font-weight" => P::FontWeight,
@@ -1422,6 +1453,14 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "break-before" | "-webkit-column-break-before" => P::BreakBefore,
         "break-after" | "-webkit-column-break-after" => P::BreakAfter,
         "word-spacing" => P::WordSpacing,
+        "text-indent" => P::TextIndent,
+        "-webkit-line-clamp" => P::WebkitLineClamp,
+        "-webkit-box-orient" => P::WebkitBoxOrient,
+        "-webkit-box-direction" => P::WebkitBoxDirection,
+        "-webkit-box-pack" => P::WebkitBoxPack,
+        "-webkit-box-align" => P::WebkitBoxAlign,
+        "-webkit-box-flex" => P::WebkitBoxFlex,
+        "-webkit-box-ordinal-group" => P::WebkitBoxOrdinalGroup,
         "letter-spacing" => P::LetterSpacing,
         "content" => P::Content,
         "white-space" => P::WhiteSpace,
@@ -2137,6 +2176,39 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             | "region" => false,
             _ => return None,
         }),
+        // A length or percentage of the containing block's width, negative
+        // allowed (the `hanging` and `each-line` keywords are not parsed).
+        P::TextIndent => V::LengthPercentage(parse_length_percentage(p)?),
+        // `none` or an integer of at least 1 (Chrome rejects 0, negative
+        // and fractional values).
+        P::WebkitLineClamp => {
+            if p.keyword("none") {
+                V::ColumnCount(None)
+            } else {
+                match p.next()? {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    Token::Number { value, is_integer: true } if *value >= 1.0 => V::ColumnCount(Some(value.min(1e9) as u32)),
+                    _ => return None,
+                }
+            }
+        }
+        // Kept as their canonical keyword.
+        P::WebkitBoxOrient => V::Names(vec![
+            match keyword_of(p, &["horizontal", "vertical", "inline-axis", "block-axis"])?.as_str() {
+                "horizontal" | "inline-axis" => "horizontal",
+                _ => "vertical",
+            }
+            .to_owned(),
+        ]),
+        P::WebkitBoxDirection => V::Names(vec![keyword_of(p, &["normal", "reverse"])?]),
+        P::WebkitBoxPack => V::Names(vec![keyword_of(p, &["start", "end", "center", "justify"])?]),
+        P::WebkitBoxAlign => V::Names(vec![keyword_of(p, &["stretch", "start", "end", "center", "baseline"])?]),
+        P::WebkitBoxFlex => V::Number(non_negative_number(p)?),
+        P::WebkitBoxOrdinalGroup => match p.next()? {
+            #[allow(clippy::cast_possible_truncation)]
+            Token::Number { value, is_integer: true } if *value >= 1.0 => V::Integer(value.min(1e9) as i32),
+            _ => return None,
+        },
         // `normal` is zero.
         P::WordSpacing | P::LetterSpacing => {
             if p.keyword("normal") {
@@ -2223,32 +2295,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             "bottom" | "block-end" => true,
             _ => return None,
         }),
-        P::ClipPath => {
-            if p.keyword("none") {
-                V::ClipInset(None)
-            } else {
-                // `inset(<length-percentage>{1,4} [round …]?)`; the other
-                // shapes are not supported (the declaration is dropped).
-                let Token::Function(name) = p.next()? else { return None };
-                if !name.eq_ignore_ascii_case("inset") {
-                    return None;
-                }
-                let mut args = crate::values::Parser::new(p.function_args());
-                let mut given = Vec::new();
-                loop {
-                    args.skip_ws();
-                    if args.is_exhausted() || args.keyword("round") || given.len() == 4 {
-                        break;
-                    }
-                    given.push(crate::values::parse_length_percentage(&mut args)?);
-                }
-                let side = |i: usize| -> Option<LengthPercentage> {
-                    // As margins: top, right (= top), bottom (= top), left (= right).
-                    given.get(i).or_else(|| given.get(if i == 3 { 1 } else { 0 })).or_else(|| given.first()).cloned()
-                };
-                V::ClipInset(Some([side(0)?, side(1)?, side(2)?, side(3)?]))
-            }
-        }
+        P::ClipPath => V::ClipPath(crate::shapes::clip_path(p)?),
         P::Clip => {
             if p.keyword("auto") {
                 V::ClipRect(None)
@@ -2322,6 +2369,14 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::Padding(_) => V::LengthPercentage(non_negative_lp(p)?),
         P::BorderWidth(_) => V::Length(border_width(p)?),
         P::BorderStyle(_) => V::BorderStyle(border_style(p)?),
+        P::ObjectFit => V::ObjectFit(match p.ident()?.as_str() {
+            "fill" => 0,
+            "contain" => 1,
+            "cover" => 2,
+            "none" => 3,
+            "scale-down" => 4,
+            _ => return None,
+        }),
         P::OverflowAnchor => V::OverflowAnchor(match p.ident()?.as_str() {
             "auto" => false,
             "none" => true,
@@ -2521,8 +2576,9 @@ fn comma_args<T>(args: &[Token], mut item: impl FnMut(&mut Parser<'_>) -> Option
     Some(out)
 }
 
-/// `<transform-list>` (2-D functions; 3-D translate/scale/rotateZ forms
-/// are reduced to 2-D).
+/// `<transform-list>` (2-D functions; 3-D functions are flattened to the
+/// 2-D transform they give a flat element seen without perspective, as
+/// `transform-style: flat` projects it: the 4×4 matrix's x/y parts.)
 fn transform_list(p: &mut Parser<'_>) -> Option<Vec<TransformFunction>> {
     use TransformFunction as F;
     let zero = LengthPercentage::Length(Length::Px(0.0));
@@ -2557,11 +2613,74 @@ fn transform_list(p: &mut Parser<'_>) -> Option<Vec<TransformFunction>> {
             }
             "skewx" => F::Skew(*comma_args(args, angle)?.first()?, 0.0),
             "skewy" => F::Skew(0.0, *comma_args(args, angle)?.first()?),
+            // CSS Transforms 2 §13: the z-only functions move or scale
+            // along the axis the screen projects away.
+            "translatez" => {
+                let v = comma_args(args, parse_length_percentage)?;
+                if v.len() != 1 || matches!(v[0], LengthPercentage::Percent(_)) {
+                    return None;
+                }
+                F::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "scalez" => {
+                comma_args(args, number)?.first()?;
+                F::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "perspective" => {
+                // `none` or a non-negative length; without a z offset in
+                // the list it projects a flat element onto itself.
+                let none = { let mut q = Parser::new(args); q.keyword("none") && q.is_exhausted() };
+                let length = comma_args(args, parse_length_percentage).is_some_and(|v| v.len() == 1 && !matches!(v[0], LengthPercentage::Percent(_)));
+                if !(none || length) {
+                    return None;
+                }
+                F::Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "rotatex" => {
+                let a = *comma_args(args, angle)?.first()?;
+                F::Matrix([1.0, 0.0, 0.0, a.cos(), 0.0, 0.0])
+            }
+            "rotatey" => {
+                let a = *comma_args(args, angle)?.first()?;
+                F::Matrix([a.cos(), 0.0, 0.0, 1.0, 0.0, 0.0])
+            }
+            "rotate3d" => {
+                let mut i = 0;
+                let v = comma_args(args, |q| {
+                    i += 1;
+                    if i == 4 { angle(q) } else { number(q) }
+                })?;
+                let [x, y, z, a]: [f32; 4] = v.try_into().ok()?;
+                F::Matrix(rotate3d_flat(x, y, z, a))
+            }
+            "matrix3d" => {
+                let m: [f32; 16] = comma_args(args, number)?.try_into().ok()?;
+                // Column-major: x' = m0·x + m4·y + m12, y' = m1·x + m5·y + m13.
+                F::Matrix([m[0], m[1], m[4], m[5], m[12], m[13]])
+            }
             _ => return None,
         };
         out.push(f);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// The x/y part of `rotate3d(x, y, z, a)` (CSS Transforms 2 §13.1's
+/// matrix; a zero axis is no rotation).
+fn rotate3d_flat(x: f32, y: f32, z: f32, a: f32) -> [f32; 6] {
+    let len = (x * x + y * y + z * z).sqrt();
+    if len == 0.0 {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let (x, y, z) = (x / len, y / len, z / len);
+    let s = (a / 2.0).sin();
+    let sc = s * (a / 2.0).cos();
+    let sq = s * s;
+    let m11 = 1.0 - 2.0 * (y * y + z * z) * sq;
+    let m12 = 2.0 * (x * y * sq + z * sc);
+    let m21 = 2.0 * (x * y * sq - z * sc);
+    let m22 = 1.0 - 2.0 * (x * x + z * z) * sq;
+    [m11, m12, m21, m22, 0.0, 0.0]
 }
 
 /// `transform-origin: <x> <y>?` with keywords (the z component is ignored).
@@ -2820,7 +2939,9 @@ fn display(p: &mut Parser<'_>) -> Option<Display> {
         ("inline", None | Some("flow")) => Display::Inline,
         ("inline-block", None) | ("inline", Some("flow-root")) => Display::InlineBlock,
         ("list-item", None) | ("block", Some("list-item")) => Display::ListItem,
-        ("flex" | "-webkit-flex" | "-webkit-box", None) | ("block", Some("flex")) => Display::Flex,
+        ("flex" | "-webkit-flex", None) | ("block", Some("flex")) => Display::Flex,
+        ("-webkit-box", None) => Display::WebkitBox,
+        ("-webkit-inline-box", None) => Display::WebkitInlineBox,
         ("inline-flex" | "-webkit-inline-flex", None) | ("inline", Some("flex")) => Display::InlineFlex,
         ("grid", None) => Display::Grid,
         ("inline-grid", None) => Display::InlineGrid,

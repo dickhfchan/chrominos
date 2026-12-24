@@ -61,6 +61,33 @@ const CASES = [
   "S('@media /* m */ print { /* in */ a { color: red } } c { content: \"/* not */\" }', (s) => texts(s.cssRules).join('|'))",
   "S('a{color:red}/*1*/b{color:blue}/*2*//*3*/c{}', (s) => [s.cssRules.length, s.cssRules[1].selectorText, s.cssRules[2].selectorText].join())",
   "S('a {} b {}', (s) => { const out = []; for (const r of s.cssRules) out.push(r.selectorText); return out.join() + ' ' + Array.prototype.indexOf.call(s.cssRules, s.cssRules[1]); })",
+  // Feature detection through a declaration's property names (CSSOM §6.7):
+  // camel-cased, webkit-cased and dashed attributes are there; other names
+  // are ordinary JS properties.
+  "['transform', 'transition', 'clipPath', 'cssFloat', 'float', 'WebkitTransform', 'webkitTransform', '-webkit-transform', 'border-top-color', 'MozTransform', 'msTransform', 'oTransform', 'fooBar', '--x', 'undefined'].map((p) => p in document.createElement('div').style).join()",
+  "['transform', 'transitionDuration', 'MozTransform', 'fooBar'].map((p) => p in getComputedStyle(document.body)).join()",
+  "(() => { const s = document.createElement('div').style; return [typeof s.transform, typeof s.fooBar, typeof s.MozTransform, typeof s.webkitTransform]; })()",
+  "(() => { const d = document.createElement('div'); d.style[undefined] = 'x'; d.style.fooBar = 'y'; return [d.getAttribute('style'), d.style.fooBar, d.style.cssText]; })()",
+  "(() => { const d = document.createElement('div'); d.style.color = 'red'; return [d.style[0], d.style.length, '0' in d.style, '1' in d.style]; })()",
+  "(() => { const d = document.createElement('div'); return d.style === d.style; })()",
+  "S('a { color: red }', (s) => ['color' in s.cssRules[0].style, 'fooBar' in s.cssRules[0].style, typeof s.cssRules[0].style.fooBar].join())",
+  // A carousel's vendor-prefix lookup, then the transition it animates
+  // with: the computed names must be real properties.
+  `(() => {
+    const probe = document.createElement('div').style, cache = {};
+    const getStyle = (n) => {
+      if (!cache[n]) {
+        let f = n.toLowerCase().replace(/-(.)/g, (_, c) => c.toUpperCase());
+        if (f in probe) cache[n] = f;
+        else { f = f.charAt(0).toUpperCase() + f.slice(1); for (const p of ['o', 'ms', 'moz', 'webkit']) if (p + f in probe) cache[n] = p + f; }
+      }
+      return cache[n];
+    };
+    const ol = document.createElement('ol');
+    ol.style[getStyle('transition')] = 'transform 0.46s ease-out';
+    ol.style[getStyle('transform')] = 'translateX(-1380px)';
+    return [getStyle('transition'), getStyle('transform'), ol.getAttribute('style')];
+  })()`,
 ];
 
 if (typeof module !== 'undefined') module.exports = CASES;

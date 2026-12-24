@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<!-- IDL attributes that reflect content attributes (HTML §2.6.1): for
+     each, its value with no attribute, with some values of the attribute,
+     and what setting it writes. Chrome's lines are reflect.chrome.txt. -->
+<html><head><title>reflect</title></head><body><pre id="out"></pre>
+<script>
+const table = {
+  a: 'charset coords download hrefTranslate hreflang ping referrerPolicy rev shape',
+  area: 'alt coords download noHref ping referrerPolicy shape',
+  base: 'target', br: 'clear',
+  body: 'aLink background bgColor link text vLink',
+  button: 'formAction formEnctype formMethod formNoValidate formTarget popoverTargetAction name type',
+  canvas: 'width height', dl: 'compact', details: 'name open', dialog: 'open closedBy', div: 'align',
+  embed: 'align height width src type name', font: 'color face size',
+  form: 'acceptCharset encoding enctype noValidate rel method action target name autocomplete',
+  frame: 'frameBorder longDesc marginHeight marginWidth name noResize scrolling src',
+  frameset: 'cols rows', hr: 'align color noShade size width', h1: 'align', html: 'version',
+  iframe: 'align allow allowFullscreen csp frameBorder height loading longDesc marginHeight marginWidth referrerPolicy scrolling width',
+  img: 'align border hspace longDesc lowsrc vspace alt decoding fetchPriority isMap loading name referrerPolicy sizes srcset useMap',
+  input: 'accept align defaultChecked defaultValue dirName formAction formEnctype formMethod formNoValidate formTarget incremental max maxLength min minLength pattern popoverTargetAction size step useMap webkitdirectory placeholder autocomplete alt name type',
+  li: 'value type', legend: 'align',
+  link: 'as charset crossOrigin fetchPriority hreflang imageSizes imageSrcset integrity referrerPolicy rev target media type rel',
+  map: 'name', marquee: 'behavior bgColor direction height hspace scrollAmount scrollDelay trueSpeed vspace width', menu: 'compact',
+  meta: 'httpEquiv scheme content media name', ins: 'cite dateTime', ol: 'compact reversed start type',
+  object: 'align archive border code codeBase codeType data declare height hspace name standby type useMap vspace width',
+  optgroup: 'label', p: 'align', param: 'valueType name type', pre: 'width', q: 'cite',
+  script: 'crossOrigin event fetchPriority htmlFor integrity referrerPolicy charset type src',
+  select: 'size', source: 'height width media sizes srcset src type', style: 'media type',
+  caption: 'align', td: 'abbr align axis bgColor ch chOff colSpan headers height noWrap rowSpan scope vAlign width',
+  col: 'align ch chOff span vAlign width',
+  table: 'align bgColor border cellPadding cellSpacing frame rules summary width', tr: 'align bgColor ch chOff vAlign', tbody: 'align ch chOff vAlign',
+  template: 'htmlFor', textarea: 'cols dirName maxLength minLength rows wrap placeholder', time: 'dateTime',
+  track: 'default kind label srclang src', ul: 'compact type', video: 'poster width height preload playsInline', audio: 'loop autoplay',
+};
+// The attribute of each, where it is not the lower-case name.
+const attrs = { acceptCharset: 'accept-charset', httpEquiv: 'http-equiv', htmlFor: 'for', ch: 'char', chOff: 'charoff', defaultValue: 'value', defaultChecked: 'checked', encoding: 'enctype', htmlForScript: 'for' };
+const out = [];
+const show = (v) => (v === null ? 'null' : typeof v === 'string' ? JSON.stringify(v) : typeof v === 'object' ? v.constructor.name : String(v)).replace(location.origin, 'O');
+for (const [tag, props] of Object.entries(table)) {
+  for (const p of props.split(' ')) {
+    const attr = attrs[p] || p.toLowerCase();
+    const make = () => document.createElement(tag);
+    const read = (a) => { const e = make(); if (a !== undefined) e.setAttribute(attr, a); try { return show(e[p]); } catch (x) { return x.name; } };
+    const write = (v) => { const e = make(); try { e[p] = v; } catch (x) { return x.name; } const a = e.getAttribute(attr); return a === null ? '-' : JSON.stringify(a); };
+    out.push(tag + '.' + p + '=' + read() + ' |' + ['', 'x', ' 7 ', '-3', '0', '5.5', '70000'].map((a) => ' ' + read(a)).join('') + ' |' + ['a', 7, -1, true, null].map((v) => ' ' + write(v)).join(''));
+  }
+}
+// Enumerated attributes' values.
+const known = { 'a.referrerPolicy': 'no-referrer ORIGIN bogus', 'button.formEnctype': 'text/plain multipart/form-data', 'button.formMethod': 'post DIALOG', 'button.popoverTargetAction': 'show HIDE toggle',
+  'form.enctype': 'TEXT/plain multipart/form-data', 'form.method': 'POST dialog', 'form.autocomplete': 'off ON', 'iframe.loading': 'lazy EAGER', 'img.loading': 'LAZY eager', 'img.decoding': 'sync ASYNC auto',
+  'img.fetchPriority': 'high LOW auto', 'img.crossOrigin': 'anonymous USE-credentials', 'link.crossOrigin': 'anonymous USE-credentials', 'link.as': 'Script style image fetch font video document bogus',
+  'script.crossOrigin': 'anonymous use-credentials', 'td.scope': 'ROW col rowgroup colgroup', 'track.kind': 'captions DESCRIPTIONS chapters metadata subtitles', 'dialog.closedBy': 'any closerequest NONE',
+  'input.formMethod': 'post dialog', 'link.fetchPriority': 'high low', 'video.preload': 'none METADATA auto', 'marquee.behavior': 'slide ALTERNATE', 'marquee.direction': 'up RIGHT', 'iframe.referrerPolicy': 'same-origin Unsafe-URL', 'ol.type': 'A i',
+  'param.valueType': 'data REF', 'a.hrefTranslate': 'x', 'textarea.wrap': 'HARD off',
+  'input.type': 'EMAIL bogus week datetime-local', 'input.autocomplete': 'ON off EMAIL bogus section-a~shipping~tel work~tel work~name shipping~off webauthn username~webauthn section-a home~fax~tel' };
+for (const [k, vs] of Object.entries(known)) {
+  const [tag, p] = k.split('.');
+  out.push(k + '.known=' + vs.split(' ').map((v) => { const e = document.createElement(tag); e.setAttribute(attrs[p] || p.toLowerCase(), v.replace(/~/g, ' ')); return show(e[p]); }).join(' '));
+}
+document.getElementById('out').textContent = out.join('\n');
+document.title = 'done';
+</script>
+</body></html>

@@ -1,0 +1,7 @@
+/* A carousel's sheet, as Amazon's AUI writes it: the list is absolutely
+   positioned in a viewport sized by min-height, and each card is at least
+   as tall as the list. */
+.viewport { position: relative; width: 600px; overflow: hidden; min-height: 175px; }
+.carousel { position: absolute; white-space: nowrap; margin: 0; padding: 0; list-style: none; height: 100%; width: 10000%; }
+.card { float: left; width: 160px; margin-left: 16px; min-height: 100%; overflow: hidden; white-space: normal; }
+.card svg { display: block; width: 100%; height: 100px; }

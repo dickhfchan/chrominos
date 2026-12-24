@@ -1,0 +1,9 @@
+type=[object UserActivation],true,true
+state=false,false
+names=hasBeenActive,isActive,constructor,Symbol(Symbol.toStringTag)
+desc=function/undefined/true/true,function/undefined/true/true
+ctor=throws TypeError: Failed to construct 'UserActivation': Illegal constructor
+receiver=throws TypeError: Illegal invocation
+own=false,function
+synthetic=false,false
+message=true,

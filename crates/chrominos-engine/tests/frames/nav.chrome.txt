@@ -1,0 +1,58 @@
+assign load1 ?via=init&f=assign
+assign load2 ?via=assign
+baseDoc load1 
+baseTarget load1 ?via=init&f=baseTarget
+baseTarget load2 ?via=baseTarget
+buttonClick load1 ?via=init&f=buttonClick
+buttonClick load2 ?via=buttonClick [POST /echo?via=buttonClick c=three+3&btn=v]
+cross load1 x
+cross load2 x
+crossOpen load1 x
+crossOpen load2 x
+crossOpen same true
+deepNamed load1 
+deepNamed open true
+deepParent load1 
+deepParent load2 ?via=deepParent [POST /echo?via=deepParent via=deep-parent]
+deepSibling load1 
+deepSiblingTarget load1 ?via=init&f=deepSiblingTarget
+deepSiblingTarget load2 ?via=deep-sibling
+docLoc load1 ?via=init&f=docLoc
+docLoc load2 ?via=docLoc
+formGet load1 ?via=init&f=formGet
+formGet load2 ?via=formGet
+formPost load1 ?via=init&f=formPost
+formPost load2 ?via=formPost [POST /echo?via=formPost a=1]
+formtarget load1 ?via=init&f=formtarget
+formtarget load2 ?via=formtarget
+heldDoc load1 
+heldSibling load1 ?via=init&f=heldSibling
+heldSibling load2 ?via=heldSibling [POST /echo?via=heldSibling b=2+%26+3&go=yes]
+href load1 ?via=init&f=href
+href load2 ?via=href
+linkTarget load1 ?via=init&f=linkTarget
+linkTarget load2 ?via=link
+nestedKeep added load ?via=added true
+nestedKeep inner ?via=keep t true
+nestedKeep load1 
+openEmpty load1 ?via=init&f=openEmpty
+openEmpty same true
+openName load1 ?via=init&f=openName
+openName load2 ?via=open
+openName same true
+openSelfFrame load1 ?via=init&f=openSelfFrame
+openSelfFrame load2 ?via=openSelf
+openSelfFrame same true
+reload load1 ?via=init&f=reload
+reload load2 ?via=init&f=reload
+replace load1 ?via=init&f=replace
+replace load2 ?via=replace
+requestSubmit load1 ?via=init&f=requestSubmit
+requestSubmit load2 ?via=requestSubmit
+requestSubmit submit event true
+setAttr load1 ?via=init&f=setAttr
+setAttr load2 ?via=attr
+src load1 ?via=init&f=src
+src load2 ?via=src
+upperKeyword load1 ?via=init&f=upperKeyword
+upperKeyword load2 ?via=upperSelf

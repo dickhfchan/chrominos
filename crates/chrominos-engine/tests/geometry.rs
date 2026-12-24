@@ -34,9 +34,34 @@ fn grid_layout_matches_chrome() {
     check("grid", include_str!("grid/cases.js"), include_str!("grid/expected.json"));
 }
 
+/// Soft wrap opportunities around atomic inlines (FR-LAYOUT-5).
+#[test]
+fn atomic_inline_wrapping_matches_chrome() {
+    check("wrap", include_str!("wrap/cases.js"), include_str!("wrap/expected.json"));
+}
+
 #[test]
 fn computed_style_matches_chrome() {
     check("computed", include_str!("computed/cases.js"), include_str!("computed/expected.json"));
+}
+
+/// `-webkit-line-clamp` and `-webkit-box` (FR-CSS-31).
+#[test]
+fn line_clamp_and_webkit_box_match_chrome() {
+    check("clamp", include_str!("clamp/cases.js"), include_str!("clamp/expected.json"));
+}
+
+/// Colour emoji advances and line heights (FR-TEXT-7). The expected
+/// values are Apple Color Emoji's, so the suite runs on macOS only.
+#[test]
+#[cfg(target_os = "macos")]
+fn emoji_metrics_match_chrome() {
+    check("emoji", include_str!("emoji/cases.js"), include_str!("emoji/expected.json"));
+}
+
+#[test]
+fn clip_path_matches_chrome() {
+    check("clippath", include_str!("clippath/cases.js"), include_str!("clippath/expected.json"));
 }
 
 fn check(suite: &str, cases: &str, expected: &str) {

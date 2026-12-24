@@ -75,6 +75,32 @@
   "a { color: red; }|b { margin: 1px; }",
   "@media print {\n  a { color: red; }\n}|c { content: \"/* not */\"; }",
   "3,b,c",
-  "a,b 1"
+  "a,b 1",
+  "true,true,true,true,true,true,true,true,true,false,false,false,false,false,false",
+  "true,true,false,false",
+  [
+   "string",
+   "undefined",
+   "undefined",
+   "string"
+  ],
+  [
+   null,
+   "y",
+   ""
+  ],
+  [
+   "color",
+   1,
+   true,
+   false
+  ],
+  true,
+  "true,false,undefined",
+  [
+   "transition",
+   "transform",
+   "transition: transform 0.46s ease-out; transform: translateX(-1380px);"
+  ]
  ]
 }

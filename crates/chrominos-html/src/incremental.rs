@@ -58,6 +58,16 @@ impl IncrementalParser {
         Self { builder: TreeBuilder::new().with_scripting(scripting), src: src.to_owned(), tokenizer, insertion_points: Vec::new(), closed: true, finished: false }
     }
 
+    /// A parser for a whole document's source that builds under `root`, a
+    /// node of the document it is given standing for the document (a
+    /// frame's document held in its parent's tree).
+    #[must_use]
+    pub fn with_root(src: &str, scripting: bool, root: NodeId) -> Self {
+        let mut p = Self::new(src, scripting);
+        p.builder.set_root(root);
+        p
+    }
+
     /// A script-created parser (`document.open`, HTML §3.5.1): no input
     /// yet, and open until [`IncrementalParser::close`].
     #[must_use]
@@ -68,10 +78,51 @@ impl IncrementalParser {
         p
     }
 
+    /// A script-created parser (see [`IncrementalParser::open`]) that
+    /// builds under `root` (see [`IncrementalParser::with_root`]).
+    #[must_use]
+    pub fn open_with_root(scripting: bool, root: NodeId) -> Self {
+        let mut p = Self::open(scripting);
+        p.builder.set_root(root);
+        p
+    }
+
+    /// Where in the source the text of the script the parser just stopped
+    /// after (`text`, ending at its end tag) begins: its line and column
+    /// (0-based, the column in UTF-16 code units), as a script's location
+    /// in its document for its errors and stacks (HTML §8.1.3.4 "create a
+    /// classic script" with the element's position). `None` if the text is
+    /// not there as is.
+    #[must_use]
+    pub fn script_position(&self, text: &str) -> Option<(u32, u32)> {
+        let before = self.src.get(..self.tokenizer.pos)?;
+        let end = before.rfind("</")?;
+        let start = end.checked_sub(text.len()).filter(|&s| before.get(s..end) == Some(text))?;
+        let head = &before[..start];
+        let line = head.bytes().filter(|&b| b == b'\n').count();
+        let col = head.rfind('\n').map_or(head, |i| &head[i + 1..]).encode_utf16().count();
+        Some((u32::try_from(line).ok()?, u32::try_from(col).ok()?))
+    }
+
+    /// Whether the parser builds under a node of its own (see
+    /// [`IncrementalParser::with_root`]).
+    #[must_use]
+    pub fn has_root(&self) -> bool {
+        self.builder.has_root()
+    }
+
     /// Whether the parser has finished the document.
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// Whether a start tag is left in the input: the parser still has
+    /// elements to add (end tags, text and comments after the last one
+    /// add nothing that shows).
+    #[must_use]
+    pub fn has_start_tags_left(&self) -> bool {
+        !self.finished && self.src.as_bytes().get(self.tokenizer.pos..).is_some_and(|rest| rest.windows(2).any(|w| w[0] == b'<' && w[1].is_ascii_alphabetic()))
     }
 
     /// Whether `document.write` has somewhere to put text (HTML §8.4.3:
@@ -206,6 +257,19 @@ mod tests {
         let mut s = String::new();
         walk(doc, doc.root(), &mut s);
         s
+    }
+
+    #[test]
+    fn knows_whether_elements_are_left_to_parse() {
+        let mut p = IncrementalParser::new("<head><script>1</script></head><body><p>x</p><script>2</script>\n</body></html>\n", true);
+        let mut doc = Document::new();
+        assert!(p.has_start_tags_left());
+        assert!(matches!(p.pump(&mut doc, false), Pause::Script(_)));
+        assert!(p.has_start_tags_left(), "the body is still to come");
+        assert!(matches!(p.pump(&mut doc, false), Pause::Script(_)));
+        assert!(!p.has_start_tags_left(), "only end tags and whitespace remain");
+        assert_eq!(p.pump(&mut doc, false), Pause::End);
+        assert!(!p.has_start_tags_left());
     }
 
     #[test]

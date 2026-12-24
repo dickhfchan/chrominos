@@ -22,6 +22,10 @@ pub enum Token {
     Doctype {
         /// Lower-cased doctype name.
         name: String,
+        /// Its public and system identifiers, empty when missing.
+        public_id: String,
+        /// See `public_id`.
+        system_id: String,
     },
     /// `<name attr=value ...>` or `<name/>`.
     StartTag {
@@ -379,10 +383,39 @@ impl<'a> Tokenizer<'a> {
     fn doctype(&mut self) -> Token {
         self.skip_whitespace();
         let name = self.tag_name();
+        // The identifiers (HTML §13.2.5.56 on): `PUBLIC "p" "s"` or
+        // `SYSTEM "s"`, each quoted either way.
+        let quoted = |s: &str| -> Option<(String, usize)> {
+            let t = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let q = t.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let body = &t[1..];
+            let len = body.find([q, '>']).unwrap_or(body.len());
+            let closed = usize::from(body[len..].starts_with(q));
+            Some((body[..len].replace('\0', "\u{FFFD}"), s.len() - t.len() + 1 + len + closed))
+        };
+        self.skip_whitespace();
+        let (mut public_id, mut system_id) = (String::new(), String::new());
+        if self.starts_with_ci("public") {
+            self.pos += "public".len();
+            if let Some((id, used)) = quoted(self.rest()) {
+                public_id = id;
+                self.pos += used;
+                if let Some((id, used)) = quoted(self.rest()) {
+                    system_id = id;
+                    self.pos += used;
+                }
+            }
+        } else if self.starts_with_ci("system") {
+            self.pos += "system".len();
+            if let Some((id, used)) = quoted(self.rest()) {
+                system_id = id;
+                self.pos += used;
+            }
+        }
         let rest = self.rest();
         let end = rest.find('>').map_or(rest.len(), |i| i + 1);
         self.pos += end;
-        Token::Doctype { name }
+        Token::Doctype { name, public_id, system_id }
     }
 }
 
@@ -432,7 +465,7 @@ mod tests {
     fn comments_and_doctype() {
         assert_eq!(
             toks("<!doctype html><!-- c --><!-->"),
-            vec![Token::Doctype { name: "html".into() }, Token::Comment(" c ".into()), Token::Comment(String::new()),]
+            vec![Token::Doctype { name: "html".into(), public_id: String::new(), system_id: String::new() }, Token::Comment(" c ".into()), Token::Comment(String::new()),]
         );
     }
 

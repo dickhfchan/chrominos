@@ -1,0 +1,9 @@
+<!doctype html><html><head><title>store-frame</title></head><body style="margin:0"><p id=p>store frame</p>
+<script>
+// Its own realm's view of the origin's storage (storage.html).
+document.cookie = 'fromFrame=2; path=/';
+localStorage.setItem('frameKey', 'f');
+sessionStorage.setItem('frameSession', 's');
+window.atParse = [document.cookie.split('; ').filter((x) => x.startsWith('from')).sort().join('&'), localStorage.getItem('topKey'), sessionStorage.getItem('topSession'), localStorage.length].join('|');
+</script>
+</body></html>

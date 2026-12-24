@@ -246,6 +246,14 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
             let content_main: f32 = if row {
                 match c.replaced {
                     Some(n) => replaced::used_size(s, n, Some(w), input.height).0,
+                    // A `-webkit-box` sizes its items to fit the box, as
+                    // Chrome does (shrink-to-fit, not max-content).
+                    None if cs.is_legacy_box() => {
+                        let (mcs, mce) = item.margins_main(true);
+                        let avail = (w - mcs.unwrap_or(0.0) - mce.unwrap_or(0.0) - bp_h).max(0.0);
+                        let (min, max) = block::content_sizes(ctx, c);
+                        min.max(avail).min(max)
+                    }
                     None => block::content_sizes(ctx, c).1,
                 }
             } else {

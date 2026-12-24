@@ -1,0 +1,58 @@
+frame.atParse=fromFrame=2&fromTop=1|t|ts|2
+cookie.top=fromFrame=2&fromTop=1
+cookie.frame=fromFrame=2&fromTop=1
+local.shared=f,t,2,2
+local.sameObject=false,true,false
+session.shared=s,ts
+storage.events=frame:k2:true:true top:frameKey:true top:frameSession:false top:k1:true
+idb.shared=top-value,true,false
+broadcast=hello,true,http://H
+nav.userAgent=same
+nav.appVersion=same
+nav.platform=same
+nav.vendor=same
+nav.language=same
+nav.hardwareConcurrency=same
+nav.deviceMemory=same
+nav.maxTouchPoints=same
+nav.cookieEnabled=same
+nav.webdriver=same
+nav.onLine=same
+nav.pdfViewerEnabled=same
+nav.doNotTrack=same
+nav.product=same
+nav.productSub=same
+nav.appName=same
+nav.appCodeName=same
+nav.languages=true
+nav.plugins=true,true,true,true
+nav.uaData=true,true,true,true
+nav.connection=object,true
+nav.instanceof=true,false,true
+screen.width=same
+screen.height=same
+screen.availWidth=same
+screen.availHeight=same
+screen.colorDepth=same
+screen.pixelDepth=same
+screen.availLeft=same
+screen.availTop=same
+screen.isExtended=same
+screen.orientation=true,true
+dpr=true,true,true,true,true
+size=300,150,300,150,300,150
+mq=101111111
+mq.top=0111
+time=true,true
+fetch.frame=headersGET /headers?via=frameFetch  ; referer: http://H/store-frame.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: cors ; sec-fetch-dest: empty ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+fetch.frameCredentials=headersGET /headers?via=frameOmit  ; referer: http://H/store-frame.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: cors ; sec-fetch-dest: empty ; sec-fetch-user: - ; cookie: -
+fetch.framePost=headersPOST /headers?via=framePost x=1 ; referer: http://H/store-frame.html ; origin: http://H ; sec-fetch-site: same-origin ; sec-fetch-mode: cors ; sec-fetch-dest: empty ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+fetch.frameCross=headersGET /headers?via=frameCross  ; referer: http://H/ ; origin: http://H ; sec-fetch-site: same-site ; sec-fetch-mode: cors ; sec-fetch-dest: empty ; sec-fetch-user: - ; cookie: -
+fetch.relative=headersGET /headers?via=relative  ; referer: http://H/store-frame.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: cors ; sec-fetch-dest: empty ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+fetch.parentFetch=headersGET /headers?via=parentFetch  ; referer: http://H/storage.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: cors ; sec-fetch-dest: empty ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+xhr.frame=headersGET /headers?via=frameXhr  ; referer: http://H/store-frame.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: cors ; sec-fetch-dest: empty ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+nav.request=GET /headers?via=frameNav  ; referer: http://H/storage.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: navigate ; sec-fetch-dest: iframe ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+nav.selfRequest=GET /headers?via=frameSelfNav  ; referer: http://H/storage.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: navigate ; sec-fetch-dest: iframe ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+nav.srcChange=GET /headers?via=srcChange  ; referer: http://H/storage.html ; origin: - ; sec-fetch-site: same-origin ; sec-fetch-mode: navigate ; sec-fetch-dest: iframe ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+form.target=POST /headers?via=form a=1 ; referer: http://H/storage.html ; origin: http://H ; sec-fetch-site: same-origin ; sec-fetch-mode: navigate ; sec-fetch-dest: iframe ; sec-fetch-user: - ; cookie: fromTop=1; fromFrame=2
+form.name=target,true

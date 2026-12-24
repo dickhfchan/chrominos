@@ -1,0 +1,9 @@
+keys=0,1,window,self,document,name,location,customElements,history,locationbar,menubar,personalbar,scrollbars,statusbar,toolbar,status,closed,frames,length,top,opener,parent,frameElement,navigator,origin,external,screen,innerWidth,innerHeight,scrollX,pageXOffset,scrollY,pageYOffset,visualViewport,screenX,screenY,outerWidth,outerHeight,devicePixelRatio,onpagereveal,event,clientInformation,screenLeft,screenTop,onsearch,onappinstalled,onbeforeinstallprompt,onabort,onbeforeinput,onbeforematch,onbeforetoggle,onblur,oncancel,oncanplay,oncanplaythrough,onchange,onclick,onclose,oncommand,oncontentvisibilityautostatechange
+keys.frame=window,self,document,name,location,customElements,history,locationbar,menubar,personalbar,scrollbars,statusbar
+index.set.strict=set
+index.define.throw=defined
+proto.Window.prototype=true
+proto.EventTarget.prototype=true,true
+proto.location=true
+eventtarget.add.object=undefined
+input.value.div=

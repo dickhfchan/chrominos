@@ -89,6 +89,12 @@ impl Length {
     /// three are one size, as in desktop Chrome. `vi` and `vb` are `vw` and
     /// `vh` (horizontal writing modes).
     #[must_use]
+    ///
+    /// Units are ASCII case-insensitive. The small, large and dynamic
+    /// viewport units (`svh`, `lvh`, `dvh`, … CSS Values 4 §6.1.2) are the
+    /// viewport's: a desktop window has no retracting browser UI, so all
+    /// three are one size, as in desktop Chrome. `vi` and `vb` are `vw` and
+    /// `vh` (horizontal writing modes).
     pub fn from_unit(value: f32, unit: &str) -> Option<Self> {
         let lower;
         let unit = if unit.bytes().any(|b| b.is_ascii_uppercase()) {

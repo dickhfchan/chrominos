@@ -27,6 +27,10 @@ pub(crate) enum Mail {
     Port { channel: u64, end: u8, data: String },
     /// An extension's reply, message or event (JSON, ADR-0060).
     Extension(String),
+    /// A window's `postMessage` to a window it opened (`kind` "opener" at
+    /// the receiver) or to its opener ("popup"), window `id`: delivered if
+    /// `target_origin` allows the receiver's origin.
+    Window { data: String, origin: String, target_origin: String, origin_there: Option<String>, kind: String, id: u64 },
 }
 
 impl Mail {
@@ -37,6 +41,7 @@ impl Mail {
             Mail::WorkerError(w, e) => format!("error from worker {w}: {e}"),
             Mail::Port { channel, end, .. } => format!("port {channel}:{end}"),
             Mail::Extension(_) => "extension".into(),
+            Mail::Window { kind, id, .. } => format!("window message ({kind} {id})"),
         }
     }
 }

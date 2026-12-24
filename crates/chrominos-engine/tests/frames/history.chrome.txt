@@ -1,0 +1,32 @@
+push.inMessage=/history.html?step=1
+frame.timers=timers 2
+blank.timer=blank timer ran
+blank.event=pinged
+fromFrame=/history.html?step=2
+push.relative=/history.html?step=3
+replace.absolute=/history.html?step=4#h
+push.root=/
+push.rootAbsolute=/
+back.to=/history.html?done
+borrowed.push=/history.html?borrowed=1
+borrowed.replace=/history.html?borrowed=2 {"b":2}
+borrowed.create=true,false,true
+borrowed.byId=rel
+borrowed.title=""
+borrowed.style=block
+removed.push=/history.html?borrowed=3
+removed.create=true
+document.URL=/history.html?done
+baseURI=/history.html?done
+resolve=/rel/x.html
+a.href=/rel/page.html?a=b
+location.origin===frame=true
+state=null
+history.length=8
+frame.href=/histframe.html?q=1#frag
+frame.baseURI=/histframe.html?q=1#frag
+blank.href=about:blank
+blank.baseURI=/history.html
+blank.push=throws SecurityError: Failed to execute 'pushState' on 'History': A history state object with URL 'http://127.0.0.1:PORT/x' cannot be created in a document with origin 'http://127.0.0.1:PORT' and URL 'about:blank'.
+frame.push=/histframe.html?pushed=1 /history.html?done
+removed.timer=yes

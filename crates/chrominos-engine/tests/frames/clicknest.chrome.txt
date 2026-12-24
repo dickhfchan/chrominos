@@ -1,0 +1,28 @@
+inner b pointerdown x=40 y=20 value= trusted=true hasFocus=false active=body
+inner b mousedown x=40 y=20 value= trusted=true hasFocus=false active=body
+top window blur
+inner window focus
+inner b focus value= trusted=true hasFocus=true active=button
+inner b mouseup x=40 y=20 value= trusted=true hasFocus=true active=button
+inner b click x=40 y=20 value= trusted=true hasFocus=true active=button
+inner f pointerdown x=40 y=60 value= trusted=true hasFocus=true active=button
+inner f mousedown x=40 y=60 value= trusted=true hasFocus=true active=button
+inner b blur value= trusted=true hasFocus=true active=body
+inner f focus value= trusted=true hasFocus=true active=input
+inner f mouseup x=40 y=60 value= trusted=true hasFocus=true active=input
+inner f click x=40 y=60 value= trusted=true hasFocus=true active=input
+inner f keydown x value= trusted=true hasFocus=true active=input
+inner f input value=x trusted=true hasFocus=true active=input
+inner f keyup x value=x trusted=true hasFocus=true active=input
+inner f keydown y value=x trusted=true hasFocus=true active=input
+inner f input value=xy trusted=true hasFocus=true active=input
+inner f keyup y value=xy trusted=true hasFocus=true active=input
+mid pointerdown x=40 y=20 trusted=true view=true
+mid mousedown x=40 y=20 trusted=true view=true
+inner f blur value=xy trusted=true hasFocus=true active=body
+inner window blur
+mid window focus
+mid focus x=undefined y=undefined trusted=true view=true
+mid mouseup x=40 y=20 trusted=true view=true
+mid click x=40 y=20 trusted=true view=true
+end: field=xy inner active= mid active=button#mb top active=iframe inner hasFocus=false mid hasFocus=true

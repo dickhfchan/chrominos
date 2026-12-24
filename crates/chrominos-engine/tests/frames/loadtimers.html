@@ -1,0 +1,28 @@
+<!DOCTYPE html><html><head><title>loadtimers</title>
+<script>
+// A sheet a script inserts delays the window's `load` (HTML §4.2.4), and
+// so do the sheets it `@import`s; timers that come due while they load
+// run before `load`, as in Chrome. load-a.css comes 400 ms late and
+// imports load-b.css, 400 ms late again.
+const log = [];
+const t0 = performance.now();
+const state = () => 'readyState=' + document.readyState + ' sheets=' + document.styleSheets.length + ' color=' + getComputedStyle(document.getElementById('x') || document.documentElement).color;
+const link = document.createElement('link');
+link.rel = 'stylesheet';
+link.href = 'load-a.css?ms=400';
+link.onload = () => log.push('link load ' + state());
+document.head.appendChild(link);
+for (const ms of [0, 100, 300, 600]) setTimeout(() => log.push('timer ' + ms + ' ' + state()), ms);
+// Whether a 0 ms timer or the first frame comes first is the browser's
+// choice (HTML §8.1.7.3: the rendering opportunity); Chrome varies. Only the
+// state the frame sees is compared.
+let raf = 'none';
+requestAnimationFrame(() => { raf = document.readyState; });
+document.addEventListener('DOMContentLoaded', () => log.push('dcl ' + state()));
+addEventListener('load', () => {
+  log.push('load after>=800 ' + (performance.now() - t0 >= 790) + ' ' + state());
+  setTimeout(() => log.push('timer after load ' + state()), 0);
+  setTimeout(() => { document.getElementById('out').textContent = log.join('\n') + '\nraf ' + raf; document.title = 'done'; }, 200);
+});
+</script></head>
+<body><p id=x>x</p><pre id=out></pre></body></html>

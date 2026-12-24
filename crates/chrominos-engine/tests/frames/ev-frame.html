@@ -1,0 +1,19 @@
+<!doctype html><html><head><title>ev-frame</title></head><body style="margin:0"><p id=p>events frame</p>
+<script>
+// Its errors, events and scripts as its own realm sees them (events.html).
+window.errors = [];
+window.onerror = (msg, src, line, col, err) => { errors.push(['onerror', msg, String(src).replace(/^.*\//, ''), line, col, err instanceof Error, err instanceof parent.Error].join('|')); return true; };
+addEventListener('unhandledrejection', (e) => { errors.push(['unhandled', e.reason, e.promise instanceof Promise, e instanceof PromiseRejectionEvent].join('|')); e.preventDefault(); });
+window.stack = (function named() { return new Error('x').stack; })();
+window.current = [document.currentScript && document.currentScript.tagName, document.currentScript && document.currentScript.ownerDocument === document].join();
+window.later = () => document.currentScript;
+addEventListener('message', (e) => {
+  (window.msgs = window.msgs || []).push([e.data, e.source === parent, e.origin.replace(/127\.0\.0\.1:\d+/, 'H'), e instanceof MessageEvent, e.isTrusted, e.ports.length].join(':'));
+  if (e.data === 'echo') e.source.postMessage('echoed', '*');
+});
+</script>
+<script>
+setTimeout(() => { throw new TypeError('frame timer'); }, 0);
+Promise.reject('frame rejection');
+</script>
+</body></html>

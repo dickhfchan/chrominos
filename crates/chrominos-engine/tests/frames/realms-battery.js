@@ -1,0 +1,73 @@
+// The facts realms.html records of a window, run in that window's realm
+// (`w.eval('(' + battery + ')')`): `other` is the window it is compared with.
+function battery(label, other) {
+  const out = [];
+  const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name; } out.push(label + '.' + name + '=' + v); };
+  const shape = (o, k) => { const d = Object.getOwnPropertyDescriptor(o, k); if (!d) return 'none'; return ('value' in d ? 'v' + typeof d.value : (d.get ? 'g' : '') + (d.set ? 's' : '')) + (d.writable ? 'w' : '') + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : ''); };
+  const nat = (f) => Function.prototype.toString.call(f);
+  t('self', () => [window === self, window.window === window, window.frames === window, globalThis === window, self.self === self].join());
+  t('topParent', () => [top === other.top, parent === other || parent === window, typeof frameElement, length].join());
+  t('opener', () => String(opener));
+  t('tag', () => [Object.prototype.toString.call(window), window[Symbol.toStringTag], Object.prototype.toString.call(document), Object.prototype.toString.call(location), String(document.defaultView === window)].join());
+  t('protoChain', () => { const r = []; for (let p = Object.getPrototypeOf(window); p; p = Object.getPrototypeOf(p)) r.push(Object.prototype.toString.call(p) + (Object.prototype.hasOwnProperty.call(p, 'constructor') ? ':' + p.constructor.name : '')); return r.join(' > '); });
+  t('protoIsWindow', () => Object.getPrototypeOf(window) === Window.prototype);
+  t('docChain', () => { const r = []; for (let p = Object.getPrototypeOf(document); p; p = Object.getPrototypeOf(p)) r.push(p.constructor.name); return r.join('>'); });
+  t('divChain', () => { const r = []; for (let p = Object.getPrototypeOf(document.createElement('div')); p; p = Object.getPrototypeOf(p)) r.push(p.constructor.name); return r.join('>'); });
+  for (const k of ['document', 'location', 'top', 'window', 'self', 'frames', 'parent', 'length', 'opener', 'frameElement', 'name', 'navigator', 'closed', 'setTimeout', 'postMessage', 'Window', 'Array', 'globalThis', 'eval', 'Infinity', 'undefined', 'onload', 'localStorage', 'chrome', 'customElements', 'event', 'origin'])
+    t('desc.' + k, () => shape(window, k));
+  t('desc.document.location', () => shape(document, 'location'));
+  t('desc.Document.proto.location', () => shape(Document.prototype, 'location'));
+  t('desc.Window.proto.document', () => shape(Window.prototype, 'document'));
+  t('desc.Window.proto.setTimeout', () => shape(Window.prototype, 'setTimeout'));
+  t('desc.Node.proto.firstChild', () => shape(Node.prototype, 'firstChild'));
+  t('desc.Element.proto.id', () => shape(Element.prototype, 'id'));
+  t('desc.div.id', () => shape(document.createElement('div'), 'id'));
+  t('desc.EventTarget.proto.addEventListener', () => shape(EventTarget.prototype, 'addEventListener'));
+  t('desc.Event.proto.isTrusted', () => shape(Event.prototype, 'isTrusted'));
+  t('desc.event.isTrusted', () => shape(new Event('x'), 'isTrusted'));
+  t('desc.HTMLElement.prototype', () => shape(HTMLElement, 'prototype'));
+  t('desc.Node.ELEMENT_NODE', () => shape(Node, 'ELEMENT_NODE'));
+  t('getter.document', () => nat(Object.getOwnPropertyDescriptor(window, 'document').get));
+  t('getter.location', () => nat(Object.getOwnPropertyDescriptor(window, 'location').get));
+  t('setter.location', () => nat(Object.getOwnPropertyDescriptor(window, 'location').set));
+  t('getter.firstChild', () => nat(Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get));
+  t('setter.id', () => nat(Object.getOwnPropertyDescriptor(Element.prototype, 'id').set));
+  t('getter.navigator', () => nat(Object.getOwnPropertyDescriptor(window, 'navigator').get));
+  t('getter.name.len', () => Object.getOwnPropertyDescriptor(window, 'name').get.length + ',' + Object.getOwnPropertyDescriptor(window, 'name').get.name);
+  for (const [k, f] of [['Array', () => Array], ['HTMLElement', () => HTMLElement], ['createElement', () => document.createElement], ['appendChild', () => Node.prototype.appendChild], ['addEventListener', () => addEventListener], ['fetch', () => fetch], ['setTimeout', () => setTimeout], ['console.log', () => console.log], ['JSON.stringify', () => JSON.stringify], ['toString', () => Function.prototype.toString], ['bound', () => (function f() {}).bind(null)], ['Promise', () => Promise], ['querySelector', () => document.querySelector], ['getAttribute', () => Element.prototype.getAttribute], ['Window', () => Window], ['Event', () => Event], ['MutationObserver', () => MutationObserver], ['requestAnimationFrame', () => requestAnimationFrame], ['getComputedStyle', () => getComputedStyle], ['matchMedia', () => matchMedia], ['structuredClone', () => structuredClone], ['atob', () => atob], ['queueMicrotask', () => queueMicrotask], ['crypto.getRandomValues', () => crypto.getRandomValues], ['getRandomValues.name', () => crypto.getRandomValues.name + '/' + crypto.getRandomValues.length], ['createElement.length', () => document.createElement.length], ['addEventListener.length', () => addEventListener.length], ['setTimeout.length', () => setTimeout.length]])
+    t('native.' + k, () => { const v = f(); return typeof v === 'function' ? nat(v) : v; });
+  t('fnHasPrototype', () => [Object.prototype.hasOwnProperty.call(setTimeout, 'prototype'), Object.prototype.hasOwnProperty.call(document.createElement, 'prototype'), Object.prototype.hasOwnProperty.call(HTMLElement, 'prototype')].join());
+  t('illegalConstructor', () => { try { new HTMLElement(); return 'no'; } catch (e) { return e.name + ':' + (e instanceof TypeError); } });
+  t('newWindow', () => { try { new Window(); return 'no'; } catch (e) { return e.name + ':' + (e instanceof TypeError); } });
+  t('crossInstanceof', () => [[] instanceof other.Array, new other.Array() instanceof Array, other.document.createElement('p') instanceof HTMLElement, document.createElement('p') instanceof HTMLElement, Array.isArray(new other.Array())].join());
+  t('newFunction', () => [new Function('return this')() === window, Function('return typeof document')(), (0, eval)('this') === window].join());
+  t('otherFunction', () => [new other.Function('return this')() === other, other.eval('this') === other].join());
+  t('errRealm', () => { try { null.x; } catch (e) { return [e instanceof TypeError, e.constructor === TypeError].join(); } });
+  t('domErrRealm', () => { try { document.createElement('1'); } catch (e) { return [e.name, e instanceof DOMException, e.code, Object.prototype.toString.call(e)].join(); } });
+  t('domErrOtherRealm', () => { try { other.document.createElement('1'); } catch (e) { return [e.name, e instanceof DOMException, e instanceof other.DOMException].join(); } });
+  t('domain', () => document.domain);
+  t('origin', () => [origin === location.origin || origin, isSecureContext, crossOriginIsolated].join());
+  t('docURL', () => document.URL.replace(/^http:\/\/127\.0\.0\.1:\d+/, ''));
+  t('baseURI', () => document.baseURI.replace(/^http:\/\/127\.0\.0\.1:\d+/, ''));
+  t('missing', () => Object.getOwnPropertyNames(other).filter((n) => !(n in window) && !/^(t|out|battery|probe|_)$/.test(n)).sort().join(' '));
+  t('extra', () => Object.getOwnPropertyNames(window).filter((n) => !(n in other) && !/^(t|out|battery|probe|_)$/.test(n)).sort().join(' '));
+  t('typeofDiff', () => Object.getOwnPropertyNames(other).filter((n) => n in window && /^[A-Z]/.test(n) && typeof window[n] !== typeof other[n]).join(' '));
+  if (other !== window) t('sameCtor', () => Object.getOwnPropertyNames(other).filter((n) => /^[A-Z]/.test(n) && typeof other[n] === 'function' && n !== 'Function' && window[n] === other[n]).join(' '));
+  t('descDiff', () => Object.getOwnPropertyNames(other).filter((n) => !/^(t|out|battery|probe|_)$/.test(n) && n in window && shape(window, n) !== shape(other, n)).map((n) => n + ':' + shape(window, n) + '/' + shape(other, n)).join(' '));
+  t('protoDiff', () => Object.getOwnPropertyNames(other).filter((n) => /^[A-Z]/.test(n) && typeof other[n] === 'function' && other[n].prototype && typeof window[n] === 'function' && window[n].prototype && Object.getOwnPropertyNames(other[n].prototype).join() !== Object.getOwnPropertyNames(window[n].prototype).join()).join(' '));
+  t('nameCount', () => Object.getOwnPropertyNames(window).length - Object.getOwnPropertyNames(other).length);
+  t('keysCount', () => Object.keys(window).length - Object.keys(other).length);
+  t('keysFirst', () => Object.keys(window).slice(0, 8).join(' '));
+  t('namesFirst', () => Object.getOwnPropertyNames(window).slice(0, 8).join(' '));
+  t('symbols', () => Object.getOwnPropertySymbols(window).map(String).join());
+  t('ctorName', () => [window.constructor.name, document.constructor.name, location.constructor.name, navigator.constructor.name, history.constructor.name].join());
+  t('ctorRealm', () => [window.constructor === Window, ({}).constructor === Object, document.constructor === Document || document.constructor === HTMLDocument].join());
+  t('clone', () => { const c = structuredClone({ a: [1], m: new Map([[1, 2]]), d: new Date(0) }); return [c instanceof Object, c.a instanceof Array, c.m instanceof Map, c.d instanceof Date].join(); });
+  t('otherClone', () => { const c = other.structuredClone({ a: [1] }); return [c instanceof Object, c.a instanceof Array, c instanceof other.Object].join(); });
+  t('typedRealm', () => crypto.getRandomValues(new Uint8Array(4)) instanceof Uint8Array);
+  t('textEncoder', () => { const e = new TextEncoder().encode('é'); return [e instanceof Uint8Array, e.length, new TextDecoder().decode(e)].join(); });
+  t('intl', () => [new Intl.NumberFormat('en-US').format(1234.5), new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(new Date(0)), Intl.DateTimeFormat().resolvedOptions().locale].join('|'));
+  t('wasm', () => typeof WebAssembly + ',' + (WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))));
+  t('subtle', () => typeof crypto.subtle + ',' + Object.prototype.toString.call(crypto.subtle) + ',' + (typeof crypto.randomUUID));
+  return out.join('\n');
+}

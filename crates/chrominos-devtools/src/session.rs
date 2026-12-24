@@ -4,8 +4,8 @@
 //! and the client told, as Chrome tells it (contexts cleared and created,
 //! the document updated, the frame navigated).
 
-use crate::{Backend, Job, dom, ws};
-use chrominos_engine::{Page, PageAction};
+use crate::{Backend, Job, dom, network, ws};
+use chrominos_engine::{EditKey, Page, PageAction};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -69,7 +69,10 @@ pub(crate) fn run(mut reader: impl Read, socket: TcpStream, target: &str, backen
     });
     let page = backend.targets().iter().find(|t| t.id == target).map_or(0, |t| t.page);
     let state = Arc::new(Mutex::new(State { page, ..State::default() }));
-    let s = Session { target: target.to_owned(), backend: Arc::clone(&backend), tx: tx.clone(), state: Arc::clone(&state) };
+    let url = backend.targets().into_iter().find(|t| t.id == target).map(|t| t.url).unwrap_or_default();
+    let loader = Arc::new(Mutex::new((network::FRAME_ID.to_owned(), url)));
+    let net = Arc::new(network::Network::new(tx.clone(), Arc::clone(&loader)));
+    let s = Session { target: target.to_owned(), backend: Arc::clone(&backend), tx: tx.clone(), state: Arc::clone(&state), net, loader };
     s.attach();
     // Navigations: a new page is attached as the tab shows it.
     {
@@ -99,6 +102,7 @@ pub(crate) fn run(mut reader: impl Read, socket: TcpStream, target: &str, backen
         s.dispatch(text);
     }
     s.lock().closed = true;
+    s.net.disable();
     // The agent stops sending, so the next client's replay is not
     // doubled by what it sent meanwhile.
     s.page(Box::new(|p| {
@@ -116,6 +120,11 @@ struct Session {
     backend: Arc<dyn Backend>,
     tx: Sender<String>,
     state: Arc<Mutex<State>>,
+    /// The Network domain (ADR-0072).
+    net: Arc<network::Network>,
+    /// The tab's document as the Network domain last saw it start: its
+    /// loader id and URL.
+    loader: Arc<Mutex<(String, String)>>,
 }
 
 fn reply(id: &Value, result: Value) -> String {
@@ -202,7 +211,12 @@ impl Session {
             self.agent(json!({"id": INTERNAL, "method": "Log.enable"}).to_string());
         }
         if page_events {
-            self.send(event("Page.frameNavigated", json!({"frame": frame(url), "type": "Navigation"})));
+            // Unless the Network domain told it when the document's
+            // response arrived, as Chrome does (ADR-0072).
+            let loader = self.loader_id();
+            if !self.net.frame_told(&loader) {
+                self.send(event("Page.frameNavigated", json!({"frame": frame(url, &loader), "type": "Navigation"})));
+            }
             let ts = timestamp();
             self.send(event("Page.domContentEventFired", json!({"timestamp": ts})));
             self.send(event("Page.loadEventFired", json!({"timestamp": ts})));
@@ -210,6 +224,11 @@ impl Session {
         if dom {
             self.send(event("DOM.documentUpdated", json!({})));
         }
+    }
+
+    /// The current document's loader id.
+    fn loader_id(&self) -> String {
+        self.loader.lock().unwrap_or_else(PoisonError::into_inner).0.clone()
     }
 
     /// A message for the page's scripts' agent.
@@ -368,6 +387,9 @@ impl Session {
                 let left = params["button"].as_str().is_none_or(|b| b == "left" || b == "none");
                 let clicks = params["clickCount"].as_u64().and_then(|c| u8::try_from(c).ok()).unwrap_or(1);
                 let buttons = params["buttons"].as_u64().and_then(|b| u16::try_from(b).ok()).unwrap_or(0);
+                #[allow(clippy::cast_possible_truncation)]
+                let (dx, dy) = (params["deltaX"].as_f64().unwrap_or(0.0) as f32, params["deltaY"].as_f64().unwrap_or(0.0) as f32);
+                let modifiers = modifiers(&params);
                 self.on_page_action(id, move |p| {
                     let (sx, sy) = p.viewport_scroll();
                     let (x, y) = (x + sx, y + sy);
@@ -378,28 +400,128 @@ impl Session {
                         }
                         "mouseReleased" if left => p.pointer_up(x, y),
                         "mouseMoved" => p.pointer_move(x, y, buttons),
+                        // `wheel` at the element there, then (uncanceled)
+                        // the scroll; the reply comes once both are done.
+                        "mouseWheel" => p.wheel(x, y, dx, dy, modifiers),
                         _ => PageAction::Ignored,
                     };
                     (Ok(json!({})), action)
                 });
             }
+            // Keys as Chrome's automation sends them: a focused text field
+            // takes text (`keyDown`/`char` with `text`) and the editing
+            // keys (`keyDown`/`rawKeyDown`); elsewhere the keys that scroll
+            // scroll the viewport. `keyUp` is part of the `keyDown`.
+            "Input.dispatchKeyEvent" => {
+                let kind = params["type"].as_str().unwrap_or_default().to_owned();
+                let key = params["key"].as_str().unwrap_or_default().to_owned();
+                let text = params["text"].as_str().filter(|t| !t.is_empty() && !t.chars().any(char::is_control)).map(str::to_owned);
+                let shift = modifiers(&params) & 8 != 0;
+                self.on_page_action(id, move |p| (Ok(json!({})), key_event(p, &kind, &key, text, shift)));
+            }
+            // Text as an IME commits it, into the focused field.
+            "Input.insertText" => {
+                let text = params["text"].as_str().unwrap_or_default().to_owned();
+                self.on_page_action(id, move |p| {
+                    let action = if p.focused_control().is_some() && !text.is_empty() { p.edit(EditKey::Text(text)) } else { PageAction::Ignored };
+                    (Ok(json!({})), action)
+                });
+            }
+            // A scroll gesture with the mouse wheel (Chrome's default
+            // source on the desktop): the distances are the content's
+            // movement, so the page scrolls the other way; `repeatCount`
+            // repeats it.
+            "Input.synthesizeScrollGesture" => {
+                #[allow(clippy::cast_possible_truncation)]
+                let (x, y) = (params["x"].as_f64().unwrap_or(0.0) as f32, params["y"].as_f64().unwrap_or(0.0) as f32);
+                #[allow(clippy::cast_possible_truncation)]
+                let (dx, dy) = (-params["xDistance"].as_f64().unwrap_or(0.0) as f32, -params["yDistance"].as_f64().unwrap_or(0.0) as f32);
+                let times = params["repeatCount"].as_u64().unwrap_or(0).min(100) + 1;
+                self.on_page_action(id, move |p| {
+                    let mut action = PageAction::Ignored;
+                    for _ in 0..times {
+                        let (sx, sy) = p.viewport_scroll();
+                        let a = p.wheel(x + sx, y + sy, dx, dy, 0);
+                        if !matches!(a, PageAction::Ignored) {
+                            action = a;
+                        }
+                    }
+                    (Ok(json!({})), action)
+                });
+            }
+            // A tap: a press and release there, `tapCount` times.
+            "Input.synthesizeTapGesture" => {
+                #[allow(clippy::cast_possible_truncation)]
+                let (x, y) = (params["x"].as_f64().unwrap_or(0.0) as f32, params["y"].as_f64().unwrap_or(0.0) as f32);
+                let taps = params["tapCount"].as_u64().and_then(|c| u8::try_from(c).ok()).unwrap_or(1).max(1);
+                self.on_page_action(id, move |p| {
+                    let mut action = PageAction::Ignored;
+                    for n in 1..=taps {
+                        let (sx, sy) = p.viewport_scroll();
+                        p.set_click_count(n);
+                        let _ = p.pointer_down(x + sx, y + sy);
+                        action = p.pointer_up(x + sx, y + sy);
+                    }
+                    (Ok(json!({})), action)
+                });
+            }
             "Page.enable" => {
                 self.lock().page_events = true;
+                self.net.set_page_events(true);
                 self.send(reply(&id, json!({})));
             }
-            "Page.getResourceTree" => self.on_page(id, |p| {
-                let url = p.url().map(ToString::to_string).unwrap_or_default();
-                Ok(json!({"frameTree": {"frame": frame(&url), "resources": []}}))
-            }),
-            "Page.getFrameTree" => self.on_page(id, |p| {
-                let url = p.url().map(ToString::to_string).unwrap_or_default();
-                Ok(json!({"frameTree": {"frame": frame(&url)}}))
-            }),
+            "Page.getResourceTree" => {
+                let loader = self.loader_id();
+                self.on_page(id, move |p| {
+                    let url = p.url().map(ToString::to_string).unwrap_or_default();
+                    Ok(json!({"frameTree": {"frame": frame(&url, &loader), "resources": []}}))
+                });
+            }
+            "Page.getFrameTree" => {
+                let loader = self.loader_id();
+                self.on_page(id, move |p| {
+                    let url = p.url().map(ToString::to_string).unwrap_or_default();
+                    Ok(json!({"frameTree": {"frame": frame(&url, &loader)}}))
+                });
+            }
+            "Network.enable" => {
+                self.net.enable(self.backend.network_context(&self.target), &params);
+                self.send(reply(&id, json!({})));
+            }
+            "Network.disable" => {
+                self.net.disable();
+                self.send(reply(&id, json!({})));
+            }
+            "Network.getResponseBody" | "Network.getRequestPostData" => {
+                let rid = params["requestId"].as_str().unwrap_or_default();
+                let r = if method == "Network.getResponseBody" { self.net.response_body(rid) } else { self.net.post_data(rid) };
+                self.send(match r {
+                    Ok(v) => reply(&id, v),
+                    Err(e) => error(&id, -32000, &e),
+                });
+            }
+            "Network.canClearBrowserCache" | "Network.canClearBrowserCookies" => self.send(reply(&id, json!({"result": true}))),
+            "Network.clearBrowserCache" => {
+                chrominos_net::delete_cache_since(std::time::UNIX_EPOCH);
+                self.send(reply(&id, json!({})));
+            }
+            "Network.clearBrowserCookies" => {
+                chrominos_net::cookies::delete_since(std::time::UNIX_EPOCH);
+                self.send(reply(&id, json!({})));
+            }
             "Page.navigate" => {
                 let url = params["url"].as_str().unwrap_or_default().to_owned();
                 self.backend.navigate(&self.target, &url);
-                self.send(reply(&id, json!({"frameId": "main", "loaderId": "main"})));
+                self.send(reply(&id, json!({"frameId": network::FRAME_ID, "loaderId": self.loader_id()})));
             }
+            // The viewport as shown (scrolled), PNG (`format` other than
+            // png and `clip` are not offered).
+            "Page.captureScreenshot" => self.on_page(id, |p| {
+                let (_, y) = p.viewport_scroll();
+                let canvas = p.render_viewport(y).map_err(|e| e.to_string())?;
+                let png = canvas.encode_png().map_err(|e| e.to_string())?;
+                Ok(json!({"data": ws::base64(&png)}))
+            }),
             "Page.printToPDF" => {
                 let backend = Arc::clone(&self.backend);
                 self.on_page(id, move |p| backend.print_to_pdf(p, &params).map(|pdf| json!({"data": ws::base64(&pdf)})));
@@ -428,7 +550,8 @@ impl Session {
             )),
             "Debugger.enable" => self.send(reply(&id, json!({"debuggerId": "chrominos"}))),
             "Schema.getDomains" => {
-                let domains: Vec<Value> = ["Runtime", "Log", "DOM", "CSS", "Overlay", "Page", "Target", "Browser"].iter().map(|d| json!({"name": d, "version": "1.3"})).collect();
+                let names = ["Runtime", "Log", "DOM", "CSS", "Overlay", "Page", "Target", "Browser", "Network"];
+                let domains: Vec<Value> = names.iter().map(|d| json!({"name": d, "version": "1.3"})).collect();
                 self.send(reply(&id, json!({"domains": domains})));
             }
             // Switches and settings with nothing to change here: accepted,
@@ -446,9 +569,71 @@ fn is_setting(m: &str) -> bool {
     name.starts_with("set")
         && matches!(
             domain,
-            "Emulation" | "Network" | "Page" | "Debugger" | "Overlay" | "Target" | "Audits" | "Autofill" | "Profiler" | "Runtime" | "DOMDebugger" | "Log" | "Storage"
+            "Emulation"
+                | "Network"
+                | "Page"
+                | "Debugger"
+                | "Overlay"
+                | "Target"
+                | "Audits"
+                | "Autofill"
+                | "Profiler"
+                | "Runtime"
+                | "DOMDebugger"
+                | "Log"
+                | "Storage"
+                | "Input"
         )
         || matches!(m, "Target.setAutoAttach" | "Page.startScreencast" | "Page.stopScreencast" | "Page.addScriptToEvaluateOnNewDocument" | "Network.clearAcceptedEncodingsOverride")
+}
+
+/// The `modifiers` of an Input event: Alt 1, Ctrl 2, Meta 4, Shift 8.
+fn modifiers(params: &Value) -> u8 {
+    params["modifiers"].as_u64().and_then(|m| u8::try_from(m & 15).ok()).unwrap_or(0)
+}
+
+/// One Input.dispatchKeyEvent on the page's thread.
+fn key_event(p: &mut Page, kind: &str, key: &str, text: Option<String>, shift: bool) -> PageAction {
+    if kind == "keyUp" {
+        return PageAction::Ignored;
+    }
+    if p.focused_control().is_some() {
+        let edit = match key {
+            "Backspace" => Some(EditKey::Backspace),
+            "Delete" => Some(EditKey::Delete),
+            "ArrowLeft" => Some(EditKey::Left),
+            "ArrowRight" => Some(EditKey::Right),
+            "Home" | "ArrowUp" => Some(EditKey::Home),
+            "End" | "ArrowDown" => Some(EditKey::End),
+            "Enter" if kind != "char" => Some(EditKey::Enter),
+            _ if kind != "rawKeyDown" => text.map(EditKey::Text),
+            _ => None,
+        };
+        return match edit {
+            Some(e) if shift => p.edit_extending(e),
+            Some(e) => p.edit(e),
+            None => PageAction::Ignored,
+        };
+    }
+    if kind == "char" {
+        return PageAction::Ignored;
+    }
+    // Chrome's page step: seven eighths of the viewport, or all of it
+    // less 40 px if that is more.
+    #[allow(clippy::cast_precision_loss)]
+    let h = p.viewport().height as f32;
+    let page = (h * 0.875).max(h - 40.0);
+    let (_, y) = p.viewport_scroll();
+    let to = match key {
+        "ArrowDown" => y + 40.0,
+        "ArrowUp" => y - 40.0,
+        "PageDown" | " " if !shift => y + page,
+        "PageUp" | " " => y - page,
+        "Home" => 0.0,
+        "End" => f32::MAX,
+        _ => return PageAction::Ignored,
+    };
+    if p.scroll_viewport_to(0.0, to) { PageAction::Repaint } else { PageAction::Ignored }
 }
 
 /// Tells the front-end about the nodes from the document down to `n`:
@@ -467,12 +652,13 @@ fn push_path(p: &Page, n: chrominos_dom::NodeId, tx: &Sender<String>) {
     }
 }
 
-/// The page's one frame, as Page.getResourceTree describes it.
-fn frame(url: &str) -> Value {
+/// The page's one frame, as Page.getResourceTree describes it; `loader`
+/// is its document's loader id (the Network domain's).
+pub(crate) fn frame(url: &str, loader: &str) -> Value {
     let origin = url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
     json!({
-        "id": "main",
-        "loaderId": "main",
+        "id": network::FRAME_ID,
+        "loaderId": loader,
         "url": url,
         "domainAndRegistry": "",
         "securityOrigin": origin,
@@ -502,6 +688,8 @@ fn inline_style(node: usize, text: &str) -> Value {
     json!({"styleSheetId": format!("inline-{node}"), "cssProperties": props, "shorthandEntries": [], "cssText": text})
 }
 
+/// Seconds on the Network domain's monotonic clock, so the panel lines
+/// up the page's load events with its requests.
 fn timestamp() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    chrominos_net::observe::monotonic_now()
 }

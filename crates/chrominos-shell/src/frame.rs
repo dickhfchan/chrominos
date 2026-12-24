@@ -64,13 +64,35 @@ struct Scene<'a> {
 const OVERLAP: u32 = 16;
 
 impl Scene<'_> {
+    /// The device pixels `part`, with those the page's transformed groups
+    /// that land in it are first drawn at ([`chrominos_gfx::source_area`]).
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn with_sources(&self, part: [u32; 4], view: (f32, f32), (fw, fh): (u32, u32)) -> [u32; 4] {
+        let Some((list, _)) = self.page else { return part };
+        let k = self.scale * self.zoom;
+        let css = part.map(|v| v as f32 / k);
+        let region = RectF::new(css[0], css[1], css[2] - css[0], css[3] - css[1]);
+        let a = chrominos_gfx::source_area(list, 0.0, self.top / self.zoom, self.scroll_y, view, region);
+        if a == region {
+            return part;
+        }
+        let px = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
+        [
+            part[0].min(px((a.x * k).floor(), fw)),
+            part[1].min(px((a.y * k).floor(), fh)),
+            part[2].max(px(((a.x + a.w) * k).ceil(), fw)),
+            part[3].max(px(((a.y + a.h) * k).ceil(), fh)),
+        ]
+    }
+
     /// Draws the device pixels `[x0, y0, x1, y1)` of the frame, with
     /// [`OVERLAP`] around them, into a canvas of their own: the canvas,
     /// where the region's top left is in it, and the video holes left
     /// (in frame pixels).
     fn draw(&self, [x0, y0, x1, y1]: [u32; 4], (fw, fh): (u32, u32)) -> Option<(Canvas, (u32, u32), Vec<chrominos_gfx::VideoHole>)> {
-        let (ex0, ey0) = (x0.saturating_sub(OVERLAP), y0.saturating_sub(OVERLAP));
-        let (ex1, ey1) = ((x1 + OVERLAP).min(fw), (y1 + OVERLAP).min(fh));
+        let part = [x0.saturating_sub(OVERLAP), y0.saturating_sub(OVERLAP), (x1 + OVERLAP).min(fw), (y1 + OVERLAP).min(fh)];
+        let view = (self.width / self.zoom, (self.height - self.top) / self.zoom);
+        let [ex0, ey0, ex1, ey1] = self.with_sources(part, view, (fw, fh));
         let mut canvas = Canvas::new(ex1.checked_sub(ex0)?, ey1.checked_sub(ey0)?).ok()?;
         canvas.set_scale(self.scale);
         canvas.set_video_holes(self.video_holes);
@@ -78,11 +100,21 @@ impl Scene<'_> {
         // Window CSS px of the canvas's top left.
         #[allow(clippy::cast_precision_loss)]
         let (ox, oy) = (ex0 as f32 / self.scale, ey0 as f32 / self.scale);
+        // What is drawn beyond the part is for transformed groups alone.
+        #[allow(clippy::cast_precision_loss)]
+        let clip = ([ex0, ey0, ex1, ey1] != part).then(|| {
+            let css = |v: u32| v as f32 / self.scale;
+            RectF::new(css(part[0] - ex0), css(part[1] - ey0), css(part[2] - part[0]), css(part[3] - part[1]))
+        });
+        if let Some(r) = clip {
+            canvas.push_clip(r);
+        }
         if let Some((list, embeds)) = self.page {
             // Clipped to the viewport below the chrome; the page draws
             // `zoom` times larger.
             canvas.push_clip(RectF::new(-ox, self.top - oy, self.width, self.height - self.top));
             canvas.set_scale(self.scale * self.zoom);
+            canvas.set_view_size(view);
             canvas.draw_scrolled_with(
                 list,
                 FontContext::global(),
@@ -95,6 +127,9 @@ impl Scene<'_> {
             canvas.pop_clip();
         }
         canvas.draw_display_list(self.ui, FontContext::global(), -ox, -oy);
+        if clip.is_some() {
+            canvas.pop_clip();
+        }
         #[allow(clippy::cast_precision_loss)]
         let holes = canvas
             .take_video_holes()
@@ -757,6 +792,40 @@ mod tests {
         }
         assert_eq!(failures, 0, "scrolled frames equal frames drawn from scratch");
         assert!(partial >= 4, "small scrolls redraw only part of the frame ({partial} did)");
+    }
+
+    /// A small repaint (a caret blinking) draws what lies there of groups
+    /// moved and scaled from elsewhere, and of sticky content, as the
+    /// whole frame does: a text field's floating label lost its glyphs.
+    #[test]
+    fn a_part_of_a_frame_shows_what_was_transformed_into_it() {
+        let (w, h, scale) = (400.0, 300.0, 2.0);
+        let mut b = Browser::new(Viewport::new(400, 300 - BrowserUi::top_height() as u32));
+        let req = b.new_tab(chrominos_net::Url::parse("about:blank").unwrap());
+        let html = "<!doctype html><style>body{margin:0;font:16px Arial}div{position:absolute}</style>\
+            <div style='left:20px;top:120px;background:#ffd;transform-origin:left bottom;transform:scale(.75) translateY(-100px)'>Email or mobile number</div>\
+            <div style='left:300px;top:10px;background:#dff;transform:rotate(90deg) translate(90px,20px)'>turned<div style='transform:scale(.5) translateX(-80px);left:0;top:20px'>inner</div></div>\
+            <p style='position:sticky;bottom:0;margin:100px 0 600px;width:60px;background:#fdf'>sticky</p>";
+        let page = Page::from_html(html, Some(req.url.clone()), req.viewport);
+        assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
+        let ui = BrowserUi::default();
+        let ui_list = ui.paint(w, FontContext::global());
+        let view = b.active_page().unwrap().view();
+        let scene = Scene { page: Some((&*view.list, &*view.embeds)), ui: &ui_list, width: w, height: h, top: ui.content_top(), zoom: 1.0, scale, scroll_y: 0.0, video_holes: false };
+        let (fw, fh) = (800u32, 600u32);
+        let (whole, _, _) = scene.draw([0, 0, fw, fh], (fw, fh)).unwrap();
+        let mut pieces = Canvas::new(fw, fh).unwrap();
+        for y in (0..fh).step_by(40) {
+            for x in (0..fw).step_by(40) {
+                let band = [x, y, x + 40, y + 40];
+                let (part, (sx, sy), _) = scene.draw(band, (fw, fh)).unwrap();
+                pieces.put(&part, sx, sy, band);
+            }
+        }
+        let off = |(_, (a, b)): &(usize, (&[u8], &[u8]))| a.iter().zip(b.iter()).any(|(p, q)| p.abs_diff(*q) > 8);
+        let bad: Vec<(usize, usize)> =
+            whole.data().chunks(4).zip(pieces.data().chunks(4)).enumerate().filter(off).map(|(i, _)| (i % 800, i / 800)).collect();
+        assert!(bad.len() <= 8, "{} px differ, from {:?} to {:?}", bad.len(), bad.first(), bad.last());
     }
 
     /// Frame times with one raster thread and with all of them

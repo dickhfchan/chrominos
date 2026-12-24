@@ -148,7 +148,6 @@ pub(crate) fn mark_multiplexed(host: &str) {
 }
 
 /// Whether `host` has answered over HTTP/2 or HTTP/3.
-#[cfg(test)]
 pub(crate) fn is_multiplexed(host: &str) -> bool {
     let (lock, _) = limiter();
     lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hosts.get(host).is_some_and(|h| h.multiplexed)

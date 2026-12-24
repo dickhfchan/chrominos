@@ -1,0 +1,24 @@
+<!DOCTYPE html><title>sandboxframe</title><body>secret<form id=f action="sandboxform.html"></form><script>
+(async () => {
+  const r = [];
+  const t = async (n, f) => { let v; try { v = await Promise.race([f(), new Promise((q) => setTimeout(() => q('timeout'), 20000))]); } catch (e) { v = 'throws ' + e.name + ': ' + e.message; } r.push(n + '=' + String(v).replace(/127\.0\.0\.1:\d+/g, 'H')); };
+  const frame = (set) => new Promise((q) => { const f = document.createElement('iframe'); set(f); const on = (e) => { if (e.source === f.contentWindow) { removeEventListener('message', on); q(e.data + ' ' + e.origin); } }; addEventListener('message', on); document.body.append(f); });
+  await t('origin', () => [self.origin, document.domain].join());
+  await t('parent', () => parent.document.title);
+  await t('cookie', () => { document.cookie = 'sb=1'; return document.cookie.includes('sb=1'); });
+  await t('cookie.read', () => typeof document.cookie);
+  await t('local', () => typeof localStorage);
+  await t('session', () => typeof sessionStorage);
+  await t('idb', () => typeof indexedDB.open('x'));
+  await t('fetch', () => fetch('plain.html').then((q) => q.ok));
+  await t('nested.blank', () => { const f = document.createElement('iframe'); document.body.append(f); return f.contentDocument === null; });
+  await t('nested.srcdoc', () => frame((f) => { f.srcdoc = '<script>parent.postMessage("n " + origin, "*")<\/script>'; }));
+  await t('nested.wider', () => frame((f) => { f.sandbox = 'allow-scripts allow-same-origin'; f.srcdoc = '<script>parent.postMessage("w " + origin, "*")<\/script>'; }));
+  await t('open', () => window.open('plain.html', '_blank'));
+  await t('top', () => { top.location = 'plain.html?top'; return 'ok'; });
+  await t('worker', () => new Promise((q) => { const w = new Worker(URL.createObjectURL(new Blob(['postMessage(origin)']))); w.onmessage = (e) => q(e.data); }));
+  parent.postMessage('to the parent\'s origin only', document.referrer || '*');
+  parent.postMessage(r.join('\n'), '*');
+  if (location.search === '?form') f.submit();
+})();
+</script>

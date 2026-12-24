@@ -529,10 +529,12 @@ dependencies = [
 name = "chrominos-compare"
 version = "0.1.0"
 dependencies = [
+ "chrominos-devtools",
  "chrominos-engine",
  "chrominos-gfx",
  "chrominos-gpu",
  "chrominos-html",
+ "chrominos-net",
  "chrominos-text",
  "clap",
  "serde_json",
@@ -548,8 +550,10 @@ version = "0.1.0"
 dependencies = [
  "chrominos-dom",
  "chrominos-engine",
+ "chrominos-gfx",
  "chrominos-html",
  "chrominos-layout",
+ "chrominos-net",
  "ring",
  "serde_json",
  "url",
@@ -746,6 +750,8 @@ dependencies = [
  "rustybuzz",
  "skrifa",
  "ttf-parser",
+ "unicode-properties",
+ "unicode-segmentation",
  "wuff",
 ]
 

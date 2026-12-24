@@ -106,6 +106,9 @@ impl Entry {
 /// from its first bytes instead of after its last (ADR-0033).
 #[derive(Default)]
 pub(crate) struct Requests {
+    /// The document has an opaque origin (a sandboxed frame): every
+    /// request is cross-origin, from `null`.
+    pub(crate) opaque_origin: bool,
     next: u32,
     running: HashMap<u32, Entry>,
 }
@@ -160,8 +163,9 @@ impl Requests {
     /// A text body is sent as UTF-8; a binary one is a string of chars
     /// U+0000–U+00FF, one per byte (ArrayBuffer, typed array and Blob
     /// bodies). `credentials` is `"omit"`, `"same-origin"` (the default)
-    /// or `"include"`; a seventh argument is the request's mode, `"cors"`
-    /// (the default), `"no-cors"` or `"same-origin"` (Fetch §5.3).
+    /// or `"include"`; a seventh, `"xhr"`, says an `XMLHttpRequest` made
+    /// it (DevTools lists it as XHR, ADR-0072); an eighth is the request's
+    /// mode, `"cors"` (the default), `"no-cors"` or `"same-origin"`.
     pub(crate) fn start(&mut self, base: Option<&Url>, args: &[HostValue]) -> HostValue {
         let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
         let Ok(url) = Url::parse(&s(1)) else { return HostValue::Null };
@@ -176,12 +180,15 @@ impl Requests {
                 .collect(),
             _ => Vec::new(),
         };
-        let page_origin = page_origin(base);
+        let page_origin = page_origin(base.filter(|_| !self.opaque_origin));
         let same_origin = url.origin().ascii_serialization() == page_origin;
-        let mode = args.get(5).map(|v| v.as_str().into_owned()).unwrap_or_default();
-        let include = mode == "include";
-        let credentials = match mode.as_str() {
-            "include" => true,
+        let credentials = args.get(5).map(|v| v.as_str().into_owned()).unwrap_or_default();
+        let include = credentials == "include";
+        let credentials = match credentials.as_str() {
+            // A document with an opaque origin is cross-site to all, so only
+            // `SameSite=None` cookies would go; which those are is not kept
+            // (see `cookies.rs`), so none do.
+            "include" => !self.opaque_origin,
             "omit" => false,
             // "same-origin", the default (and XHR without withCredentials).
             _ => same_origin,
@@ -193,7 +200,7 @@ impl Requests {
         // §3.1.7, §4.1 step 6.5); `Referer` under the default policy,
         // strict-origin-when-cross-origin.
         // A `no-cors` GET to another origin carries no `Origin`.
-        let mode = match args.get(6).map(HostValue::as_str).as_deref() {
+        let mode = match args.get(7).map(HostValue::as_str).as_deref() {
             Some("no-cors") => "no-cors",
             Some("same-origin") => "same-origin",
             _ => "cors",
@@ -206,7 +213,7 @@ impl Requests {
         if let Some(r) = initiator.referrer(&url) {
             headers.push(("referer".into(), r));
         }
-        headers.push(("sec-fetch-site".into(), initiator.site(&url).to_owned()));
+        headers.push(("sec-fetch-site".into(), if self.opaque_origin { "cross-site" } else { initiator.site(&url) }.to_owned()));
         headers.push(("sec-fetch-mode".into(), mode.into()));
         headers.push(("sec-fetch-dest".into(), "empty".into()));
         let binary = matches!(args.get(4), Some(HostValue::Bool(true)));
@@ -218,16 +225,24 @@ impl Requests {
         let req = chrominos_net::Request { method, url: url.clone(), headers, body, credentials };
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let (f, c) = (Arc::clone(&flow), Arc::clone(&cancel));
+        // What asks, and how urgent Chrome finds it: a synchronous
+        // `XMLHttpRequest` most, `fetch()` with `priority: 'low'` least.
+        let (kind, urgency) = match args.get(6).map(HostValue::as_str).as_deref() {
+            Some("xhr") => (chrominos_net::observe::Kind::Xhr, "u=1, i"),
+            Some("xhrsync") => (chrominos_net::observe::Kind::Xhr, "u=0, i"),
+            Some("fetchlow") => (chrominos_net::observe::Kind::Fetch, "i"),
+            _ => (chrominos_net::observe::Kind::Fetch, "u=1, i"),
+        };
         let refused = (mode == "same-origin" && !same_origin && url.scheme() != "data").then(|| not_same_origin(&url, &page_origin));
-        let thread = std::thread::spawn(move || {
+        let thread = std::thread::spawn(chrominos_net::observe::carry(move || {
             if let Some(why) = refused {
                 let mut f = lock(&f);
                 f.head = Some(Err(why.clone()));
                 f.end = Some(Err(why));
                 return;
             }
-            stream(&req, &f, &c);
-        });
+            chrominos_net::observe::with_urgency(urgency, || chrominos_net::observe::with_kind(kind, || stream(&req, &f, &c)))
+        }));
         HostValue::Number(f64::from(self.add(Entry {
             url,
             flow,
@@ -248,16 +263,32 @@ impl Requests {
         self.next
     }
 
-    /// `subresourceStart(url)` → request id, or `null` for an unparsable
-    /// URL: a `no-cors` GET of a subresource (a stylesheet) through the
+    /// The picture `url` (an `img` or `Image` a script set) → request id,
+    /// or `null` for an unparsable URL: a `no-cors` GET through the
     /// HTTP cache, kept there for the engine's own use of it.
     pub(crate) fn start_subresource(&mut self, args: &[HostValue]) -> HostValue {
         let Some(Ok(url)) = args.first().map(|v| Url::parse(&v.as_str())) else { return HostValue::Null };
+        self.start_load(url, chrominos_net::observe::Kind::Image, None)
+    }
+
+    /// [`Self::start_subresource`] for `url`, whose response `load` gives
+    /// when the embedder already has it on its way (the load's own
+    /// stylesheets, [`crate::LayoutProvider::parser_sheet`]).
+    pub(crate) fn start_sheet(&mut self, url: Url, load: Option<crate::SheetLoader>) -> HostValue {
+        self.start_load(url, chrominos_net::observe::Kind::Stylesheet, load)
+    }
+
+    fn start_load(&mut self, url: Url, kind: chrominos_net::observe::Kind, load: Option<crate::SheetLoader>) -> HostValue {
         let u = url.clone();
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let f = Arc::clone(&flow);
-        let thread = std::thread::spawn(move || {
-            let r = chrominos_net::preload_wait(&u, chrominos_net::Priority::High);
+        let thread = std::thread::spawn(chrominos_net::observe::carry(move || {
+            let r = match load {
+                Some(load) => load(),
+                None => chrominos_net::observe::with_kind(kind, || {
+                    chrominos_net::preload_wait(&u, chrominos_net::Priority::High).map_err(|e| e.to_string())
+                }),
+            };
             let mut f = lock(&f);
             match r {
                 Ok(r) => {
@@ -272,11 +303,11 @@ impl Requests {
                     f.end = Some(Ok(()));
                 }
                 Err(e) => {
-                    f.head = Some(Err(e.to_string()));
-                    f.end = Some(Err(e.to_string()));
+                    f.head = Some(Err(e.clone()));
+                    f.end = Some(Err(e));
                 }
             }
-        });
+        }));
         HostValue::Number(f64::from(self.add(Entry {
             url,
             flow,
@@ -318,6 +349,7 @@ impl Requests {
     fn head_of(&self, base: Option<&Url>, id: u32) -> Option<Result<chrominos_net::Response, String>> {
         let e = self.running.get(&id)?;
         let head = e.flow().head.clone()?;
+        let base = base.filter(|_| !self.opaque_origin);
         Some(head.and_then(|h| {
             if e.same_origin && !is_same_origin(base, &h.url) {
                 return Err(not_same_origin(&h.url, &page_origin(base)));
@@ -343,6 +375,7 @@ impl Requests {
         {
             e.head_seen = true;
         }
+        let base = base.filter(|_| !self.opaque_origin);
         let kind = match self.running.get(&id) {
             Some(e) if head.as_ref().is_some_and(|h| h.as_ref().is_ok_and(|h| !is_same_origin(base, &e.url) || !is_same_origin(base, &h.url))) => {
                 if e.no_cors { "opaque" } else { "cors" }
@@ -423,7 +456,7 @@ impl Requests {
         f.end.take().unwrap_or(Ok(()))?;
         resp.body = std::mem::take(&mut f.body);
         if !no_cors {
-            cors_check(base, &url, &resp, include)?;
+            cors_check(base.filter(|_| !self.opaque_origin), &url, &resp, include)?;
         }
         Ok((resp, no_cors))
     }

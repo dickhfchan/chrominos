@@ -21,6 +21,38 @@ thread_local! {
     pub(crate) static FRAMED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// In a frame: the embedding page's origin, serialised.
     pub(crate) static FRAME_PARENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// In a frame whose parent runs scripts (V8, ADR-0070): the parent's
+    /// origin. A document of that origin does not run its scripts here:
+    /// they run in a realm of the parent's runtime once the parent holds
+    /// the document.
+    pub(crate) static JOIN_PARENT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// On a frame's loader thread: how deeply the frame is nested (the
+    /// page loading knows it is a frame before its own frames start).
+    pub(crate) static FRAME_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The sandboxing flags of the document being loaded.
+    pub(crate) static SANDBOX: std::cell::Cell<chrominos_js::Sandbox> = const { std::cell::Cell::new(chrominos_js::Sandbox {
+        no_scripts: false,
+        opaque_origin: false,
+        no_forms: false,
+        no_popups: false,
+        no_top_navigation: false,
+        top_navigation_by_user: false,
+    }) };
+    /// Loading an `about:srcdoc` document.
+    pub(crate) static SRCDOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Loading a document into a window script or a link opened
+    /// (`chrominos_js::popup`): its id.
+    pub(crate) static POPUP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The `Referer` the document being loaded was requested with
+    /// (`document.referrer`).
+    pub(crate) static DOC_REFERRER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the document at `url`, loading on this thread, leaves its
+/// scripts to its parent's runtime (see [`JOIN_PARENT`]).
+pub(crate) fn joins_parent(url: Option<&Url>) -> bool {
+    let Some(url) = url.filter(|u| matches!(u.scheme(), "http" | "https")) else { return false };
+    chrominos_js::same_origin_frames() && JOIN_PARENT.with(|p| p.borrow().as_deref() == Some(url.origin().ascii_serialization().as_str()))
 }
 
 static INTERACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -39,6 +71,15 @@ pub fn set_interactive_loads(on: bool) {
 /// Whether pages are shown in a window, where loads must not block.
 pub(crate) fn interactive_loads() -> bool {
     INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the page loading on this thread is shown and usable before its
+/// `load` (NFR-PERF-27): a tab's page, not a frame's, in the window.
+/// `CHROMINOS_EARLY=0` turns it off, to compare.
+pub(crate) fn hands_over_early() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var_os("CHROMINOS_EARLY").is_some_and(|v| v == "0"));
+    !off && interactive_loads() && FRAME_DEPTH.with(std::cell::Cell::get) == 0
 }
 
 /// Runs `doc`'s scripts, printing console output and uncaught errors to
@@ -65,15 +106,6 @@ fn window_limit(var: &str, default: std::time::Duration) -> std::time::Duration 
     std::env::var(var).ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, std::time::Duration::from_secs)
 }
 
-/// Whether the page loading on this thread is shown and usable before its
-/// `load` (NFR-PERF-27): a tab's page, not a frame's, in the window.
-/// `CHROMINOS_EARLY=0` turns it off, to compare.
-pub(crate) fn hands_over_early() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let off = *OFF.get_or_init(|| std::env::var_os("CHROMINOS_EARLY").is_some_and(|v| v == "0"));
-    !off && interactive_loads() && FRAMED.with(|f| f.borrow().is_none())
-}
-
 /// `source` is the document's HTML: with it the document is parsed again
 /// as its scripts run, so `document.write` lands where the parser is.
 pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media, progress: Option<chrominos_js::Progress>) -> Ran {
@@ -87,20 +119,37 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
         echo_console: std::env::var("CHROMINOS_JS_LOG").map_or(true, |v| v != "0"),
         framed: FRAMED.with(|f| f.borrow().is_some()),
         window_name: FRAMED.with(|f| f.borrow().clone()).unwrap_or_default(),
+        popup: POPUP.with(std::cell::Cell::get),
+        referrer: DOC_REFERRER.with(|r| r.borrow().clone()),
         parent_origin: FRAME_PARENT.with(|f| f.borrow().clone()),
+        sandbox: SANDBOX.with(std::cell::Cell::get),
+        document_url: SRCDOC.with(std::cell::Cell::get).then(|| "about:srcdoc".to_owned()),
         layout: Some(layout),
         media: Some(media),
         progress,
         source: source.map(std::sync::Arc::from),
-        worker_budgets: interactive.then_some(WINDOW_WORKER_BUDGETS),
+        // The tab's page loads its frames after the session has run: its
+        // `load` waits for them. (A frame's page still fires its own at
+        // once; its parent's `load` waits for that.)
         early: hands_over_early(),
+        frames_delay_load: FRAME_DEPTH.with(std::cell::Cell::get) == 0,
+        worker_budgets: interactive.then_some(WINDOW_WORKER_BUDGETS),
         ..chrominos_js::ScriptOptions::default()
     };
     let (report, session) = chrominos_js::start_session(doc, base, &opts);
     if opts.echo_console {
         eprintln!("[js] {}", report.summary());
     }
-    Ran { session, navigation: report.navigation, messages: report.messages, scrolls: report.scrolls, early: report.early }
+    Ran {
+        session,
+        navigation: report.navigation,
+        messages: report.messages,
+        scrolls: report.scrolls,
+        popups: report.popups,
+        names: report.names,
+        load_deferred: report.load_deferred,
+        early: report.early,
+    }
 }
 
 /// What running a document's scripts left for the page.
@@ -114,8 +163,14 @@ pub struct Ran {
     pub messages: Vec<chrominos_js::OutMessage>,
     /// Scroll offsets script set on scroll containers during the load.
     pub scrolls: Vec<(chrominos_dom::NodeId, f32, f32)>,
+    /// Windows script opened, navigated or closed during the load.
+    pub popups: Vec<chrominos_js::popup::PopupRequest>,
+    /// The window's `load` waits for the page's frames.
+    pub load_deferred: bool,
     /// The page is in use before its `load` (NFR-PERF-27).
     pub early: bool,
+    /// `window.name` set by script during the load.
+    pub names: Vec<(Option<chrominos_dom::NodeId>, String)>,
 }
 
 #[cfg(test)]

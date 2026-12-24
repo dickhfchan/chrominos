@@ -269,7 +269,9 @@ fn build(doc: &Document, styles: &StyleMap, images: &ImageSizes, node: NodeId) -
 
     let mut kind = match style.display {
         Display::Inline => LayoutBoxKind::Inline,
-        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable => LayoutBoxKind::AtomicInline,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::WebkitInlineBox => {
+            LayoutBoxKind::AtomicInline
+        }
         _ => LayoutBoxKind::Block,
     };
     // Block-in-inline approximation: promote the inline to a block.
@@ -328,7 +330,9 @@ fn generated_box(styles: &StyleMap, node: NodeId, after: bool) -> Option<LayoutB
     };
     let kind = match style.display {
         Display::Inline | Display::Contents => LayoutBoxKind::Inline,
-        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable => LayoutBoxKind::AtomicInline,
+        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::WebkitInlineBox => {
+            LayoutBoxKind::AtomicInline
+        }
         _ => LayoutBoxKind::Block,
     };
     let mut b = leaf(kind, children);
@@ -621,11 +625,12 @@ fn fixup_flex_children(b: &mut LayoutBox) {
         }
         run.clear();
     };
+    let legacy = b.style.is_legacy_box();
     for mut child in old {
         if child.is_block_level() {
             flush(&mut run, &mut b.children);
             b.children.push(child);
-        } else if matches!(child.kind, LayoutBoxKind::AtomicInline | LayoutBoxKind::Inline) && child.node.is_some() {
+        } else if !legacy && matches!(child.kind, LayoutBoxKind::AtomicInline | LayoutBoxKind::Inline) && child.node.is_some() {
             // Element children are blockified by the cascade; make sure the
             // box kind agrees (its own children then form an inline context).
             child.kind = LayoutBoxKind::Block;
@@ -636,6 +641,52 @@ fn fixup_flex_children(b: &mut LayoutBox) {
         }
     }
     flush(&mut run, &mut b.children);
+    if legacy {
+        legacy_box_as_flex(b);
+    }
+}
+
+/// A `-webkit-box` as the flex container Chrome lays it out as: its
+/// `-webkit-box-*` properties in place of the flex ones (which do not
+/// apply to it, nor to its children). The computed values scripts read
+/// come from the style map, not from these boxes.
+fn legacy_box_as_flex(b: &mut LayoutBox) {
+    use chrominos_style::computed::{BoxAlign, BoxPack};
+    use chrominos_style::{ContentAlignment, FlexDirection, FlexWrap, ItemAlignment};
+    let mut s = (*b.style).clone();
+    let l = s.legacy_box;
+    s.flex_direction = match (l.vertical, l.reverse) {
+        (false, false) => FlexDirection::Row,
+        (false, true) => FlexDirection::RowReverse,
+        (true, false) => FlexDirection::Column,
+        (true, true) => FlexDirection::ColumnReverse,
+    };
+    s.flex_wrap = FlexWrap::NoWrap;
+    s.justify_content = match l.pack {
+        BoxPack::Start => ContentAlignment::FlexStart,
+        BoxPack::End => ContentAlignment::FlexEnd,
+        BoxPack::Center => ContentAlignment::Center,
+        BoxPack::Justify => ContentAlignment::SpaceBetween,
+    };
+    s.align_items = match l.align {
+        BoxAlign::Stretch => ItemAlignment::Stretch,
+        BoxAlign::Start => ItemAlignment::FlexStart,
+        BoxAlign::End => ItemAlignment::FlexEnd,
+        BoxAlign::Center => ItemAlignment::Center,
+        BoxAlign::Baseline => ItemAlignment::Baseline,
+    };
+    s.align_content = ContentAlignment::Normal;
+    b.style = Arc::new(s);
+    for c in &mut b.children {
+        let mut s = (*c.style).clone();
+        // `-webkit-box-flex` both grows and shrinks the item; its
+        // `flex-basis` still applies (as in Chrome).
+        s.flex_grow = s.legacy_box.flex;
+        s.flex_shrink = s.legacy_box.flex;
+        s.order = i32::try_from(s.legacy_box.ordinal_group).unwrap_or(i32::MAX);
+        s.align_self = ItemAlignment::Auto;
+        c.style = Arc::new(s);
+    }
 }
 
 fn fixup_block_children(b: &mut LayoutBox) {

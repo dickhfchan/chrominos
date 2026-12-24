@@ -1,0 +1,18 @@
+<!doctype html><html><head><title>life-frame</title></head><body style="margin:0"><p id=p>life frame</p>
+<script>
+// Logs its document's lifecycle into its parent's log (lifecycle.html).
+const tag = location.search.slice(1) || 'f';
+const log = (s) => parent.log.push(tag + ':' + s);
+log('script:' + document.readyState);
+document.addEventListener('readystatechange', () => log('rsc:' + document.readyState));
+document.addEventListener('DOMContentLoaded', () => log('dcl'));
+addEventListener('load', () => log('load:' + document.readyState));
+addEventListener('pagehide', (e) => log('pagehide:' + e.persisted));
+addEventListener('beforeunload', () => log('beforeunload'));
+addEventListener('unload', () => log('unload'));
+addEventListener('visibilitychange', () => log('visibility:' + document.visibilityState));
+window.ticks = 0;
+setInterval(() => { window.ticks++; parent.ticksSeen = (parent.ticksSeen || 0) + 1; }, 10);
+window.timeOrigin = performance.timeOrigin;
+</script>
+</body></html>

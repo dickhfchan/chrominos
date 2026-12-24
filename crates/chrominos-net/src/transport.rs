@@ -112,8 +112,9 @@ pub(crate) struct Open {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     /// `h2` or `http/1.1`, as DevTools names them.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub protocol: &'static str,
+    /// The server's address.
+    pub remote: Option<std::net::SocketAddr>,
     body: Body,
 }
 
@@ -298,6 +299,7 @@ fn open_on(
             reqwest::Version::HTTP_10 => "http/1.0",
             _ => "http/1.1",
         };
+        let remote = resp.remote_addr();
         let body = if matches!(protocol, "h2" | "h3") {
             crate::limiter::mark_multiplexed(&crate::host_key(url));
             let state = Arc::new(Drain { state: Mutex::default(), arrived: Condvar::new(), room: tokio::sync::Notify::new() });
@@ -306,7 +308,7 @@ fn open_on(
         } else {
             Body::Direct(resp)
         };
-        Ok(Open { status, headers, protocol, body })
+        Ok(Open { status, headers, protocol, remote, body })
     })
 }
 

@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<!-- XPath 1.0 (DOM §8), XMLSerializer (DOM Parsing §3), StaticRange,
+     DOMRectList, DOMQuad, DOMException's constants and form members.
+     Chrome's lines are dommisc.chrome.txt. -->
+<html><head><title>dommisc</title></head><body>
+<div id="t" class="a b" data-n="3"><p class="x">One <b>two</b></p><p>Three &amp; &lt;four&gt;</p><!--note--><ul><li>1</li><li>2</li><li lang="en-GB">3.5</li></ul><svg viewBox="0 0 1 1"><g xlink:href="#q"><path d="M0"/></g></svg><br><input value='a"b'></div>
+<form id="f"><label id="l1" for="i1">x</label><input id="i1" name="n1" type="number" value="4" min="0" max="9" step="2"><label id="l2"><select id="s1"><option>1</option></select></label><fieldset><legend id="lg">q</legend></fieldset><input type="image"><label id="l3" for="none"></label></form>
+<div style="position:absolute;left:10px;top:20px;width:30px;height:40px" id="box"></div>
+<pre id="out"></pre>
+<script>
+const out = [];
+const $ = (i) => document.getElementById(i);
+const t = $('t');
+const line = (k, f) => { let v; try { v = f(); } catch (e) { v = e.name + ': ' + e.message; } out.push(k + '=' + String(v).replace(/\n/g, '\\n')); };
+const nodeName = (n) => (n.nodeType === 2 ? '@' + n.name + '=' + n.value : n.nodeType === 3 ? JSON.stringify(n.data.slice(0, 12)) : n.nodeName + (n.id ? '#' + n.id : ''));
+// XPath: the value of an expression as ANY_TYPE.
+const x = (e, c) => {
+  const r = document.evaluate(e, c || t, null, 0, null);
+  if (r.resultType === 1) return 'n:' + r.numberValue;
+  if (r.resultType === 2) return 's:' + JSON.stringify(r.stringValue);
+  if (r.resultType === 3) return 'b:' + r.booleanValue;
+  const a = [];
+  for (let n; (n = r.iterateNext());) a.push(nodeName(n));
+  return r.resultType + '[' + a.join(' ') + ']';
+};
+[
+  '.', '..', 'p', 'p[1]', 'p[last()]', 'P', '//li', '//li[2]', './/li[position()>1]', 'ul/li[.="2"]', '@*', '@class', './/@lang', 'comment()', 'text()', 'node()',
+  '*', '*[self::ul]', 'descendant::li', 'descendant-or-self::*[@class]', 'ul/li[2]/preceding-sibling::*', 'ul/li[1]/following-sibling::li', 'ul/li[3]/ancestor::*[2]',
+  'ul/li[3]/ancestor-or-self::*[1]', 'ul/preceding::b', 'p/following::li[1]', 'ul/..', '/html/body/div[1]', '/', 'p|ul|p[1]', '(//li)[last()]', './/svg', '*[local-name()="svg"]',
+  '*[name()="svg"]//*', 'id("i1")', 'id("i1 f")', 'count(.//li)', 'sum(ul/li)', '1 + 2 * 3 - 4 div 2', '7 mod 3', '-7 mod 3', '- -3', '1 div 0', '-1 div 0', '0 div 0', '1=1', '1 != "1"',
+  '"a" < "b"', '2 > 1 and not(false())', '1 or 0', 'string(.//li[3])', 'string(1.50)', 'string(-0)', 'string(1 div 3)', 'string(100000000000000000000000)', 'string(0.0000001)', 'number("  12 ")', 'number("1e3")', 'number("+1")',
+  'concat("a", 1, true())', 'starts-with("abc", "ab")', 'contains("abc", "d")', 'contains(@class, "b")', 'substring("12345", 2, 3)', 'substring("12345", 1.5, 2.6)',
+  'substring("12345", 0 div 0, 3)', 'substring("12345", -42, 1 div 0)', 'substring-before("1999/04", "/")', 'substring-after("1999/04", "/")', 'string-length("abc")', 'string-length(ul/li[3])',
+  'normalize-space("  a   b ")', 'translate("bar", "abc", "AB")', 'boolean(ul)', 'boolean("")', 'floor(-1.5)', 'ceiling(1.2)', 'round(-1.5)', 'round(2.5)', 'name(ul)', 'local-name(@class)', 'namespace-uri(*[local-name()="svg"])',
+  'ul/li[lang("en")]', 'ul/li = 2', 'ul/li != 2', 'ul/li > 3', '"2" = ul/li', 'string(1234567)', 'string(123456.5)', 'ul/li[3]/ancestor::*', 'ul/li[3]/preceding-sibling::li', '(ul/li[3]/preceding-sibling::li)[1]', 'string(ul/li[3]/preceding-sibling::li)',
+  './/li/..//li', './/@*', 'ul|p', 'ul / li [ 1 ]', 'div', 'div div div', './/li[last()-1]', 'count(//*) > 3', 'ul/li[""]', 'self::div', 'self::node()/@id', './/li/parent::*/li[1]', '//li[1]', 'local-name()', 'ancestor-or-self::*', '//body/@*', 'true() = ul', './/p[b]', './/p[not(b)]', './/*[@value]', 'ul/li[position()=2 or position()=3]', './/li[. > 1][1]', 'ul//text()',
+  '', 'p[', 'foo()', 'p:x', '$v', '1 +', 'p]', 'child::p/@class', 'attribute::id', 'processing-instruction()', 'processing-instruction("a")', '//p[@class="x"]/b/text()', 'count(1)', 'not()',
+].forEach((e) => line('x ' + e.replace(/=/g, '≡'), () => x(e)));
+line('types', () => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((k) => { try { return document.evaluate('ul/li', t, null, k).resultType; } catch (e) { return e.name; } }).join());
+line('type.string', () => document.evaluate('1', t, null, 7).resultType);
+line('type.bad', () => document.evaluate('ul', t, null, 10).resultType);
+line('snapshot', () => { const r = document.evaluate('ul/li', t, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); return r.snapshotLength + ',' + r.snapshotItem(1).textContent + ',' + r.snapshotItem(9); });
+line('first', () => document.evaluate('ul/li', t, null, 9, null).singleNodeValue.textContent);
+line('wrong', () => document.evaluate('ul/li', t, null, 9, null).numberValue);
+line('wrong.string', () => document.evaluate('ul/li', t, null, 9, null).stringValue);
+line('wrong.single', () => document.evaluate('ul/li', t, null, 1, null).singleNodeValue);
+line('wrong.snapshot', () => document.evaluate('ul/li', t, null, 4, null).snapshotLength);
+line('wrong.iterate', () => document.evaluate('ul/li', t, null, 7, null).iterateNext());
+line('invalid', () => { const u = document.createElement('div'); document.body.append(u); const r = document.evaluate('//li', document, null, 4, null); u.remove(); return r.invalidIteratorState + ',' + (() => { try { return r.iterateNext(); } catch (e) { return e.name + ': ' + e.message; } })(); });
+line('expression', () => { const e = document.createExpression('count(li)'); return Object.prototype.toString.call(e) + e.evaluate(t.querySelector('ul')).numberValue; });
+line('evaluator', () => new XPathEvaluator().evaluate('count(*)', t, null, 1).numberValue);
+line('resolver', () => document.evaluate('.//s:path', t, (p) => (p === 's' ? 'http://www.w3.org/2000/svg' : null), 9).singleNodeValue.nodeName);
+line('resolver.object', () => document.evaluate('.//s:path', t, { lookupNamespaceURI: () => 'http://www.w3.org/2000/svg' }, 9).singleNodeValue.nodeName);
+line('nsresolver', () => document.createNSResolver(t) === t);
+line('context', () => document.evaluate('.', null, null, 0));
+line('args', () => document.evaluate('.'));
+line('result.names', () => Object.getOwnPropertyNames(XPathResult).sort() + '|' + Object.getOwnPropertyNames(XPathResult.prototype).sort());
+line('result.ctor', () => new XPathResult());
+line('attr.context', () => x('..', t.attributes[0]));
+
+const S = new XMLSerializer();
+line('xml.t', () => S.serializeToString(t));
+line('xml.svg', () => S.serializeToString(t.querySelector('svg')));
+line('xml.path', () => S.serializeToString(t.querySelector('path')));
+line('xml.text', () => S.serializeToString(t.querySelectorAll('p')[1].firstChild));
+line('xml.comment', () => S.serializeToString(document.createComment('a-b')));
+line('xml.doctype', () => S.serializeToString(document.doctype));
+line('xml.fragment', () => { const f = document.createDocumentFragment(); f.append('a<', document.createElement('hr'), document.createElement('i')); return S.serializeToString(f); });
+line('xml.template', () => { const e = document.createElement('template'); e.innerHTML = '<b>q</b>'; return S.serializeToString(e); });
+line('xml.ns', () => { const e = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); e.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); e.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', 'a&b'); e.append(document.createElementNS('http://www.w3.org/2000/svg', 'g'), document.createElement('p')); return S.serializeToString(e); });
+line('xml.attr', () => { const e = document.createElement('i'); e.setAttribute('a', '<>&"\'\t\n '); e.append(' >'); return S.serializeToString(e); });
+line('xml.document', () => S.serializeToString(new DOMParser().parseFromString('<!doctype html><title>q</title><p>a', 'text/html')));
+line('xml.bad', () => S.serializeToString({}));
+line('xml.args', () => S.serializeToString());
+
+line('static', () => { const r = new StaticRange({ startContainer: t, startOffset: 1, endContainer: t, endOffset: 9 }); return [r.startContainer === t, r.startOffset, r.endContainer === t, r.endOffset, r.collapsed, r instanceof AbstractRange, Object.prototype.toString.call(r)]; });
+line('static.doctype', () => new StaticRange({ startContainer: document.doctype, startOffset: 0, endContainer: t, endOffset: 0 }));
+line('static.missing', () => new StaticRange({ startContainer: t }));
+line('static.none', () => new StaticRange());
+line('abstract', () => new AbstractRange());
+line('abstract.range', () => document.createRange() instanceof AbstractRange);
+line('abstract.names', () => Object.getOwnPropertyNames(AbstractRange.prototype).sort());
+
+line('rects', () => { const r = $('box').getClientRects(); return [Object.prototype.toString.call(r), r.length, r[0] instanceof DOMRect, r.item(0).width, r.item(1), r[1], [...r].length, r.item(0) === r[0]]; });
+line('rects.none', () => document.createElement('a').getClientRects().length);
+line('rects.ctor', () => new DOMRectList());
+const q = (a) => [a.p1, a.p2, a.p3, a.p4].map((p) => [p.x, p.y, p.z, p.w].join(' ')).join(', ');
+line('quad', () => q(new DOMQuad({ x: 1, y: 2 }, { x: 3 }, { y: 4, w: 2 })));
+line('quad.rect', () => q(DOMQuad.fromRect({ x: 1, y: 2, width: 3, height: 4 })));
+line('quad.from', () => q(DOMQuad.fromQuad({ p1: { x: 5 }, p3: { z: 6 } })));
+line('quad.bounds', () => JSON.stringify(new DOMQuad({ x: 1, y: 9 }, { x: 3 }, { y: 4 }, { x: -2 }).getBounds()));
+line('quad.json', () => JSON.stringify(DOMQuad.fromRect({ width: 1, height: 1 })));
+line('quad.type', () => Object.prototype.toString.call(new DOMQuad()) + (new DOMQuad().p1 instanceof DOMPoint));
+line('quad.same', () => { const a = new DOMQuad(); a.p1.x = 4; return a.p1 === a.p1 && a.getBounds().width; });
+
+line('exception', () => [DOMException.INDEX_SIZE_ERR, DOMException.DATA_CLONE_ERR, DOMException.prototype.ABORT_ERR, new DOMException('a', 'AbortError').ABORT_ERR, Object.keys(DOMException).length]);
+line('exception.own', () => Object.getOwnPropertyNames(new DOMException('m', 'AbortError')).sort());
+line('exception.string', () => String(new DOMException('m', 'AbortError')) + new DOMException('m').name + new DOMException().message + new DOMException('m', 'NotFoundError').code);
+line('exception.names', () => Object.getOwnPropertyNames(DOMException.prototype).filter((n) => !/_ERR$/.test(n)).sort());
+line('exception.receiver', () => Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call({}));
+
+line('doctype', () => [document.doctype.name, document.doctype.publicId, document.doctype.systemId, document.doctype.nodeName]);
+line('doctype.ids', () => { const d = document.implementation.createDocumentType('html', 'pub', 'sys'); return [d.publicId, d.systemId, d.ownerDocument === document]; });
+line('doctype.parsed', () => { const p = (h) => { const d = new DOMParser().parseFromString(h, 'text/html').doctype; return d ? [d.name, d.publicId, d.systemId, S.serializeToString(d)].join('~') : d; }; return [p('<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><p>'), p('<!doctype html system \'about:legacy-compat\'>'), p('<!doctype html public "x">'), p('<p>')].join(' '); });
+line('doctype.remove', () => { const d = document.implementation.createHTMLDocument(''); d.doctype.remove(); return d.doctype; });
+
+line('label', () => [$('l1').control.id, $('l2').control.id, $('l3').control, $('l1').form.id, $('l2').form.id, $('l3').form, document.createElement('label').control]);
+line('legend.form', () => $('lg').form.id + document.createElement('legend').form);
+line('form.length', () => [$('f').length, $('f').elements.length, [...$('f')].length, [...$('f')][0].id]);
+line('form.index', () => [$('f')[0], $('f')[9], $('f').n1, $('f').s1].map((e) => e && e.id));
+line('form.in', () => ['n1' in $('f'), '0' in $('f'), '5' in $('f'), 'zz' in $('f'), Object.keys($('f')).join('|')]);
+const num = (type, value, extra) => { const e = document.createElement('input'); e.type = type; e.value = value; Object.assign(e, extra || {}); return e; };
+line('num.value', () => [num('number', '1.5').valueAsNumber, num('number', '').valueAsNumber, num('text', '5').valueAsNumber, num('range', '70').valueAsNumber, num('date', '1970-01-03').valueAsNumber, num('time', '01:02').valueAsNumber, num('month', '1971-02').valueAsNumber, num('week', '1970-W02').valueAsNumber, num('datetime-local', '1970-01-01T00:01').valueAsNumber]);
+line('num.date', () => [num('date', '2020-02-29').valueAsDate.toISOString(), num('time', '10:00').valueAsDate.toISOString(), num('month', '2020-03').valueAsDate.toISOString(), num('week', '2020-W01').valueAsDate.toISOString(), num('number', '1').valueAsDate, num('date', '2021-02-29').valueAsDate]);
+line('num.set', () => { const e = num('number', ''); e.valueAsNumber = 2.5; const d = num('date', ''); d.valueAsNumber = 86400000; const f = num('date', ''); f.valueAsDate = new Date(0); const r = [e.value, d.value, f.value]; e.valueAsNumber = NaN; f.valueAsDate = null; return r.concat(e.value, f.value); });
+line('num.set.text', () => { num('text', '').valueAsNumber = 1; });
+line('num.setdate.text', () => { num('number', '').valueAsDate = new Date(0); });
+line('num.infinite', () => { num('number', '').valueAsNumber = Infinity; });
+line('step.up', () => { const i = $('i1'); const r = []; i.stepUp(); r.push(i.value); i.stepUp(2); r.push(i.value); i.stepDown(); r.push(i.value); i.stepDown(20); r.push(i.value); i.value = '3'; i.stepUp(); r.push(i.value); i.value = ''; i.stepUp(); r.push(i.value); return r; });
+line('step.date', () => { const d = num('date', '2020-02-28'); d.stepUp(2); return d.value; });
+line('step.text', () => num('text', '1').stepUp());
+line('step.any', () => num('number', '1', { step: 'any' }).stepUp());
+document.getElementById('out').textContent = out.join('\n');
+document.title = 'done';
+</script>
+</body></html>

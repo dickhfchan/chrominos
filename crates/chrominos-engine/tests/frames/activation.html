@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<!-- `navigator.userActivation` (HTML §6.4) before any input. -->
+<html><head><title>activation</title></head><body><pre id="out"></pre>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name + ': ' + e.message; } out.push(name + '=' + v); };
+const ua = navigator.userActivation;
+t('type', () => [Object.prototype.toString.call(ua), ua === navigator.userActivation, ua instanceof UserActivation].join());
+t('state', () => [ua.hasBeenActive, ua.isActive].join());
+t('names', () => Reflect.ownKeys(UserActivation.prototype).map(String).join());
+t('desc', () => ['hasBeenActive', 'isActive'].map((k) => { const d = Object.getOwnPropertyDescriptor(UserActivation.prototype, k); return [typeof d.get, typeof d.set, d.enumerable, d.configurable].join('/'); }).join());
+t('ctor', () => new UserActivation());
+t('receiver', () => UserActivation.prototype.isActive);
+t('own', () => Object.hasOwn(navigator, 'userActivation') + ',' + typeof Object.getOwnPropertyDescriptor(Navigator.prototype, 'userActivation').get);
+t('synthetic', () => { document.body.click(); document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' })); return [ua.hasBeenActive, ua.isActive].join(); });
+t('message', () => { const e = new MessageEvent('message', { userActivation: ua }); return [e.userActivation === ua, new MessageEvent('message').userActivation].join(); });
+document.getElementById('out').textContent = out.join('\n');
+document.title = 'done';
+</script>
+</body></html>

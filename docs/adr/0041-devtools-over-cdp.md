@@ -74,6 +74,10 @@ that speaks it is inspected by Chrome's real DevTools.
   over the pane go back as `Input.dispatchMouseEvent`/`dispatchKeyEvent`
   (⌘A/C/X/Z as editing commands, ⌘V as `Input.insertText` from the
   clipboard). Only the active tab's front-end draws; each tab keeps its own.
+  The front-end hides its ✕ when Chrome itself has not docked it, and its
+  `can_dock=true` lays out room for the page inside the pane, so once it
+  has loaded, a script shows the button (`DockController.closeButton`) and
+  hands its `closeWindow` message to a binding, which closes the pane.
   `chrominos --remote-debugging-port N` and `--auto-open-devtools-for-tabs`
   work as Chrome's flags do; with the server running, chrome://inspect in
   any Chrome lists Chrominos's tabs.

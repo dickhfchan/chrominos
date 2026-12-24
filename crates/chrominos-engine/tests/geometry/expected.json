@@ -1,5 +1,5 @@
 {
- "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+ "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
  "results": [
   "function",
   true,
@@ -74,6 +74,8 @@
   "134,114",
   "10,212,33,44|0",
   "94,64",
-  0
+  0,
+  "translateX(-40px) translateZ(0) => 60,100,100,60 | translate3d(12px, 5px, 30px) => 112,105,100,60 | translateZ(5px) scale(2) => 50,70,200,120 | rotateX(60deg) => 100,115,100,30 | rotateY(60deg) => 125,100,50,60 | rotate3d(0, 0, 1, 90deg) => 120,80,60,100 | rotate3d(1, 0, 0, 180deg) => 100,100,100,60 | matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 7,9,3,1) => 107,109,100,60 | scaleZ(3) translateX(4px) => 104,100,100,60 | perspective(none) translateX(3px) => 103,100,100,60",
+  "matrix(1, 0, 0, 1, 5, 0) | matrix(1, 0, 0, 1, 0, 0) | matrix(1, 0, 0, 1, 7, 9)"
  ]
 }

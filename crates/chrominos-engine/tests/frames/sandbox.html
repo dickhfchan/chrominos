@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<!-- FR-FRAME-2: `<iframe sandbox>` (HTML §4.8.5, §7.1.5): what the parent
+     reaches in a sandboxed frame and what the frame may do, by the
+     sandbox's tokens. Chrome's lines are sandbox.chrome.txt. -->
+<html><head><title>sandbox</title></head><body>
+<pre id="out"></pre>
+<script>
+const out = [];
+const t = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name + ': ' + e.message; } out.push(name + '=' + String(v).replace(/127\.0\.0\.1:\d+/g, 'H')); };
+const later = (ms) => new Promise((r) => setTimeout(r, ms));
+const make = (sandbox, set) => { const f = document.createElement('iframe'); if (sandbox !== null) f.setAttribute('sandbox', sandbox); if (set) set(f); return f; };
+const loaded = (f) => new Promise((r) => { f.addEventListener('load', () => r(), { once: true }); setTimeout(r, 4000); document.body.append(f); });
+const kinds = { blank: null, srcdoc: (f) => { f.srcdoc = '<p>secret</p><script>window.mark = 1<\/script>'; }, url: (f) => { f.src = 'plain.html'; } };
+addEventListener('load', async () => {
+  // What the parent reaches.
+  for (const sandbox of [null, '', 'allow-scripts', 'allow-same-origin', ' ALLOW-SAME-ORIGIN\tallow-Scripts ']) {
+    for (const kind in kinds) {
+      const f = make(sandbox, kinds[kind]), name = JSON.stringify(sandbox) + ' ' + kind;
+      await loaded(f);
+      const w = f.contentWindow;
+      t(name + ' document', () => f.contentDocument === null ? null : f.contentDocument.URL);
+      t(name + ' window', () => [typeof w.document, w.mark, w.origin === origin].join());
+      t(name + ' set', () => { w.foo = 1; return 'ok'; });
+      f.remove();
+    }
+  }
+  // What the frame may do.
+  for (const sandbox of ['allow-scripts', 'allow-scripts allow-same-origin', 'allow-scripts allow-forms']) {
+    const f = make(sandbox, (f) => { f.src = 'sandboxframe.html?form'; }), got = [];
+    const on = (e) => { if (e.source === f.contentWindow) got.push((e.origin === origin ? 'same' : e.origin) + '\n' + e.data); };
+    addEventListener('message', on);
+    document.body.append(f);
+    for (let i = 0; i < 200 && !got.some((g) => g.includes('worker=')); i++) await later(50);
+    await later(700);
+    removeEventListener('message', on);
+    got.forEach((g) => g.split('\n').forEach((line) => out.push('[' + sandbox + '] ' + line)));
+    f.remove();
+  }
+  // No `allow-scripts`: the parent's script cannot run one there either.
+  {
+    const f = make('allow-same-origin', (f) => { f.srcdoc = '<p onclick="parent.clicked = 1">x</p>'; });
+    await loaded(f);
+    const d = f.contentDocument, s = d.createElement('script');
+    s.textContent = 'parent.ran = 1';
+    d.body.append(s);
+    d.querySelector('p').click();
+    t('no scripts', () => [window.ran, window.clicked].join());
+    f.remove();
+  }
+  // The attribute counts when a document is loaded, not after.
+  for (const [name, before, after, set] of [['lifted', 'allow-scripts', null, kinds.url], ['added', null, '', kinds.url], ['lifted blank', '', null, null], ['added blank', null, '', null]]) {
+    const f = make(before, set);
+    await loaded(f);
+    f.contentDocument;
+    if (after === null) f.removeAttribute('sandbox'); else f.setAttribute('sandbox', after);
+    t(name, () => f.contentDocument === null);
+    if (set) {
+      const again = new Promise((r) => f.addEventListener('load', r, { once: true }));
+      f.src = 'plain.html?again';
+      await Promise.race([again, later(4000)]);
+      t(name + ', loaded again', () => f.contentDocument === null);
+    }
+    f.remove();
+  }
+  // A message for an origin does not reach an opaque one.
+  {
+    const f = make('allow-scripts', (f) => { f.srcdoc = '<script>onmessage = (e) => parent.postMessage(e.data, "*")<\/script>'; }), got = [];
+    const on = (e) => { if (e.source === f.contentWindow) got.push(e.data); };
+    addEventListener('message', on);
+    await loaded(f);
+    f.contentWindow.postMessage('origin', origin);
+    f.contentWindow.postMessage('star', '*');
+    await later(500);
+    t('messages', () => got.join());
+    f.remove();
+  }
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+});
+</script>
+</body></html>

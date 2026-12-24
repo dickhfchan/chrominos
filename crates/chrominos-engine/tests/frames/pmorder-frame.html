@@ -1,0 +1,8 @@
+<!DOCTYPE html><html><body><script>
+const to = new URL(document.referrer).origin;
+addEventListener('message', e => {
+  if (e.data && e.data.type === 'port') { e.ports[0].postMessage('via port, topIsParent=' + (e.source === parent)); e.ports[0].onmessage = () => {}; return; }
+  parent.postMessage('frame got ' + JSON.stringify(e.data) + ' from=' + e.origin.replace(/\d+$/, 'P'), '*');
+});
+parent.postMessage('hello', to);
+</script></body></html>

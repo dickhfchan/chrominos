@@ -125,6 +125,10 @@ pub enum NodeData {
     Doctype {
         /// The doctype name, normally `"html"`.
         name: String,
+        /// Its public identifier, empty when it has none.
+        public_id: String,
+        /// Its system identifier, empty when it has none.
+        system_id: String,
     },
     /// An element.
     Element(ElementData),
@@ -193,6 +197,25 @@ pub struct CanvasPixels {
     pub natural: (f32, f32),
 }
 
+/// The decoded image of an `<img>` element that script loaded: the
+/// renderer's bitmap (a `chrominos_gfx::Bitmap`, whose pixels the
+/// decoded-image cache may drop and decode again, ADR-0073), shared with
+/// the script context and every copy of the document.
+#[derive(Clone)]
+pub struct ScriptImage {
+    /// The bitmap, as the renderer's type.
+    pub bitmap: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// Its natural size in CSS px (an SVG's own size; its bitmap is drawn
+    /// larger).
+    pub natural: (f32, f32),
+}
+
+impl std::fmt::Debug for ScriptImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ScriptImage({:?})", self.natural)
+    }
+}
+
 /// Local name of the element nodes that stand for document fragments.
 pub const FRAGMENT: &str = "#document-fragment";
 /// Local name of the element nodes that stand for shadow roots.
@@ -253,6 +276,24 @@ impl std::ops::IndexMut<usize> for Nodes {
     }
 }
 
+/// A same-origin frame's document held in its parent's tree (see
+/// [`Document::frame_documents`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameDocument {
+    /// The inert document node ([`INERT_DOCUMENT`]) holding the frame's
+    /// doctype and `<html>`.
+    pub root: NodeId,
+    /// The frame document's URL.
+    pub url: String,
+    /// Its scripts are to run in a realm of the page's runtime (ADR-0070):
+    /// they have not run.
+    pub scripts: bool,
+    /// The document's source, when the realm is to parse it (its scripts
+    /// running as the parser reaches them): the held document is empty
+    /// until then.
+    pub source: Option<std::sync::Arc<str>>,
+}
+
 /// An HTML document: the arena that owns every node.
 #[derive(Clone)]
 pub struct Document {
@@ -294,10 +335,19 @@ pub struct Document {
     /// `chrome.scripting.insertCSS`, ADR-0061): author sheets that cascade
     /// before the document's own and are not in `document.styleSheets`.
     pub injected_sheets: Vec<String>,
+    /// The rules of `<style>` elements' sheets that script changed through
+    /// the CSSOM (`insertRule`, `deleteRule`, `disabled`), as CSS text the
+    /// style system uses in place of the element's text, until the text
+    /// itself changes (CSSOM §6.1).
+    pub sheet_overrides: std::collections::HashMap<NodeId, String>,
     /// Decoded images of `<img>` elements that scripts loaded after the
-    /// page's own image loading (premultiplied RGBA), for the engine to
-    /// paint.
-    pub images: std::collections::HashMap<NodeId, CanvasPixels>,
+    /// page's own image loading, for the engine to paint.
+    pub images: std::collections::HashMap<NodeId, ScriptImage>,
+    /// Same-origin frames whose documents the page's scripts reach
+    /// (ADR-0070, FR-FRAME-2), by `<iframe>` element: the frame's document
+    /// is held in this tree as an inert document, and the frame is drawn
+    /// from a copy of it.
+    pub frame_documents: std::collections::HashMap<NodeId, FrameDocument>,
     /// Options whose selectedness differs from their `selected` attribute's
     /// say: (selected, dirty) — dirty ones (HTML §4.10.10) no longer follow
     /// the attribute.
@@ -365,6 +415,8 @@ impl Document {
             open_popovers: std::collections::HashSet::new(),
             adopted_sheets: std::collections::HashMap::new(),
             injected_sheets: Vec::new(),
+            sheet_overrides: std::collections::HashMap::new(),
+            frame_documents: std::collections::HashMap::new(),
             option_selectedness: std::collections::HashMap::new(),
             selects_without_selection: std::collections::HashSet::new(),
         }
@@ -823,6 +875,38 @@ impl Document {
         id
     }
 
+    /// Copies `node` of `src` and its subtree (template contents too) into
+    /// this document, unattached; the copy's id. A document node becomes a
+    /// fragment.
+    pub fn import_node(&mut self, src: &Document, node: NodeId) -> NodeId {
+        let copy = match &src.node(node).data {
+            NodeData::Element(e) => self.create_foreign_element(&e.local_name, e.attributes.clone()),
+            NodeData::Text(t) => self.create_text(t),
+            NodeData::Comment(t) => self.create_comment(t),
+            NodeData::Doctype { name, public_id, system_id } => self.create_doctype(name, public_id, system_id),
+            NodeData::Document => self.create_element(FRAGMENT, Vec::new()),
+        };
+        for c in src.children(node).collect::<Vec<_>>() {
+            let cc = self.import_node(src, c);
+            self.append_child(copy, cc);
+        }
+        if let Some(content) = src.template_content_of(node) {
+            let into = self.template_content(copy);
+            for c in src.children(content).collect::<Vec<_>>() {
+                let cc = self.import_node(src, c);
+                self.append_child(into, cc);
+            }
+        }
+        copy
+    }
+
+    /// The CSS text of `<style>` element `n`'s sheet: its text, or the
+    /// rules script gave it through the CSSOM.
+    #[must_use]
+    pub fn style_sheet_text(&self, n: NodeId) -> String {
+        self.sheet_overrides.get(&n).cloned().unwrap_or_else(|| self.text_content(n))
+    }
+
     /// Creates a detached element.
     pub fn create_element(&mut self, local_name: &str, attributes: Vec<Attribute>) -> NodeId {
         self.alloc(NodeData::Element(ElementData { local_name: local_name.to_ascii_lowercase(), attributes }))
@@ -845,8 +929,8 @@ impl Document {
     }
 
     /// Creates a detached doctype node.
-    pub fn create_doctype(&mut self, name: &str) -> NodeId {
-        self.alloc(NodeData::Doctype { name: name.to_owned() })
+    pub fn create_doctype(&mut self, name: &str, public_id: &str, system_id: &str) -> NodeId {
+        self.alloc(NodeData::Doctype { name: name.to_owned(), public_id: public_id.to_owned(), system_id: system_id.to_owned() })
     }
 
     /// Appends `child` as the last child of `parent`, detaching it from any
@@ -1043,7 +1127,7 @@ impl Document {
         let indent = "  ".repeat(depth);
         match &self.node(node).data {
             NodeData::Document => {}
-            NodeData::Doctype { name } => {
+            NodeData::Doctype { name, .. } => {
                 let _ = writeln!(out, "| {indent}<!DOCTYPE {name}>");
             }
             NodeData::Element(e) => {

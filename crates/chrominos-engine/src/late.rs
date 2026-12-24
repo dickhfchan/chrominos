@@ -1,5 +1,5 @@
 //! What a page in the window is still waiting for after it is shown and in
-//! use (SRS NFR-PERF-27; the facebook branch's design, on main's load): its parsed images, its video posters and its web
+//! use (SRS NFR-PERF-27): its parsed images, its video posters and its web
 //! fonts, each put in when it arrives. The window's `load` waits for the
 //! images (HTML §8.4 "delay the load event"), not the page.
 
@@ -65,20 +65,20 @@ impl Late {
             entry.1 |= !lazy;
             if entry.0.len() == 1 {
                 let tx = tx.clone();
-                std::thread::spawn(move || {
-                    let image = chrominos_net::fetch(&url).ok().and_then(|r| crate::decode_image(&r));
+                std::thread::spawn(chrominos_net::observe::carry(move || {
+                    let image = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(&url)).ok().and_then(|r| crate::decode_image(&r));
                     let _ = tx.send(Arrival::Image(url.to_string(), image));
-                });
+                }));
             }
         }
         let (doc, base, sheets) = (doc.clone(), base.cloned(), sheets.to_vec());
-        std::thread::spawn(move || {
+        std::thread::spawn(chrominos_net::observe::carry(move || {
             let _ = tx.send(Arrival::Fonts(crate::fonts::load_web_fonts(&sheets, &env, &doc)));
             let posters = media::load_posters(&doc, base.as_ref());
             if !posters.is_empty() {
                 let _ = tx.send(Arrival::Posters(posters));
             }
-        });
+        }));
         Self { arrivals, images, here: Vec::new(), put_in: Instant::now() }
     }
 

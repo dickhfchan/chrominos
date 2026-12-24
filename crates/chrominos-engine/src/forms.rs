@@ -125,10 +125,24 @@ impl Page {
             self.interact(|i| i.focus = to);
         }
         let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
-            if let Some((url, download)) = self.link_target_at(x, y) {
+            // The link the clicked element is in, not the one under the
+            // pointer now: the click's listeners may have removed what was
+            // clicked and uncovered another link (HTML §4.6.4, activation
+            // behaviour runs on the event's target).
+            let link = match target {
+                Some(t) => self.link_target_of(t),
+                None => self.link_target_at(x, y),
+            };
+            crate::frames::trace(|| {
+                format!("click default on {:?}: link {:?}", target.map(NodeId::index), link.as_ref().map(|l| (l.0.host_str().unwrap_or("").to_owned(), l.2.clone())))
+            });
+            if let Some((url, download, target)) = link {
                 return match download {
                     Some(name) => PageAction::Download { url, name },
-                    None => PageAction::Navigate(url),
+                    None => {
+                        let load = crate::frames::Load { url, body: None, initiator: self.url.clone() };
+                        self.navigate_target(None, &target, load).unwrap_or(PageAction::Repaint)
+                    }
                 };
             }
             if had_focus {
@@ -216,7 +230,7 @@ impl Page {
         if let Some(in_frame) = self.frame_text_control_at(x, y) {
             return in_frame;
         }
-        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets));
+        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets));
         target
             .and_then(|n| self.control_ancestor(n))
             .is_some_and(|(n, ty)| matches!(ty, ControlType::Text | ControlType::TextArea) && !self.is_disabled(n))
@@ -225,6 +239,7 @@ impl Page {
     /// Applies an editing key to the focused text control.
     pub fn edit(&mut self, key: EditKey) -> PageAction {
         self.settle_scripts();
+        self.activated_at = Some(std::time::Instant::now());
         if let Some(action) = self.edit_frame(key.clone()) {
             return action;
         }
@@ -331,12 +346,7 @@ impl Page {
         self.set_control_value(node, &value.into_iter().collect::<String>());
         self.note_user_edit(node);
         self.update_rendering();
-        let (data, input_type) = match key {
-            EditKey::Text(t) => (Some(t), "insertText"),
-            EditKey::Enter => (None, "insertLineBreak"),
-            EditKey::Backspace => (None, "deleteContentBackward"),
-            _ => (None, "deleteContentForward"),
-        };
+        let (data, input_type) = input_kind(key);
         self.script_input(UserInput::Input { target: node, data, input_type }).action.unwrap_or(PageAction::Repaint)
     }
 
@@ -419,7 +429,7 @@ impl Page {
         // Due already: a caller compares with an `Instant` it took before
         // calling, which a fresh `Instant::now()` would always be after.
         let due = || std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1)).unwrap_or_else(std::time::Instant::now);
-        let messages = (!self.outbox.is_empty() || mail || self.deferred_action.is_some()).then(due);
+        let messages = (!self.outbox.is_empty() || mail || self.deferred_action.is_some() || self.has_pending_targets() || !self.held_events.is_empty()).then(due);
         // A task under way is looked at again shortly.
         let task = self.script_task.as_ref().map(|_| self.task_check);
         [task, self.script_wake, self.frames_wake(), messages, self.media_wake(), self.animation_wake()].into_iter().flatten().min()
@@ -430,6 +440,9 @@ impl Page {
     /// Returns [`PageAction::Repaint`] if the page changed, or the
     /// navigation script asked for.
     pub fn poll_scripts(&mut self) -> PageAction {
+        if !self.pending_targets.is_empty() {
+            self.take_pending_targets();
+        }
         if let Some(action) = self.deferred_action.take() {
             self.script_wake.get_or_insert_with(std::time::Instant::now);
             return action;
@@ -459,7 +472,7 @@ impl Page {
         if self.tick_animations() {
             frames_changed = true;
         }
-        // Inline SVG `<image>` files that arrived.
+        // Inline SVGs' `<image>` files that finished loading.
         if self.take_svg_images() {
             frames_changed = true;
         }
@@ -562,8 +575,22 @@ impl Page {
             }
         }
         self.script_wake = outcome.wake_in.map(|d| std::time::Instant::now() + d);
+        if self.viewport_unseen() {
+            self.script_wake = Some(std::time::Instant::now());
+        }
         let mut scrolled = !outcome.scrolls.is_empty();
         self.outbox.extend(outcome.messages.iter().cloned());
+        if !outcome.popups.is_empty() {
+            let active = self.user_active();
+            self.popup_requests.extend(outcome.popups.iter().cloned().map(|mut p| {
+                p.set_activated(active);
+                p
+            }));
+            if outcome.popups.iter().any(|p| matches!(p, chrominos_js::popup::PopupRequest::Open { .. })) {
+                self.activated_at = None;
+            }
+        }
+        self.apply_names(outcome.names.clone());
         if let Some(u) = outcome.url.clone() {
             self.url = Some(u); // history.pushState(): same document, new URL
         }
@@ -576,6 +603,7 @@ impl Page {
             self.update_rendering();
             self.sync_frames();
             self.dump_if_framing();
+            self.sync_held_frames();
         } else if self.document.interaction.focus != self.styled_focus {
             // The scripts moved the focus (`:focus`, `:focus-within`).
             use chrominos_css::selectors::state;
@@ -589,7 +617,9 @@ impl Page {
         }
         // After the relayout, so the new content's scroll ranges apply.
         for &(node, x, y) in &outcome.scrolls {
-            self.set_scroll_offset(node, x, y);
+            if !self.scroll_held_frame(node, x, y) {
+                self.set_scroll_offset(node, x, y);
+            }
         }
         match outcome.focus {
             Some(Some(n))
@@ -605,13 +635,59 @@ impl Page {
             }
             _ => {}
         }
-        let action = match outcome.navigation {
-            Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
-            Some(Navigation::Download(url, name)) => Some(PageAction::Download { url, name }),
-            Some(Navigation::Print) => Some(PageAction::Print),
-            Some(Navigation::SubmitForm(form, submitter)) => Some(self.submit(form, submitter).unwrap_or(PageAction::Repaint)),
-            None => (outcome.dom_changed || scrolled).then_some(PageAction::Repaint),
-        };
+        // Every navigation the task asked for happens: each navigable's
+        // last one (frames' among them); the page's own is the action.
+        let navigations = if outcome.navigations.is_empty() { outcome.navigation.into_iter().collect() } else { outcome.navigations };
+        let mut action = None;
+        for navigation in navigations {
+            if std::env::var_os("CHROMINOS_NAV_LOG").is_some() {
+                let path = |u: &Url| format!("{}{}", u.host_str().unwrap_or(""), u.path());
+                eprintln!(
+                    "[nav] a script task of {} asked: {}",
+                    self.url.as_ref().map_or_else(String::new, path),
+                    match &navigation {
+                        Navigation::Url(u) => format!("this page to {}", path(u)),
+                        Navigation::Targeted { target, url, .. } => format!("target {target:?} to {}", path(url)),
+                        Navigation::Frame(_, u) => format!("a frame to {}", path(u)),
+                        Navigation::SubmitForm(..) => "a form submission".to_owned(),
+                        _ => "a download or print".to_owned(),
+                    }
+                );
+            }
+            let next = match navigation {
+                Navigation::Url(u) => {
+                    self.navigation_initiator = None;
+                    Some(PageAction::Navigate(u))
+                }
+                Navigation::Download(url, name) => Some(PageAction::Download { url, name }),
+                Navigation::Print => Some(PageAction::Print),
+                // A navigable chosen by name or keyword (HTML §7.3.1).
+                Navigation::Targeted { from, target, url, by } => {
+                    let initiator = self.document_url_of(by);
+                    self.navigate_target(from, &target, crate::frames::Load { url, body: None, initiator }).or(Some(PageAction::Repaint))
+                }
+                // A same-origin frame's window set its own `location` (ADR-0070).
+                Navigation::Frame(frame, u) => {
+                    if self.has_frame(frame) {
+                        self.navigate_frame(frame, u);
+                    }
+                    Some(PageAction::Repaint)
+                }
+                // A form submitted, from this document or a frame's
+                // document the scripts hold: into its target.
+                Navigation::SubmitForm(form, submitter) => Some(
+                    self.submission(form, submitter)
+                        .and_then(|(from, target, load)| self.navigate_target(from, &target, load))
+                        .unwrap_or(PageAction::Repaint),
+                ),
+            };
+            if let Some(next) = next
+                && (!matches!(next, PageAction::Repaint) || action.is_none())
+            {
+                action = Some(next);
+            }
+        }
+        let action = action.or_else(|| (outcome.dom_changed || scrolled).then_some(PageAction::Repaint));
         ScriptResult {
             allowed: outcome.default_allowed,
             changed: outcome.dom_changed || scrolled,
@@ -676,11 +752,16 @@ impl Page {
             let x_of = |i: usize| caret_geometry(inner, &value, i).map(|g| g.0 - sx);
             if let (Some(x0), Some(x1)) = (x_of(lo), x_of(hi)) {
                 let (x0, x1) = (x0.max(clip.x), x1.min(clip.right()));
-                let mark = DisplayItem::FillRect { rect: RectF::new(x0, top, (x1 - x0).max(0.0), bottom - top), color: crate::selection::HIGHLIGHT };
+                let mark = DisplayItem::FillRect {
+                    rect: RectF::new(x0, top, (x1 - x0).max(0.0), bottom - top),
+                    color: crate::selection::HIGHLIGHT,
+                };
                 let list = std::sync::Arc::make_mut(&mut self.display_list);
                 // Before the first glyphs drawn inside the field.
                 let at = list.items.iter().position(|i| match i {
-                    DisplayItem::Glyphs { glyphs, .. } => glyphs.first().is_some_and(|g| g.x >= clip.x - 1.0 && g.x <= clip.right() && g.y >= clip.y && g.y <= clip.bottom()),
+                    DisplayItem::Glyphs { glyphs, .. } => {
+                        glyphs.first().is_some_and(|g| g.x >= clip.x - 1.0 && g.x <= clip.right() && g.y >= clip.y && g.y <= clip.bottom())
+                    }
                     _ => false,
                 });
                 match at {
@@ -690,7 +771,8 @@ impl Page {
             }
             return false;
         }
-        std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
+        std::sync::Arc::make_mut(&mut self.display_list)
+            .push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
         false
     }
 
@@ -759,7 +841,7 @@ impl Page {
         if el.local_name == "textarea" { self.document.text_content(node) } else { el.attr("value").unwrap_or_default().to_owned() }
     }
 
-    fn set_control_value(&mut self, node: NodeId, value: &str) {
+    pub(crate) fn set_control_value(&mut self, node: NodeId, value: &str) {
         if self.element(node).local_name == "textarea" {
             let children: Vec<NodeId> = self.document.children(node).collect();
             for c in children {
@@ -851,9 +933,17 @@ impl Page {
     /// A submission the user started (a submit button or Enter): with
     /// scripts, they validate and see a cancelable `submit` event first, and
     /// submit only if nothing canceled it (HTML §4.10.21.3 steps 6.2–6.3).
+    /// Implicit submission of the form of `field`, a one-line field
+    /// (Enter, HTML §4.10.21.2): its first submit button is the submitter.
+    pub(crate) fn submit_held_field(&mut self, field: NodeId) -> Option<PageAction> {
+        let submitter = self.form_of(field).and_then(|f| self.first_submit_button(f));
+        self.user_submit(field, submitter)
+    }
+
     fn user_submit(&mut self, control: NodeId, submitter: Option<NodeId>) -> Option<PageAction> {
         if self.script.is_none() {
-            return self.submit(control, submitter);
+            let (from, target, load) = self.submission(control, submitter)?;
+            return Some(self.navigate_target(from, &target, load).unwrap_or(PageAction::Repaint));
         }
         let form = self.form_of(control)?;
         let r = self.script_input(UserInput::Submit { form, submitter });
@@ -862,6 +952,10 @@ impl Page {
 
     pub(crate) fn submit(&mut self, control: NodeId, submitter: Option<NodeId>) -> Option<PageAction> {
         let form = self.form_of(control)?;
+        let from = self.held_frame_of(form);
+        if self.sandbox_from(from).no_forms {
+            return None;
+        }
         let fel = self.element(form);
         let method = submitter
             .and_then(|s| self.element(s).attr("formmethod"))
@@ -873,10 +967,13 @@ impl Page {
             return None;
         }
         let action = submitter.and_then(|s| self.element(s).attr("formaction")).or_else(|| fel.attr("action")).unwrap_or_default();
-        let mut url = if action.trim().is_empty() {
-            self.url.clone()?
-        } else {
-            resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), action.trim())?
+        // A form in a frame's held document resolves against the frame's URL.
+        let frame_url = self.held_frame_of(form).and_then(|f| self.document.frame_documents.get(&f)).and_then(|d| Url::parse(&d.url).ok());
+        let mut url = match (action.trim(), frame_url) {
+            ("", Some(u)) => u,
+            ("", None) => self.url.clone()?,
+            (a, Some(u)) => resolve(Some(&u), a)?,
+            (a, None) => resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), a)?,
         };
         if !matches!(url.scheme(), "http" | "https" | "file") {
             return None;
@@ -893,6 +990,29 @@ impl Page {
             url.set_query(Some(""));
         }
         Some(PageAction::Navigate(url))
+    }
+
+    /// A submission of the form owning `control` as a load for its target
+    /// (HTML §4.10.21.3 steps 14-23): the document the form is in (`None`:
+    /// this page's own; else the `<iframe>` whose held document it is), the
+    /// target (the submitter's `formtarget`, else the form's `target`, else
+    /// the document's `<base target>`), and the request, from that
+    /// document's URL.
+    pub(crate) fn submission(&mut self, control: NodeId, submitter: Option<NodeId>) -> Option<(Option<NodeId>, String, crate::frames::Load)> {
+        let form = self.form_of(control)?;
+        let action = self.submit(control, submitter)?;
+        let from = self.held_frame_of(form);
+        let target = submitter
+            .and_then(|s| self.element(s).attr("formtarget"))
+            .or_else(|| self.element(form).attr("target"))
+            .map_or_else(|| self.base_target(from), str::to_owned);
+        let initiator = self.document_url_of(from);
+        let load = match action {
+            PageAction::Navigate(url) => crate::frames::Load { url, body: None, initiator },
+            PageAction::Post { url, body } => crate::frames::Load { url, body: Some(body), initiator },
+            _ => return None,
+        };
+        Some((from, target, load))
     }
 
     /// The form data set: `(name, value)` of every successful control in
@@ -1047,7 +1167,17 @@ pub(crate) struct ScriptResult {
 
 /// The `KeyboardEvent` key and code for an editing key (UI Events
 /// KeyboardEvent key/code values, US layout).
-fn dom_key(key: &EditKey) -> Key {
+/// The `InputEvent` `data` and `inputType` of an edit by `key`.
+pub(crate) fn input_kind(key: EditKey) -> (Option<String>, &'static str) {
+    match key {
+        EditKey::Text(t) => (Some(t), "insertText"),
+        EditKey::Enter => (None, "insertLineBreak"),
+        EditKey::Backspace => (None, "deleteContentBackward"),
+        _ => (None, "deleteContentForward"),
+    }
+}
+
+pub(crate) fn dom_key(key: &EditKey) -> Key {
     let named = |k: &str| Key { key: k.to_owned(), code: k.to_owned(), ..Key::default() };
     match key {
         EditKey::Text(t) => {

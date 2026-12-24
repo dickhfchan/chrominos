@@ -275,6 +275,7 @@ impl Resolver<'_> {
         put("bottom", inset(2));
         put("box-sizing", kebab(s.box_sizing));
         put("overflow-anchor", if s.overflow_anchor_none { "none" } else { "auto" }.to_owned());
+        put("object-fit", ["fill", "contain", "cover", "none", "scale-down"][usize::from(s.object_fit.min(4))].to_owned());
         put("clear", kebab(s.clear));
         put(
             "clip",
@@ -283,8 +284,26 @@ impl Resolver<'_> {
                 Some(c) => format!("rect({})", c.iter().map(|v| v.map_or_else(|| "auto".to_owned(), px)).collect::<Vec<_>>().join(", ")),
             },
         );
+        put("clip-path", clip_path(s));
         put("color", color(s.color));
-        put("display", kebab(s.display));
+        put(
+            "display",
+            match s.display {
+                Display::WebkitBox => "-webkit-box".to_owned(),
+                Display::WebkitInlineBox => "-webkit-inline-box".to_owned(),
+                other => kebab(other),
+            },
+        );
+        // The 2009 flexbox properties (Chrome's `-webkit-box-*`) and
+        // `-webkit-line-clamp`.
+        let l = s.legacy_box;
+        put("-webkit-box-align", kebab(l.align));
+        put("-webkit-box-direction", (if l.reverse { "reverse" } else { "normal" }).to_owned());
+        put("-webkit-box-flex", num(l.flex));
+        put("-webkit-box-ordinal-group", l.ordinal_group.to_string());
+        put("-webkit-box-orient", (if l.vertical { "vertical" } else { "horizontal" }).to_owned());
+        put("-webkit-box-pack", kebab(l.pack));
+        put("-webkit-line-clamp", s.line_clamp.map_or_else(|| "none".to_owned(), |n| n.to_string()));
         put("flex-basis", lpa(&s.flex_basis));
         put("flex-direction", kebab(s.flex_direction));
         put("flex-grow", num(s.flex_grow));
@@ -417,6 +436,91 @@ impl Resolver<'_> {
 
 /// `transform`: `none`, or the composed `matrix(a, b, c, d, e, f)` with
 /// percentages of the border box.
+/// `clip-path` as Chrome serialises its computed value: default radii and
+/// centres left out, positions as offsets from the top left, `xywh()` and
+/// `rect()` as `inset()`, path data absolute.
+fn clip_path(s: &ComputedStyle) -> String {
+    use chrominos_css::shapes::PathSegment as P;
+    use chrominos_style::{BasicShape, ClipPath, ShapeRadius};
+    let Some(c) = s.clip_path.as_deref() else { return "none".to_owned() };
+    let (shape, reference) = match c {
+        ClipPath::Url(u) => return format!("url(\"{u}\")"),
+        ClipPath::Shape { shape, reference } => (shape, reference),
+    };
+    let radius = |r: &ShapeRadius| match r {
+        ShapeRadius::ClosestSide => "closest-side".to_owned(),
+        ShapeRadius::FarthestSide => "farthest-side".to_owned(),
+        ShapeRadius::Length(l) => lp(l),
+    };
+    let at = |a: &Option<(LengthPercentage, LengthPercentage)>| a.as_ref().map(|(x, y)| format!("at {} {}", lp(x), lp(y)));
+    let join = |parts: Vec<Option<String>>| parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
+    // One to four values, shortened as `margin` serialises.
+    let sides = |v: [String; 4]| -> String {
+        let n = if v[3] != v[1] {
+            4
+        } else if v[2] != v[0] {
+            3
+        } else if v[1] != v[0] {
+            2
+        } else {
+            1
+        };
+        v[..n].join(" ")
+    };
+    let text = shape.as_ref().map(|shape| match shape {
+        BasicShape::Circle { radius: r, at: a } => {
+            let r = (*r != ShapeRadius::ClosestSide).then(|| radius(r));
+            format!("circle({})", join(vec![r, at(a)]))
+        }
+        BasicShape::Ellipse { rx, ry, at: a } => {
+            let r = (*rx != ShapeRadius::ClosestSide || *ry != ShapeRadius::ClosestSide).then(|| format!("{} {}", radius(rx), radius(ry)));
+            format!("ellipse({})", join(vec![r, at(a)]))
+        }
+        BasicShape::Polygon { evenodd, points } => {
+            let pts = points.iter().map(|(x, y)| format!("{} {}", lp(x), lp(y))).collect::<Vec<_>>().join(", ");
+            format!("polygon({}{pts})", if *evenodd { "evenodd, " } else { "" })
+        }
+        BasicShape::Inset { sides: v, radii } => {
+            let mut out = format!("inset({}", sides(v.map(|l| lp(&l))));
+            let zero = |l: &LengthPercentage| l.resolve(100.0) == 0.0 && !matches!(l, LengthPercentage::Expr(_));
+            if !radii.iter().all(|(h, v)| zero(h) && zero(v)) {
+                let h = sides(radii.map(|(h, _)| lp(&h)));
+                let v = sides(radii.map(|(_, v)| lp(&v)));
+                out.push_str(" round ");
+                out.push_str(&h);
+                if v != h {
+                    out.push_str(" / ");
+                    out.push_str(&v);
+                }
+            }
+            out.push(')');
+            out
+        }
+        BasicShape::Path { evenodd, segments } => {
+            let mut d = Vec::new();
+            for seg in segments.iter() {
+                let nums = |c: &str, v: &[f32]| std::iter::once(c.to_owned()).chain(v.iter().map(|&n| num(n))).collect::<Vec<_>>().join(" ");
+                d.push(match *seg {
+                    P::Move(x, y) => nums("M", &[x, y]),
+                    P::Line(x, y) => nums("L", &[x, y]),
+                    P::Horizontal(x) => nums("H", &[x]),
+                    P::Vertical(y) => nums("V", &[y]),
+                    P::Cubic(v) => nums("C", &v),
+                    P::SmoothCubic(v) => nums("S", &v),
+                    P::Quad(v) => nums("Q", &v),
+                    P::SmoothQuad(x, y) => nums("T", &[x, y]),
+                    P::Arc { rx, ry, angle, large, sweep, x, y } => {
+                        nums("A", &[rx, ry, angle, f32::from(u8::from(large)), f32::from(u8::from(sweep)), x, y])
+                    }
+                    P::Close => "Z".to_owned(),
+                });
+            }
+            format!("path({}\"{}\")", if *evenodd { "evenodd, " } else { "" }, d.join(" "))
+        }
+    });
+    join(vec![text, reference.map(|r| r.name().to_owned())])
+}
+
 fn transform(s: &ComputedStyle, frag: Option<&BoxFragment>) -> String {
     if s.transform.is_empty() {
         return "none".to_owned();

@@ -34,12 +34,13 @@ use std::time::{Duration, Instant};
 pub use chrominos_gfx::VideoHole;
 /// Keeps compiled scripts on disk between runs (ADR-0029).
 pub use chrominos_js::enable_bytecode_cache;
-pub use chrominos_js::{enable_indexed_db, enable_local_storage, save_indexed_db, save_local_storage};
 /// `chrominos.send` for the browser's own pages (ADR-0042).
 pub use chrominos_js::webui;
+pub use chrominos_js::{enable_indexed_db, enable_local_storage, save_indexed_db, save_local_storage};
 /// Extensions: their manifests and the browser's side of `chrome.*`
 /// (ADR-0060).
 pub use chrominos_js::{extension_api, extensions};
+pub use chrominos_js::popup;
 /// A decoded video frame (ADR-0034).
 pub use chrominos_media::Frame as VideoFrame;
 pub use chrominos_net::{NavigationContext, fixup_url};
@@ -87,6 +88,7 @@ mod script_layout;
 mod svg;
 mod svg_text;
 mod transitions;
+mod wheel;
 
 /// Viewport size in CSS px (= device px; DSF 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +233,9 @@ pub struct Page {
     /// Where DevTools protocol messages for the attached client go
     /// (ADR-0041).
     devtools: Option<std::sync::mpsc::Sender<String>>,
+    /// The network context the page was loaded in (its tab's), for
+    /// DevTools' Network panel (ADR-0072).
+    net_context: Option<u64>,
     /// The element DevTools highlights (Overlay.highlightNode), drawn over
     /// the page.
     devtools_highlight: Option<NodeId>,
@@ -261,6 +266,8 @@ pub struct Page {
     /// Parsed stylesheets by source (linked by URL, inline by a hash of
     /// their text), for restyling after scripts change the document.
     sheet_memo: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
+    /// The linked sheets that arrived, shared with the scripts' layout.
+    load_sheets: Arc<SheetMemo>,
     /// Query containers' content-box sizes from the last layout (`@container`).
     container_sizes: HashMap<NodeId, (f32, f32)>,
     /// The last style pass, for the next (NFR-PERF-6).
@@ -278,6 +285,63 @@ pub struct Page {
     frames: HashMap<NodeId, frames::Frame>,
     /// How deeply this page is nested in frames (0: the tab's page).
     frame_depth: usize,
+    /// Navigations this frame's page asked its parent to perform
+    /// (HTML §7.3.1: a target in an ancestor's tree, or this frame itself
+    /// with a request its parent's loader sends): `(target, load)`.
+    up_targets: Vec<(String, frames::Load)>,
+    /// Navigations of named or keyword targets asked for during the load,
+    /// performed once the page's frames exist: `(from, target, load)`.
+    pending_targets: Vec<(Option<NodeId>, String, frames::Load)>,
+    /// The source of a same-origin frame's document whose scripts the
+    /// parent's runtime runs: the realm parses it (ADR-0070).
+    source_for_parent: Option<std::sync::Arc<str>>,
+    /// A same-origin frame's page whose document an ancestor's runtime
+    /// holds (ADR-0070): its own same-origin frames are held there too.
+    held_by_ancestor: bool,
+    /// The page is an `<iframe srcdoc>` document (HTML §4.8.5): its URL is
+    /// `about:srcdoc`; `url` is its parent's base URL, which it inherits
+    /// with its origin.
+    pub(crate) about_srcdoc: bool,
+    /// The document's sandboxing flags (`<iframe sandbox>`).
+    pub(crate) sandbox: chrominos_js::Sandbox,
+    /// For that ancestor, what happened to this page's frames, in order:
+    /// `(loaded, path)`, the path the `<iframe>`s from this page down; a
+    /// frame's document ready to hold (`false`), its `load` due (`true`).
+    held_events: Vec<(bool, Vec<NodeId>)>,
+    /// Frames whose load finished, whose `load` waits for their own
+    /// frames' (HTML §7.4.5 "completely loaded" includes child navigables).
+    load_waiting: Vec<NodeId>,
+    /// The field of a held frame's document (ADR-0070) the user changed
+    /// since it last fired `change`.
+    held_dirty: Option<NodeId>,
+    /// The viewport scroll of each held frame's document (ADR-0070) as
+    /// this page's scripts last knew it.
+    held_scrolls: HashMap<NodeId, (f32, f32)>,
+    /// The window script or a link opened that this page is in.
+    popup: Option<u64>,
+    /// Windows opened, navigated or closed, for the embedder.
+    pub(crate) popup_requests: Vec<chrominos_js::popup::PopupRequest>,
+    /// When the user last used the page, a frame of it included (a press,
+    /// a key), until a window opened used that up ([`Page::user_active`]).
+    pub(crate) activated_at: Option<std::time::Instant>,
+    /// The name script gave this page's window, if it did; its parent
+    /// takes it for the frame's navigable ([`Page::window_name_reported`]).
+    pub(crate) window_name: Option<String>,
+    /// Whether the parent has been told the current `window_name`.
+    pub(crate) window_name_reported: bool,
+    /// The names held frames' windows gave themselves, by `<iframe>`.
+    pub(crate) held_names: HashMap<NodeId, String>,
+    /// The document that asked for the navigation this page last returned,
+    /// when not its own ([`Page::navigation_initiator`]).
+    navigation_initiator: Option<Url>,
+    /// A same-origin frame's document whose scripts its parent's runtime
+    /// is to run (ADR-0070): none ran here.
+    scripts_for_parent: bool,
+    /// The window's `load` waits for the page's frames: fired once they
+    /// have loaded (HTML §4.8.5; see `poll_frames`).
+    window_load_pending: bool,
+    /// Images, posters and fonts on their way (NFR-PERF-27).
+    late: Option<late::Late>,
     /// The frame that has the keyboard focus.
     focused_frame: Option<NodeId>,
     /// The frame the pointer is over.
@@ -291,11 +355,6 @@ pub struct Page {
     user_edited: Vec<NodeId>,
     /// The page's live script context (user input reaches its listeners).
     script: Option<chrominos_js::ScriptSession>,
-    /// Images, posters and fonts still on their way to a page shown
-    /// before they arrived (NFR-PERF-27).
-    late: Option<late::Late>,
-    /// The window's `load` waits for `late` (an early page).
-    window_load_pending: bool,
     /// When the scripts next need [`Page::poll_scripts`].
     script_wake: Option<Instant>,
     /// The script task under way in the window (NFR-PERF-12): the script
@@ -402,7 +461,78 @@ impl Page {
             m if m.starts_with("text/") => format!("<pre>{}</pre>", escape_html(&res.text())),
             m => return Err(EngineError::UnsupportedContent(m.to_owned())),
         };
-        Ok(Self::from_html_progressive(&html, Some(res.url), viewport, first_paint))
+        // `document.referrer` is the `Referer` the request was sent with.
+        let referrer = nav.referrer(url);
+        let before = script::DOC_REFERRER.with(|r| r.replace(referrer));
+        let page = Self::from_html_progressive(&html, Some(res.url), viewport, first_paint);
+        script::DOC_REFERRER.with(|r| *r.borrow_mut() = before);
+        Ok(page)
+    }
+
+    /// Loads `url` into window `popup`, which script or a link opened
+    /// ([`Page::take_popup_requests`]): its document has that window's
+    /// name and `opener`; `referrer` is the document that asked (`None`
+    /// for `noreferrer`), `activated` whether the user's doing. The embedder shows it as a tab and keeps the id
+    /// for the tab's later loads.
+    ///
+    /// # Errors
+    /// As [`Page::load`].
+    pub fn load_popup(url: &Url, popup: u64, referrer: Option<&Url>, activated: bool, viewport: Viewport) -> Result<Self, EngineError> {
+        let nav = NavigationContext { scripted: !activated, ..NavigationContext::from_page(referrer) };
+        Self::load_navigation_in(url, None, &nav, Some(popup), viewport, |_| {})
+    }
+
+    /// [`Page::load_navigation`] into window `popup` when given (see
+    /// [`Page::load_popup`]); `about:blank` is an empty document.
+    ///
+    /// # Errors
+    /// As [`Page::load`].
+    pub fn load_navigation_in(
+        url: &Url,
+        body: Option<&str>,
+        nav: &NavigationContext,
+        popup: Option<u64>,
+        viewport: Viewport,
+        first_paint: impl FnMut(Page) + Send,
+    ) -> Result<Self, EngineError> {
+        let before = script::POPUP.with(|p| p.replace(popup));
+        let page = if url.scheme() == "about" {
+            Ok(Self::from_html_progressive("", Some(url.clone()), viewport, first_paint))
+        } else {
+            Self::load_navigation(url, body, nav, viewport, first_paint)
+        };
+        script::POPUP.with(|p| p.set(before));
+        page
+    }
+
+    /// The window script or a link opened that this page is in, if any.
+    #[must_use]
+    pub fn popup_id(&self) -> Option<u64> {
+        self.popup
+    }
+
+    /// Windows this page's scripts (or its links) opened, navigated or
+    /// closed since the last call: the embedder opens a tab for each new
+    /// one ([`Page::load_popup`]), loads into or closes the others. It
+    /// tells the registry when the user closes such a tab
+    /// ([`chrominos_js::popup::close`]).
+    pub fn take_popup_requests(&mut self) -> Vec<chrominos_js::popup::PopupRequest> {
+        std::mem::take(&mut self.popup_requests)
+    }
+
+    /// `window.name` set by script: this window's, or a frame realm's.
+    pub(crate) fn apply_names(&mut self, names: Vec<(Option<NodeId>, String)>) {
+        for (frame, name) in names {
+            match frame {
+                Some(f) => {
+                    self.held_names.insert(f, name);
+                }
+                None => {
+                    self.window_name = Some(name);
+                    self.window_name_reported = false;
+                }
+            }
+        }
     }
 
     /// Renders an HTML string. `base_url` resolves relative stylesheet links.
@@ -421,7 +551,7 @@ impl Page {
     #[must_use]
     pub fn from_html_progressive(html: &str, base_url: Option<Url>, viewport: Viewport, first_paint: impl FnMut(Page) + Send) -> Self {
         let t0 = Instant::now();
-        let scripting = script::enabled();
+        let scripting = script::enabled() && !script::SANDBOX.with(std::cell::Cell::get).no_scripts;
         let mut document = chrominos_html::parse_with_scripting(html, scripting);
         #[allow(clippy::cast_precision_loss)]
         let env = MediaEnvironment { width: viewport.width as f32, height: viewport.height as f32, print: false };
@@ -430,46 +560,56 @@ impl Page {
         }
         // Linked stylesheets parsed once per load, shared by the preview
         // and the finished page.
-        let memo = SheetMemo::default();
+        let memo = Arc::new(SheetMemo::default());
         let has_scripts = scripting
             && document.descendants(document.root()).any(|n| document.node(n).as_element().is_some_and(|e| e.local_name == "script"));
-        let shared = script_layout::Shared::new(base_url.clone(), viewport, linked_sheet_urls(&document, base_url.as_ref()));
-        let media = chrominos_media::Media::new(!script::interactive_loads());
+        // A same-origin frame's scripts run in its parent's runtime
+        // (ADR-0070): not here.
+        let joins = has_scripts && script::joins_parent(base_url.as_ref());
+        let has_scripts = has_scripts && !joins;
+        let parsed_links = linked_sheet_urls(&document, base_url.as_ref());
+        let parser_sheets = script::hands_over_early().then_some(parsed_links.as_slice());
+        let shared = script_layout::Shared::new(base_url.clone(), viewport, parsed_links.clone(), Arc::clone(&memo));
+        let media = chrominos_media::Media::new(!script::interactive_loads()).for_page(base_url.clone());
         // Previews while scripts run: the pre-script document first, then
         // (in the window) the document as scripts have built it so far,
         // every half second at most, each with the stylesheets and the
         // images that have arrived. A preview worker builds them; it skips
         // to the newest snapshot and stops when the scripts are done, so
         // every preview is delivered before the finished page.
-        let (snapshots, newest) = std::sync::mpsc::channel::<Document>();
+        let (snapshots, newest) = std::sync::mpsc::channel::<Option<Document>>();
         let scripts_done = std::sync::atomic::AtomicBool::new(false);
         let progress = (has_scripts && script::interactive_loads()).then(|| {
             let tx = snapshots.clone();
             chrominos_js::Progress(Arc::new(move |d| {
-                let _ = tx.send(d);
+                let _ = tx.send(Some(d));
             }))
         });
-        let script::Ran { session, navigation: load_navigation, messages, scrolls, early } = std::thread::scope(|scope| {
+        let script::Ran { session, navigation: load_navigation, messages, scrolls, popups, names, load_deferred, early } = std::thread::scope(|scope| {
             if has_scripts {
-                let _ = snapshots.send(document.clone());
-                let (base, memo, done) = (base_url.clone(), &memo, &scripts_done);
+                let _ = snapshots.send(Some(document.clone()));
+                let (base, memo, done, parser_sheets) = (base_url.clone(), &*memo, &scripts_done, parser_sheets);
+                // Shared with the finished page: what is decoded for a
+                // preview is not fetched again.
+                let decoded = shared.decoded();
                 let mut first_paint = first_paint;
-                scope.spawn(move || {
-                    let decoded = InterimImages::default();
+                scope.spawn(chrominos_net::observe::carry(move || {
                     let mut first = true;
                     loop {
-                        let mut snapshot = match newest.recv_timeout(Duration::from_millis(20)) {
-                            Ok(d) => d,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !done.load(std::sync::atomic::Ordering::Acquire) => continue,
-                            Err(_) => return,
-                        };
+                        // `None`: the scripts are done, and the load waits
+                        // for this thread.
+                        let Ok(Some(mut snapshot)) = newest.recv() else { return };
+                        let mut last = false;
                         while let Ok(d) = newest.try_recv() {
-                            snapshot = d;
+                            match d {
+                                Some(d) => snapshot = d,
+                                None => last = true,
+                            }
                         }
                         if !first && done.load(std::sync::atomic::Ordering::Acquire) {
                             return; // the finished page is coming
                         }
-                        let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo);
+                        let stylesheets = collect_stylesheets(&snapshot, base.as_ref(), memo, parser_sheets);
                         // The first preview waits for no image; later ones
                         // show those that have arrived.
                         let images = if first { Images::default() } else { arrived_images(&snapshot, base.as_ref(), &decoded) };
@@ -479,11 +619,19 @@ impl Page {
                         preview.update_rendering();
                         first_paint(preview);
                         first = false;
+                        if last {
+                            return;
+                        }
                     }
-                });
+                }));
             }
-            let ran = if scripting { script::run(&mut document, Some(html), base_url.as_ref(), viewport, shared.handle(), media.clone(), progress) } else { script::Ran::default() };
+            let ran = if scripting && !joins {
+                script::run(&mut document, Some(html), base_url.as_ref(), viewport, shared.handle(), media.clone(), progress)
+            } else {
+                script::Ran::default()
+            };
             scripts_done.store(true, std::sync::atomic::Ordering::Release);
+            let _ = snapshots.send(None);
             ran
         });
         let parse = t0.elapsed(); // includes script execution
@@ -494,29 +642,34 @@ impl Page {
         // at once. Web fonts need the stylesheets, so they load while
         // images do.
         //
-        // A page handed over early waits for its stylesheets only, as
-        // Chrome's rendering does: images, posters and fonts still on
-        // their way are put in as they arrive (NFR-PERF-27).
+        // A page in the window waits for its stylesheets only, as Chrome's
+        // rendering does: images, posters and fonts still on their way are
+        // put in as they arrive (NFR-PERF-27).
         let mut late = None;
-        let (stylesheets, web_fonts, images) = if early {
-            let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
+        let (stylesheets, web_fonts, images) = if early || (session.is_none() && !joins && script::hands_over_early()) {
+            let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo, parser_sheets);
             let images = arrived_images(&document, base_url.as_ref(), &shared.decoded());
             late = Some(late::Late::start(&document, base_url.as_ref(), &images, &sheets, env));
             (sheets, WebFonts::new(), images)
         } else {
             std::thread::scope(|scope| {
-                let images = scope.spawn(|| {
+                let images = scope.spawn(chrominos_net::observe::carry(|| {
                     let mut images = load_images(&document, base_url.as_ref(), &shared.decoded());
                     images.posters = media::load_posters(&document, base_url.as_ref());
                     images
-                });
-                let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
+                }));
+                let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo, None);
                 let web_fonts = fonts::load_web_fonts(&sheets, &env, &document);
                 (sheets, web_fonts, images.join().unwrap_or_default())
             })
         };
         frames::trace(|| format!("load phase: subresources done after {} ms: {}", t0.elapsed().as_millis(), short()));
         let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session, media);
+        page.scripts_for_parent = joins;
+        page.late = late;
+        page.take_fonts_at_hand();
+        page.window_load_pending = load_deferred && page.script.is_some();
+        page.source_for_parent = joins.then(|| std::sync::Arc::from(html));
         page.load_navigation = match load_navigation {
             Some(chrominos_js::Navigation::Url(u)) => Some(u),
             // A download started during load is not a navigation.
@@ -524,24 +677,34 @@ impl Page {
             // Printing during load: Chrome prints the loaded page; not
             // here (ADR-0049).
             Some(chrominos_js::Navigation::Print) => None,
-            // A form submitted by script during load: GET forms only.
-            Some(chrominos_js::Navigation::SubmitForm(form, submitter)) => match page.submit(form, submitter) {
-                Some(PageAction::Navigate(u)) => Some(u),
-                _ => None,
+            // A frame's own navigation during the load: not the page's.
+            Some(chrominos_js::Navigation::Frame(..)) => None,
+            // A navigable chosen by name or keyword (HTML §7.3.1): once
+            // the page's frames exist, see [`Page::take_pending_targets`].
+            Some(chrominos_js::Navigation::Targeted { from, target, url, by }) => {
+                let initiator = page.document_url_of(by);
+                page.pending_targets.push((from, target, frames::Load { url, body: None, initiator }));
+                None
+            }
+            // A form submitted by script during load: its own document's
+            // navigation, or another navigable's (its target).
+            Some(chrominos_js::Navigation::SubmitForm(form, submitter)) => match page.submission(form, submitter) {
+                Some((None, target, frames::Load { url, body: None, .. })) if frames::is_self(&target) => Some(url),
+                Some((from, target, load)) => {
+                    page.pending_targets.push((from, target, load));
+                    None
+                }
+                None => None,
             },
             None => None,
         };
-        page.late = late;
-        page.take_fonts_at_hand();
-        page.window_load_pending = early && page.script.is_some();
         page.outbox = messages;
+        page.popup = script::POPUP.with(std::cell::Cell::get);
+        page.popup_requests = popups;
+        page.apply_names(names);
         page.script_layout = page.script.is_some().then_some(shared);
-        page.sheet_memo = memo
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .into_iter()
-            .map(|(u, s)| (SheetKey::Linked(u), s))
-            .collect();
+        page.sheet_memo = memo.arrived();
+        page.load_sheets = memo;
         page.update_rendering();
         for (node, x, y) in scrolls {
             page.set_scroll_offset(node, x, y);
@@ -560,6 +723,7 @@ impl Page {
         media: chrominos_media::Media,
     ) -> Self {
         let Subresources { stylesheets, web_fonts, images, parse } = res;
+        let held_by_ancestor = script::joins_parent(url.as_ref());
         Self {
             url,
             media,
@@ -573,6 +737,7 @@ impl Page {
             styles: StyleMap::default(),
             animations: animations::Animations::default(),
             devtools: None,
+            net_context: chrominos_net::observe::context(),
             devtools_highlight: None,
             find: None,
             devtools_inspect: false,
@@ -590,12 +755,33 @@ impl Page {
             user_edited: Vec::new(),
             load_navigation: None,
             frames: HashMap::new(),
-            frame_depth: 0,
+            frame_depth: script::FRAME_DEPTH.with(std::cell::Cell::get),
+            up_targets: Vec::new(),
+            pending_targets: Vec::new(),
+            navigation_initiator: None,
+            held_by_ancestor,
+            about_srcdoc: false,
+            sandbox: script::SANDBOX.with(std::cell::Cell::get),
+            source_for_parent: None,
+            held_events: Vec::new(),
+            load_waiting: Vec::new(),
+            held_dirty: None,
+            held_scrolls: HashMap::new(),
+            popup: None,
+            popup_requests: Vec::new(),
+            activated_at: None,
+            window_name: None,
+            window_name_reported: true,
+            held_names: HashMap::new(),
+            scripts_for_parent: false,
+            window_load_pending: false,
+            late: None,
             focused_frame: None,
             hovered_frame: None,
             pressed: None,
             outbox: Vec::new(),
             sheet_memo: HashMap::new(),
+            load_sheets: Arc::default(),
             container_sizes: HashMap::new(),
             style_cache: chrominos_style::StyleCache::default(),
             printing: false,
@@ -608,8 +794,6 @@ impl Page {
             scroll_request: None,
             deferred_move: None,
             task_check: Instant::now(),
-            late: None,
-            window_load_pending: false,
             script,
         }
     }
@@ -656,7 +840,7 @@ impl Page {
         let ctx = StyleContext {
             author_sheets: &self.stylesheets,
             viewport: MediaEnvironment { width: w, height: h, print: self.printing },
-            scripting: script::enabled(),
+            scripting: script::enabled() && !self.sandbox.no_scripts,
             undisplayed: false,
             container_sizes: None,
         };
@@ -673,8 +857,7 @@ impl Page {
         let (styles, layout, timings) = style_and_layout(&self.document, &ctx, &lctx, &mut self.container_sizes, &mut self.style_cache);
         let before = std::mem::replace(&mut self.layout, layout);
         self.styles = styles;
-        // What the user is looking at, to hold in place (scroll anchoring,
-        // FR-LAYOUT-22).
+        // What the user is looking at, to hold in place (scroll anchoring).
         let anchor = before.root.as_ref().and_then(|r| {
             let now = |f: &BoxFragment| f.node.and_then(|n| self.styles.get(n)).map_or_else(|| Arc::clone(&f.style), Arc::clone);
             anchor::Anchor::choose(r, self.viewport_scroll.1, h, &now)
@@ -725,7 +908,14 @@ impl Page {
         self.scroll_offsets = offsets;
         // Animations follow the new styles, and draw where they are now.
         let now = Instant::now();
-        self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h, print: self.printing }, now);
+        self.animations.sync(
+            &self.document,
+            &self.styles,
+            self.layout.root.as_ref(),
+            &self.stylesheets,
+            &MediaEnvironment { width: w, height: h, print: self.printing },
+            now,
+        );
         self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
         self.repaint();
     }
@@ -767,11 +957,24 @@ impl Page {
         self.images.sync_canvases(&self.document);
         let mut marks = self.find_marks();
         self.selection_marks(&mut marks);
-        self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
+        self.display_list = Arc::new(chrominos_paint::paint_document(
+            &self.layout,
+            self.document.body(),
+            &self.images.bitmaps,
+            &self.images.css,
+            &self.scroll_offsets,
+            &marks,
+        ));
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.
-            self.display_list =
-                Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
+            self.display_list = Arc::new(chrominos_paint::paint_document(
+                &self.layout,
+                self.document.body(),
+                &self.images.bitmaps,
+                &self.images.css,
+                &self.scroll_offsets,
+                &marks,
+            ));
             self.paint_caret();
         }
         self.paint_devtools_highlight();
@@ -783,6 +986,14 @@ impl Page {
     /// as Chrome's scroll chaining does. Returns `false` if no container
     /// moved (the caller should then scroll the viewport).
     pub fn scroll_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        // Over a frame: its scroll containers, then its viewport; at the
+        // end of its range the scroll chains out to this document, as
+        // Chrome's does.
+        if let Some((node, fx, fy)) = self.frame_at(x, y)
+            && self.scroll_frame_at(node, fx, fy, dx, dy)
+        {
+            return true;
+        }
         let Some(root) = &self.layout.root else { return false };
         let mut chain = Vec::new();
         scroll_containers_at(root, x, y, &self.scroll_offsets, &mut chain);
@@ -803,6 +1014,44 @@ impl Page {
         false
     }
 
+    /// [`Page::scroll_at`] in frame `node`, at its document point
+    /// `(fx, fy)`: what it can scroll, else its viewport.
+    fn scroll_frame_at(&mut self, node: NodeId, fx: f32, fy: f32, dx: f32, dy: f32) -> bool {
+        let Some(page) = self.frame_page(node) else { return false };
+        let moved = page.scroll_at(fx, fy, dx, dy) || page.scroll_viewport_by(dx, dy);
+        if moved {
+            self.sync_frame_scrolls();
+            self.repaint();
+        }
+        moved
+    }
+
+    /// Scrolls the viewport of this page, a frame's (the window's is the
+    /// embedder's), by `(dx, dy)` within its document. Returns whether it
+    /// moved.
+    fn scroll_viewport_by(&mut self, dx: f32, dy: f32) -> bool {
+        if !self.viewport_scrolls() {
+            return false;
+        }
+        let (mx, my) = self.viewport_range();
+        let (cx, cy) = self.viewport_scroll;
+        let next = ((cx + dx).clamp(0.0, mx), (cy + dy).clamp(0.0, my));
+        if next == (cx, cy) {
+            return false;
+        }
+        self.set_viewport_scroll(next.0, next.1);
+        self.repaint();
+        true
+    }
+
+    /// How far the viewport scrolls: the document's size less the
+    /// viewport's.
+    fn viewport_range(&self) -> (f32, f32) {
+        #[allow(clippy::cast_precision_loss)]
+        let (w, h) = (self.viewport.width as f32, self.viewport.height as f32);
+        ((self.layout.document_width - w).max(0.0), (self.layout.document_height - h).max(0.0))
+    }
+
     /// Where a wheel turn may scroll an element rather than the viewport
     /// (Chrome's non-fast scrollable regions): the scrollports of the
     /// containers the user can scroll, as they are drawn. Elsewhere the
@@ -815,6 +1064,15 @@ impl Page {
         if let Some(root) = &self.layout.root {
             scroll_regions_in(root, (0.0, 0.0), false, false, &self.scroll_offsets, &mut out);
         }
+        // A frame whose document, or something in it, can scroll.
+        for (&node, f) in &self.frames {
+            if let frames::FrameState::Ready(page) = &f.state
+                && (page.viewport_range() != (0.0, 0.0) || !page.scroll_regions().is_empty())
+                && let Some(rect) = self.frame_rect(node)
+            {
+                out.push(ScrollRegion { rect, fixed: false });
+            }
+        }
         out
     }
 
@@ -825,9 +1083,13 @@ impl Page {
     }
 
     /// Sets an element's scroll offset (clamped to its scroll range, as
-    /// `Element.scrollTo` does). Returns `false` if it is not a scroll
-    /// container.
+    /// `Element.scrollTo` does); the root element's scrolls the viewport
+    /// ([`Page::scroll_viewport_to`]). Returns `false` if it is not a
+    /// scroll container.
     pub fn set_scroll_offset(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        if self.document.document_element() == Some(node) {
+            return self.scroll_viewport_to(x, y); // the scrolling element's are the viewport's
+        }
         let Some(f) = self.layout.root.as_ref().and_then(|r| find_fragment(r, node)).filter(|f| f.style.is_scroll_container()) else {
             return false;
         };
@@ -878,7 +1140,16 @@ impl Page {
             spans.block(root);
         }
         let PrintSpans { unbreakable, starts, paragraphs } = spans;
-        let printed = PrintLayout { list: Arc::clone(&self.display_list), width: self.viewport.width, height: self.layout.document_height, unbreakable, starts, paragraphs, title: self.title(), url: self.url.clone() };
+        let printed = PrintLayout {
+            list: Arc::clone(&self.display_list),
+            width: self.viewport.width,
+            height: self.layout.document_height,
+            unbreakable,
+            starts,
+            paragraphs,
+            title: self.title(),
+            url: self.url.clone(),
+        };
         self.printing = false;
         reset(self);
         self.viewport = screen;
@@ -994,22 +1265,24 @@ impl Page {
     /// Tells the page where the embedder scrolled its viewport to
     /// (`window.scrollX`/`scrollY`, and what scripts measure against).
     pub fn set_viewport_scroll(&mut self, x: f32, y: f32) {
+        if (self.viewport_scroll.1 - y).abs() >= 1.0 && self.scroll_request.is_none() {
+            crate::frames::trace(|| format!("the window scrolls the viewport {:.0} -> {y:.0}", self.viewport_scroll.1));
+        }
         self.set_viewport_scroll_inner(x, y);
     }
 
     /// The embedder's wheel moved the viewport from `before` to `to`. A
-    /// page that moved itself meanwhile (scroll anchoring) is not where
-    /// the embedder thinks: the turn is applied to where the page is, and
-    /// the embedder is told the result. Sending it to `to` showed what lay
-    /// thousands of pixels on for a moment whenever a wheel turn crossed
-    /// an anchoring adjustment.
+    /// page that moved itself meanwhile (scroll anchoring, script) is not
+    /// where the embedder thinks: the turn is applied to where the page
+    /// is, and the embedder is told the result. Sending it to `to` showed
+    /// what lay thousands of pixels on for a moment whenever a wheel turn
+    /// crossed an anchoring adjustment.
     pub fn wheel_viewport_scroll(&mut self, before: f32, to: f32) {
         let at = self.viewport_scroll.1;
         if (at - before).abs() < 0.5 {
             self.set_viewport_scroll(0.0, to);
             return;
         }
-        #[allow(clippy::cast_precision_loss)]
         let h = self.viewport.height as f32;
         let y = (at + to - before).clamp(0.0, (self.layout.document_height - h).max(0.0));
         crate::frames::trace(|| format!("a wheel turn {before:.0} -> {to:.0} meets a page at {at:.0}: now {y:.0}"));
@@ -1062,6 +1335,28 @@ impl Page {
     #[must_use]
     pub fn display_list(&self) -> &DisplayList {
         &self.display_list
+    }
+
+    /// Drops the decoded pixels of the page's images, and of its frames'
+    /// (their encoded bytes stay), and the copies scaled to their drawn
+    /// size: what Chrome does for a tab sent to the background. Drawn
+    /// again, an image is decoded again (ADR-0073, NFR-MEM-2).
+    pub fn discard_decoded_images(&self) {
+        let i = &self.images;
+        for b in i.bitmaps.values().chain(i.posters.values()).chain(i.css.values().map(|c| &c.bitmap)) {
+            b.discard();
+        }
+        for item in &self.display_list.items {
+            match item {
+                chrominos_gfx::DisplayItem::Image { bitmap, .. } | chrominos_gfx::DisplayItem::ImageTiles { bitmap, .. } => bitmap.discard(),
+                _ => {}
+            }
+        }
+        for f in self.frames.values() {
+            if let frames::FrameState::Ready(p) = &f.state {
+                p.discard_decoded_images();
+            }
+        }
     }
 
     /// The painted display list, shared: the same `Arc` until the page
@@ -1117,6 +1412,7 @@ impl Page {
                     _ => None,
                 })
                 .collect(),
+            scroll: self.viewport_scroll,
         }
     }
 
@@ -1204,24 +1500,58 @@ impl Page {
     /// against the document URL.
     #[must_use]
     pub fn link_at(&self, x: f32, y: f32) -> Option<Url> {
-        self.link_target_at(x, y).map(|(u, _)| u)
+        self.link_target_at(x, y).map(|(u, ..)| u)
     }
 
     /// The link at `(x, y)` and, when it is to be downloaded (a `download`
     /// attribute on a link to the document's own origin, a `data:` or a
     /// `blob:` URL, as Chrome allows; HTML §4.6.5), the name the attribute
     /// gives it (`None` when empty).
-    pub(crate) fn link_target_at(&self, x: f32, y: f32) -> Option<(Url, Option<Option<String>>)> {
+    /// Whether the page has transient user activation (HTML §6.4.2): the
+    /// user pressed in it or typed within Chrome's 5 s. A navigation it
+    /// starts then is the user's (`Sec-Fetch-User`).
+    #[must_use]
+    pub fn user_active(&self) -> bool {
+        self.activated_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+    }
+
+    /// The document that asked for the navigation this page last returned
+    /// ([`PageAction::Navigate`], [`PageAction::Post`]) when it was not the
+    /// page's own document: a frame's document targeting `_top` or
+    /// `_parent` (HTML §7.3.1.7). Its URL is the request's referrer.
+    #[must_use]
+    pub fn navigation_initiator(&self) -> Option<&Url> {
+        self.navigation_initiator.as_ref()
+    }
+
+    /// The link at `(x, y)`: its URL, its `download` name if honoured, and
+    /// its target (its `target`, else the document's `<base target>`).
+    pub(crate) fn link_target_at(&self, x: f32, y: f32) -> Option<(Url, Option<Option<String>>, String)> {
         let root = self.layout.root.as_ref()?;
-        let mut node: Option<NodeId> = hit_test(root, x, y, &self.scroll_offsets);
+        self.link_target_of(hit_test(root, x, y, self.viewport_scroll, &self.scroll_offsets)?)
+    }
+
+    /// The link `node` is in ([`Page::link_target_at`]'s answer for it):
+    /// the nearest `<a href>` among it and its ancestors. A node no longer
+    /// in the document is in no link (HTML §4.6.4: a hyperlink that is not
+    /// connected cannot be followed).
+    pub(crate) fn link_target_of(&self, node: NodeId) -> Option<(Url, Option<Option<String>>, String)> {
+        if !self.document.is_connected(node) {
+            return None;
+        }
+        let mut node = Some(node);
         while let Some(n) = node {
             if let Some(el) = self.document.node(n).as_element()
                 && el.local_name == "a"
                 && let Some(href) = el.attr("href")
             {
                 let url = resolve(doc_base(&self.document, self.url.as_ref()).as_ref(), href)?;
-                let download = el.attr("download").filter(|_| download_allowed(self.url.as_ref(), &url)).map(|n| Some(n.trim().to_owned()).filter(|n| !n.is_empty()));
-                return Some((url, download));
+                let download = el
+                    .attr("download")
+                    .filter(|_| download_allowed(self.url.as_ref(), &url))
+                    .map(|n| Some(n.trim().to_owned()).filter(|n| !n.is_empty()));
+                let target = el.attr("target").map_or_else(|| self.base_target(None), str::to_owned);
+                return Some((url, download, target));
             }
             node = self.document.node(n).parent();
         }
@@ -1232,11 +1562,11 @@ impl Page {
 /// Whether a link's `download` attribute is honoured: Chrome ignores it on
 /// a link to another origin (it navigates, and the response decides).
 pub(crate) fn download_allowed(from: Option<&Url>, to: &Url) -> bool {
-    matches!(to.scheme(), "data" | "blob") || from.is_some_and(|f| f.origin() == to.origin() || (f.scheme() == "file" && to.scheme() == "file"))
+    matches!(to.scheme(), "data" | "blob")
+        || from.is_some_and(|f| f.origin() == to.origin() || (f.scheme() == "file" && to.scheme() == "file"))
 }
 
-impl Page {
-}
+impl Page {}
 
 /// Parses a `<meta http-equiv=refresh>` `content` value (HTML §4.2.5.3,
 /// "shared declarative refresh steps"): `(delay in seconds, URL or None
@@ -1521,7 +1851,7 @@ pub(crate) fn scroll_range(f: &BoxFragment) -> (f32, f32) {
         bottom = bottom.max(b);
     }
     let px = |l: chrominos_style::LengthPercentage| l.resolve(0.0);
-    let (end_x, end_y) = (px(f.style.padding[1]), px(f.style.padding[2]));
+    let (end_x, end_y) = (px(f.style.padding[1]), if f.style.clamps { 0.0 } else { px(f.style.padding[2]) });
     let mx = if f.style.overflow_x.is_scrollable() { (right + end_x - pb.right()).max(0.0) } else { 0.0 };
     let my = if f.style.overflow_y.is_scrollable() { (bottom + end_y - pb.bottom()).max(0.0) } else { 0.0 };
     (mx, my)
@@ -1632,8 +1962,11 @@ fn scroll_regions_in(f: &BoxFragment, shift: (f32, f32), fixed: bool, anywhere: 
 /// `z-index: 1` is therefore hit before an absolutely positioned
 /// `z-index: auto` box drawn over it from a cousin branch (Google's
 /// sign-in field under its outline).
-pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
-    hit_context(f, x, y, offsets)
+pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, scroll: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
+    // Fixed boxes are laid out in the viewport and stay there: the point
+    // for them is the viewport's (a scrolled page's top bar was not hit,
+    // the content under it was).
+    hit_context(f, x, y, (x - scroll.0, y - scroll.1), offsets)
 }
 
 /// The point that `f`'s transform moves to `(x, y)`; `None` when the
@@ -1652,9 +1985,10 @@ fn in_rect(r: chrominos_layout::Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
 
-/// Whether `clip` (CSS 2 §11.1.2) leaves the point visible.
+/// Whether `clip` (CSS 2 §11.1.2) and `clip-path` (CSS Masking 1 §5.1)
+/// leave the point visible.
 fn inside_css_clip(f: &BoxFragment, x: f32, y: f32) -> bool {
-    chrominos_paint::css_clip(f).is_none_or(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    chrominos_paint::inside_clips(f, x, y)
 }
 
 /// The point in `f`'s contents' coordinates (after its scroll offset), or
@@ -1686,7 +2020,7 @@ struct HitLayer<'f> {
 }
 
 /// Hit tests the stacking context `f` at `(x, y)` (in `f`'s coordinates).
-fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
+fn hit_context(f: &BoxFragment, x: f32, y: f32, fixed: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
     // A transformed box (always a stacking context) is hit where it is
     // drawn: the point goes back through its transform.
     let (x, y) = if f.style.has_transform() { untransformed(f, x, y)? } else { (x, y) };
@@ -1696,13 +2030,13 @@ fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<Nod
     let inner = enter(f, x, y, offsets);
     let mut layers = Vec::new();
     if let Some(base) = inner {
-        collect_hit_layers(f, base, (x, y), &[], offsets, &mut layers);
+        collect_hit_layers(f, base, fixed, &[], offsets, &mut layers);
     }
     // Stable: equal `z-index` keeps tree order; `auto` sorts as 0.
     layers.sort_by_key(|l| l.b.style.used_z_index().unwrap_or(0));
     let split = layers.partition_point(|l| l.b.style.used_z_index().unwrap_or(0) < 0);
     for l in layers[split..].iter().rev() {
-        if let Some(n) = hit_layer(l, offsets) {
+        if let Some(n) = hit_layer(l, fixed, offsets) {
             return Some(n);
         }
     }
@@ -1712,17 +2046,17 @@ fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<Nod
         return Some(n);
     }
     for l in layers[..split].iter().rev() {
-        if let Some(n) = hit_layer(l, offsets) {
+        if let Some(n) = hit_layer(l, fixed, offsets) {
             return Some(n);
         }
     }
     (f.border_box.contains(x, y) && hit_testable(f)).then_some(f.node).flatten()
 }
 
-fn hit_layer(l: &HitLayer<'_>, offsets: &Offsets) -> Option<NodeId> {
+fn hit_layer(l: &HitLayer<'_>, fixed: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
     let (x, y) = l.at?;
     if l.b.style.creates_stacking_context() {
-        return hit_context(l.b, x, y, offsets);
+        return hit_context(l.b, x, y, fixed, offsets);
     }
     // A positioned `z-index: auto` box: its own flow content (its layers
     // are among its context's).
@@ -1849,9 +2183,66 @@ fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Linked stylesheets (with their imports) already parsed during this
-/// load, by URL.
-type SheetMemo = std::sync::Mutex<HashMap<Url, Vec<std::sync::Arc<Stylesheet>>>>;
+/// The linked stylesheets (with their imports) of one load, by URL. Each
+/// is fetched once however many of the load's passes ask for it (the
+/// previews, the scripts' layout, the finished page), and those that ask
+/// while it is on its way wait for it: Chrome requests a page's sheet
+/// once, and a second fetch of one HTTP does not let us reuse
+/// (`no-store`) would be a second download, listed again in DevTools'
+/// Network panel (ADR-0072).
+#[derive(Default)]
+pub(crate) struct SheetMemo(std::sync::Mutex<HashMap<Url, Arc<std::sync::OnceLock<LoadedSheet>>>>);
+
+/// A linked sheet's response and its parse, or why the fetch failed.
+type LoadedSheet = Result<(chrominos_net::Resource, Vec<Arc<Stylesheet>>), String>;
+
+impl SheetMemo {
+    /// The sheet at `url`, fetched on first use (others asking meanwhile
+    /// wait for that fetch).
+    fn fetched(&self, url: &Url) -> Arc<std::sync::OnceLock<LoadedSheet>> {
+        let cell = Arc::clone(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(url.clone()).or_default());
+        cell.get_or_init(|| {
+            chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Stylesheet, || chrominos_net::fetch(url))
+                .map(|res| {
+                    let sheets = parse_linked_sheet(&res);
+                    (res, sheets)
+                })
+                .map_err(|e| e.to_string())
+        });
+        cell
+    }
+
+    /// The sheet at `url` with its imports; `None` if its fetch failed.
+    pub(crate) fn load(&self, url: &Url) -> Option<Vec<Arc<Stylesheet>>> {
+        self.fetched(url).get().and_then(|r| r.as_ref().ok()).map(|(_, s)| s.clone())
+    }
+
+    /// The sheet at `url` if it has arrived. The cache gives a response
+    /// HTTP does not let us reuse (`no-store`) once: it is kept here for
+    /// both the page and the scripts' layout, the lock held so that
+    /// neither finds it taken by the other and not here yet.
+    fn at_hand(&self, url: &Url) -> Option<Vec<Arc<Stylesheet>>> {
+        let mut memo = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = memo.entry(url.clone()).or_default();
+        if cell.get().is_none() {
+            let res = chrominos_net::cached(url)?;
+            let sheets = parse_linked_sheet(&res);
+            let _ = cell.set(Ok((res, sheets)));
+        }
+        cell.get()?.as_ref().ok().map(|(_, s)| s.clone())
+    }
+
+    /// The response for `url`, for script's view of the sheet.
+    pub(crate) fn response(&self, url: &Url) -> Result<chrominos_net::Resource, String> {
+        self.fetched(url).get().cloned().unwrap_or_else(|| Err("not loaded".into())).map(|(r, _)| r)
+    }
+
+    /// The sheets that arrived, for [`Page::sheet_memo`].
+    fn arrived(&self) -> HashMap<SheetKey, Vec<Arc<Stylesheet>>> {
+        let memo = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.iter().filter_map(|(u, s)| Some((SheetKey::Linked(u.clone()), s.get()?.as_ref().ok()?.1.clone()))).collect()
+    }
+}
 
 /// Where a stylesheet came from, for [`Page::sheet_memo`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1867,18 +2258,29 @@ impl Page {
     /// has arrived in the HTTP cache, and is otherwise skipped until its
     /// `load` event marks the document changed again (FR-JS-3).
     fn refresh_stylesheets(&mut self) {
-        self.stylesheets = gather_stylesheets(&self.document, self.url.as_ref(), &mut self.sheet_memo);
+        self.stylesheets = gather_stylesheets(&self.document, self.url.as_ref(), &mut self.sheet_memo, &self.load_sheets);
+    }
+
+    /// Draws `doc` in place of the page's document: a frame whose document
+    /// its parent's scripts hold and changed (ADR-0070).
+    pub(crate) fn replace_document(&mut self, doc: Document) {
+        self.settle_scripts();
+        self.document = doc;
+        self.focus = None;
+        self.refresh_stylesheets();
+        self.update_rendering();
     }
 }
 
 /// The author stylesheets of `doc` in document order, parsing each
 /// `<style>` text and linked sheet once (`memo`). A linked sheet not
-/// parsed before is taken from the HTTP cache, or skipped until it has
-/// arrived.
+/// parsed before is taken from `late`, which the page shares with its
+/// scripts' layout, or skipped until it has arrived.
 pub(crate) fn gather_stylesheets(
     doc: &Document,
     base: Option<&Url>,
     memo: &mut HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
+    late: &SheetMemo,
 ) -> Vec<std::sync::Arc<Stylesheet>> {
     let base = doc_base(doc, base);
     let base = base.as_ref();
@@ -1889,7 +2291,7 @@ pub(crate) fn gather_stylesheets(
         let Some(el) = doc.node(n).as_element() else { continue };
         let key = match el.local_name.as_str() {
             "style" => {
-                let text = doc.text_content(n);
+                let text = doc.style_sheet_text(n);
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 text.hash(&mut h);
                 let key = SheetKey::Inline(h.finish());
@@ -1905,8 +2307,8 @@ pub(crate) fn gather_stylesheets(
                 let Some(url) = el.attr("href").and_then(|h| resolve(base, h)) else { continue };
                 let key = SheetKey::Linked(url.clone());
                 if !memo.contains_key(&key) {
-                    let Some(res) = chrominos_net::cached(&url) else { continue };
-                    memo.insert(key.clone(), parse_linked_sheet(&res));
+                    let Some(sheets) = late.at_hand(&url) else { continue };
+                    memo.insert(key.clone(), sheets);
                 }
                 key
             }
@@ -1944,8 +2346,10 @@ pub(crate) fn linked_sheet_urls(doc: &Document, base: Option<&Url>) -> Vec<Url> 
 /// Gathers author stylesheets in document order: `<style>` elements and
 /// `<link rel=stylesheet>`, expanding `@import`s. Linked sheets are fetched
 /// concurrently (as Blink's preload scanner starts them all at once) and
-/// then applied in document order.
-fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> Vec<std::sync::Arc<Stylesheet>> {
+/// then applied in document order. With `waited`, only those sheets are
+/// waited for: one a script inserted does not block rendering, and applies
+/// when it has arrived ([`Page::refresh_stylesheets`]).
+fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo, waited: Option<&[Url]>) -> Vec<std::sync::Arc<Stylesheet>> {
     let base = doc_base(doc, base);
     let base = base.as_ref();
     enum Source {
@@ -1957,7 +2361,7 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> 
         .filter_map(|n| {
             let el = doc.node(n).as_element()?;
             match el.local_name.as_str() {
-                "style" => Some(Source::Inline(doc.text_content(n))),
+                "style" => Some(Source::Inline(doc.style_sheet_text(n))),
                 "link" if el.attr("rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))) => {
                     el.attr("href").and_then(|h| resolve(base, h)).map(Source::Linked)
                 }
@@ -1969,22 +2373,15 @@ fn collect_stylesheets(doc: &Document, base: Option<&Url>, memo: &SheetMemo) -> 
         let handles: Vec<_> = sources
             .iter()
             .map(|src| {
-                scope.spawn(move || {
+                scope.spawn(chrominos_net::observe::carry(move || {
                     let mut sheets = Vec::new();
                     match src {
                         Source::Inline(text) => push_with_imports(&mut sheets, Stylesheet::parse(text), base, 0),
-                        Source::Linked(url) => {
-                            if let Some(done) = memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(url) {
-                                return done.clone();
-                            }
-                            if let Ok(res) = chrominos_net::fetch(url) {
-                                push_with_imports(&mut sheets, Stylesheet::parse(&res.text()), Some(&res.url), 0);
-                                memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(url.clone(), sheets.clone());
-                            }
-                        }
+                        Source::Linked(url) if waited.is_some_and(|w| !w.contains(url)) => return memo.at_hand(url).unwrap_or_default(),
+                        Source::Linked(url) => return memo.load(url).unwrap_or_default(),
                     }
                     sheets
-                })
+                }))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
@@ -2009,6 +2406,9 @@ pub struct Painter<'a> {
     media: &'a chrominos_media::Media,
     posters: &'a HashMap<NodeId, Arc<Bitmap>>,
     frames: Vec<(usize, Painter<'a>)>,
+    /// The page's viewport scroll: how a frame's document is drawn in its
+    /// `<iframe>`.
+    scroll: (f32, f32),
 }
 
 impl Painter<'_> {
@@ -2035,7 +2435,7 @@ impl Painter<'_> {
             let chrominos_gfx::DisplayItem::Embed { id, .. } = item else { continue };
             let id = *id;
             if let Some((_, frame)) = self.frames.iter().find(|(n, _)| *n == id) {
-                out.frames.insert(id, (Arc::clone(frame.list), frame.snapshot()));
+                out.frames.insert(id, (Arc::clone(frame.list), frame.snapshot(), frame.scroll));
             } else {
                 let poster = self.posters.iter().find(|(n, _)| n.index() == id).map(|(_, b)| Arc::clone(b));
                 let video = media::VideoSnapshot { playing: self.media.video_frame(id).map(|(_, f)| f), poster, known: self.media.has(id) };
@@ -2053,7 +2453,7 @@ impl Painter<'_> {
             && let Some((_, frame)) = self.frames.iter().find(|(n, _)| *n == id)
         {
             canvas.push_clip(area);
-            frame.paint_into(canvas, area.x, area.y, 0.0);
+            frame.paint_into(canvas, area.x - frame.scroll.0, area.y, frame.scroll.1);
             canvas.pop_clip();
         }
     }
@@ -2066,8 +2466,12 @@ impl Painter<'_> {
 #[derive(Clone, Default)]
 pub struct EmbedSnapshot {
     videos: HashMap<usize, media::VideoSnapshot>,
-    frames: HashMap<usize, (Arc<DisplayList>, EmbedSnapshot)>,
+    frames: HashMap<usize, FrameSnapshot>,
 }
+
+/// A frame's document as it painted: its display list, its own embeds
+/// and its viewport scroll.
+type FrameSnapshot = (Arc<DisplayList>, EmbedSnapshot, (f32, f32));
 
 impl EmbedSnapshot {
     /// Paints the content embedded at `id` into `area` of `canvas`, as
@@ -2075,9 +2479,9 @@ impl EmbedSnapshot {
     pub fn paint_embed(&self, canvas: &mut Canvas, id: usize, area: chrominos_gfx::RectF) {
         if let Some(v) = self.videos.get(&id) {
             media::paint_video_snapshot(v, canvas, id, area);
-        } else if let Some((list, inner)) = self.frames.get(&id) {
+        } else if let Some((list, inner, (sx, sy))) = self.frames.get(&id) {
             canvas.push_clip(area);
-            canvas.draw_scrolled_with(list, FontContext::global(), area.x, area.y, 0.0, &mut |c, id, a| inner.paint_embed(c, id, a));
+            canvas.draw_scrolled_with(list, FontContext::global(), area.x - sx, area.y, *sy, &mut |c, id, a| inner.paint_embed(c, id, a));
             canvas.pop_clip();
         }
     }
@@ -2092,8 +2496,9 @@ struct Images {
     sizes: ImageSizes,
     /// The canvas pixels each `<canvas>` bitmap in `bitmaps` was made from.
     canvas_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
-    /// The script-decoded pixels each scripted `<img>` bitmap was made from.
-    script_pixels: HashMap<NodeId, Arc<Vec<u8>>>,
+    /// The script-decoded bitmap of each scripted `<img>` (the same
+    /// bitmap as in `bitmaps`).
+    script_pixels: HashMap<NodeId, Arc<Bitmap>>,
     /// The SVG document and pixel size each inline `<svg>` bitmap was
     /// rendered from.
     svg_sources: HashMap<NodeId, (String, u32, u32)>,
@@ -2117,7 +2522,7 @@ type SvgInbox = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
 /// Fetches an inline SVG `<image>`'s file as a `data:` URL, if it is an
 /// image (FR-LAYOUT-15).
 fn load_svg_image(url: &Url) -> Option<String> {
-    let res = chrominos_net::fetch(url).ok().filter(|r| (200..300).contains(&r.status))?;
+    let res = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(url)).ok().filter(|r| (200..300).contains(&r.status))?;
     let mime = if res.mime_type.starts_with("image/") {
         res.mime_type.split(';').next().unwrap_or("image/png").trim().to_owned()
     } else {
@@ -2157,7 +2562,7 @@ type CssInbox = Arc<std::sync::Mutex<Vec<(Arc<str>, Option<chrominos_paint::CssI
 /// Fetches and decodes one CSS image: a raster format, or an SVG drawn at
 /// three times its intrinsic size.
 fn load_css_image(url: &Url) -> Option<chrominos_paint::CssImage> {
-    let res = chrominos_net::fetch(url).ok()?;
+    let res = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(url)).ok()?;
     let (bitmap, (width, height)) = decode_image(&res)?;
     Some(chrominos_paint::CssImage { bitmap, width, height })
 }
@@ -2171,11 +2576,13 @@ type Decoded = (Arc<Bitmap>, (f32, f32));
 fn decode_image(res: &chrominos_net::Resource) -> Option<Decoded> {
     let head = res.body.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
     let svg = res.mime_type.contains("svg") || head.starts_with(b"<svg") || head.starts_with(b"<?xml") || head.starts_with(b"<!--");
+    // Discardable (ADR-0073): the bytes are kept and the pixels left to
+    // the decoded-image cache, which drops them over its budget.
     if svg {
-        let (b, w, h) = Bitmap::from_svg_intrinsic(&res.body, 3.0).ok()?;
+        let (b, w, h) = Bitmap::from_svg_intrinsic_discardable(res.body.as_slice(), 3.0).ok()?;
         return Some((Arc::new(b), (w, h)));
     }
-    let b = Bitmap::decode(&res.body).ok()?;
+    let b = Bitmap::decode_discardable(res.body.as_slice()).ok()?;
     #[allow(clippy::cast_precision_loss)]
     let size = (b.width() as f32, b.height() as f32);
     Some((Arc::new(b), size))
@@ -2215,10 +2622,10 @@ impl Images {
                     None => Url::parse(&key).ok(),
                 };
                 let inbox = Arc::clone(&self.css_inbox);
-                std::thread::spawn(move || {
+                std::thread::spawn(chrominos_net::observe::carry(move || {
                     let img = url.as_ref().and_then(load_css_image);
                     inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, img));
-                })
+                }))
             })
             .collect();
         if wait {
@@ -2302,13 +2709,12 @@ impl Images {
                 }
                 known.insert(key.clone(), None);
                 let inbox = Arc::clone(inbox);
-                std::thread::spawn(move || {
+                std::thread::spawn(chrominos_net::observe::carry(move || {
                     let data = load_svg_image(&url);
                     inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, data));
-                });
+                }));
                 None
             };
-            #[allow(clippy::cast_precision_loss)]
             let src = svg::serialize(doc, styles, node, w as f32, h as f32, &mut image, web_fonts);
             if self.svg_sources.get(&node).is_some_and(|(s, ow, oh)| *s == src && *ow == w && *oh == h) {
                 continue;
@@ -2359,15 +2765,16 @@ impl Images {
             }
             keep
         });
-        for (node, px) in &doc.images {
-            if self.script_pixels.get(node).is_some_and(|old| Arc::ptr_eq(old, &px.rgba)) {
+        for (node, img) in &doc.images {
+            let Ok(b) = Arc::clone(&img.bitmap).downcast::<Bitmap>() else { continue };
+            if self.script_pixels.get(node).is_some_and(|old| Arc::ptr_eq(old, &b)) {
                 continue;
             }
-            if let Ok(b) = Bitmap::from_premultiplied(px.width, px.height, px.rgba.as_ref().clone()) {
-                self.sizes.insert(*node, px.natural);
-                self.bitmaps.insert(*node, Arc::new(b));
-                self.script_pixels.insert(*node, Arc::clone(&px.rgba));
-            }
+            // The script context's bitmap itself, not a copy: its pixels
+            // are the decoded-image cache's (ADR-0073).
+            self.sizes.insert(*node, img.natural);
+            self.bitmaps.insert(*node, Arc::clone(&b));
+            self.script_pixels.insert(*node, b);
         }
     }
 }
@@ -2380,7 +2787,7 @@ fn load_images(doc: &Document, base: Option<&Url>, decoded: &InterimImages) -> I
         if let Some(b) = decoded.lock().ok()?.get(u.as_str()) {
             return Some(b.clone());
         }
-        decode_image(&chrominos_net::fetch(u).ok()?)
+        decode_image(&chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(u)).ok()?)
     });
     // The rest are broken, now that every image has been tried: paint
     // knows them by this bitmap. They keep no natural size.
@@ -2413,7 +2820,7 @@ fn images_for_load(doc: &Document, base: Option<&Url>, decoded: &InterimImages) 
             return Some(b.clone());
         }
         let waits = !lazy.contains(u.as_str()) || !matches!(u.scheme(), "http" | "https");
-        let res = if waits { chrominos_net::fetch(u).ok()? } else { chrominos_net::cached(u)? };
+        let res = if waits { chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Image, || chrominos_net::fetch(u)).ok()? } else { chrominos_net::cached(u)? };
         let b = decode_image(&res)?;
         decoded.lock().ok()?.insert(u.as_str().to_owned(), b.clone());
         Some(b)
@@ -2459,7 +2866,8 @@ fn images_from(doc: &Document, base: Option<&Url>, get: &(dyn Fn(&Url) -> Option
     unique.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     unique.dedup();
     let decoded: HashMap<&str, Decoded> = std::thread::scope(|scope| {
-        let handles: Vec<_> = unique.iter().map(|u| scope.spawn(move || get(u).map(|b| (u.as_str(), b)))).collect();
+        let handles: Vec<_> =
+            unique.iter().map(|u| scope.spawn(chrominos_net::observe::carry(move || get(u).map(|b| (u.as_str(), b))))).collect();
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     });
     let mut images = Images::default();
@@ -2479,7 +2887,7 @@ fn push_with_imports(out: &mut Vec<std::sync::Arc<Stylesheet>>, mut sheet: Style
         for rule in &sheet.rules {
             if let CssRule::Import { url, .. } = rule
                 && let Some(u) = resolve(base, url)
-                && let Ok(res) = chrominos_net::fetch(&u)
+                && let Ok(res) = chrominos_net::observe::with_kind(chrominos_net::observe::Kind::Stylesheet, || chrominos_net::fetch(&u))
             {
                 push_with_imports(out, Stylesheet::parse(&res.text()), Some(&res.url), depth + 1);
             }
@@ -2504,7 +2912,7 @@ mod tests {
             if let chrominos_dom::NodeData::Text(t) = doc.data_mut(text) {
                 *t = format!("p {{ margin: {i}px }}");
             }
-            let sheets = gather_stylesheets(&doc, None, &mut memo);
+            let sheets = gather_stylesheets(&doc, None, &mut memo, &SheetMemo::default());
             assert_eq!(sheets.len(), 1);
         }
         assert_eq!(memo.len(), 1, "one entry for the one <style>");
@@ -2593,7 +3001,13 @@ mod tests {
                 }
             }
             page.update_rendering();
-            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: script::enabled(), undisplayed: false, container_sizes: None };
+            let ctx = StyleContext {
+                author_sheets: &page.stylesheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+                scripting: script::enabled(),
+                undisplayed: false,
+                container_sizes: None,
+            };
             let styles = chrominos_style::compute_styles(&page.document, &ctx);
             let lctx = LayoutContext {
                 fonts: FontContext::global(),
@@ -3290,10 +3704,15 @@ mod tests {
                     document.querySelector('[name=n]').selectedIndex = -1;</script>";
         let p = Page::from_html(html, None, Viewport::new(400, 300));
         let doc = p.document();
-        let id = |want: &str| doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(want))).unwrap();
+        let id = |want: &str| {
+            doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().is_some_and(|e| e.attr("id") == Some(want))).unwrap()
+        };
         let (form, s) = (id("f"), id("s"));
         assert_eq!(p.entry_list(form, None), [("s".to_owned(), "c".to_owned()), ("m".to_owned(), "y".to_owned())]);
-        assert!(p.document().node(p.document().select_options(s)[1]).as_element().unwrap().attr("selected").is_some(), "the attribute stays");
+        assert!(
+            p.document().node(p.document().select_options(s)[1]).as_element().unwrap().attr("selected").is_some(),
+            "the attribute stays"
+        );
     }
 
     #[test]
@@ -3528,7 +3947,9 @@ mod tests {
         assert_eq!(pixel_at(&p, 0.0, 150, 80), [0, 128, 0, 255], "the framed page paints into the frame");
         assert_eq!(pixel_at(&p, 0.0, 250, 80), [255, 255, 255, 255], "and only there");
         poll_until(&mut p, |p| p.title().contains("pong"));
-        assert_eq!(p.title(), "ready;load;pong:https://parent.test;", "frame → parent, the iframe's load event, parent → frame → parent");
+        // The frame's load-time message comes after the iframe's load event,
+        // as Chrome orders them (frames/pmorder.chrome.txt).
+        assert_eq!(p.title(), "load;ready;pong:https://parent.test;", "the iframe's load event, frame → parent, parent → frame → parent");
         p.click(50.0, 20.0);
         poll_until(&mut p, |p| p.title().contains("clicked"));
         assert!(p.title().ends_with("clicked;"), "a click in the frame runs the frame's handler: {}", p.title());
@@ -3624,11 +4045,103 @@ mod tests {
         assert_eq!(p.click(x, y), PageAction::Navigate(Url::parse("https://site.test/p").unwrap()));
 
         // A script's click() on such a link.
-        let scripted = format!("{html}<div id=go style=height:20px onclick=\"document.getElementById('bare').click()\">e</div><script>0</script>");
+        let scripted =
+            format!("{html}<div id=go style=height:20px onclick=\"document.getElementById('bare').click()\">e</div><script>0</script>");
         let mut p = Page::from_html(&scripted, Some(base), Viewport::new(400, 200));
         let (x, y) = at(&p, "go");
         let action = p.click(x, y);
         assert_eq!(action, PageAction::Download { url: r, name: None });
+    }
+
+    /// A click's default action is the clicked element's, not that of
+    /// whatever lies under the pointer once its listeners have run:
+    /// Facebook's viewer has its close button over the page's logo link,
+    /// and closing it removed the button, so the logo's link was followed.
+    #[test]
+    fn a_click_follows_the_link_of_what_was_clicked() {
+        let mut p = Page::from_html(
+            "<!doctype html><body style='margin:0'>\
+             <a id=l href='https://elsewhere.test/' style='position:fixed;left:0;top:0;width:40px;height:40px'>home</a>\
+             <div id=c style='position:fixed;left:0;top:0;width:40px;height:40px;z-index:1'></div>\
+             <a id=m href='https://elsewhere.test/m'><span id=s style='display:block;width:40px;height:40px;margin-top:60px'>x</span></a>\
+             <script>c.addEventListener('click', () => { c.remove(); document.title = 'closed'; });\
+             s.addEventListener('click', () => { m.remove(); });</script>",
+            Some(Url::parse("https://page.test/").unwrap()),
+            Viewport::new(400, 300),
+        );
+        assert!(!matches!(p.click(20.0, 20.0), PageAction::Navigate(_)), "the link uncovered by the click is not followed");
+        assert_eq!(p.title(), "closed");
+        // A link removed by its own click is not followed either.
+        assert!(!matches!(p.click(20.0, 80.0), PageAction::Navigate(_)));
+        // The uncovered link is followed when it is clicked itself.
+        assert_eq!(p.click(20.0, 20.0), PageAction::Navigate(Url::parse("https://elsewhere.test/").unwrap()));
+    }
+
+    /// Cancelling `mousedown` keeps the focus where it was; the click's
+    /// own default action still runs (Baidu's top links cancel every
+    /// mousedown, and none of them could be followed).
+    #[test]
+    fn a_click_follows_its_link_when_the_press_was_cancelled() {
+        let mut p = Page::from_html(
+            "<!doctype html><body style='margin:0'>\
+             <a id=l href='https://elsewhere.test/' style='display:block;width:40px;height:40px'>news</a>\
+             <input id=c type=checkbox style='display:block;width:40px;height:40px;margin:0'>\
+             <script>addEventListener('mousedown', e => e.preventDefault());\
+             l.addEventListener('click', () => { document.title = 'clicked ' + c.checked; });</script>",
+            Some(Url::parse("https://page.test/").unwrap()),
+            Viewport::new(400, 300),
+        );
+        p.click(20.0, 60.0);
+        assert_eq!(p.click(20.0, 20.0), PageAction::Navigate(Url::parse("https://elsewhere.test/").unwrap()));
+        assert_eq!(p.title(), "clicked true", "the box was checked by its click");
+    }
+
+    /// Attributes Chrome lets a page assign to: `[PutForwards]` ones hand
+    /// the value to the object they return, `document.body` replaces the
+    /// body, and a rule's text can be rewritten.
+    #[test]
+    fn forwarding_and_rule_setters_assign() {
+        let mut p = Page::from_html(
+            "<!doctype html><style>@media print { p { color: red } } @keyframes k { from { top: 0 } } p { color: red }</style>\
+             <body><p id=p class=a>x</p><script>\
+             const out = []; const rules = document.styleSheets[0].cssRules;\
+             p.classList = 'b c'; out.push(p.className);\
+             p.part = 'q'; out.push(p.getAttribute('part'));\
+             rules[2].style = 'margin: 1px; top: 2px'; out.push(rules[2].style.cssText);\
+             rules[2].style.cssText = 'left: 3px'; out.push(rules[2].cssText);\
+             rules[0].media = 'screen'; out.push(rules[0].media.mediaText);\
+             rules[1].name = 'j'; out.push(rules[1].name);\
+             rules[1].cssRules[0].keyText = 'to'; out.push(rules[1].cssRules[0].keyText);\
+             try { rules[1].cssRules[0].keyText = 'x'; } catch (e) { out.push(e.name); }\
+             document.fullscreenElement = 1; out.push(String(document.fullscreenElement));\
+             const b = document.createElement('body'); b.id = 'nb'; document.body = b; out.push(document.body.id + document.querySelectorAll('body').length);\
+             try { document.body = document.createElement('div'); } catch (e) { out.push(e.name); }\
+             document.title = out.join(' | ');</script>",
+            Some(Url::parse("https://page.test/").unwrap()),
+            Viewport::new(400, 300),
+        );
+        p.settle_scripts();
+        assert_eq!(
+            p.title(),
+            "b c | q | margin: 1px; top: 2px; | p { left: 3px; } | screen | j | 100% | SyntaxError | null | nb1 | HierarchyRequestError"
+        );
+    }
+
+    /// A `position: fixed` box stays in the viewport, so on a scrolled page
+    /// it is hit at the viewport's point (Facebook's top bar could not be
+    /// clicked once the feed had scrolled).
+    #[test]
+    fn a_fixed_box_is_hit_on_a_scrolled_page() {
+        let mut p = Page::from_html(
+            "<!doctype html><body style='margin:0'>\
+             <div><a id=l href='https://elsewhere.test/' style='position:fixed;top:0;right:0;width:40px;height:40px;z-index:3'>menu</a></div>\
+             <div style='position:relative;height:9000px'>content</div>",
+            Some(Url::parse("https://page.test/").unwrap()),
+            Viewport::new(400, 300),
+        );
+        p.set_viewport_scroll(0.0, 3000.0);
+        assert_eq!(p.click(380.0, 3020.0), PageAction::Navigate(Url::parse("https://elsewhere.test/").unwrap()));
+        assert!(!matches!(p.click(380.0, 20.0), PageAction::Navigate(_)), "it is not where it was laid out");
     }
 
     #[test]
@@ -4512,14 +5025,25 @@ mod tests {
         let printed = p.print_layout(300, 400);
         assert_eq!((printed.width, printed.title.as_str()), (300, "T"));
         assert!(printed.height >= 400.0, "laid out at the printable height");
-        let colors: Vec<chrominos_gfx::Color> = printed.list.items.iter().filter_map(|i| match i {
-            DisplayItem::Glyphs { color, .. } => Some(*color),
-            _ => None,
-        }).collect();
+        let colors: Vec<chrominos_gfx::Color> = printed
+            .list
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyphs { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
         assert_eq!(colors, [chrominos_gfx::Color { r: 0xab, g: 0xab, b: 0xab, a: 255 }], "white text is darkened");
-        assert!(!printed.list.items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)), "no black background");
+        assert!(
+            !printed.list.items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)),
+            "no black background"
+        );
         assert!(printed.unbreakable.iter().any(|(t, b)| *t >= 0.0 && b > t), "the line is kept whole");
         assert_eq!(p.document_height(), screen_h, "screen layout again");
-        assert!(p.display_list().items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)), "screen background again");
+        assert!(
+            p.display_list().items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if color.r == 0 && color.a == 255)),
+            "screen background again"
+        );
     }
 }

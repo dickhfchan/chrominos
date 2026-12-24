@@ -7,16 +7,24 @@
 //! cargo run -p chrominos-compare --release -- pages --filter text --check
 //! cargo run -p chrominos-compare --release -- url https://example.com
 //! cargo run -p chrominos-compare --release -- diff chrome.png ours.png
+//! cargo run -p chrominos-compare --release -- record --filter wikipedia
+//! cargo run -p chrominos-compare --release -- sites --check
 //! ```
+//!
+//! `record` and `sites` serve the top-site parity goal (FR-CMP-7, see
+//! [`sites`]): Chrome records each home page once, then both browsers
+//! replay the same recording and the viewports are compared exactly.
 //!
 //! Each page may declare its mismatch budget (percent of pixels):
 //! `<meta name="chrominos-max-mismatch" content="1.5">`. With `--check`, the
 //! process exits non-zero if any page exceeds its budget, so the harness can
 //! gate CI.
 
+mod cdp;
 mod chrome;
 mod diff;
 mod report;
+mod sites;
 
 use chrominos_engine::{Page, Viewport};
 use chrominos_gfx::Image;
@@ -73,6 +81,38 @@ enum Cmd {
         /// The URL (or local path).
         url: String,
     },
+    /// Record the listed sites' home pages with Chrome (FR-CMP-7). Loads
+    /// home pages only: never searches.
+    Record {
+        /// Only sites whose name contains this string.
+        #[arg(long)]
+        filter: Option<String>,
+        /// The site list.
+        #[arg(long, default_value = "tests/sites/sites.json")]
+        list: PathBuf,
+        /// Where recordings live, one directory per site.
+        #[arg(long, default_value = "recordings")]
+        recordings: PathBuf,
+    },
+    /// Replay each recorded site to Chrome and Chrominos and count the
+    /// changed pixels (FR-CMP-7).
+    Sites {
+        /// Only sites whose name contains this string.
+        #[arg(long)]
+        filter: Option<String>,
+        /// The site list.
+        #[arg(long, default_value = "tests/sites/sites.json")]
+        list: PathBuf,
+        /// Where recordings live, one directory per site.
+        #[arg(long, default_value = "recordings")]
+        recordings: PathBuf,
+        /// Exit with an error if any site exceeds its budget.
+        #[arg(long)]
+        check: bool,
+        /// Lower each site's budget to what it measured (never raises one).
+        #[arg(long)]
+        update_budgets: bool,
+    },
     /// Diff two existing PNG files (e.g. browser UI screenshots).
     Diff {
         /// Reference image.
@@ -102,6 +142,13 @@ fn main() -> ExitCode {
     let version = chrome::chrome_version(&chrome).unwrap_or_else(|| "unknown Chrome".into());
     eprintln!("using {version}");
 
+    if let Cmd::Record { filter, list, recordings } = &cmd {
+        return run_record(&chrome, filter.as_deref(), list, recordings);
+    }
+    if let Cmd::Sites { filter, list, recordings, check, update_budgets } = &cmd {
+        return run_sites(&opts, &chrome, &version, filter.as_deref(), list, recordings, *check, *update_budgets);
+    }
+
     let (cases, check) = match cmd {
         Cmd::Pages { dir, filter, budget, check, jobs } => {
             let pages = match list_pages(&dir, filter.as_deref()) {
@@ -121,7 +168,7 @@ fn main() -> ExitCode {
             let name = sanitize(u.host_str().unwrap_or("page"));
             (vec![run_case(&opts, &chrome, &name, u.as_str(), 100.0)], false)
         }
-        Cmd::Diff { .. } => unreachable!(),
+        Cmd::Diff { .. } | Cmd::Record { .. } | Cmd::Sites { .. } => unreachable!(),
     };
 
     if let Err(e) = report::write(&opts.out, &cases, &version, (opts.width, opts.height)) {
@@ -332,6 +379,93 @@ fn gpu_render(gpu: &std::sync::Mutex<chrominos_gpu::GpuRaster>, page: &Page, nam
         }
     }
     Image { width, height, rgba }
+}
+
+fn run_record(chrome: &Path, filter: Option<&str>, list: &Path, recordings: &Path) -> ExitCode {
+    let list = match sites::SiteList::load(list) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut failed = false;
+    for site in list.sites(filter) {
+        eprint!("recording {:<12} {} … ", site.name, site.url);
+        match sites::record(chrome, &site, &recordings.join(&site.name), list.viewport()) {
+            Ok(summary) => eprintln!("{summary}"),
+            Err(e) => {
+                failed = true;
+                eprintln!("ERROR {e}");
+            }
+        }
+    }
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sites(
+    opts: &Opts,
+    chrome: &Path,
+    version: &str,
+    filter: Option<&str>,
+    list_path: &Path,
+    recordings: &Path,
+    check: bool,
+    update: bool,
+) -> ExitCode {
+    let mut list = match sites::SiteList::load(list_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let viewport = list.viewport();
+    let scrolls = list.scrolls();
+    let results: Vec<sites::SiteResult> = list
+        .sites(filter)
+        .iter()
+        .map(|site| sites::compare(chrome, site, &recordings.join(&site.name), &opts.out, viewport, &scrolls, opts.tolerance))
+        .collect();
+    let cases: Vec<CaseResult> = results.iter().flat_map(|r| r.cases.iter().cloned()).collect();
+    if let Err(e) = report::write(&opts.out, &cases, version, viewport) {
+        eprintln!("failed to write report: {e}");
+        return ExitCode::FAILURE;
+    }
+    for r in &results {
+        let budget = r.site.budget.map_or_else(|| "none".to_owned(), |b| b.to_string());
+        match r.changed {
+            #[allow(clippy::cast_precision_loss)]
+            Some(px) => eprintln!(
+                "{:<5} {:<12} changed {:>9} px ({:>6.2}%)  budget {:>9}  unrecorded requests: chrome {}, chrominos {}",
+                if r.passed() { "PASS" } else { "FAIL" },
+                r.site.name,
+                px,
+                px as f64 * 100.0 / r.pixels.max(1) as f64,
+                budget,
+                r.misses.0.len(),
+                r.misses.1.len()
+            ),
+            None => {
+                eprintln!("ERROR {:<12} {}", r.site.name, r.cases.iter().find_map(|c| c.outcome.as_ref().err()).map_or("", String::as_str))
+            }
+        }
+        for m in r.misses.1.iter().take(5) {
+            eprintln!("      chrominos asked for unrecorded {m}");
+        }
+    }
+    if update {
+        let measured: Vec<(String, u64)> = results.iter().filter_map(|r| Some((r.site.name.clone(), r.changed?))).collect();
+        match list.shrink_budgets(&measured) {
+            Ok(changed) if !changed.is_empty() => eprintln!("budgets lowered: {}", changed.join(", ")),
+            Ok(_) => {}
+            Err(e) => eprintln!("cannot write {}: {e}", list_path.display()),
+        }
+    }
+    let report = opts.out.join("index.html");
+    eprintln!("report: {}", report.canonicalize().unwrap_or(report).display());
+    if check && results.iter().any(|r| !r.passed()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
 fn run_diff(opts: &Opts, reference: &Path, candidate: &Path) -> ExitCode {

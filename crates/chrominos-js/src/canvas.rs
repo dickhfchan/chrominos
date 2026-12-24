@@ -44,7 +44,8 @@ struct Surface {
 }
 
 struct Decoded {
-    pixmap: Arc<Pixmap>,
+    /// Discardable: its pixels are the decoded-image cache's (ADR-0073).
+    bitmap: Arc<chrominos_gfx::Bitmap>,
     tainted: bool,
     /// The natural size, in CSS px: the pixmap's, but an SVG's own size
     /// (its pixmap is drawn larger, see [`ContextState::decode_image`]).
@@ -652,11 +653,8 @@ impl Canvases {
             let Some(node) = doc.node_id(index) else { continue };
             match self.images.get(&index) {
                 Some(d) => {
-                    let p = &d.pixmap;
-                    doc.images.insert(
-                        node,
-                        CanvasPixels { width: p.width(), height: p.height(), rgba: Arc::new(p.data().to_vec()), natural: d.natural },
-                    );
+                    let bitmap: Arc<dyn std::any::Any + Send + Sync> = d.bitmap.clone();
+                    doc.images.insert(node, chrominos_dom::ScriptImage { bitmap, natural: d.natural });
                 }
                 None => {
                     doc.images.remove(&node);
@@ -677,6 +675,10 @@ impl Canvases {
         }
     }
 
+    /// Whether an `<img>` element's image is held.
+    pub(crate) fn has_image(&self, node: usize) -> bool {
+        self.images.contains_key(&node)
+    }
     /// Decodes an `<img>` element's image (`imgTake`/`imgBytes`), giving
     /// its natural size.
     pub(crate) fn decode_image(&mut self, node: usize, bytes: &[u8], tainted: bool) -> HostValue {
@@ -684,24 +686,22 @@ impl Canvases {
         // The decoders the page's own images use: every format they read
         // (AVIF among them) loads from script too, and an SVG document is
         // drawn at three times its size, which stays its natural size.
+        // Discardable: the bytes are kept, the pixels left to the
+        // decoded-image cache (ADR-0073), shared with what the page paints.
         let decoded = if is_svg(bytes) {
-            chrominos_gfx::Bitmap::from_svg_intrinsic(bytes, 3.0).ok().map(|(b, w, h)| (b, (w, h)))
+            chrominos_gfx::Bitmap::from_svg_intrinsic_discardable(bytes, 3.0).ok().map(|(b, w, h)| (b, (w, h)))
         } else {
             #[allow(clippy::cast_precision_loss)]
-            chrominos_gfx::Bitmap::decode(bytes).ok().map(|b| {
+            chrominos_gfx::Bitmap::decode_discardable(bytes).ok().map(|b| {
                 let size = (b.width() as f32, b.height() as f32);
                 (b, size)
             })
         };
-        let decoded = decoded.and_then(|(b, natural)| {
-            let size = IntSize::from_wh(b.width(), b.height())?;
-            Some((natural, Pixmap::from_vec(b.pixels().to_vec(), size)?))
-        });
-        let Some((natural, pixmap)) = decoded else {
+        let Some((bitmap, natural)) = decoded else {
             self.images.remove(&node);
             return HostValue::Null;
         };
-        self.images.insert(node, Decoded { pixmap: Arc::new(pixmap), tainted, natural });
+        self.images.insert(node, Decoded { bitmap: Arc::new(bitmap), tainted, natural });
         // `naturalWidth` and `naturalHeight` are whole pixels.
         HostValue::Array(vec![HostValue::Number(f64::from(natural.0).round()), HostValue::Number(f64::from(natural.1).round())])
     }
@@ -714,8 +714,8 @@ impl Canvases {
         match kind {
             "img" => self.images.get(&node).map(|d| {
                 #[allow(clippy::cast_precision_loss)]
-                let scale = Transform::from_scale(d.natural.0 / d.pixmap.width() as f32, d.natural.1 / d.pixmap.height() as f32);
-                (Arc::clone(&d.pixmap), d.tainted, scale)
+                let scale = Transform::from_scale(d.natural.0 / d.bitmap.width() as f32, d.natural.1 / d.bitmap.height() as f32);
+                (d.bitmap.pixels().into_shared(), d.tainted, scale)
             }),
             _ if self.gl.contains_key(&node) => {
                 let (w, h, px) = self.gl.get(&node)?.borrow_mut().snapshot();
@@ -1173,7 +1173,7 @@ impl Canvases {
             }
             "imgSize" => match self.images.get(&node) {
                 Some(d) => {
-                    HostValue::Array(vec![HostValue::Number(f64::from(d.pixmap.width())), HostValue::Number(f64::from(d.pixmap.height()))])
+                    HostValue::Array(vec![HostValue::Number(f64::from(d.bitmap.width())), HostValue::Number(f64::from(d.bitmap.height()))])
                 }
                 None => HostValue::Null,
             },

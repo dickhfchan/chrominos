@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head>
+<!-- Most of the budget is the anti-aliasing of 14px Helvetica text, as on
+     the same lines without clamping. -->
+<meta name="chrominos-max-mismatch" content="4">
+<title>-webkit-line-clamp and -webkit-box</title>
+<style>
+  body { margin: 10px; font: 14px/18px sans-serif; }
+  .col { float: left; width: 230px; margin-right: 20px; }
+  .c { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; background: #eef; margin-bottom: 10px; }
+  .hide { overflow: hidden; }
+  .three { -webkit-line-clamp: 3; }
+  .one { -webkit-line-clamp: 1; }
+  .c p { margin: 4px 0; background: #fde; }
+  .tall { line-height: 26px; }
+  .pad { padding: 6px; border: 2px solid #99c; }
+  .ib { display: inline-block; width: 18px; height: 24px; background: #9c9; }
+  /* YouTube's Shorts titles. */
+  .t { font-size: 1.6rem; line-height: 2.2rem; overflow: hidden; display: block; max-height: 4.4rem; display: box; display: -webkit-box;
+       -webkit-box-orient: vertical; text-overflow: ellipsis; white-space: normal; margin: 0 0 10px; font-weight: 500; }
+  .t { -webkit-line-clamp: 2; max-height: none; }
+  .t a { display: block; color: #0f0f0f; text-decoration: none; }
+  .t span { white-space: pre-wrap; }
+  html { font-size: 10px; }
+  .box { display: -webkit-box; width: 230px; height: 40px; background: #efe; margin-bottom: 10px; -webkit-box-pack: center; -webkit-box-align: center; }
+  .box div { background: #cdf; margin: 0 2px; }
+  .flex1 { -webkit-box-flex: 1; }
+  .rev { -webkit-box-direction: reverse; -webkit-box-pack: justify; }
+  .vert { -webkit-box-orient: vertical; height: auto; -webkit-box-align: end; }
+</style>
+</head>
+<body>
+<div class="col">
+  <div class="c">Two lines of text at most: the rest of this sentence is cut off after the second line with an ellipsis.</div>
+  <div class="c three hide">Three lines here, and the box clips what is after them, so only three lines of this rather long sentence show up.</div>
+  <div class="c hide">A link <a href="#">that runs across the clamp line and on into the hidden lines</a> after it.</div>
+  <div class="c hide"><p>A first paragraph of one line.</p><p>The second paragraph holds the clamp line, and what follows is hidden.</p><p>Never shown.</p></div>
+  <div class="c hide">Short text.</div>
+  <div class="c one hide">One line<br>and a second after a break.</div>
+  <div class="c hide tall">Taller lines, twenty-six pixels each, clamped to two of them and ellipsized.</div>
+</div>
+<div class="col">
+  <div class="c hide pad">Padding and a border around the clamped lines of this box, which has more to say than fits.</div>
+  <div class="c hide"><span class="ib"></span> An inline-block on the first line, then text that wraps onto more lines.</div>
+  <div class="c hide">日本語の文章が二行を超えると、残りは省略記号で切り詰められます。もう少し長く書いておきます。</div>
+  <div class="c hide" lang="zh">中文的段落也会在第二行的末尾被截断，并显示省略号，后面的内容都被隐藏起来。</div>
+  <h3 class="t"><a href="#"><span>Building a tiny house in the woods with nothing but hand tools and a lot of patience</span></a></h3>
+  <h3 class="t"><a href="#"><span>A short title</span></a></h3>
+</div>
+<div class="col">
+  <div class="box"><div>one</div><div class="flex1">grows</div><div>three</div></div>
+  <div class="box"><div>packed</div><div>centre</div></div>
+  <div class="box rev"><div>first</div><div>second</div><div>third</div></div>
+  <div class="box vert"><div>end</div><div>aligned</div></div>
+  <div class="box">inline <b>children</b> share an item</div>
+</div>
+</body>
+</html>

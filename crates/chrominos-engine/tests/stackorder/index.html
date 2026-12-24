@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<!-- Boxes stacked at the same level are hit in tree order (CSS 2
+     Appendix E): an absolutely positioned box is under a positioned box
+     that comes later in the tree, wherever each one's parent is. -->
+<html><head><title>stackorder</title><style>
+body{margin:0}
+.root{position:relative;width:300px;height:50px}
+.a{position:absolute;top:0;left:0;right:0;bottom:0}
+.a>div{width:300px;height:50px;background:white}
+.b{width:300px;height:50px;background:rgba(0,0,0,.4)}
+.c{position:absolute;top:0;left:0;right:0;bottom:0;background:green}
+.r{position:relative;height:50px}
+</style></head><body>
+<div class="root"><div class="a" style="opacity:.8"><div id="A0"></div></div><div class="b"><div class="c" id="C0"></div></div></div>
+<div class="root"><div class="a"><div id="A1"></div></div><div class="b"><div class="c" id="C1"></div></div></div>
+<div class="root"><div class="a" style="opacity:.8"><div id="A2"></div></div><div class="c" id="C2"></div></div>
+<div class="root"><div class="a" id="A3"></div><div class="b"><div class="c" id="C3"></div></div></div>
+<div class="root" style="display:flex"><div class="a" style="opacity:.8"><div id="A4"></div></div><div class="b"><div class="c" id="C4"></div></div></div>
+<div class="root" style="display:grid"><div class="a" id="A5"></div><div class="b"><div class="c" id="C5"></div></div></div>
+<div class="root"><div class="a" id="A6"></div><div class="r" id="R6"></div></div>
+<div class="root"><div class="r" id="R7"></div><div class="a" id="A7"></div></div>
+<div class="root"><div class="b"><div class="c" id="C8"></div></div><div class="a" id="A8"></div></div>
+<div class="root"><div class="a" id="A9"></div><div class="b" id="B9"></div></div>
+<div class="root"><div class="b" id="B10"></div><div class="a" id="A10"></div><div class="r" id="R10" style="margin-top:-50px"></div></div>
+<div class="root" style="display:flex"><div class="b" id="B11"></div><div class="a" id="A11"></div><div class="r" id="R11" style="width:300px;margin-left:-300px"></div></div>
+<pre id="out"></pre>
+<script>
+const out = [];
+for (let i = 0; i < 12; i++) {
+  const e = document.elementFromPoint(150, 25 + 50 * i);
+  out.push(i + ' | ' + (e && (e.id || e.tagName)));
+}
+document.getElementById('out').textContent = out.join('\n');
+document.title = 'done';
+</script></body></html>

@@ -937,8 +937,13 @@ fn prepare<'b>(
 pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &GridInput) -> GridOutput<'b> {
     let cs = &b.style;
     let mut oof = Vec::new();
-    for c in b.children.iter().filter(|c| c.style.is_absolutely_positioned()) {
-        oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, align: None, area: None });
+    let mut in_flow = 0;
+    for c in &b.children {
+        if c.style.is_absolutely_positioned() {
+            oof.push(OofCandidate { b: c, static_pos: (input.x, input.y), parent: None, index: in_flow, align: None, area: None });
+        } else {
+            in_flow += 1;
+        }
     }
     let Prepared { items, areas, mut rows, cols, row_gap, col_gap, explicit, before } =
         prepare(ctx, b, Avail::Definite(input.width), input.height, input.max_height, input.min_height);

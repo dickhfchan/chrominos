@@ -223,15 +223,25 @@ impl chrominos_js::LayoutProvider for Shared {
                 doc.len(),
             );
         }
-        // The viewport moves with the page's anchor.
+        // Where script scrolled the viewport this task (the root's entry,
+        // clamped by the script host), else the embedder's, moved with
+        // the page's anchor.
+        let scripted = doc.document_element().and_then(|r| scrolls.get(&r)).copied();
         i.anchored = None;
-        if let (Some(a), Some(root)) = (&i.anchor, &result.root)
+        if scripted.is_none()
+            && let (Some(a), Some(root)) = (&i.anchor, &result.root)
             && let Ok(by) = a.moved(root)
             && by.abs() >= 0.5
         {
             i.anchored = Some((i.viewport_scroll.1 + by).clamp(0.0, (result.document_height - h).max(0.0)));
         }
-        let viewport_scroll = (i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1));
+        // A document that got shorter takes the view with it (CSSOM View
+        // §5: the position stays within the scrolling area).
+        let max_y = (result.document_height - h).max(0.0);
+        if scripted.is_none() && i.anchored.unwrap_or(i.viewport_scroll.1) > max_y {
+            i.anchored = Some(max_y);
+        }
+        let viewport_scroll = scripted.map_or((i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1)), |(x, y)| (x, y.min(max_y)));
         Box::new(Laid {
             result,
             styles,

@@ -692,6 +692,13 @@ impl Page {
                 self.scroll_request = Some(to);
             }
         }
+        // A document that got shorter takes the view with it (CSSOM View
+        // §5: the position stays within the scrolling area).
+        let max_y = (self.layout.document_height - h).max(0.0);
+        if self.layout.root.is_some() && self.viewport_scroll.1 > max_y {
+            self.set_viewport_scroll_inner(self.viewport_scroll.0, max_y);
+            self.scroll_request = Some(max_y);
+        }
         if (self.layout.document_height - was).abs() >= 200.0 || moved.is_ok_and(|by| by.abs() >= 0.5) {
             crate::frames::trace(|| {
                 let tag = |n: NodeId| self.document.node(n).as_element().map_or("?", |e| e.local_name.as_str()).to_owned();
@@ -824,10 +831,35 @@ impl Page {
         self.scroll_offsets.get(&node).copied().unwrap_or((0.0, 0.0))
     }
 
+    /// Scrolls the viewport to document position `(x, y)`, within the
+    /// document (`window.scrollTo()`, the root element's `scrollTop`;
+    /// CSSOM View §12). The viewport is the embedder's: the page moves its
+    /// own offset at once (what scripts and screenshots see) and asks the
+    /// embedder to follow ([`Page::take_scroll_request`]). The embedder
+    /// scrolls vertically only: `x` stays 0. Returns whether it moved.
+    pub fn scroll_viewport_to(&mut self, x: f32, y: f32) -> bool {
+        let _ = x;
+        #[allow(clippy::cast_precision_loss)]
+        let vh = self.viewport.height as f32;
+        let to = y.clamp(0.0, (self.layout.document_height - vh).max(0.0));
+        if (self.viewport_scroll.0, self.viewport_scroll.1) == (0.0, to) {
+            return false;
+        }
+        crate::frames::trace(|| format!("script scrolls the viewport {:.0} -> {to:.0}", self.viewport_scroll.1));
+        self.set_viewport_scroll_inner(0.0, to);
+        self.scroll_request = Some(to);
+        self.repaint();
+        true
+    }
+
     /// Sets an element's scroll offset (clamped to its scroll range, as
-    /// `Element.scrollTo` does). Returns `false` if it is not a scroll
-    /// container.
+    /// `Element.scrollTo` does); the root element's scrolls the viewport
+    /// ([`Page::scroll_viewport_to`]). Returns `false` if it is not a
+    /// scroll container.
     pub fn set_scroll_offset(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        if self.document.document_element() == Some(node) {
+            return self.scroll_viewport_to(x, y); // the scrolling element's are the viewport's
+        }
         let Some(f) = self.layout.root.as_ref().and_then(|r| find_fragment(r, node)).filter(|f| f.style.is_scroll_container()) else {
             return false;
         };

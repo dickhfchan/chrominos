@@ -1,0 +1,34 @@
+in the load | scrollY=300 pageYOffset=300 root.scrollTop=300 p8.top=2100
+after the load | scrollY=300 pageYOffset=300 root.scrollTop=300 p8.top=2100 | then scrollY=300 box=0 events=1,0
+viewport | scrollY=300 pageYOffset=300 root.scrollTop=300 p8.top=2100 | then scrollY=300 box=0 events=0,0 | inner=1200x687 doc=6502 scrollingElement=true
+scrollTo(0,500) | scrollY=500 pageYOffset=500 root.scrollTop=500 p8.top=1900 | then scrollY=500 box=0 events=1,0
+scrollTo same | scrollY=500 pageYOffset=500 root.scrollTop=500 p8.top=1900 | then scrollY=500 box=0 events=0,0
+scrollTo({top:900}) | scrollY=900 pageYOffset=900 root.scrollTop=900 p8.top=1500 | then scrollY=900 box=0 events=1,0
+scrollTo({left:0}) | scrollY=900 pageYOffset=900 root.scrollTop=900 p8.top=1500 | then scrollY=900 box=0 events=0,0
+scrollTo() | scrollY=900 pageYOffset=900 root.scrollTop=900 p8.top=1500 | then scrollY=900 box=0 events=0,0
+scrollBy(0,100) | scrollY=1000 pageYOffset=1000 root.scrollTop=1000 p8.top=1400 | then scrollY=1000 box=0 events=1,0
+scrollBy({top:-250}) | scrollY=750 pageYOffset=750 root.scrollTop=750 p8.top=1650 | then scrollY=750 box=0 events=1,0
+scroll(0,"300") | scrollY=300 pageYOffset=300 root.scrollTop=300 p8.top=2100 | then scrollY=300 box=0 events=1,0
+twice in a task | scrollY=1100 pageYOffset=1100 root.scrollTop=1100 p8.top=1300 | then scrollY=1100 box=0 events=1,0
+there and back | scrollY=1100 pageYOffset=1100 root.scrollTop=1100 p8.top=1300 | then scrollY=1100 box=0 events=1,0
+scrollTo(50,1200) | scrollY=1200 pageYOffset=1200 root.scrollTop=1200 p8.top=1200 | then scrollY=1200 box=0 events=1,0 | scrollX=0
+past the end | scrollY=5815 pageYOffset=5815 root.scrollTop=5815 p8.top=-3415 | then scrollY=5815 box=0 events=1,0 | max=5815
+before the start | scrollY=0 pageYOffset=0 root.scrollTop=0 p8.top=2400 | then scrollY=0 box=0 events=1,0
+scrollTo(0,NaN) | scrollY=0 pageYOffset=0 root.scrollTop=0 p8.top=2400 | then scrollY=0 box=0 events=1,0
+root.scrollTop=1234 | scrollY=1234 pageYOffset=1234 root.scrollTop=1234 p8.top=1166 | then scrollY=1234 box=0 events=1,0
+root.scrollTo(0,800) | scrollY=800 pageYOffset=800 root.scrollTop=800 p8.top=1600 | then scrollY=800 box=0 events=1,0
+root.scrollBy(0,5) | scrollY=805 pageYOffset=805 root.scrollTop=805 p8.top=1595 | then scrollY=805 box=0 events=1,0
+body.scrollTop=50 | scrollY=805 pageYOffset=805 root.scrollTop=805 p8.top=1595 | then scrollY=805 box=0 events=0,0 | body.scrollTop=0
+p8.scrollIntoView() | scrollY=2400 pageYOffset=2400 root.scrollTop=2400 p8.top=0 | then scrollY=2400 box=0 events=1,0
+p8.scrollIntoView(false) | scrollY=2013 pageYOffset=2013 root.scrollTop=2013 p8.top=387 | then scrollY=2013 box=0 events=1,0
+p8.scrollIntoView(true) | scrollY=2400 pageYOffset=2400 root.scrollTop=2400 p8.top=0 | then scrollY=2400 box=0 events=1,0
+block center | scrollY=2207 pageYOffset=2207 root.scrollTop=2207 p8.top=193 | then scrollY=2207 box=0 events=1,0
+block end | scrollY=2013 pageYOffset=2013 root.scrollTop=2013 p8.top=387 | then scrollY=2013 box=0 events=1,0
+nearest, in view | scrollY=2013 pageYOffset=2013 root.scrollTop=2013 p8.top=387 | then scrollY=2013 box=0 events=0,0
+nearest, below | scrollY=2013 pageYOffset=2013 root.scrollTop=2013 p8.top=387 | then scrollY=2013 box=0 events=1,0
+nearest, above | scrollY=2400 pageYOffset=2400 root.scrollTop=2400 p8.top=0 | then scrollY=2400 box=0 events=1,0
+in a scroll box | scrollY=5815 pageYOffset=5815 root.scrollTop=5815 p8.top=-3415 | then scrollY=5815 box=360 events=1,1
+in a scroll box, nearest | scrollY=5815 pageYOffset=5815 root.scrollTop=5815 p8.top=-3415 | then scrollY=5815 box=0 events=0,1
+detached | scrollY=5815 pageYOffset=5815 root.scrollTop=5815 p8.top=-3415 | then scrollY=5815 box=0 events=0,0
+grow the page | scrollY=7515 pageYOffset=7515 root.scrollTop=7515 p8.top=-5115 | then scrollY=7515 box=0 events=1,0 | max=7515
+shrink the page | scrollY=0 pageYOffset=0 root.scrollTop=0 p8.top=0 | then scrollY=0 box=0 events=1,0

@@ -11,7 +11,7 @@
 //   matrix that maps the style's space to the space the host draws in.
 (function (I) {
   'use strict';
-  const { H, g, domError, addTimer, Blob, bytesToStr, strToBytes, document, imageState, canvasSize, nid } = I;
+  const { H, g, domError, addTimer, Blob, bytesToStr, strToBytes, document, imageState, canvasSize, nid, define } = I;
   const hidden = (o, props) => {
     for (const [k, v] of Object.entries(props)) Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false });
   };
@@ -830,6 +830,11 @@
     captureStream() { throw domError('NotSupportedError', "Failed to execute 'captureStream' on 'HTMLCanvasElement': Not supported."); },
     transferControlToOffscreen() { throw domError('NotSupportedError', "Failed to execute 'transferControlToOffscreen' on 'HTMLCanvasElement': Not supported."); },
   });
+  if (g.HTMLCanvasElement) {
+    for (const k of ['getContext', 'toDataURL', 'toBlob', 'captureStream', 'transferControlToOffscreen']) {
+      Object.defineProperty(g.HTMLCanvasElement.prototype, k, Object.assign(Object.getOwnPropertyDescriptor(g.HTMLCanvasElement.prototype, k), { enumerable: true }));
+    }
+  }
 
   // createImageBitmap(source[, sx, sy, sw, sh][, options]) (§8.11.4): the
   // pixels copied into a detached canvas.
@@ -872,7 +877,18 @@
     CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, TextMetrics, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly,
     ImageBitmap, createImageBitmap,
   })) {
-    Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: k === 'createImageBitmap' });
+    define(k, { value: v, writable: true, configurable: true, enumerable: k === 'createImageBitmap' });
+  }
+  // Web IDL operations and attributes are enumerable, statics too (Web IDL
+  // §3.7.3–3.7.6); class members are not.
+  for (const C of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, Path2D, DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMPointReadOnly, ImageBitmap]) {
+    for (const o of [C, C.prototype]) {
+      for (const k of Object.getOwnPropertyNames(o)) {
+        if (/^(constructor|prototype|length|name|__.*)$/.test(k)) continue;
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        if (!d.enumerable && d.configurable) Object.defineProperty(o, k, Object.assign(d, { enumerable: true }));
+      }
+    }
   }
   // Interfaces that pages may not construct.
   for (const C of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, TextMetrics, ImageBitmap]) {
@@ -880,7 +896,7 @@
     const ctor = { [C.name]: illegal(C.name) }[C.name];
     ctor.prototype = proto;
     Object.defineProperty(proto, 'constructor', { value: ctor, writable: true, configurable: true });
-    Object.defineProperty(g, C.name, { value: ctor, writable: true, configurable: true, enumerable: false });
+    define(C.name, { value: ctor, writable: true, configurable: true, enumerable: false });
   }
 
   // WebGL (webgl.js, FR-WEBGL-1), loaded on first use.
@@ -892,7 +908,7 @@
         // A WebGL canvas's surface exists from the start (the host made it).
         registerSurface: (c) => surfaces.set(c, canvasSize(c)),
       });
-      for (const [k, v] of Object.entries(webglApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+      for (const [k, v] of Object.entries(webglApi.globals)) define(k, { value: v, writable: true, configurable: true, enumerable: false });
     }
     return webglApi;
   }
@@ -900,7 +916,7 @@
     for (const k of ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLObject', 'WebGLBuffer', 'WebGLFramebuffer', 'WebGLProgram', 'WebGLRenderbuffer',
       'WebGLShader', 'WebGLTexture', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLVertexArrayObject', 'WebGLQuery',
       'WebGLSampler', 'WebGLSync', 'WebGLTransformFeedback', 'WebGLContextEvent']) {
-      Object.defineProperty(g, k, {
+      define(k, {
         configurable: true, enumerable: false,
         get() { return webgl().globals[k]; },
         set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },
@@ -917,14 +933,14 @@
         H, g, domError, nid, canvasSize, sourceOf, bytesToStr, strToBytes, addTimer,
         registerSurface: (c) => surfaces.set(c, canvasSize(c)),
       });
-      for (const [k, v] of Object.entries(webgpuApi.globals)) Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false });
+      for (const [k, v] of Object.entries(webgpuApi.globals)) define(k, { value: v, writable: true, configurable: true, enumerable: false });
     }
     return webgpuApi;
   }
   const GPU_NAMES = ["GPU", "GPUAdapter", "GPUAdapterInfo", "GPUBindGroup", "GPUBindGroupLayout", "GPUBuffer", "GPUBufferUsage", "GPUCanvasContext", "GPUColorWrite", "GPUCommandBuffer", "GPUCommandEncoder", "GPUCompilationInfo", "GPUCompilationMessage", "GPUComputePassEncoder", "GPUComputePipeline", "GPUDevice", "GPUDeviceLostInfo", "GPUError", "GPUExternalTexture", "GPUInternalError", "GPUMapMode", "GPUOutOfMemoryError", "GPUPipelineError", "GPUPipelineLayout", "GPUQuerySet", "GPUQueue", "GPURenderBundle", "GPURenderBundleEncoder", "GPURenderPassEncoder", "GPURenderPipeline", "GPUSampler", "GPUShaderModule", "GPUShaderStage", "GPUSupportedFeatures", "GPUSupportedLimits", "GPUTexture", "GPUTextureUsage", "GPUTextureView", "GPUUncapturedErrorEvent", "GPUValidationError"];
   if (g.HTMLCanvasElement) {
     for (const k of GPU_NAMES) {
-      Object.defineProperty(g, k, {
+      define(k, {
         configurable: true, enumerable: false,
         get() { return webgpu().globals[k]; },
         set(v) { Object.defineProperty(g, k, { value: v, writable: true, configurable: true, enumerable: false }); },

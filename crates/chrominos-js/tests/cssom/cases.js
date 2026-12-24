@@ -61,6 +61,15 @@ const CASES = [
   "S('@media /* m */ print { /* in */ a { color: red } } c { content: \"/* not */\" }', (s) => texts(s.cssRules).join('|'))",
   "S('a{color:red}/*1*/b{color:blue}/*2*//*3*/c{}', (s) => [s.cssRules.length, s.cssRules[1].selectorText, s.cssRules[2].selectorText].join())",
   "S('a {} b {}', (s) => { const out = []; for (const r of s.cssRules) out.push(r.selectorText); return out.join() + ' ' + Array.prototype.indexOf.call(s.cssRules, s.cssRules[1]); })",
+  // Inline style (CSSOM §6.7): values read back serialized, names that are
+  // not properties are plain.
+  "(() => { const div = document.createElement('div'); div.innerHTML = \"<a href='/a' style='color:red;float:left;opacity:.55;'>a</a>\"; const a = div.firstChild; return [a.style.opacity, a.style.cssFloat, a.style.cssText, a.getAttribute('style'), typeof a.style.removeAttribute, 'opacity' in a.style, 'nope' in a.style].join(' | '); })()",
+  "(() => { const d = document.createElement('div'); d.style.opacity = '.5'; return d.style.opacity + ' | ' + d.getAttribute('style'); })()",
+  "(() => { const d = document.createElement('div'); d.setAttribute('style', 'margin: +1.50px -.5em 0.0px 10px; z-index: +5; line-height: 1.0; content: \".5\"'); return [d.style.margin, d.style.zIndex, d.style.lineHeight, d.style.content].join(' | '); })()",
+  "(() => { const d = document.createElement('div'); d.style.width = '010.50px'; d.style.flexGrow = '.250'; d.style.top = '-.5px'; return d.style.cssText; })()",
+  "(() => { const d = document.createElement('div'); d.style.setProperty('opacity', '.3', 'important'); return [d.style.opacity, d.style.getPropertyValue('opacity'), d.style.getPropertyPriority('opacity'), d.style.cssText, d.style.removeProperty('opacity'), d.style.cssText, d.hasAttribute('style')].join(' | '); })()",
+  "(() => { const d = document.createElement('div'); d.style.foo = 'bar'; return [d.style.foo, d.style.cssText, d.style === d.style, d.style.parentRule].join(' | '); })()",
 ];
+
 
 if (typeof module !== 'undefined') module.exports = CASES;

@@ -75,6 +75,12 @@
   "a { color: red; }|b { margin: 1px; }",
   "@media print {\n  a { color: red; }\n}|c { content: \"/* not */\"; }",
   "3,b,c",
-  "a,b 1"
+  "a,b 1",
+  "0.55 | left | color: red; float: left; opacity: 0.55; | color:red;float:left;opacity:.55; | undefined | true | false",
+  "0.5 | opacity: 0.5;",
+  "1.5px -0.5em 0px 10px | 5 | 1 | \".5\"",
+  "width: 10.5px; flex-grow: 0.25; top: -0.5px;",
+  "0.3 | 0.3 | important | opacity: 0.3 !important; | 0.3 |  | true",
+  "bar |  | true | "
  ]
 }

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<!-- Scrolling the viewport from script (CSSOM View §4, §6): window.scrollTo,
+     scroll and scrollBy, the root element's scrollTop, and
+     Element.scrollIntoView; positions read back in the same task, and one
+     `scroll` event at the next rendering update. -->
+<html><head><title>scrollto</title><style>body{margin:0}.p{height:300px;border-bottom:1px solid #999;box-sizing:border-box}#box{height:200px;overflow:auto;border:1px solid #333}#box div{height:120px}</style></head><body>
+<div id=list></div>
+<div id=box><div id=b0>b0</div><div id=b1>b1</div><div id=b2>b2</div><div id=b3>b3</div><div id=b4>b4</div></div>
+<div class=p id=tail>tail</div>
+<script>
+for(let i=0;i<20;i++){const d=document.createElement('div');d.className='p';d.id='p'+i;d.textContent='post '+i;list.append(d)}
+const out=[];let events=0,boxEvents=0;
+addEventListener('scroll',()=>events++);box.addEventListener('scroll',()=>boxEvents++);
+const now=()=>'scrollY='+Math.round(scrollY)+' pageYOffset='+Math.round(pageYOffset)+' root.scrollTop='+Math.round(document.documentElement.scrollTop)+' p8.top='+Math.round(p8.getBoundingClientRect().top);
+// In the load: the position is the new one at once.
+scrollTo(0,300);
+out.push('in the load | '+now());
+const step=(name,f)=>new Promise(r=>{let ret;try{ret=f()}catch(e){ret='threw '+e.name}const at=now();requestAnimationFrame(()=>requestAnimationFrame(()=>{out.push(name+' | '+at+' | then scrollY='+Math.round(scrollY)+' box='+Math.round(box.scrollTop)+' events='+events+','+boxEvents+(ret===undefined?'':' | '+ret));events=boxEvents=0;r()}))});
+document.addEventListener('click',async()=>{
+ await step('after the load',()=>{});
+ await step('viewport',()=>'inner='+innerWidth+'x'+innerHeight+' doc='+document.documentElement.scrollHeight+' scrollingElement='+(document.scrollingElement===document.documentElement));
+ await step('scrollTo(0,500)',()=>{scrollTo(0,500)});
+ await step('scrollTo same',()=>{scrollTo(0,500)});
+ await step('scrollTo({top:900})',()=>{scrollTo({top:900})});
+ await step('scrollTo({left:0})',()=>{scrollTo({left:0})});
+ await step('scrollTo()',()=>{scrollTo()});
+ await step('scrollBy(0,100)',()=>{scrollBy(0,100)});
+ await step('scrollBy({top:-250})',()=>{scrollBy({top:-250})});
+ await step('scroll(0,"300")',()=>{scroll(0,"300")});
+ await step('twice in a task',()=>{scrollTo(0,1000);scrollTo(0,1100)});
+ await step('there and back',()=>{scrollTo(0,2000);scrollTo(0,1100)});
+ await step('scrollTo(50,1200)',()=>{scrollTo(50,1200);return 'scrollX='+scrollX});
+ await step('past the end',()=>{scrollTo(0,99999);return 'max='+(document.documentElement.scrollHeight-innerHeight)});
+ await step('before the start',()=>{scrollTo(0,-50)});
+ await step('scrollTo(0,NaN)',()=>{scrollTo(0,700);scrollTo(0,NaN)});
+ await step('root.scrollTop=1234',()=>{document.documentElement.scrollTop=1234});
+ await step('root.scrollTo(0,800)',()=>{document.documentElement.scrollTo(0,800)});
+ await step('root.scrollBy(0,5)',()=>{document.documentElement.scrollBy(0,5)});
+ await step('body.scrollTop=50',()=>{document.body.scrollTop=50;return 'body.scrollTop='+document.body.scrollTop});
+ await step('p8.scrollIntoView()',()=>{p8.scrollIntoView()});
+ await step('p8.scrollIntoView(false)',()=>{p8.scrollIntoView(false)});
+ await step('p8.scrollIntoView(true)',()=>{p8.scrollIntoView(true)});
+ await step('block center',()=>{p8.scrollIntoView({block:'center'})});
+ await step('block end',()=>{p8.scrollIntoView({block:'end'})});
+ await step('nearest, in view',()=>{p8.scrollIntoView({block:'nearest'})});
+ await step('nearest, below',()=>{scrollTo(0,0);p8.scrollIntoView({block:'nearest'})});
+ await step('nearest, above',()=>{scrollTo(0,5000);p8.scrollIntoView({block:'nearest'})});
+ await step('in a scroll box',()=>{scrollTo(0,0);b3.scrollIntoView()});
+ await step('in a scroll box, nearest',()=>{b0.scrollIntoView({block:'nearest'})});
+ await step('detached',()=>{document.createElement('div').scrollIntoView()});
+ await step('grow the page',()=>{tail.style.height='2000px';scrollTo(0,99999);return 'max='+(document.documentElement.scrollHeight-innerHeight)});
+ await step('shrink the page',()=>{tail.style.height='';list.style.display='none'});
+ document.body.insertAdjacentHTML('beforeend','<pre id=out></pre>');document.getElementById('out').textContent=out.join('\n');document.title='done';
+},{once:true});
+document.title='ready';
+</script>
+</body></html>

@@ -174,6 +174,8 @@ pub(crate) struct Host {
     /// The viewport size, viewport scroll and element scroll positions
     /// the scripts last had events for ([`Host::viewport_changes`]).
     seen_view: Option<SeenView>,
+    /// Script moved the viewport since the last scroll steps.
+    view_scrolled: bool,
     /// The document's video players (FR-MEDIA-2), shared with the engine.
     pub media: Option<chrominos_media::Media>,
     /// The last layout, until the document changes or the task ends.
@@ -250,7 +252,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ordered_scripts: HashSet::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, img_changed: HashMap::new(), inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, view_scrolled: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ordered_scripts: HashSet::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, img_changed: HashMap::new(), inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -277,13 +279,14 @@ impl Host {
             self.viewport = (f64::from(w), f64::from(h));
         }
         let before = self.seen_view.replace(now);
+        let moved = std::mem::take(&mut self.view_scrolled);
         let (before, now) = (before?, self.seen_view.as_ref()?);
         let mut elements: Vec<NodeId> =
             now.elements.iter().filter(|(n, o)| before.elements.get(n).map_or(**o != (0.0, 0.0), |b| b != *o)).map(|(n, _)| *n).collect();
         // Scrolled back to the start: the offset is dropped.
         elements.extend(before.elements.iter().filter(|(n, o)| !now.elements.contains_key(n) && **o != (0.0, 0.0)).map(|(n, _)| *n));
         elements.sort_unstable_by_key(|n| n.index());
-        let (resized, scrolled) = (before.size != now.size, before.scroll != now.scroll);
+        let (resized, scrolled) = (before.size != now.size, before.scroll != now.scroll || moved);
         (resized || scrolled || !elements.is_empty()).then_some((resized, scrolled, elements))
     }
 
@@ -345,7 +348,14 @@ impl Host {
     }
 
     /// The viewport's scroll position, `(0, 0)` without a layout provider.
+    /// Where script scrolled it this task, if it did.
     pub(crate) fn viewport_scroll(&self) -> (f32, f32) {
+        if let Some(&(x, y)) = self.doc.document_element().and_then(|r| self.scrolls.get(&r)) {
+            // Within the document as it is laid out now.
+            #[allow(clippy::cast_possible_truncation)]
+            let max = self.laid_out.as_ref().map_or(f32::MAX, |l| (l.document_size().1 - self.viewport.1 as f32).max(0.0));
+            return (x, y.min(max));
+        }
         self.layout.as_ref().map_or((0.0, 0.0), |l| l.0.viewport_scroll())
     }
 
@@ -1638,8 +1648,40 @@ impl Host {
                 let Some(n) = self.node(arg(0)).filter(|&n| self.is_element(n) && self.is_connected(n)) else {
                     return HostValue::Undefined;
                 };
-                if self.doc.document_element() == Some(n) || self.doc.body() == Some(n) {
-                    return HostValue::Undefined; // the viewport's: not supported yet
+                let num = |v: Option<&HostValue>, cur: f64| v.and_then(HostValue::as_number).filter(|x| x.is_finite()).unwrap_or(cur);
+                if self.doc.document_element() == Some(n) {
+                    // The scrolling element's are the viewport's (CSSOM
+                    // View §6.6), within the document; the embedder is
+                    // asked to scroll at the end of the task.
+                    let (vx, vy) = self.viewport_scroll();
+                    let Some((vw, vh)) = self.layout.as_ref().and_then(|l| l.0.viewport_size()) else { return HostValue::Undefined };
+                    let Some((w, h)) = self.laid_out().map(crate::PageLayout::document_size) else { return HostValue::Undefined };
+                    let (mx, my) = (f64::from((w - vw).max(0.0)), f64::from((h - vh).max(0.0)));
+                    // Chrome keeps the position on whole device pixels.
+                    let scale = crate::device_scale();
+                    let snap = |v: f64| (v * scale + 0.5).floor() / scale;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let to = (snap(num(arg(1), f64::from(vx)).clamp(0.0, mx)) as f32, snap(num(arg(2), f64::from(vy)).clamp(0.0, my)) as f32);
+                    if to != (vx, vy) {
+                        // `scroll` follows a task that moved the view, even
+                        // there and back.
+                        self.view_scrolled = true;
+                        // Before the first rendering update (in the load),
+                        // where it was is the view the next one compares
+                        // with, so `scroll` fires then, as in Chrome.
+                        if self.seen_view.is_none()
+                            && let Some(l) = self.layout.as_ref()
+                        {
+                            self.seen_view =
+                                Some(SeenView { size: Some((vw, vh)), scroll: (vx, vy), elements: l.0.scroll_positions().into_iter().collect() });
+                        }
+                        self.scrolls.insert(n, to);
+                        self.laid_out = None;
+                    }
+                    return HostValue::Undefined;
+                }
+                if self.doc.body() == Some(n) {
+                    return HostValue::Undefined; // not the scrolling element (no quirks mode)
                 }
                 let cur = match self.geometry(Some(n)) {
                     HostValue::Array(g) => match g.get(4) {
@@ -1648,7 +1690,6 @@ impl Host {
                     },
                     _ => return HostValue::Undefined,
                 };
-                let num = |v: Option<&HostValue>, cur: f64| v.and_then(HostValue::as_number).filter(|x| x.is_finite()).unwrap_or(cur);
                 #[allow(clippy::cast_possible_truncation)]
                 let to = (num(arg(1), cur.0).max(0.0) as f32, num(arg(2), cur.1).max(0.0) as f32);
                 self.scrolls.insert(n, to);
@@ -1661,6 +1702,9 @@ impl Host {
                 HostValue::Array(vec![HostValue::Number(f64::from(w)), HostValue::Number(f64::from(h))])
             }
             "viewportScroll" => {
+                // Up to date with the document (CSSOM View §4: `scrollY`
+                // updates layout): a page that got shorter moves the view.
+                self.lay_out();
                 let (x, y) = self.viewport_scroll();
                 HostValue::Array(vec![HostValue::Number(f64::from(x)), HostValue::Number(f64::from(y))])
             }

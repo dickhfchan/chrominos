@@ -1285,55 +1285,247 @@
   }
 
   // ---- elements -------------------------------------------------------------
-  // CSS property names are ASCII case-insensitive, custom properties'
-  // (`--x-flexBasis`) case-sensitive (CSS Variables §2).
-  const propName = (k) => { k = String(k); return k.startsWith('--') ? k : k.toLowerCase(); };
   const kebab = (p) => (p === 'cssFloat' ? 'float' : p.startsWith('--') ? p
     : p.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()).replace(/^(webkit|moz|ms)-/, '-$1-'));
+  // The properties a CSSStyleDeclaration names (CSSOM §6.7: each
+  // property's camel-cased attribute, its webkit-cased one for `-webkit-`
+  // properties, and its dashed one), as Chrome lists them: feature
+  // detection (`'transform' in el.style`) finds these, and other names are
+  // plain JS properties of the object (`style[undefined] = v` sets none).
+  const CSS_PROPERTY_ATTRIBUTES =
+    'accentColor additiveSymbols alignContent alignItems alignSelf alignmentBaseline all anchorName anchorScope '
+    + 'animation animationComposition animationDelay animationDirection animationDuration animationFillMode '
+    + 'animationIterationCount animationName animationPlayState animationRange animationRangeEnd animationRangeStart '
+    + 'animationTimeline animationTimingFunction animationTrigger appRegion appearance ascentOverride aspectRatio '
+    + 'backdropFilter backfaceVisibility background backgroundAttachment backgroundBlendMode backgroundClip '
+    + 'backgroundColor backgroundImage backgroundOrigin backgroundPosition backgroundPositionX backgroundPositionY '
+    + 'backgroundRepeat backgroundSize basePalette baselineShift baselineSource blockSize border borderBlock '
+    + 'borderBlockColor borderBlockEnd borderBlockEndColor borderBlockEndStyle borderBlockEndWidth borderBlockStart '
+    + 'borderBlockStartColor borderBlockStartStyle borderBlockStartWidth borderBlockStyle borderBlockWidth '
+    + 'borderBottom borderBottomColor borderBottomLeftRadius borderBottomRightRadius borderBottomStyle '
+    + 'borderBottomWidth borderCollapse borderColor borderEndEndRadius borderEndStartRadius borderImage '
+    + 'borderImageOutset borderImageRepeat borderImageSlice borderImageSource borderImageWidth borderInline '
+    + 'borderInlineColor borderInlineEnd borderInlineEndColor borderInlineEndStyle borderInlineEndWidth '
+    + 'borderInlineStart borderInlineStartColor borderInlineStartStyle borderInlineStartWidth borderInlineStyle '
+    + 'borderInlineWidth borderLeft borderLeftColor borderLeftStyle borderLeftWidth borderRadius borderRight '
+    + 'borderRightColor borderRightStyle borderRightWidth borderShape borderSpacing borderStartEndRadius '
+    + 'borderStartStartRadius borderStyle borderTop borderTopColor borderTopLeftRadius borderTopRightRadius '
+    + 'borderTopStyle borderTopWidth borderWidth bottom boxDecorationBreak boxShadow boxSizing breakAfter breakBefore '
+    + 'breakInside bufferedRendering captionSide caretAnimation caretColor caretShape clear clip clipPath clipRule '
+    + 'color colorInterpolation colorInterpolationFilters colorRendering colorScheme columnCount columnFill columnGap '
+    + 'columnHeight columnRule columnRuleBreak columnRuleColor columnRuleInset columnRuleInsetCap '
+    + 'columnRuleInsetCapEnd columnRuleInsetCapStart columnRuleInsetEnd columnRuleInsetJunction '
+    + 'columnRuleInsetJunctionEnd columnRuleInsetJunctionStart columnRuleInsetStart columnRuleStyle '
+    + 'columnRuleVisibilityItems columnRuleWidth columnSpan columnWidth columnWrap columns contain '
+    + 'containIntrinsicBlockSize containIntrinsicHeight containIntrinsicInlineSize containIntrinsicSize '
+    + 'containIntrinsicWidth container containerName containerType content contentVisibility cornerBlockEndShape '
+    + 'cornerBlockStartShape cornerBottomLeftShape cornerBottomRightShape cornerBottomShape cornerEndEndShape '
+    + 'cornerEndStartShape cornerInlineEndShape cornerInlineStartShape cornerLeftShape cornerRightShape cornerShape '
+    + 'cornerStartEndShape cornerStartStartShape cornerTopLeftShape cornerTopRightShape cornerTopShape '
+    + 'counterIncrement counterReset counterSet cursor cx cy d descentOverride direction display dominantBaseline '
+    + 'dynamicRangeLimit emptyCells fallback fieldSizing fill fillOpacity fillRule filter flex flexBasis '
+    + 'flexDirection flexFlow flexGrow flexLineCount flexShrink flexWrap floodColor floodOpacity font fontDisplay '
+    + 'fontFamily fontFeatureSettings fontKerning fontLanguageOverride fontOpticalSizing fontPalette fontSize '
+    + 'fontSizeAdjust fontStretch fontStyle fontSynthesis fontSynthesisSmallCaps fontSynthesisStyle '
+    + 'fontSynthesisWeight fontVariant fontVariantAlternates fontVariantCaps fontVariantEastAsian fontVariantEmoji '
+    + 'fontVariantLigatures fontVariantNumeric fontVariantPosition fontVariationSettings fontWeight forcedColorAdjust '
+    + 'frameSizing gap grid gridArea gridAutoColumns gridAutoFlow gridAutoRows gridColumn gridColumnEnd gridColumnGap '
+    + 'gridColumnStart gridGap gridRow gridRowEnd gridRowGap gridRowStart gridTemplate gridTemplateAreas '
+    + 'gridTemplateColumns gridTemplateRows height hyphenateCharacter hyphenateLimitChars hyphens imageOrientation '
+    + 'imageRendering inherits initialLetter initialValue inlineSize inset insetBlock insetBlockEnd insetBlockStart '
+    + 'insetInline insetInlineEnd insetInlineStart interactivity interestDelay interestDelayEnd interestDelayStart '
+    + 'interpolateSize isolation justifyContent justifyItems justifySelf left letterSpacing lightingColor lineBreak '
+    + 'lineGapOverride lineHeight listStyle listStyleImage listStylePosition listStyleType margin marginBlock '
+    + 'marginBlockEnd marginBlockStart marginBottom marginInline marginInlineEnd marginInlineStart marginLeft '
+    + 'marginRight marginTop marginTrim marker markerEnd markerMid markerStart mask maskClip maskComposite maskImage '
+    + 'maskMode maskOrigin maskPosition maskRepeat maskSize maskType mathDepth mathShift mathStyle maxBlockSize '
+    + 'maxHeight maxInlineSize maxWidth minBlockSize minHeight minInlineSize minWidth mixBlendMode navigation '
+    + 'negative objectFit objectPosition objectViewBox offset offsetAnchor offsetDistance offsetPath offsetPosition '
+    + 'offsetRotate opacity order orphans outline outlineColor outlineOffset outlineStyle outlineWidth overflow '
+    + 'overflowAnchor overflowBlock overflowClipMargin overflowInline overflowWrap overflowX overflowY overlay '
+    + 'overrideColors overscrollBehavior overscrollBehaviorBlock overscrollBehaviorInline overscrollBehaviorX '
+    + 'overscrollBehaviorY pad padding paddingBlock paddingBlockEnd paddingBlockStart paddingBottom paddingInline '
+    + 'paddingInlineEnd paddingInlineStart paddingLeft paddingRight paddingTop page pageBreakAfter pageBreakBefore '
+    + 'pageBreakInside pageMarginSafety pageOrientation paintOrder perspective perspectiveOrigin placeContent '
+    + 'placeItems placeSelf pointerEvents position positionAnchor positionArea positionTry positionTryFallbacks '
+    + 'positionTryOrder positionVisibility prefix printColorAdjust quotes r range readingFlow readingOrder resize '
+    + 'result right rotate rowGap rowRule rowRuleBreak rowRuleColor rowRuleInset rowRuleInsetCap rowRuleInsetCapEnd '
+    + 'rowRuleInsetCapStart rowRuleInsetEnd rowRuleInsetJunction rowRuleInsetJunctionEnd rowRuleInsetJunctionStart '
+    + 'rowRuleInsetStart rowRuleStyle rowRuleVisibilityItems rowRuleWidth rubyAlign rubyOverhang rubyPosition rule '
+    + 'ruleBreak ruleColor ruleInset ruleInsetCap ruleInsetEnd ruleInsetJunction ruleInsetStart ruleOverlap ruleStyle '
+    + 'ruleVisibilityItems ruleWidth rx ry scale scrollAxisLock scrollBehavior scrollInitialTarget scrollMargin '
+    + 'scrollMarginBlock scrollMarginBlockEnd scrollMarginBlockStart scrollMarginBottom scrollMarginInline '
+    + 'scrollMarginInlineEnd scrollMarginInlineStart scrollMarginLeft scrollMarginRight scrollMarginTop '
+    + 'scrollMarkerGroup scrollPadding scrollPaddingBlock scrollPaddingBlockEnd scrollPaddingBlockStart '
+    + 'scrollPaddingBottom scrollPaddingInline scrollPaddingInlineEnd scrollPaddingInlineStart scrollPaddingLeft '
+    + 'scrollPaddingRight scrollPaddingTop scrollSnapAlign scrollSnapStop scrollSnapType scrollTargetGroup '
+    + 'scrollTimeline scrollTimelineAxis scrollTimelineName scrollbarColor scrollbarGutter scrollbarWidth '
+    + 'shapeImageThreshold shapeMargin shapeOutside shapeRendering size sizeAdjust speak speakAs src stopColor '
+    + 'stopOpacity stroke strokeDasharray strokeDashoffset strokeLinecap strokeLinejoin strokeMiterlimit '
+    + 'strokeOpacity strokeWidth suffix symbols syntax system tabSize tableLayout textAlign textAlignLast textAnchor '
+    + 'textAutospace textBox textBoxEdge textBoxTrim textCombineUpright textDecoration textDecorationColor '
+    + 'textDecorationInset textDecorationLine textDecorationSkipInk textDecorationStyle textDecorationThickness '
+    + 'textEmphasis textEmphasisColor textEmphasisPosition textEmphasisStyle textFit textIndent textJustify '
+    + 'textOrientation textOverflow textRendering textShadow textSizeAdjust textSpacingTrim textTransform '
+    + 'textUnderlineOffset textUnderlinePosition textWrap textWrapMode textWrapStyle timelineScope timelineTrigger '
+    + 'timelineTriggerActivationRange timelineTriggerActivationRangeEnd timelineTriggerActivationRangeStart '
+    + 'timelineTriggerActiveRange timelineTriggerActiveRangeEnd timelineTriggerActiveRangeStart timelineTriggerName '
+    + 'timelineTriggerSource top touchAction transform transformBox transformOrigin transformStyle transition '
+    + 'transitionBehavior transitionDelay transitionDuration transitionProperty transitionTimingFunction translate '
+    + 'triggerScope types unicodeBidi unicodeRange userSelect vectorEffect verticalAlign viewTimeline '
+    + 'viewTimelineAxis viewTimelineInset viewTimelineName viewTransitionClass viewTransitionGroup viewTransitionName '
+    + 'viewTransitionScope visibility webkitAlignContent webkitAlignItems webkitAlignSelf webkitAnimation '
+    + 'webkitAnimationDelay webkitAnimationDirection webkitAnimationDuration webkitAnimationFillMode '
+    + 'webkitAnimationIterationCount webkitAnimationName webkitAnimationPlayState webkitAnimationTimingFunction '
+    + 'webkitAppRegion webkitAppearance webkitBackfaceVisibility webkitBackgroundClip webkitBackgroundOrigin '
+    + 'webkitBackgroundSize webkitBorderAfter webkitBorderAfterColor webkitBorderAfterStyle webkitBorderAfterWidth '
+    + 'webkitBorderBefore webkitBorderBeforeColor webkitBorderBeforeStyle webkitBorderBeforeWidth '
+    + 'webkitBorderBottomLeftRadius webkitBorderBottomRightRadius webkitBorderEnd webkitBorderEndColor '
+    + 'webkitBorderEndStyle webkitBorderEndWidth webkitBorderHorizontalSpacing webkitBorderImage webkitBorderRadius '
+    + 'webkitBorderStart webkitBorderStartColor webkitBorderStartStyle webkitBorderStartWidth '
+    + 'webkitBorderTopLeftRadius webkitBorderTopRightRadius webkitBorderVerticalSpacing webkitBoxAlign '
+    + 'webkitBoxDecorationBreak webkitBoxDirection webkitBoxFlex webkitBoxOrdinalGroup webkitBoxOrient webkitBoxPack '
+    + 'webkitBoxReflect webkitBoxShadow webkitBoxSizing webkitClipPath webkitColumnBreakAfter webkitColumnBreakBefore '
+    + 'webkitColumnBreakInside webkitColumnCount webkitColumnGap webkitColumnRule webkitColumnRuleColor '
+    + 'webkitColumnRuleStyle webkitColumnRuleWidth webkitColumnSpan webkitColumnWidth webkitColumns webkitFilter '
+    + 'webkitFlex webkitFlexBasis webkitFlexDirection webkitFlexFlow webkitFlexGrow webkitFlexShrink webkitFlexWrap '
+    + 'webkitFontFeatureSettings webkitFontSmoothing webkitHyphenateCharacter webkitJustifyContent webkitLineBreak '
+    + 'webkitLineClamp webkitLocale webkitLogicalHeight webkitLogicalWidth webkitMarginAfter webkitMarginBefore '
+    + 'webkitMarginEnd webkitMarginStart webkitMask webkitMaskBoxImage webkitMaskBoxImageOutset '
+    + 'webkitMaskBoxImageRepeat webkitMaskBoxImageSlice webkitMaskBoxImageSource webkitMaskBoxImageWidth '
+    + 'webkitMaskClip webkitMaskComposite webkitMaskImage webkitMaskOrigin webkitMaskPosition webkitMaskPositionX '
+    + 'webkitMaskPositionY webkitMaskRepeat webkitMaskSize webkitMaxLogicalHeight webkitMaxLogicalWidth '
+    + 'webkitMinLogicalHeight webkitMinLogicalWidth webkitOpacity webkitOrder webkitPaddingAfter webkitPaddingBefore '
+    + 'webkitPaddingEnd webkitPaddingStart webkitPerspective webkitPerspectiveOrigin webkitPerspectiveOriginX '
+    + 'webkitPerspectiveOriginY webkitPrintColorAdjust webkitRtlOrdering webkitRubyPosition webkitShapeImageThreshold '
+    + 'webkitShapeMargin webkitShapeOutside webkitTapHighlightColor webkitTextCombine webkitTextDecorationsInEffect '
+    + 'webkitTextEmphasis webkitTextEmphasisColor webkitTextEmphasisPosition webkitTextEmphasisStyle '
+    + 'webkitTextFillColor webkitTextOrientation webkitTextSecurity webkitTextSizeAdjust webkitTextStroke '
+    + 'webkitTextStrokeColor webkitTextStrokeWidth webkitTransform webkitTransformOrigin webkitTransformOriginX '
+    + 'webkitTransformOriginY webkitTransformOriginZ webkitTransformStyle webkitTransition webkitTransitionDelay '
+    + 'webkitTransitionDuration webkitTransitionProperty webkitTransitionTimingFunction webkitUserDrag '
+    + 'webkitUserModify webkitUserSelect webkitWritingMode whiteSpace whiteSpaceCollapse widows width willChange '
+    + 'windowDrag wordBreak wordSpacing wordWrap writingMode x y zIndex zoom ';
+  let cssPropertyNames = null;
+  function isCssPropertyName(p) {
+    if (!cssPropertyNames) {
+      cssPropertyNames = new Set(['cssFloat', 'float']);
+      for (const c of CSS_PROPERTY_ATTRIBUTES.split(' ')) {
+        if (!c) continue;
+        cssPropertyNames.add(c);
+        cssPropertyNames.add(kebab(c));
+        if (c.startsWith('webkit')) cssPropertyNames.add('W' + c.slice(1));
+      }
+    }
+    return cssPropertyNames.has(p);
+  }
   function parseStyle(el) {
     const m = new Map();
-    for (const d of (aGet(el, 'style') || '').split(';')) {
+    for (const d of splitDecls(aGet(el, 'style') || '')) {
       const i = d.indexOf(':');
-      if (i > 0) m.set(propName(d.slice(0, i).trim()), d.slice(i + 1).trim());
+      if (i > 0) m.set(propName(d.slice(0, i).trim()), cssNumbers(d.slice(i + 1).trim()));
     }
     return m;
   }
-  function writeStyle(el, m) {
-    const s = [...m].map(([k, v]) => `${k}: ${v};`).join(' ');
-    if (s) aSet(el, 'style', s); else aRemove(el, 'style');
+  // Numbers as CSSOM serializes them (§6.7.2): the shortest form, with a
+  // digit before the point and no `+` (`.55` is `0.55`, `1.50px` is
+  // `1.5px`); not in strings or unquoted URLs.
+  function cssNumbers(v) {
+    if (!/\.\d|\+\d/.test(v)) return v;
+    return v.replace(/("(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|url\([^)]*\))|(?<![\w#.%-])([+-]?)(\d*\.\d+|\d+)(?![\d.]*e[+-]?\d)/gi, (all, skip, sign, n) => {
+      if (skip) return skip;
+      if (!n.includes('.') && sign !== '+') return all;
+      const t = String(parseFloat(n));
+      return t.includes('e') ? all : (sign === '-' ? '-' : '') + t;
+    });
   }
+  const styleText = (m) => [...m].map(([k, v]) => `${k}: ${v};`).join(' ');
+  // Emptied, the attribute stays (`style=""`), as in Chrome.
+  function writeStyle(el, m) {
+    if (m.size || aGet(el, 'style') !== null) aSet(el, 'style', styleText(m));
+  }
+  // A property's name as declarations key it: custom properties keep
+  // their case (CSS Variables §2: `--fooBar` and `--foobar` are two
+  // properties), the others are ASCII case-insensitive.
+  const propName = (k) => { k = String(k); return k.startsWith('--') ? k : k.toLowerCase(); };
+  // A declaration list's parts: split at the semicolons outside strings,
+  // brackets (`url(data:image/png;base64,…)`) and comments.
+  function splitDecls(body) {
+    if (body.includes('/*')) body = body.replace(/("(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*')|\/\*[^]*?(?:\*\/|$)/g, (_, str) => str || '');
+    if (!/["'(\[{\\]/.test(body)) return body.split(';');
+    const parts = [];
+    let depth = 0, start = 0, q = null;
+    for (let i = 0; i < body.length; i++) {
+      const c = body[i];
+      if (c === '\\') i++;
+      else if (q) { if (c === q) q = null; }
+      else if (c === '"' || c === "'") q = c;
+      else if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') depth--;
+      else if (c === ';' && depth <= 0) { parts.push(body.slice(start, i)); start = i + 1; }
+    }
+    parts.push(body.slice(start));
+    return parts;
+  }
+  const IMPORTANT = /\s*!\s*important$/i;
+  const withoutPriority = (v) => (v === undefined ? '' : v.replace(IMPORTANT, ''));
+  // Sets or (with an empty value) removes one declaration of `el`'s.
+  function setStyle(el, k, v, important) {
+    // `undefined` is the text "undefined": no standard property takes it.
+    if (v === undefined && !k.startsWith('--')) return;
+    const m = parseStyle(el);
+    v = v === null ? '' : String(v);
+    if (v === '') { if (!m.delete(k)) return; } else m.set(k, cssNumbers(v.trim()) + (important ? ' !important' : ''));
+    writeStyle(el, m);
+  }
+  // One declaration object per element (`el.style === el.style`, and
+  // script's own properties on it stay).
+  const inlineStyles = new WeakMap();
   function styleFor(el) {
+    let st = inlineStyles.get(el);
+    if (!st) inlineStyles.set(el, (st = newStyleFor(el)));
+    return st;
+  }
+  function newStyleFor(el) {
     // Its target only gives it CSSStyleDeclaration's prototype (instanceof).
     return new Proxy(Object.create(CSSStyleDeclaration.prototype), {
       get(t, p) {
         if (typeof p !== 'string' || (p in Object.prototype && p !== 'constructor')) return t[p];
         switch (p) {
           case 'setProperty': return (k, v, prio) => {
-            const m = parseStyle(el);
-            k = propName(k);
-            if (v === null || v === undefined || v === '') m.delete(k);
-            else m.set(k, String(v) + (prio === 'important' ? ' !important' : ''));
-            writeStyle(el, m);
+            prio = prio === undefined || prio === null ? '' : String(prio).toLowerCase();
+            if (prio === '' || prio === 'important') setStyle(el, propName(k), v, prio !== '');
           };
-          case 'getPropertyValue': return (k) => parseStyle(el).get(propName(k)) || '';
-          case 'getPropertyPriority': return () => '';
+          case 'getPropertyValue': return (k) => withoutPriority(parseStyle(el).get(propName(k)));
+          case 'getPropertyPriority': return (k) => (IMPORTANT.test(parseStyle(el).get(propName(k)) || '') ? 'important' : '');
           case 'removeProperty': return (k) => {
-            const m = parseStyle(el); k = propName(k);
-            const v = m.get(k) || ''; m.delete(k); writeStyle(el, m); return v;
+            k = propName(k);
+            const v = withoutPriority(parseStyle(el).get(k));
+            setStyle(el, k, '');
+            return v;
           };
-          case 'cssText': return aGet(el, 'style') || '';
+          case 'cssText': return styleText(parseStyle(el));
           case 'length': return parseStyle(el).size;
           case 'item': return (i) => [...parseStyle(el).keys()][i] || '';
-          default: return /^\d+$/.test(p) ? [...parseStyle(el).keys()][+p] : parseStyle(el).get(kebab(p)) || '';
+          case 'parentRule': return null;
+          default:
+            if (isCssPropertyName(p)) return withoutPriority(parseStyle(el).get(kebab(p)));
+            return /^\d+$/.test(p) ? [...parseStyle(el).keys()][+p] : t[p];
         }
       },
-      set(_, p, v) {
-        if (typeof p !== 'string') return true;
-        if (p === 'cssText') { aSet(el, 'style', String(v)); return true; }
-        const m = parseStyle(el);
-        const k = kebab(p);
-        if (v === null || v === undefined || v === '') m.delete(k); else m.set(k, String(v));
-        writeStyle(el, m);
+      has(t, p) { return typeof p === 'string' && (isCssPropertyName(p) || (/^\d+$/.test(p) && +p < parseStyle(el).size)) || p in t; },
+      set(t, p, v) {
+        if (typeof p !== 'string') return Reflect.set(t, p, v);
+        if (p === 'cssText') { v = String(v);
+          aSet(el, 'style', v);
+          // A property given twice stays so: which value holds is the
+          // cascade's to say (`-webkit-line-clamp: 4; -webkit-line-clamp: -1`).
+          const m = parseStyle(el);
+          if (splitDecls(v).filter((d) => d.indexOf(':') > 0).length === m.size) aSet(el, 'style', styleText(m));
+          return true;
+        }
+        if (!isCssPropertyName(p)) return Reflect.set(t, p, v);
+        setStyle(el, kebab(p), v);
         return true;
       },
     });
@@ -1723,7 +1915,37 @@
     set scrollLeft(v) { H('scrollSet', nid(this), +v, null); }
     get scrollWidth() { return geometryPart(this, 4, 2); }
     get scrollHeight() { return geometryPart(this, 4, 3); }
-    scrollIntoView() {}
+    // CSSOM View §6.1 "scroll an element into view", instant: each scroll
+    // container around it, then the viewport, brings it to the start
+    // (`false` or `block: 'end'`: the end; 'center', 'nearest').
+    scrollIntoView(arg) {
+      if (!this.isConnected) return;
+      const o = arg === false ? { block: 'end' } : arg !== null && typeof arg === 'object' ? arg : {};
+      const block = ['start', 'center', 'end', 'nearest'].includes(o.block) ? o.block : 'start';
+      const inline = ['start', 'center', 'end', 'nearest'].includes(o.inline) ? o.inline : 'nearest';
+      const delta = (lo, hi, plo, phi, how) => {
+        if (how === 'start') return lo - plo;
+        if (how === 'end') return hi - phi;
+        if (how === 'center') return (lo + hi) / 2 - (plo + phi) / 2;
+        if (lo < plo && hi - lo <= phi - plo || hi > phi && hi - lo > phi - plo) return lo - plo;
+        if (hi > phi || lo < plo) return hi - phi;
+        return 0;
+      };
+      const root = document.documentElement;
+      for (let p = this.parentElement; p && p !== root && p !== document.body; p = p.parentElement) {
+        const cs = getComputedStyle(p);
+        if (!/(auto|scroll|hidden)/.test(cs.overflowX + ' ' + cs.overflowY)) continue;
+        if (p.scrollHeight <= p.clientHeight && p.scrollWidth <= p.clientWidth) continue;
+        const r = this.getBoundingClientRect(), pr = p.getBoundingClientRect();
+        const top = pr.top + p.clientTop, left = pr.left + p.clientLeft;
+        p.scrollTo({
+          left: p.scrollLeft + delta(r.left, r.right, left, left + p.clientWidth, inline),
+          top: p.scrollTop + delta(r.top, r.bottom, top, top + p.clientHeight, block),
+        });
+      }
+      const r = this.getBoundingClientRect();
+      g.scrollBy({ left: delta(r.left, r.right, 0, g.innerWidth, inline), top: delta(r.top, r.bottom, 0, g.innerHeight, block) });
+    }
     // CSSOM View §6: (x, y) or a ScrollToOptions dictionary; scrolling is
     // instant (`behavior` is ignored).
     scrollTo(x, y) {
@@ -2713,14 +2935,32 @@
     return m ? Number(m[1]) : def;
   };
   let canvasApi = null; // canvas.js's installer result, once loaded
+  const lazyProperty = g.__lazyProperty; // V8 only: a data property made when first read
+  delete g.__lazyProperty;
+  const lazyGlobals = new Map(); // what canvas.js defines for the window
+  function lazyGlobal(k) {
+    loadCanvas();
+    const d = lazyGlobals.get(k);
+    if (!d) return undefined;
+    // Recorded either way: the first WebGL or WebGPU global loads its file,
+    // which defines the others as plain values.
+    const v = d.get ? d.get() : d.value;
+    if (recordNative) recordNative({ [k]: v }, k);
+    return v;
+  }
   function loadCanvas() {
     // Built here: some of these are defined further down the prelude.
     if (!canvasApi) {
       canvasApi = (0, eval)(H('canvasSource'))({
         H, g, domError, addTimer, Blob, bytesToStr, strToBytes, document, imageState,
+        // With V8 the window has lazy properties for them (`lazyGlobal`).
+        define: (k, d) => { if (lazyProperty && !isWorker) lazyGlobals.set(k, d); else Object.defineProperty(g, k, d); },
         nid, canvasSize: (el) => [canvasDim(el, 'width', 300), canvasDim(el, 'height', 150)],
       });
-      if (recordNative) for (const [o, k] of lazyCanvas) recordNative(o, k);
+      if (recordNative) {
+        for (const [o, k] of lazyCanvas) if (o !== g || !lazyGlobals.size) recordNative(o, k);
+        for (const [k, d] of lazyGlobals) if ('value' in d) recordNative({ [k]: d.value }, k);
+      }
     }
     return canvasApi;
   }
@@ -9745,7 +9985,11 @@
       return a;
     },
     structuredClone: (v) => clone(v),
-    scrollTo() {}, scroll() {}, scrollBy() {}, alert() {}, confirm: () => false, prompt: () => null,
+    // The window's scrolls are its scrolling element's (CSSOM View §4).
+    scrollTo(x, y) { const r = document.documentElement; if (r) r.scrollTo(x, y); },
+    scroll(x, y) { const r = document.documentElement; if (r) r.scrollTo(x, y); },
+    scrollBy(x, y) { const r = document.documentElement; if (r) r.scrollBy(x, y); },
+    alert() {}, confirm: () => false, prompt: () => null,
     // A single-tab simplification: `open()` navigates this tab.
     open: (u) => { if (u) navigate(u); return null; },
     focus() {}, blur() {}, print() { H('print'); }, postMessage: postToSelf,
@@ -11219,4 +11463,139 @@
     return toString;
   };
   Function.prototype.toString = nativeToString(Function.prototype.toString);
+
+  // Web IDL operations, attributes and constants are enumerable (Web IDL
+  // §3.7.3–3.7.6); these were defined as class members or plain values,
+  // which are not.
+  for (const [owner, names] of [
+    ['AbortSignal', 'abort any timeout'],
+    ['CSSRule.prototype', 'CHARSET_RULE FONT_FACE_RULE IMPORT_RULE KEYFRAMES_RULE KEYFRAME_RULE MARGIN_RULE MEDIA_RULE NAMESPACE_RULE PAGE_RULE STYLE_RULE SUPPORTS_RULE'],
+    ['CanvasGradient.prototype', 'addColorStop'],
+    ['CanvasPattern.prototype', 'setTransform'],
+    ['CanvasRenderingContext2D.prototype', 'arc arcTo beginPath bezierCurveTo canvas clearRect clip closePath createConicGradient createImageData createLinearGradient createPattern createRadialGradient drawFocusIfNeeded drawImage ellipse fill fillRect fillText getContextAttributes getImageData getLineDash getTransform isContextLost isPointInPath isPointInStroke lineTo measureText moveTo putImageData quadraticCurveTo rect reset resetTransform restore rotate roundRect save scale setLineDash setTransform stroke strokeRect strokeText transform translate'],
+    ['DOMMatrix.prototype', 'invertSelf multiplySelf preMultiplySelf rotateSelf scaleSelf setMatrixValue translateSelf'],
+    ['DOMMatrixReadOnly', 'fromFloat32Array fromFloat64Array fromMatrix'],
+    ['DOMMatrixReadOnly.prototype', 'flipX flipY inverse is2D isIdentity multiply rotate scale skewX skewY toFloat32Array toFloat64Array toJSON toString transformPoint translate'],
+    ['DOMPointReadOnly', 'fromPoint'],
+    ['DOMPointReadOnly.prototype', 'matrixTransform toJSON w x y z'],
+    ['DOMRect', 'fromRect'],
+    ['DOMRectReadOnly', 'fromRect'],
+    ['HTMLCanvasElement.prototype', 'captureStream getContext toBlob toDataURL transferControlToOffscreen'],
+    ['IDBKeyRange', 'bound lowerBound only upperBound'],
+    ['ImageBitmap.prototype', 'close height width'],
+    ['ImageData.prototype', 'colorSpace data height width'],
+    ['MediaError.prototype', 'MEDIA_ERR_ABORTED MEDIA_ERR_DECODE MEDIA_ERR_NETWORK MEDIA_ERR_SRC_NOT_SUPPORTED code message'],
+    ['MediaSource', 'canConstructInDedicatedWorker isTypeSupported'],
+    ['Path2D.prototype', 'addPath'],
+    ['PerformanceObserver', 'supportedEntryTypes'],
+    ['Response', 'error json redirect'],
+    ['URL', 'canParse parse'],
+    ['WebGLContextEvent.prototype', 'statusMessage'],
+    ['WebKitCSSMatrix.prototype', 'invertSelf multiplySelf preMultiplySelf rotateSelf scaleSelf setMatrixValue translateSelf'],
+    ['XMLHttpRequest', 'DONE HEADERS_RECEIVED LOADING OPENED UNSENT'],
+    ['XMLHttpRequest.prototype', 'DONE HEADERS_RECEIVED LOADING OPENED UNSENT'],
+  ]) {
+    const [iface, proto] = owner.split('.');
+    // (Not the ones canvas.js defines when first used: it does the same.)
+    const gd = Object.getOwnPropertyDescriptor(g, iface);
+    if (!gd || !('value' in gd) || !gd.value) continue;
+    const o = proto ? gd.value.prototype : gd.value;
+    if (!o) continue;
+    for (const n of names.split(' ')) {
+      const d = Object.getOwnPropertyDescriptor(o, n);
+      if (d && !d.enumerable && d.configurable) Object.defineProperty(o, n, Object.assign(d, { enumerable: true }));
+    }
+  }
+  // Interfaces installed on first use are data properties from the start,
+  // as Blink's are: made when first read.
+  if (lazyProperty && !isWorker) {
+    for (const [o, k] of lazyCanvas) {
+      if (o !== g) continue;
+      const d = Object.getOwnPropertyDescriptor(g, k);
+      if (!d || !d.get || !d.configurable) continue;
+      delete g[k];
+      lazyProperty(g, k, k === 'createImageBitmap', () => lazyGlobal(k));
+    }
+  }
+  // Web IDL's shapes (§3.7): interface objects are not enumerable on the
+  // global; a prototype's operations and attributes are, its accessors
+  // are named `get x`/`set x`, its constants are read-only; the window's
+  // attributes are accessors ([LegacyUnforgeable] ones not configurable,
+  // [Replaceable] ones replaced by what script sets).
+  if (!isWorker) {
+    const seen = new Set();
+    const shapeMembers = (o) => {
+      if (!o || seen.has(o)) return;
+      seen.add(o);
+      for (const k of Object.getOwnPropertyNames(o)) {
+        if (k === 'constructor' || k === 'prototype' || k.startsWith('_')) continue;
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        if (!d || !d.configurable) continue;
+        if ('value' in d) {
+          if (typeof d.value === 'number' && /^[A-Z][A-Z0-9_]+$/.test(k)) Object.defineProperty(o, k, { value: d.value, writable: false, enumerable: true, configurable: false });
+          else if (typeof d.value === 'function' && !d.enumerable && natives.has(d.value)) Object.defineProperty(o, k, { ...d, enumerable: true });
+          continue;
+        }
+        for (const [part, f] of [['get', d.get], ['set', d.set]]) {
+          if (typeof f === 'function' && f.name !== part + ' ' + k) {
+            try { Object.defineProperty(f, 'name', { value: part + ' ' + k, configurable: true }); } catch (e) { /* frozen */ }
+            natives.set(f, part + ' ' + k);
+          }
+        }
+        if (!d.enumerable) Object.defineProperty(o, k, { ...d, enumerable: true });
+      }
+    };
+    for (const k of Object.getOwnPropertyNames(g)) {
+      const d = Object.getOwnPropertyDescriptor(g, k);
+      if (!d || !('value' in d) || typeof d.value !== 'function' || !/^[A-Z]/.test(k) || !natives.has(d.value)) continue;
+      const C = d.value;
+      if (!C.prototype || typeof C.prototype !== 'object' || /^(Object|Function|Array|Number|Boolean|String|Symbol|BigInt|Date|RegExp|Error|Promise|Map|Set|WeakMap|WeakSet|WeakRef|Proxy|Reflect|JSON|Math|Intl|Atomics|ArrayBuffer|SharedArrayBuffer|DataView|FinalizationRegistry|Iterator|AsyncIterator|DisposableStack|AsyncDisposableStack|\w*Error|\w*Array)$/.test(k)) continue;
+      if (d.enumerable && d.configurable) Object.defineProperty(g, k, { ...d, enumerable: false });
+      shapeMembers(C.prototype);
+      for (const c of Object.getOwnPropertyNames(C)) {
+        const cd = Object.getOwnPropertyDescriptor(C, c);
+        if (cd && cd.configurable && typeof cd.value === 'number' && /^[A-Z][A-Z0-9_]+$/.test(c)) Object.defineProperty(C, c, { value: cd.value, writable: false, enumerable: true, configurable: false });
+      }
+    }
+    const accessor = (k, setter, configurable) => {
+      const d = Object.getOwnPropertyDescriptor(g, k);
+      if (!d || !d.configurable) return;
+      let get = d.get;
+      let set = d.set;
+      if ('value' in d) {
+        const v = d.value;
+        get = Object.getOwnPropertyDescriptor({ get [k]() { return v; } }, k).get;
+        set = undefined;
+      }
+      if (setter && !set) set = Object.getOwnPropertyDescriptor({ set [k](x) { Object.defineProperty(g, k, { value: x, writable: true, enumerable: true, configurable: true }); } }, k).set;
+      if (!setter) set = undefined;
+      for (const [part, f] of [['get', get], ['set', set]]) {
+        if (typeof f !== 'function') continue;
+        try { Object.defineProperty(f, 'name', { value: part + ' ' + k, configurable: true }); } catch (e) { /* frozen */ }
+        natives.set(f, part + ' ' + k);
+      }
+      Object.defineProperty(g, k, { get, set, enumerable: true, configurable });
+    };
+    // Operations' lengths: their required arguments (Web IDL §3.7.6).
+    const lengths = { setTimeout: 1, setInterval: 1, clearTimeout: 0, clearInterval: 0, requestAnimationFrame: 1, cancelAnimationFrame: 1,
+      requestIdleCallback: 1, cancelIdleCallback: 1, queueMicrotask: 1, structuredClone: 1, postMessage: 1, fetch: 1, getComputedStyle: 1,
+      matchMedia: 1, atob: 1, btoa: 1, alert: 0, confirm: 0, prompt: 0, open: 0, close: 0, focus: 0, blur: 0, print: 0, stop: 0,
+      scrollTo: 0, scroll: 0, scrollBy: 0, getSelection: 0, reportError: 1, createImageBitmap: 1 };
+    const setLength = (o, k, n) => {
+      const d = Object.getOwnPropertyDescriptor(o, k);
+      if (d && typeof d.value === 'function' && d.value.length !== n) {
+        try { Object.defineProperty(d.value, 'length', { value: n, configurable: true }); } catch (e) { /* frozen */ }
+      }
+    };
+    for (const [k, n] of Object.entries(lengths)) setLength(g, k, n);
+    for (const [k, n] of [['addEventListener', 2], ['removeEventListener', 2], ['dispatchEvent', 1]]) { setLength(EventTarget.prototype, k, n); setLength(g, k, n); }
+    for (const k of ['window', 'document', 'top']) accessor(k, false, true);
+    for (const k of ['closed', 'customElements', 'history', 'frameElement', 'navigator', 'isSecureContext', 'crossOriginIsolated', 'crypto', 'indexedDB',
+      'localStorage', 'sessionStorage', 'originAgentCluster', 'trustedTypes']) accessor(k, false, true);
+    for (const k of ['self', 'frames', 'parent', 'opener', 'name', 'origin', 'locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar',
+      'status', 'external', 'visualViewport', 'screenX', 'screenY', 'devicePixelRatio', 'clientInformation', 'screenLeft', 'screenTop', 'scheduler',
+      'performance', 'length', 'event', 'screen', 'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset']) {
+      accessor(k, true, true);
+    }
+  }
 })(globalThis);

@@ -251,7 +251,7 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
+            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__lazyProperty", v8::Function::new(scope, lazy_property)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
                 let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
                 global.set(scope, key.into(), function.into());
             }
@@ -464,6 +464,23 @@ fn host_call(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     };
     shared.watch.set(shared.deadline.get());
     rv.set(from_host(scope, &result));
+}
+
+/// `__lazyProperty(object, name, enumerable, make)`: defines a data
+/// property whose value `make()` gives when it is first looked at, as
+/// Blink installs interface objects.
+fn lazy_property(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, _rv: v8::ReturnValue<'_>) {
+    let (Ok(object), Ok(name)) = (v8::Local::<v8::Object>::try_from(args.get(0)), v8::Local::<v8::Name>::try_from(args.get(1))) else { return };
+    let attributes = if args.get(2).is_true() { v8::PropertyAttribute::NONE } else { v8::PropertyAttribute::DONT_ENUM };
+    object.set_lazy_data_property_with_data(scope, name, make_lazy, args.get(3), attributes, v8::SideEffectType::HasSideEffect, v8::SideEffectType::HasSideEffect);
+}
+
+fn make_lazy<'s>(scope: &mut v8::PinScope<'s, '_>, _name: v8::Local<'s, v8::Name>, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<'_, v8::Value>) {
+    let Ok(make) = v8::Local::<v8::Function>::try_from(args.data()) else { return };
+    let receiver = v8::undefined(scope).into();
+    if let Some(value) = make.call(scope, receiver, &[]) {
+        rv.set(value);
+    }
 }
 
 /// `__newRealm()`: the global object of a fresh realm that the page's

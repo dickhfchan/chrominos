@@ -174,6 +174,14 @@ pub struct ScriptOptions {
     /// preload scanner). Without it, the parsed document is revealed
     /// script by script instead.
     pub source: Option<std::sync::Arc<str>>,
+    /// A page in the window (SRS NFR-PERF-27): the session is handed over
+    /// once the document is parsed and `DOMContentLoaded` has fired, and
+    /// the page is used while the rest loads. Scripts are waited for only
+    /// when their turn to run comes, `async` ones not at all; `load` is
+    /// left to the embedder ([`ScriptReport::early`]), which sends
+    /// [`UserInput::WindowLoad`] once its images are here. Needs
+    /// [`ScriptOptions::source`].
+    pub early: bool,
 }
 
 /// A callback for [`ScriptOptions::progress`].
@@ -208,6 +216,7 @@ impl Default for ScriptOptions {
             worker_budgets: None,
             progress: None,
             source: None,
+            early: false,
         }
     }
 }
@@ -217,6 +226,9 @@ impl Default for ScriptOptions {
 pub struct ScriptReport {
     /// Scripts executed (parser-inserted and dynamically inserted).
     pub scripts_run: usize,
+    /// The page was handed over before its `load` ([`ScriptOptions::early`]):
+    /// the embedder sends [`UserInput::WindowLoad`] when its images are here.
+    pub early: bool,
     /// Uncaught errors, formatted `Name: message (frame)`.
     pub errors: Vec<String>,
     /// Console output and uncaught errors, in order.
@@ -418,6 +430,18 @@ pub(crate) fn fetch(url: &Url) -> Result<String, String> {
 
 /// Fetches slower than this are logged.
 const SLOW_FETCH: Duration = Duration::from_millis(1500);
+
+/// Fetches the external script at `url` on a thread of its own.
+fn fetch_external(url: Url) -> std::thread::JoinHandle<Source> {
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        let r = fetch(&url);
+        if t.elapsed() > SLOW_FETCH {
+            eprintln!("[js] slow script fetch: {url} took {} ms", t.elapsed().as_millis());
+        }
+        Source::External(url, r)
+    })
+}
 
 /// The sources of `scripts`, fetching external ones concurrently.
 fn fetch_all(doc: &Document, scripts: &[NodeId], base: Option<&Url>) -> Vec<Source> {
@@ -629,6 +653,9 @@ pub enum UserInput {
         /// The control.
         target: NodeId,
     },
+    /// An early page's images have arrived ([`ScriptOptions::early`]):
+    /// `load` fires once the scripts on their way have run too.
+    WindowLoad,
     /// The document in `<iframe>` `target` finished loading (or failed):
     /// fires `load` at the element (HTML §4.8.5 "iframe load event steps").
     FrameLoaded {
@@ -886,12 +913,20 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     if runnable.is_empty() && injections.is_empty() {
         return (doc, report, None);
     }
+    // `document_start` content scripts run before the parser adds anything
+    // to `<html>`: those loads reveal the parsed document instead.
+    let at_start = injections.iter().any(|i| i.run_at == extensions::RunAt::DocumentStart);
+    let incremental = opts.worker.is_none() && !at_start && opts.source.is_some();
+    let early = opts.early && incremental;
+    report.early = early;
     let t = Instant::now();
     let sources = match (&opts.worker, &base) {
         (Some(WorkerInit { module: true, .. }), _) => vec![Source::Module],
         (Some(WorkerInit { source: Some(text), .. }), _) => vec![Source::Inline(text.clone())],
         (Some(w), Some(url)) => vec![Source::External(url.clone(), fetch_script_as(url, "worker", "same-origin", w.owner_url.as_ref()).map(|(_, text)| text))],
         (Some(_), None) => vec![Source::Inline(String::new())],
+        // An early load waits for each script only when its turn comes.
+        (None, _) if early => Vec::new(),
         (None, _) => fetch_all(&doc, &runnable, base.as_ref()),
     };
     report.fetch_time += t.elapsed();
@@ -903,16 +938,20 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
             return (doc, report, None);
         }
     };
-    // `document_start` content scripts run before the parser adds anything
-    // to `<html>`: those loads reveal the parsed document instead.
-    let at_start = injections.iter().any(|i| i.run_at == extensions::RunAt::DocumentStart);
-    let incremental = opts.worker.is_none() && !at_start && opts.source.is_some();
-    // External scripts fetched up front, by URL, for the incremental parse.
+    // External scripts fetched up front, by URL, for the incremental parse
+    // (in an early load, all of them on their way at once).
     let mut prefetched = Prefetched::new();
     let (doc, sources) = if incremental {
         for s in sources {
             if let Source::External(url, _) = &s {
-                prefetched.entry(url.to_string()).or_default().push_back(s);
+                prefetched.entry(url.to_string()).or_default().push_back(Fetched::Here(s));
+            }
+        }
+        for &n in runnable.iter().filter(|_| early) {
+            if script_kind(&doc, n) == ScriptKind::Classic
+                && let Some(Ok(url)) = script_source(&doc, n, base.as_ref())
+            {
+                prefetched.entry(url.to_string()).or_default().push_back(Fetched::Coming(fetch_external(url)));
             }
         }
         (Document::new(), Vec::new())
@@ -985,7 +1024,24 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     } else {
         ParserView::hold_back(&mut host.borrow_mut().doc, blocking.first().map(|(n, _)| *n))
     };
-    let mut run = Runner { engine, host: Rc::clone(&host), report, opts, live_clock: None, net_wait, load_net_waited: Duration::ZERO, loading: Vec::new(), last_progress: None };
+    // An early load is on the wall clock from its start: the page is in
+    // use while it loads.
+    let live_clock = early.then(|| (Instant::now(), 0.0));
+    host.borrow_mut().clock = live_clock;
+    let mut run = Runner {
+        engine,
+        host: Rc::clone(&host),
+        report,
+        opts,
+        live_clock,
+        handed_over: false,
+        net_wait,
+        load_net_waited: Duration::ZERO,
+        loading: Vec::new(),
+        early,
+        load_due: false,
+        last_progress: None,
+    };
     if let Err(e) = run.engine.eval(INTL_STUB, "chrominos:intl-stub.js", Instant::now() + Duration::from_secs(5)) {
         run.error(format!("intl: {e}"));
     }
@@ -1034,13 +1090,17 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
         // DOMContentLoaded, before `load` (as Chrome does when they
         // arrive while it parses).
         run.run_async(&mut prefetched);
+        run.release_async(&mut prefetched);
+        run.run_arrived_scripts();
         run.run_imports();
         run.inject(&injections, extensions::RunAt::DocumentIdle);
-        if let Some(layout) = run.opts.layout.clone() {
-            layout.0.before_load(&run.host.borrow().doc);
+        if !early {
+            if let Some(layout) = run.opts.layout.clone() {
+                layout.0.before_load(&run.host.borrow().doc);
+            }
+            run.eval_hook("__fire('load')");
+            run.run_timers();
         }
-        run.eval_hook("__fire('load')");
-        run.run_timers();
         // Debugging aid, like a DevTools console: `CHROMINOS_JS_PROBE`
         // runs after the page settles and its value is logged.
         if let Ok(code) = std::env::var("CHROMINOS_JS_PROBE") {
@@ -1072,7 +1132,33 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
 }
 
 /// External scripts fetched before the incremental parse, by URL.
-type Prefetched = std::collections::HashMap<String, std::collections::VecDeque<Source>>;
+type Prefetched = std::collections::HashMap<String, std::collections::VecDeque<Fetched>>;
+
+/// A script inserted by script, or an `async` one of the parser, whose
+/// fetch holds nothing up.
+struct LoadingScript {
+    node: NodeId,
+    fetch: std::thread::JoinHandle<Source>,
+    /// `script.async = false`: such scripts run in the order they were
+    /// inserted (HTML §4.12.1.1 "list of scripts that will execute in
+    /// order as soon as possible").
+    ordered: bool,
+}
+
+/// A script fetched up front: here, or (in an early load) on its way.
+enum Fetched {
+    Here(Source),
+    Coming(std::thread::JoinHandle<Source>),
+}
+
+impl Fetched {
+    fn is_here(&self) -> bool {
+        match self {
+            Self::Here(_) => true,
+            Self::Coming(h) => h.is_finished(),
+        }
+    }
+}
 
 /// Whether a parser-inserted script runs after parsing: an external
 /// classic script with `defer` or `async` (both are ignored on inline
@@ -1164,8 +1250,17 @@ struct Runner {
     net_wait: Rc<std::cell::Cell<Duration>>,
     /// Time the load spent holding virtual time for the network.
     load_net_waited: Duration,
-    /// Scripts inserted after load, still being fetched.
-    loading: Vec<(NodeId, std::thread::JoinHandle<Source>)>,
+    /// The embedder has the page ([`Self::go_live`]).
+    handed_over: bool,
+    /// Scripts inserted after load (in an early load, also the parser's
+    /// `async` ones still on their way at `DOMContentLoaded`), still being
+    /// fetched.
+    loading: Vec<LoadingScript>,
+    /// Whether this is an early load ([`ScriptOptions::early`]).
+    early: bool,
+    /// The embedder is ready for `load`: it fires once the scripts on
+    /// their way have run.
+    load_due: bool,
     /// When [`ScriptOptions::progress`] was last called.
     last_progress: Option<Instant>,
 }
@@ -1189,10 +1284,18 @@ const INPUT_SCRIPT_BUDGET: Duration = Duration::from_secs(5);
 /// embedder, which then paints and handles input before polling again
 /// (Chrome runs one task at a time and renders between them).
 const LIVE_TIMER_SLICE: Duration = Duration::from_millis(50);
+/// The longest a live task waits in place for its next timer
+/// (`wait_for_next_timer`): HTML's 4 ms nesting clamp, with room to spare.
+const WAIT_IN_PLACE: Duration = Duration::from_millis(8);
 
 impl Runner {
     /// Switches to the wall clock for timers (after load).
     fn go_live(&mut self) {
+        self.handed_over = true;
+        if self.early {
+            self.host.borrow_mut().live = true;
+            return; // on the wall clock from its start
+        }
         let now = match self.eval_hook("__vnow()") {
             HostValue::Number(v) => v,
             _ => self.opts.virtual_time_ms,
@@ -1241,17 +1344,21 @@ impl Runner {
         self.run_arrived_scripts();
         self.run_imports();
         self.run_timers_until(self.live_now());
+        self.fire_due_load(); // last: a timer may have inserted a script
         self.update_transitions();
         let ctx = self.host.borrow().ctx;
+        // The next turn: now for mail; else the next timer, and no later
+        // than NET_POLL while a response or script is on its way (a timer
+        // due sooner is not held back for the network).
         let wake_in = if mail::has_mail(ctx) {
             Some(Duration::ZERO)
-        } else if self.host.borrow().net_busy() || !self.loading.is_empty() {
-            Some(NET_POLL)
         } else {
-            match self.eval_hook("__nextDue()") {
+            let timer = match self.eval_hook("__nextDue()") {
                 HostValue::Number(due) => Some(Duration::from_secs_f64(((due - self.live_now()) / 1000.0).max(0.0))),
                 _ => None,
-            }
+            };
+            let net = (self.host.borrow().net_busy() || !self.loading.is_empty()).then_some(NET_POLL);
+            [timer, net].into_iter().flatten().min()
         };
         let workers_wake = self.host.borrow().workers.iter().filter_map(worker::WorkerHandle::wake).min();
         let style_wake = self.host.borrow().style_check_wake();
@@ -1331,13 +1438,81 @@ impl Runner {
         self.drain_pending();
     }
 
+    /// Runs the inserted scripts that have arrived: each as it comes, but
+    /// those with `async = false` in the order they were inserted.
     fn run_arrived_scripts(&mut self) {
-        while let Some(i) = self.loading.iter().position(|(_, h)| h.is_finished()) {
-            let (n, handle) = self.loading.remove(i);
-            if let Ok(source) = handle.join() {
-                self.execute(n, source);
+        loop {
+            let first_ordered = self.loading.iter().position(|l| l.ordered);
+            let ready = self.loading.iter().enumerate().position(|(i, l)| l.fetch.is_finished() && (!l.ordered || first_ordered == Some(i)));
+            let Some(i) = ready else { return };
+            let l = self.loading.remove(i);
+            if let Ok(source) = l.fetch.join() {
+                self.execute(l.node, source);
                 self.drain_pending();
             }
+        }
+    }
+
+    /// Fires `load` in an early load once the embedder has its images and
+    /// the scripts on their way have run (HTML §8.4: they delay it).
+    fn fire_due_load(&mut self) {
+        if self.load_due && self.loading.is_empty() {
+            self.load_due = false;
+            if self.opts.echo_console {
+                let at = self.live_clock.map_or(0, |(t, _)| t.elapsed().as_millis());
+                eprintln!("[js] load fired {at} ms after the load began");
+            }
+            self.eval_hook("__fire('load')");
+        }
+    }
+
+    /// Waits for a script the parser needs now. `async` and inserted
+    /// scripts that arrive meanwhile run, and timers come due, as in Chrome.
+    fn wait_for(&mut self, fetched: Fetched, prefetched: &mut Prefetched) -> Source {
+        let t = Instant::now();
+        while !fetched.is_here() {
+            self.run_async(prefetched);
+            self.run_arrived_scripts();
+            self.eval_hook(&format!("__setNow({})", self.live_now()));
+            self.run_timers_until(self.live_now());
+            self.progress();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let source = match fetched {
+            Fetched::Here(s) => s,
+            Fetched::Coming(h) => h.join().unwrap_or(Source::Inline(String::new())),
+        };
+        self.report.fetch_time += t.elapsed();
+        source
+    }
+
+    /// Whether the `async` script `n` can run without waiting for it.
+    fn async_is_here(&self, n: NodeId, prefetched: &Prefetched) -> bool {
+        let h = self.host.borrow();
+        match script_source(&h.doc, n, h.base.as_ref()) {
+            Some(Ok(url)) if script_kind(&h.doc, n) == ScriptKind::Classic => {
+                prefetched.get(url.as_str()).and_then(std::collections::VecDeque::front).is_none_or(Fetched::is_here)
+            }
+            _ => true,
+        }
+    }
+
+    /// Leaves the parser's `async` scripts still on their way to run when
+    /// they arrive, while the page is in use.
+    fn release_async(&mut self, prefetched: &mut Prefetched) {
+        let coming = std::mem::take(&mut self.host.borrow_mut().parser_async);
+        for n in coming {
+            let url = {
+                let h = self.host.borrow();
+                script_source(&h.doc, n, h.base.as_ref())
+            };
+            let Some(Ok(url)) = url else { continue };
+            let fetch = match prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front) {
+                Some(Fetched::Coming(h)) => h,
+                Some(Fetched::Here(s)) => std::thread::spawn(move || s),
+                None => fetch_external(url),
+            };
+            self.loading.push(LoadingScript { node: n, fetch, ordered: false });
         }
     }
 
@@ -1386,6 +1561,10 @@ impl Runner {
                 self.devtools(message);
                 return true;
             }
+            UserInput::WindowLoad => {
+                self.load_due = true; // fired at the end of this task
+                return true;
+            }
             UserInput::FrameLoaded { target } => {
                 self.eval_hook(&format!("__scriptDone({}, true)", target.index()));
                 return true;
@@ -1414,7 +1593,7 @@ impl Runner {
     /// between tasks, never inside one.
     fn progress(&mut self) {
         let Some(Progress(f)) = self.opts.progress.clone() else { return };
-        if self.live_clock.is_some() || self.last_progress.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+        if self.handed_over || self.last_progress.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
             return;
         }
         let snapshot = {
@@ -1551,8 +1730,9 @@ impl Runner {
                 self.run_parser_blocking(p, prefetched);
                 waited = true;
             }
-            if waited {
+            if waited || self.early {
                 self.run_async(prefetched);
+                self.run_arrived_scripts();
             }
             self.progress();
         }
@@ -1622,6 +1802,10 @@ impl Runner {
             if self.out_of_time() {
                 break;
             }
+            if self.early && !self.async_is_here(n, prefetched) {
+                self.host.borrow_mut().parser_async.push(n);
+                continue;
+            }
             let source = self.parser_source(n, prefetched);
             self.execute(n, source);
             self.drain_pending();
@@ -1641,17 +1825,24 @@ impl Runner {
         match found {
             Err(text) => Source::Inline(text),
             Ok(Err(())) => Source::BadSrc,
-            Ok(Ok(url)) => prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front).unwrap_or_else(|| {
-                let t = Instant::now();
-                let r = fetch(&url);
-                self.report.fetch_time += t.elapsed();
-                Source::External(url, r)
-            }),
+            Ok(Ok(url)) => match prefetched.get_mut(url.as_str()).and_then(std::collections::VecDeque::pop_front) {
+                Some(fetched) => self.wait_for(fetched, prefetched),
+                None if self.early => self.wait_for(Fetched::Coming(fetch_external(url)), prefetched),
+                None => {
+                    let t = Instant::now();
+                    let r = fetch(&url);
+                    self.report.fetch_time += t.elapsed();
+                    Source::External(url, r)
+                }
+            },
         }
     }
 
     /// Runs one script element's source.
     fn execute(&mut self, n: NodeId, source: Source) {
+        if self.early && !self.handed_over {
+            self.eval_hook(&format!("__setNow({})", self.live_now()));
+        }
         let kind = script_kind(&self.host.borrow().doc, n);
         if kind == ScriptKind::ImportMap {
             self.register_import_map(n);
@@ -1833,8 +2024,8 @@ impl Runner {
                     match found {
                         Some(Err(())) => self.execute(n, Source::BadSrc),
                         Some(Ok(url)) => {
-                            let u = url.clone();
-                            self.loading.push((n, std::thread::spawn(move || Source::External(url, fetch(&u)))));
+                            let ordered = self.host.borrow().ordered_scripts.contains(&n);
+                            self.loading.push(LoadingScript { node: n, fetch: fetch_external(url), ordered });
                         }
                         None => {
                             let text = self.host.borrow().doc.text_content(n);
@@ -1961,6 +2152,31 @@ impl Runner {
         }
     }
 
+    /// Live: when the next task is an ordinary timer due within
+    /// [`WAIT_IN_PLACE`] and the slice has room, waits for it here
+    /// (true) rather than handing the document back: a round trip to the
+    /// window costs a layout of the whole page, and a chain of short
+    /// timers paid one per timer. Not when an animation frame is due
+    /// first (a render comes before it); mail arriving ends the wait.
+    /// Responses are polled by a timer of their own, so arrive meanwhile.
+    fn wait_for_next_timer(&mut self, started: Instant) -> bool {
+        let HostValue::Number(due) = self.eval_hook("__nextDue(true)") else { return false };
+        let gap = due - self.live_now();
+        let gap = Duration::from_secs_f64((gap / 1000.0).max(0.0));
+        if gap > WAIT_IN_PLACE || started.elapsed() + gap >= LIVE_TIMER_SLICE {
+            return false;
+        }
+        let ctx = self.host.borrow().ctx;
+        let end = Instant::now() + gap;
+        while Instant::now() < end {
+            if mail::has_mail(ctx) {
+                return true;
+            }
+            std::thread::sleep((end - Instant::now()).min(Duration::from_millis(1)));
+        }
+        true
+    }
+
     fn run_timers_until(&mut self, limit: f64) {
         let started = Instant::now();
         while self.report.timers_run < self.opts.max_timer_runs && !self.out_of_time() {
@@ -1983,6 +2199,9 @@ impl Runner {
             self.run_imports();
             let ran = self.eval_hook(&format!("__runNextTimer({limit})"));
             if ran != HostValue::Bool(true) {
+                if self.live_clock.is_some() && self.wait_for_next_timer(started) {
+                    continue;
+                }
                 return;
             }
             self.report.timers_run += 1;
@@ -3151,7 +3370,9 @@ document.getElementById('o').textContent = out.join(' | ');
         let t = Instant::now();
         let o = s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
         assert!(t.elapsed() < Duration::from_millis(300), "the click returned before the response: {:?}", t.elapsed());
-        assert_eq!(o.wake_in, Some(NET_POLL), "a request is in flight");
+        // A request in flight: polled again within NET_POLL (sooner when
+        // a timer is due first).
+        assert!(o.wake_in.is_some_and(|d| d <= NET_POLL), "a request is in flight: {:?}", o.wake_in);
         assert_eq!(doc.text_content(by_id(&doc, "out")), "-");
         // The embedder polls as asked; the timer fires on the wall clock and
         // the response is delivered when it arrives.
@@ -3169,6 +3390,29 @@ document.getElementById('o').textContent = out.join(' | ');
             }
         }
         assert_eq!(seen, ["-", "-+", "late"]);
+    }
+
+    /// A timer due sooner than NET_POLL is not held back by a request in
+    /// flight: Facebook always has one open, and every task waited 16 ms.
+    #[test]
+    fn a_request_in_flight_does_not_delay_a_sooner_timer() {
+        let base = serve(1);
+        let mut doc = chrominos_html::parse_with_scripting(
+            "<button id=b>go</button><script>
+               document.getElementById('b').onclick = () => {
+                 fetch('/slow').then((r) => r.text());
+                 setTimeout(() => {}, 12);
+               };
+             </script>",
+            true,
+        );
+        // Live, as in the window: a timer within WAIT_IN_PLACE would be waited
+        // for inside the task, so this one is due after that, before NET_POLL.
+        let (_, s) = start_session(&mut doc, Some(&Url::parse(&base).unwrap()), &ScriptOptions { early: true, ..ScriptOptions::default() });
+        let s = s.unwrap();
+        let b = by_id(&doc, "b");
+        let o = s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
+        assert!(o.wake_in.is_some_and(|d| d <= Duration::from_millis(12)), "the timer is due in 12 ms: {:?}", o.wake_in);
     }
 
     /// A worker gets the limits of the context that starts it: in the

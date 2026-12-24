@@ -339,4 +339,13 @@ const CASES = [
   "(() => { const d = new TextDecoder('utf-16le'); const parts = [[0x3d], [0xd8, 0x00], [0xde, 0x41], [0x00]].map((b) => d.decode(new Uint8Array(b), {stream: true})); return parts.map((p) => p.length).join() + '/' + parts.join('').codePointAt(0).toString(16) + '/' + d.decode(new Uint8Array([0x3d]), {stream: true}).length + '/' + [...d.decode()].map((c) => c.codePointAt(0).toString(16)).join(' '); })()",
   "(() => { try { new TextDecoder('utf-16le', {fatal: true}).decode(new Uint8Array([0x00, 0xdc])); return 'no'; } catch (e) { return e.name; } })()",
   "inWorker(\"new TextDecoder('utf-16le').encoding + ' ' + new TextDecoder('utf-16le').decode(new Uint8Array([0x68, 0, 0x69, 0]))\")",
+  // ---- Only timers are clamped (HTML §8.6 step 5): messages and posted
+  // tasks are not, however deep the chain. React yields every 5 ms and
+  // goes on in a MessageChannel task; a clamp made each slice wait 4 ms.
+  // A 30-deep setTimeout(0) chain is clamped from its fifth level, so
+  // takes 100 ms or more; 50 messages or posted tasks end well before.
+  "new Promise((done) => { const ch = new MessageChannel(); let n = 0, depth = 0; const t0 = performance.now(); ch.port1.onmessage = () => { if (++n < 50) ch.port2.postMessage(0); }; ch.port2.postMessage(0); const nest = () => { if (++depth < 30) setTimeout(nest, 0); else done([n, performance.now() - t0 >= 90].join(' ')); }; setTimeout(nest, 0); })",
+  "new Promise((done) => { let n = 0, depth = 0; const step = () => { if (++n < 50) scheduler.postTask(step); }; scheduler.postTask(step); const nest = () => { if (++depth < 30) setTimeout(nest, 0); else done(n); }; setTimeout(nest, 0); })",
+  // A message chain started from deep in a timer chain is not clamped.
+  "new Promise((done) => { let depth = 0; const nest = () => { if (++depth < 10) { setTimeout(nest, 0); return; } const ch = new MessageChannel(); let n = 0, d2 = 0; ch.port1.onmessage = () => { if (++n < 50) ch.port2.postMessage(0); }; ch.port2.postMessage(0); const more = () => { if (++d2 < 30) setTimeout(more, 0); else done(n); }; setTimeout(more, 0); }; setTimeout(nest, 0); })",
 ];

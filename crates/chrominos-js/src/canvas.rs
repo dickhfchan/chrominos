@@ -599,6 +599,11 @@ fn parse_color(s: &str) -> Option<[f32; 4]> {
 }
 
 impl Canvases {
+    /// The natural size of `<img>` `node`'s decoded image, if it has one.
+    pub(crate) fn natural(&self, node: usize) -> Option<(f32, f32)> {
+        self.images.get(&node).map(|d| d.natural)
+    }
+
     /// Whether some bitmap changed since the last [`Canvases::flush`].
     pub(crate) fn has_changes(&self) -> bool {
         !self.dirty.is_empty() || !self.dirty_images.is_empty() || self.gl.values().any(|c| c.borrow().needs_present()) || self.webgpu.as_ref().is_some_and(chrominos_webgpu::Session::has_frames)

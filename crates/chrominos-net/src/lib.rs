@@ -496,7 +496,21 @@ fn fetch_http_once(url: &Url, post: Option<&str>, priority: Priority, nav: Optio
     // A top-level navigation's response may be a download, decided at its
     // headers (ADR-0043).
     let (open, _permit) = if nav.is_some_and(|n| !n.frame) { download::divert(final_url.clone(), open, permit)? } else { (open, permit) };
+    let reading = std::time::Instant::now();
     let resp = open.read_all()?;
+    if transport::net_log() && nav.is_some() && resp.body.len() > 256 * 1024 {
+        // When a page's body came in, from its headers on: what parsing
+        // as it arrives would gain (the path only: queries carry tokens).
+        eprintln!(
+            "[net] document body {}B: first {}B after {} ms, whole after {} ms: {}{}",
+            resp.body.len(),
+            resp.first_chunk.0,
+            resp.first_chunk.1.as_millis(),
+            reading.elapsed().as_millis(),
+            final_url.host_str().unwrap_or(""),
+            final_url.path()
+        );
+    }
     let content_type = resp.header("content-type");
     let charset = content_type.and_then(encoding::charset_param);
     let mime_type = content_type

@@ -448,6 +448,14 @@ impl PageLayout for Laid {
         }
         .resolve(node)
     }
+
+    fn sized_by_image(&self, _doc: &Document, node: NodeId) -> bool {
+        use chrominos_style::LengthPercentageAuto::Px;
+        // Not styled (outside the document, or made since): unsure. A
+        // percentage may resolve against a box sized by its content, and
+        // `auto` and the content keywords take the image's size.
+        self.styles.get(node).is_none_or(|s| !(matches!(s.width, Px(_)) && matches!(s.height, Px(_)) && s.width_keyword.is_none()))
+    }
 }
 
 /// `scrollWidth`/`scrollHeight`: the padding box, or the content

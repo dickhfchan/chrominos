@@ -6,18 +6,30 @@
 //! Without a limit, a page's preloads (dozens of requests to one CDN) slow
 //! each other down until the stylesheets the first paint needs arrive last.
 //!
-//! Images are "delayable" as in Chrome's `ResourceScheduler`: at most
+//! Images, and scripts the parser does not stop for, are "delayable" as in Chrome's `ResourceScheduler`: at most
 //! [`MAX_DELAYABLE`] run at once over all hosts, and only
 //! [`MAX_DELAYABLE_WHILE_BLOCKING`] while stylesheets or scripts are still
 //! loading or waiting. On a slow link Taobao's home page preloads about 150
 //! product images at once, and its 400 KB navigation script, which the page
 //! waits for, took 9 s instead of 2 s.
+//!
+//! That holds for HTTP/1.1 only. A host that multiplexes is told each
+//! request's urgency in its `priority` header and orders the responses
+//! itself, so its images are neither held back nor counted, as in Chrome.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Concurrent requests per host (Chrome's `kDefaultMaxSocketsPerGroup`).
 pub(crate) const PER_HOST: usize = 6;
+/// Concurrent requests to a host that has answered over HTTP/2 or HTTP/3.
+/// Chrome's socket-pool limit is for HTTP/1.1 connections; on a
+/// multiplexed connection requests are streams, bounded by the server's
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` (100 is the usual value, RFC 9113
+/// §6.5.2 recommends at least that). Holding such a host to six starves
+/// it: Facebook keeps several streaming responses open for minutes, and
+/// the feed's further requests waited behind them forever.
+pub(crate) const PER_MULTIPLEXED_HOST: usize = 100;
 /// Images in flight over all hosts (Chrome's
 /// `kDefaultMaxNumDelayableRequestsPerClient`).
 pub(crate) const MAX_DELAYABLE: usize = 10;
@@ -33,13 +45,15 @@ pub enum Priority {
     High,
     /// Scripts and fonts found by the preload scanner.
     Medium,
-    /// Images.
+    /// Images, and `async` and `defer` scripts.
     Low,
 }
 
 #[derive(Default)]
 struct Host {
     active: usize,
+    /// The host has answered over HTTP/2 or HTTP/3.
+    multiplexed: bool,
     /// Waiting tickets: (priority, arrival order).
     queue: BTreeSet<(Priority, u64)>,
 }
@@ -67,6 +81,8 @@ fn limiter() -> &'static (Mutex<State>, Condvar) {
 pub(crate) struct Permit {
     host: String,
     priority: Priority,
+    /// Counted among the delayable requests running.
+    delayable: bool,
 }
 
 impl Drop for Permit {
@@ -76,12 +92,12 @@ impl Drop for Permit {
         if is_blocking(self.priority) {
             st.blocking -= 1;
         }
-        if self.priority == Priority::Low {
+        if self.delayable {
             st.delayable -= 1;
         }
         if let Some(h) = st.hosts.get_mut(&self.host) {
             h.active -= 1;
-            if h.active == 0 && h.queue.is_empty() {
+            if h.active == 0 && h.queue.is_empty() && !h.multiplexed {
                 st.hosts.remove(&self.host);
             }
         }
@@ -101,18 +117,41 @@ pub(crate) fn acquire(host: &str, priority: Priority) -> Permit {
     }
     loop {
         let delayable_cap = if st.blocking > 0 { MAX_DELAYABLE_WHILE_BLOCKING } else { MAX_DELAYABLE };
-        let room = priority != Priority::Low || st.delayable < delayable_cap;
+        let has_room = st.delayable < delayable_cap;
         let h = st.hosts.get_mut(host).expect("present while queued");
-        if room && h.active < PER_HOST && h.queue.first() == Some(&ticket) {
+        let delayable = priority == Priority::Low && !h.multiplexed;
+        let room = !delayable || has_room;
+        let cap = if h.multiplexed { PER_MULTIPLEXED_HOST } else { PER_HOST };
+        if room && h.active < cap && h.queue.first() == Some(&ticket) {
             h.queue.remove(&ticket);
             h.active += 1;
-            if priority == Priority::Low {
+            if delayable {
                 st.delayable += 1;
             }
-            return Permit { host: host.to_owned(), priority };
+            return Permit { host: host.to_owned(), priority, delayable };
         }
         st = cvar.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
+}
+
+/// Notes that `host` answered over a multiplexed protocol (HTTP/2 or
+/// HTTP/3): from now on its requests are streams of one connection, not
+/// connections of a pool, and are no longer held to [`PER_HOST`].
+pub(crate) fn mark_multiplexed(host: &str) {
+    let (lock, cvar) = limiter();
+    let mut st = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let h = st.hosts.entry(host.to_owned()).or_default();
+    if !h.multiplexed {
+        h.multiplexed = true;
+        cvar.notify_all();
+    }
+}
+
+/// Whether `host` has answered over HTTP/2 or HTTP/3.
+#[cfg(test)]
+pub(crate) fn is_multiplexed(host: &str) -> bool {
+    let (lock, _) = limiter();
+    lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hosts.get(host).is_some_and(|h| h.multiplexed)
 }
 
 #[cfg(test)]
@@ -178,5 +217,41 @@ mod tests {
         // With nothing blocking, up to 10 run at once.
         let more: Vec<Permit> = (0..7).map(|i| acquire(&format!("more{i}.limit.test"), Priority::Low)).collect();
         assert_eq!(more.len() + images.len(), 9);
+    }
+
+    /// Images to a host that multiplexes start at once, whatever else is
+    /// loading, and take no room from an HTTP/1.1 host's images.
+    #[test]
+    fn a_multiplexed_hosts_images_are_not_delayed() {
+        let _turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = "h2-images.limit.test";
+        assert!(!is_multiplexed(host));
+        mark_multiplexed(host);
+        assert!(is_multiplexed(host));
+        let script = acquire(host, Priority::Medium);
+        let images: Vec<Permit> = (0..30).map(|_| acquire(host, Priority::Low)).collect();
+        let others: Vec<Permit> = (0..2).map(|_| acquire("h1-images.limit.test", Priority::Low)).collect();
+        drop((script, images, others));
+        assert_eq!(limiter().0.lock().unwrap().delayable, 0);
+    }
+
+    #[test]
+    fn a_multiplexed_host_runs_more_than_six_at_once() {
+        let _turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let host = "h2.limit.test";
+        let held: Vec<Permit> = (0..PER_HOST).map(|_| acquire(host, Priority::High)).collect();
+        // The seventh waits while the host is taken for HTTP/1.1 …
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let p = acquire("h2.limit.test", Priority::High);
+            tx.send(()).unwrap();
+            p
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "a seventh request ran on an HTTP/1.1 host");
+        // … and starts once the host is known to multiplex.
+        mark_multiplexed(host);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "a multiplexed host held to six");
+        let more: Vec<Permit> = (0..20).map(|_| acquire(host, Priority::High)).collect();
+        drop((held, more, waiter.join().unwrap()));
     }
 }

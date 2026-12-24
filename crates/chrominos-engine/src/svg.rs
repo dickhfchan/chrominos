@@ -15,6 +15,9 @@
 //!   (`display: none` subtrees) are left out.
 //! * Elements referenced from outside the subtree (`<use href="#icon">`
 //!   sprites, `url(#gradient)`) are copied into a `<defs>`.
+//! * `<image>` elements' remote `href`s are replaced by `data:` URLs of the
+//!   images once loaded (`images`): resvg reads only `data:` URLs and
+//!   files. Facebook draws avatars this way, masked into circles.
 
 use chrominos_css::properties::SvgPaint;
 use chrominos_dom::{Document, NodeData, NodeId};
@@ -24,10 +27,19 @@ use std::fmt::Write as _;
 
 /// The standalone SVG document for the outer `<svg>` element `node`, with a
 /// `width`×`height` viewport.
-pub(crate) fn serialize(doc: &Document, styles: &StyleMap, node: NodeId, width: f32, height: f32) -> String {
+/// `images` gives a loaded image's `data:` URL for an `<image>`'s `href`.
+pub(crate) fn serialize(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    width: f32,
+    height: f32,
+    images: &mut dyn FnMut(&str) -> Option<String>,
+) -> String {
     let mut w = Writer {
         doc,
         styles,
+        images,
         out: String::new(),
         ids: HashSet::new(),
         refs: Vec::new(),
@@ -75,6 +87,7 @@ fn find_id(doc: &Document, id: &str) -> Option<NodeId> {
 struct Writer<'a> {
     doc: &'a Document,
     styles: &'a StyleMap,
+    images: &'a mut dyn FnMut(&str) -> Option<String>,
     out: String,
     /// Ids defined in what was written.
     ids: HashSet<String>,
@@ -140,6 +153,15 @@ impl Writer<'_> {
                 self.refs.push(id.to_owned());
             }
             self.collect_url_refs(&a.value);
+            if name == "image"
+                && matches!(an, "href" | "xlink:href")
+                && !a.value.trim().starts_with('#')
+                && !a.value.trim().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                && let Some(data) = (self.images)(a.value.trim())
+            {
+                let _ = write!(self.out, " {an}=\"{}\"", escape(&data));
+                continue;
+            }
             let _ = write!(self.out, " {an}=\"{}\"", escape(&a.value));
         }
         if let Some((w, h)) = viewport {

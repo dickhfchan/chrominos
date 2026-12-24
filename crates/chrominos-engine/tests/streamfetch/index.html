@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<title>start</title>
+<pre id=out></pre>
+<script>
+// A response read as it arrives, as Facebook's feed reads its streamed
+// GraphQL parts: JSON objects separated by CRLF, one of them split
+// across pieces in the middle of a two-byte character.
+const out = [];
+const say = (s) => out.push(s);
+const parse = (parts) => parts.map((p) => { try { const o = JSON.parse(p); return o.n + o.s; } catch (e) { return 'bad:' + e.name; } }).join(' ');
+const split = (text) => text.split('\r\n').filter((p) => p !== '');
+async function reader() {
+  const r = await fetch('/stream', { method: 'POST', body: 'q=1' });
+  say('reader status ' + r.status + ' ' + r.headers.get('content-type') + ' ' + r.bodyUsed);
+  const rd = r.body.getReader();
+  const dec = new TextDecoder();
+  const types = new Set();
+  let buf = '', parts = [], total = 0, reads = 0;
+  for (;;) {
+    const { value, done } = await rd.read();
+    if (done) { say('reader done ' + (value === undefined)); break; }
+    reads++;
+    types.add(Object.prototype.toString.call(value));
+    total += value.byteLength;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\r\n')) >= 0) { parts.push(buf.slice(0, i)); buf = buf.slice(i + 2); }
+  }
+  buf += dec.decode();
+  if (buf) parts.push(buf);
+  say('reader chunks ' + [...types].join() + ' bytes ' + total + ' more than one read ' + (reads > 1) + ' used ' + r.bodyUsed);
+  say('reader parts ' + parts.length + ' ' + parse(parts));
+}
+async function text() {
+  const r = await fetch('/stream');
+  const t = await r.text();
+  say('text ' + t.length + ' ' + parse(split(t)));
+}
+async function iterate() {
+  const r = await fetch('/stream');
+  if (typeof r.body[Symbol.asyncIterator] !== 'function') { say('iterate none'); return; }
+  const dec = new TextDecoder();
+  let t = '';
+  for await (const c of r.body) t += dec.decode(c, { stream: true });
+  t += dec.decode();
+  say('iterate ' + parse(split(t)));
+}
+async function decoderStream() {
+  if (typeof TextDecoderStream !== 'function') { say('decoderStream none'); return; }
+  const r = await fetch('/stream');
+  const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let t = '';
+  for (;;) { const { value, done } = await rd.read(); if (done) break; t += value; }
+  say('decoderStream ' + parse(split(t)));
+}
+function xhr() {
+  return new Promise((done) => {
+    const x = new XMLHttpRequest();
+    let progressed = false, partial = false;
+    x.open('POST', '/stream');
+    x.onprogress = () => { progressed = true; if (x.responseText.length > 0) partial = true; };
+    x.onload = () => { say('xhr ' + x.status + ' progress ' + progressed + ' partial ' + partial + ' ' + parse(split(x.responseText))); done(); };
+    x.onerror = () => { say('xhr error'); done(); };
+    x.send('q=2');
+  });
+}
+(async () => {
+  for (const f of [reader, text, iterate, decoderStream, xhr]) {
+    try { await f(); } catch (e) { say(f.name + ' threw ' + e.name + ': ' + e.message); }
+  }
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+})();
+</script>

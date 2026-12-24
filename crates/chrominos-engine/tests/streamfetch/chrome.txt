@@ -1,0 +1,8 @@
+reader status 200 application/json; charset=utf-8 false
+reader done true
+reader chunks [object Uint8Array] bytes 69 more than one read true used true
+reader parts 4 1a 2é 3z 4€
+text 66 1a 2é 3z 4€
+iterate 1a 2é 3z 4€
+decoderStream 1a 2é 3z 4€
+xhr 200 progress true partial true 1a 2é 3z 4€

@@ -76,6 +76,7 @@ pub use find::FindResult;
 mod fonts;
 mod forms;
 mod frames;
+mod late;
 mod media;
 mod pointer;
 mod preload;
@@ -288,6 +289,11 @@ pub struct Page {
     user_edited: Vec<NodeId>,
     /// The page's live script context (user input reaches its listeners).
     script: Option<chrominos_js::ScriptSession>,
+    /// Images, posters and fonts still on their way to a page shown
+    /// before they arrived (NFR-PERF-27).
+    late: Option<late::Late>,
+    /// The window's `load` waits for `late` (an early page).
+    window_load_pending: bool,
     /// When the scripts next need [`Page::poll_scripts`].
     script_wake: Option<Instant>,
     /// The script task under way in the window (NFR-PERF-12): the script
@@ -441,7 +447,7 @@ impl Page {
                 let _ = tx.send(d);
             }))
         });
-        let script::Ran { session, navigation: load_navigation, messages, scrolls } = std::thread::scope(|scope| {
+        let script::Ran { session, navigation: load_navigation, messages, scrolls, early } = std::thread::scope(|scope| {
             if has_scripts {
                 let _ = snapshots.send(document.clone());
                 let (base, memo, done) = (base_url.clone(), &memo, &scripts_done);
@@ -485,16 +491,28 @@ impl Page {
         // Stylesheets and images do not depend on each other: fetch both
         // at once. Web fonts need the stylesheets, so they load while
         // images do.
-        let (stylesheets, web_fonts, images) = std::thread::scope(|scope| {
-            let images = scope.spawn(|| {
-                let mut images = load_images(&document, base_url.as_ref(), &shared.decoded());
-                images.posters = media::load_posters(&document, base_url.as_ref());
-                images
-            });
+        //
+        // A page handed over early waits for its stylesheets only, as
+        // Chrome's rendering does: images, posters and fonts still on
+        // their way are put in as they arrive (NFR-PERF-27).
+        let mut late = None;
+        let (stylesheets, web_fonts, images) = if early {
             let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
-            let web_fonts = fonts::load_web_fonts(&sheets, &env, &document);
-            (sheets, web_fonts, images.join().unwrap_or_default())
-        });
+            let images = arrived_images(&document, base_url.as_ref(), &shared.decoded());
+            late = Some(late::Late::start(&document, base_url.as_ref(), &images, &sheets, env));
+            (sheets, WebFonts::new(), images)
+        } else {
+            std::thread::scope(|scope| {
+                let images = scope.spawn(|| {
+                    let mut images = load_images(&document, base_url.as_ref(), &shared.decoded());
+                    images.posters = media::load_posters(&document, base_url.as_ref());
+                    images
+                });
+                let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
+                let web_fonts = fonts::load_web_fonts(&sheets, &env, &document);
+                (sheets, web_fonts, images.join().unwrap_or_default())
+            })
+        };
         frames::trace(|| format!("load phase: subresources done after {} ms: {}", t0.elapsed().as_millis(), short()));
         let mut page = Self::assemble(document, base_url, viewport, Subresources { stylesheets, web_fonts, images, parse }, session, media);
         page.load_navigation = match load_navigation {
@@ -511,6 +529,9 @@ impl Page {
             },
             None => None,
         };
+        page.late = late;
+        page.take_fonts_at_hand();
+        page.window_load_pending = early && page.script.is_some();
         page.outbox = messages;
         page.script_layout = page.script.is_some().then_some(shared);
         page.sheet_memo = memo
@@ -585,6 +606,8 @@ impl Page {
             scroll_request: None,
             deferred_move: None,
             task_check: Instant::now(),
+            late: None,
+            window_load_pending: false,
             script,
         }
     }
@@ -648,7 +671,8 @@ impl Page {
         let (styles, layout, timings) = style_and_layout(&self.document, &ctx, &lctx, &mut self.container_sizes, &mut self.style_cache);
         (self.styles, self.layout) = (styles, layout);
         (self.timings.style, self.timings.layout) = timings;
-        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref());
+        let base = doc_base(&self.document, self.url.as_ref());
+        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref(), base.as_ref(), !script::interactive_loads());
         self.images.request_css(self.layout.root.as_ref(), self.url.as_ref(), !script::interactive_loads());
 
         // Keep scroll offsets within the new scroll ranges.
@@ -689,6 +713,18 @@ impl Page {
     }
 
     /// Rebuilds the display list (after a scroll offset change).
+    /// Draws again the inline SVGs whose `<image>` files arrived; `true`
+    /// if any did (and the page was repainted).
+    pub(crate) fn take_svg_images(&mut self) -> bool {
+        if !self.images.take_svg_images() {
+            return false;
+        }
+        let base = doc_base(&self.document, self.url.as_ref());
+        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref(), base.as_ref(), false);
+        self.repaint();
+        true
+    }
+
     fn repaint(&mut self) {
         let t = Instant::now();
         self.images.sync_canvases(&self.document);
@@ -2004,6 +2040,52 @@ struct Images {
     css_requested: std::collections::HashSet<Arc<str>>,
     /// Images decoded by loader threads, not yet in `css`.
     css_inbox: CssInbox,
+    /// Images of inline SVG `<image>` elements by absolute URL, as the
+    /// `data:` URLs written for resvg (`None`: loading, or failed).
+    svg_images: HashMap<String, Option<String>>,
+    /// SVG images fetched by loader threads, not yet in `svg_images`.
+    svg_inbox: SvgInbox,
+}
+
+/// Where loader threads leave inline SVG `<image>` files, as `data:` URLs
+/// by absolute URL (`None`: failed).
+type SvgInbox = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+/// Fetches an inline SVG `<image>`'s file as a `data:` URL, if it is an
+/// image (FR-LAYOUT-15).
+fn load_svg_image(url: &Url) -> Option<String> {
+    let res = chrominos_net::fetch(url).ok().filter(|r| (200..300).contains(&r.status))?;
+    let mime = if res.mime_type.starts_with("image/") {
+        res.mime_type.split(';').next().unwrap_or("image/png").trim().to_owned()
+    } else {
+        // Sniffed (servers often send `application/octet-stream`).
+        let b = &res.body;
+        if b.starts_with(b"\x89PNG") {
+            "image/png".to_owned()
+        } else if b.starts_with(&[0xff, 0xd8]) {
+            "image/jpeg".to_owned()
+        } else if b.starts_with(b"GIF8") {
+            "image/gif".to_owned()
+        } else if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP".as_slice()) {
+            "image/webp".to_owned()
+        } else {
+            return None;
+        }
+    };
+    Some(format!("data:{mime};base64,{}", base64(&res.body)))
+}
+
+/// Standard base64 (RFC 4648 §4).
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= c.len() { char::from(A[(n >> (18 - 6 * i)) as usize & 63]) } else { '=' });
+        }
+    }
+    out
 }
 
 /// Where loader threads leave decoded CSS images (`None`: failed).
@@ -2084,6 +2166,15 @@ impl Images {
         }
     }
 
+    /// Moves fetched SVG `<image>` files into place; `true` if any arrived
+    /// (the inline SVGs are then to be drawn again).
+    fn take_svg_images(&mut self) -> bool {
+        let arrived = std::mem::take(&mut *self.svg_inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let any = arrived.iter().any(|(_, d)| d.is_some());
+        self.svg_images.extend(arrived);
+        any
+    }
+
     /// Moves decoded CSS images into place; `true` if any arrived.
     fn take_css(&mut self) -> bool {
         let arrived = std::mem::take(&mut *self.css_inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -2099,7 +2190,9 @@ impl Images {
 
     /// Renders each outer `<svg>` in the layout at its content box's size
     /// (FR-LAYOUT-15); unchanged ones keep their bitmap.
-    fn sync_svgs(&mut self, doc: &Document, styles: &chrominos_style::StyleMap, root: Option<&BoxFragment>) {
+    /// `<image>` files are fetched as needed (waited for with `wait`,
+    /// else drawn when [`Images::take_svg_images`] has them).
+    fn sync_svgs(&mut self, doc: &Document, styles: &chrominos_style::StyleMap, root: Option<&BoxFragment>, base: Option<&Url>, wait: bool) {
         fn walk<'f>(f: &'f BoxFragment, doc: &Document, out: &mut Vec<&'f BoxFragment>) {
             if let (Some(n), Some(_)) = (f.node, f.replaced_content)
                 && doc.node(n).as_element().is_some_and(|e| e.local_name == "svg")
@@ -2126,8 +2219,34 @@ impl Images {
                 self.bitmaps.remove(&node);
                 continue;
             }
+            let (known, inbox) = (&mut self.svg_images, &self.svg_inbox);
+            let mut image = |href: &str| -> Option<String> {
+                let url = match base {
+                    Some(b) => b.join(href).ok()?,
+                    None => Url::parse(href).ok()?,
+                };
+                if !matches!(url.scheme(), "http" | "https" | "file") {
+                    return None;
+                }
+                let key = url.to_string();
+                if let Some(have) = known.get(&key) {
+                    return have.clone();
+                }
+                if wait {
+                    let data = load_svg_image(&url);
+                    known.insert(key, data.clone());
+                    return data;
+                }
+                known.insert(key.clone(), None);
+                let inbox = Arc::clone(inbox);
+                std::thread::spawn(move || {
+                    let data = load_svg_image(&url);
+                    inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, data));
+                });
+                None
+            };
             #[allow(clippy::cast_precision_loss)]
-            let src = svg::serialize(doc, styles, node, w as f32, h as f32);
+            let src = svg::serialize(doc, styles, node, w as f32, h as f32, &mut image);
             if self.svg_sources.get(&node).is_some_and(|(s, ow, oh)| *s == src && *ow == w && *oh == h) {
                 continue;
             }

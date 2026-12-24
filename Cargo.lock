@@ -676,7 +676,10 @@ dependencies = [
 name = "chrominos-net"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "encoding_rs",
+ "h2",
+ "http",
  "httpdate",
  "miniz_oxide 0.8.9",
  "reqwest",
@@ -3562,12 +3565,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c"
 dependencies = [
  "bytemuck",
+ "gif",
+ "image-webp",
  "log",
  "pico-args",
  "rgb",
  "svgtypes",
  "tiny-skia 0.12.0",
  "usvg",
+ "zune-jpeg",
 ]
 
 [[package]]

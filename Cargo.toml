@@ -62,12 +62,16 @@ skrifa = "0.50"
 serde_json = "1"
 softbuffer = "0.4"
 tiny-skia = "0.12"
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.50", default-features = false, features = ["raster-images"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 ttf-parser = { version = "0.25", features = ["gvar-alloc"] }
 unicode-linebreak = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "deflate", "zstd"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+# A local HTTP/2 server for chrominos-net's transport tests.
+h2 = "0.4"
+http = "1"
+bytes = "1"
 url = "2.5"
 encoding_rs = "0.8"
 getrandom = "0.2"

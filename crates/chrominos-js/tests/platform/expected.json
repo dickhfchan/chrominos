@@ -332,6 +332,9 @@
   "41 1f600|41 1f600|fffd 41|fffd 41|41 fffd|feff 41|fffe",
   "0,0,2,1/1f600/0/fffd",
   "TypeError",
-  "utf-16le hi"
+  "utf-16le hi",
+  "50 true",
+  50,
+  50
  ]
 }

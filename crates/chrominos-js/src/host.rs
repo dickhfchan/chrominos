@@ -77,6 +77,9 @@ pub(crate) struct Host {
     /// `defer` and `async` external scripts the parser has reached.
     pub(crate) parser_deferred: Vec<NodeId>,
     pub(crate) parser_async: Vec<NodeId>,
+    /// Scripts script made with `async = false` (no longer "force async"):
+    /// they run in the order they were inserted.
+    pub(crate) ordered_scripts: HashSet<NodeId>,
     /// The document's import map (ADR-0068).
     pub(crate) import_map: crate::modules::ImportMap,
     /// HTML's ignore-destructive-writes counter: while an external script
@@ -108,6 +111,12 @@ pub(crate) struct Host {
     /// With `CHROMINOS_LAYOUT_LOG`: the change that made the last layout
     /// stale, reported when script asks for the next one.
     invalidated_by: Option<String>,
+    /// `<img>` elements whose decoded image script changed since the last
+    /// layout, with the natural size that layout used (`None`: none). The
+    /// layout is stale only if one in the document now has another size
+    /// (see `lay_out`): an image that loads at the size its box already
+    /// had, or one outside the document, costs no layout.
+    img_changed: HashMap<NodeId, Option<(f32, f32)>>,
     /// Inline scripts inserted by script and not run yet (the prelude
     /// runs them at once; see `queue_scripts`).
     pub(crate) inline_ready: Vec<NodeId>,
@@ -234,7 +243,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ordered_scripts: HashSet::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, img_changed: HashMap::new(), inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -341,7 +350,33 @@ impl Host {
         self.laid_out.as_deref()
     }
 
+    /// Before `<img>` `v`'s decoded image changes: keeps the size the
+    /// current layout used for it (see `img_changed`).
+    fn note_image_change(&mut self, v: Option<&HostValue>) {
+        if let Some(n) = self.node(v) {
+            let used = self.canvas.natural(n.index());
+            self.img_changed.entry(n).or_insert(used);
+        }
+    }
+
+    /// Whether an `<img>` in the document has a decoded image of another
+    /// size than the current layout used, and a box that size changes.
+    fn images_resized(&mut self) -> bool {
+        let changed = std::mem::take(&mut self.img_changed);
+        let Some(layout) = self.laid_out.as_deref() else { return true };
+        changed.into_iter().any(|(n, used)| {
+            self.doc.is_connected(n) && self.canvas.natural(n.index()) != used && layout.sized_by_image(&self.doc, n)
+        })
+    }
+
     fn lay_out(&mut self) {
+        if self.laid_out.is_some() && !self.img_changed.is_empty() && self.images_resized() {
+            if layout_log() {
+                self.invalidated_by = Some("an image's new size".into());
+            }
+            self.laid_out = None;
+            self.style_stale = true;
+        }
         if self.laid_out.is_none()
             && let Some(provider) = self.layout.clone()
         {
@@ -351,6 +386,8 @@ impl Host {
             self.transition_starts.extend(laid.transition_starts());
             self.wants_transitions = laid.wants_transitions();
             self.laid_out = Some(laid);
+            // It used the images as they are now.
+            self.img_changed.clear();
             self.computed.clear();
             self.style_stale = false;
             // Unasked restyles take at most a quarter of the thread.
@@ -553,9 +590,6 @@ impl Host {
                 | "setTextContent"
                 | "setInnerHTML"
                 | "touch"
-                | "imgTake"
-                | "imgBytes"
-                | "imgDrop"
                 | "attachShadow"
                 | "ceDefined"
                 | "adoptSheets"
@@ -697,6 +731,17 @@ impl Host {
             "hasShadows" => HostValue::Bool(self.doc.has_shadow_trees()),
             // clock() → the page's time now in ms, or null on virtual time.
             "clock" => self.clock.map_or(HostValue::Null, |(at, v)| HostValue::Number(v + at.elapsed().as_secs_f64() * 1000.0)),
+            // scriptOrdered(script, ordered): `script.async` was set.
+            "scriptOrdered" => {
+                if let Some(n) = self.node(arg(0)) {
+                    if matches!(arg(1), Some(HostValue::Bool(true))) {
+                        self.ordered_scripts.insert(n);
+                    } else {
+                        self.ordered_scripts.remove(&n);
+                    }
+                }
+                HostValue::Undefined
+            }
             "moWatch" => {
                 self.mo_watch = true;
                 HostValue::Undefined
@@ -1638,6 +1683,9 @@ impl Host {
             // first; a few need no canvas.
             "cvColor" | "cvFont" | "cvFontParts" | "cvInPath" | "cvInStroke" | "cvMeasure" => self.canvas.call(op, None, args),
             op if op.starts_with("cv") || op == "imgSize" || op == "imgDrop" => {
+                if op == "imgDrop" {
+                    self.note_image_change(arg(0));
+                }
                 let node = self.node(args.first()).map(NodeId::index);
                 let r = self.canvas.call(op, node, args.get(1..).unwrap_or(&[]));
                 // A drawn canvas must be repainted.
@@ -1665,6 +1713,7 @@ impl Host {
             // network error, error status or undecodable image).
             "imgTake" => {
                 let (Some(node), Some(id)) = (self.node(arg(0)), arg(1).and_then(HostValue::as_number)) else { return HostValue::Null };
+                self.note_image_change(arg(0));
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let Ok((resp, no_cors)) = self.net.take_raw(self.base.as_ref(), id as u32) else { return HostValue::Null };
                 if !(200..300).contains(&resp.status) {
@@ -1683,6 +1732,7 @@ impl Host {
             // blob: URL, whose bytes the prelude holds.
             "imgBytes" => {
                 let Some(node) = self.node(arg(0)) else { return HostValue::Null };
+                self.note_image_change(arg(0));
                 let bytes: Vec<u8> = s(1).chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(0)).collect();
                 let r = self.canvas.decode_image(node.index(), &bytes, false);
                 self.dirty |= self.canvas.has_changes();

@@ -1869,7 +1869,7 @@
     for (const p of on(['HTMLScriptElement'])) {
       Object.defineProperty(p, 'async', {
         get() { return forceAsync.has(this) || aHas(this, 'async'); },
-        set(v) { forceAsync.delete(this); aToggle(this, 'async', !!v); },
+        set(v) { forceAsync.delete(this); aToggle(this, 'async', !!v); H('scriptOrdered', nid(this), !v); },
         configurable: true, enumerable: true,
       });
       // HTML §4.12.1: the script types this browser runs.
@@ -6137,13 +6137,17 @@
   let seq = 0;
   let nesting = 0;
   const timers = new Map();
-  function addTimer(fn, delay, args, repeat) {
+  // A task after `delay` ms. Only `setTimeout` and `setInterval` pass
+  // `timer`: their chains count nesting and are clamped to 4 ms from the
+  // fifth level (HTML §8.6 step 5); messages, posted tasks and the
+  // engine's own tasks are not, and do not add to a chain's nesting.
+  function addTimer(fn, delay, args, repeat, timer = false) {
     if (typeof fn !== 'function') { const src = String(fn); fn = () => (0, eval)(src); }
     tick();
     delay = Math.max(0, Number(delay) || 0);
-    if (nesting >= 5 && delay < 4) delay = 4; // HTML timer nesting clamp
+    if (timer && nesting >= 5 && delay < 4) delay = 4;
     const id = ++seq;
-    timers.set(id, { id, fn, args, delay, repeat, due: vnow + delay, order: id, nest: nesting + 1 });
+    timers.set(id, { id, fn, args, delay, repeat, due: vnow + delay, order: id, nest: timer ? nesting + 1 : 0 });
     return id;
   }
   function runNextTimer(limit) {
@@ -8770,11 +8774,9 @@
     dispatchThrew = before || threw;
     return threw;
   }
-  // A task for the transaction machinery, unclamped by timer nesting.
+  // A task for the transaction machinery (not a timer: never clamped).
   function idbTask(fn) {
-    const id = addTimer(fn, 0, [], false);
-    const t = timers.get(id);
-    if (t) t.nest = 0;
+    addTimer(fn, 0, [], false);
   }
 
   // Each database's metadata, as this context last read or wrote it.
@@ -9649,11 +9651,11 @@
     screen: { width: vw, height: vh, availWidth: vw, availHeight: vh, colorDepth: 24, pixelDepth: 24 },
     history,
     performance,
-    setTimeout: (fn, d, ...a) => addTimer(fn, d, a, false),
-    setInterval: (fn, d, ...a) => addTimer(fn, d, a, true),
+    setTimeout: (fn, d, ...a) => addTimer(fn, d, a, false, true),
+    setInterval: (fn, d, ...a) => addTimer(fn, d, a, true, true),
     clearTimeout: (id) => { timers.delete(id); },
     clearInterval: (id) => { timers.delete(id); },
-    requestAnimationFrame: (fn) => { const id = ++rafSeq; rafs.set(id, addTimer(() => { rafs.delete(id); fn(vnow); }, 16, [], false)); return id; },
+    requestAnimationFrame: (fn) => { const id = ++rafSeq; const t = addTimer(() => { rafs.delete(id); fn(vnow); }, 16, [], false); timers.get(t).frame = true; rafs.set(id, t); return id; },
     cancelAnimationFrame: (id) => { timers.delete(rafs.get(id)); rafs.delete(id); },
     requestIdleCallback: (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false),
     cancelIdleCallback: (id) => { timers.delete(id); },
@@ -10208,10 +10210,12 @@
     __devtoolsBefore: (json) => devtools.before(json),
     __devtoolsEvaluated: (json, slot, threw) => devtools.evaluated(json, slot, threw),
     // When the next timer is due (virtual ms), or null.
-    __nextDue() {
+    // When the next task is due, or null. With `plain`, null as well when
+    // that task is an animation frame (which a render comes before).
+    __nextDue(plain) {
       let d = null;
-      for (const t of timers.values()) if (d === null || t.due < d) d = t.due;
-      return d;
+      for (const t of timers.values()) if (d === null || t.due < d.due) d = t;
+      return d === null || (plain && d.frame) ? null : d.due;
     },
     // Trusted user input from the embedder (UI Events §3–5). Returns
     // whether the default action should happen.

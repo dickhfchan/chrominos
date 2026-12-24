@@ -65,6 +65,15 @@ fn window_limit(var: &str, default: std::time::Duration) -> std::time::Duration 
     std::env::var(var).ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, std::time::Duration::from_secs)
 }
 
+/// Whether the page loading on this thread is shown and usable before its
+/// `load` (NFR-PERF-27): a tab's page, not a frame's, in the window.
+/// `CHROMINOS_EARLY=0` turns it off, to compare.
+pub(crate) fn hands_over_early() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var_os("CHROMINOS_EARLY").is_some_and(|v| v == "0"));
+    !off && interactive_loads() && FRAMED.with(|f| f.borrow().is_none())
+}
+
 /// `source` is the document's HTML: with it the document is parsed again
 /// as its scripts run, so `document.write` lands where the parser is.
 pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewport: Viewport, layout: chrominos_js::LayoutHandle, media: chrominos_media::Media, progress: Option<chrominos_js::Progress>) -> Ran {
@@ -84,13 +93,14 @@ pub fn run(doc: &mut Document, source: Option<&str>, base: Option<&Url>, viewpor
         progress,
         source: source.map(std::sync::Arc::from),
         worker_budgets: interactive.then_some(WINDOW_WORKER_BUDGETS),
+        early: hands_over_early(),
         ..chrominos_js::ScriptOptions::default()
     };
     let (report, session) = chrominos_js::start_session(doc, base, &opts);
     if opts.echo_console {
         eprintln!("[js] {}", report.summary());
     }
-    Ran { session, navigation: report.navigation, messages: report.messages, scrolls: report.scrolls }
+    Ran { session, navigation: report.navigation, messages: report.messages, scrolls: report.scrolls, early: report.early }
 }
 
 /// What running a document's scripts left for the page.
@@ -104,6 +114,8 @@ pub struct Ran {
     pub messages: Vec<chrominos_js::OutMessage>,
     /// Scroll offsets script set on scroll containers during the load.
     pub scrolls: Vec<(chrominos_dom::NodeId, f32, f32)>,
+    /// The page is in use before its `load` (NFR-PERF-27).
+    pub early: bool,
 }
 
 #[cfg(test)]

@@ -65,6 +65,13 @@ pub trait PageLayout {
     /// pairs, serialised as CSS (`getComputedStyle`, CSSOM §9), or `None`
     /// when it has no computed style (not an element, not connected).
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>>;
+    /// Whether `node`'s box may change size with its image's natural size
+    /// (an `<img>` whose `width` or `height` is not a length): only then
+    /// does an image arriving make the layout stale. True when unsure.
+    fn sized_by_image(&self, doc: &Document, node: NodeId) -> bool {
+        let _ = (doc, node);
+        true
+    }
     /// The CSS transitions this layout's styles start, against those of
     /// the provider's layout before it (CSS Transitions 1 §3).
     fn transition_starts(&self) -> Vec<TransitionStart> {

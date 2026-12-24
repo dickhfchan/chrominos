@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<title>start</title>
+<style>#b { width: 50px; height: 50px }</style>
+<img id=a><img id=b>
+<pre id=out></pre>
+<script>
+// Images script loads, with layout read between: a box sized by its
+// image follows each new size; a box of fixed size keeps it; an image
+// outside the document changes nothing on the page.
+const a = document.getElementById('a'), b = document.getElementById('b');
+const r = [];
+const size = (e) => e.offsetWidth + 'x' + e.offsetHeight;
+const load = (img, src) => new Promise((ok) => { img.onload = () => ok('load'); img.onerror = () => ok('error'); img.src = src; });
+(async () => {
+  r.push('start a ' + size(a) + ' b ' + size(b));
+  r.push(await load(a, '/a.png') + ' a ' + size(a));
+  r.push(await load(b, '/a.png') + ' b ' + size(b));
+  r.push(await load(a, '/b.png') + ' a ' + size(a));
+  r.push(await load(a, '/b.png?again') + ' a same size ' + size(a));
+  const p = new Image();
+  r.push(await load(p, '/a.png') + ' detached ' + p.width + 'x' + p.height + ' a ' + size(a));
+  document.body.appendChild(p);
+  r.push('inserted ' + size(p));
+  r.push(await load(b, '/b.png') + ' b ' + size(b) + ' a ' + size(a));
+  document.getElementById('out').textContent = r.join('\n');
+  document.title = 'done';
+})();
+</script>

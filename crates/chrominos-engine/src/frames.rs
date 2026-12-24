@@ -179,11 +179,23 @@ impl Page {
         if self.route_messages() {
             changed = true;
         }
+        // An early page's `load`, once its images are here.
+        if self.window_load_pending && self.late.as_ref().is_none_or(crate::late::Late::settled) {
+            self.window_load_pending = false;
+            trace(|| format!("load phase: pictures in, load may fire: {}", self.url().map_or("?", |u| u.path())));
+            if self.script.is_some()
+                && let Some(action) = self.script_input(chrominos_js::UserInput::WindowLoad).action
+            {
+                self.deferred_action = Some(action);
+            }
+            changed = true;
+        }
         changed
     }
 
     /// The earliest time a frame needs polling.
     pub(crate) fn frames_wake(&self) -> Option<Instant> {
+        let waiting = (self.window_load_pending || self.late.is_some()).then(|| Instant::now() + LOAD_POLL);
         self.frames
             .values()
             .filter_map(|f| match &f.state {
@@ -195,6 +207,7 @@ impl Page {
                 FrameState::Ready(p) => p.script_wake(),
                 FrameState::Failed => None,
             })
+            .chain(waiting)
             .min()
     }
 

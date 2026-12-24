@@ -218,6 +218,7 @@ impl chrominos_js::LayoutProvider for Shared {
             scroll_offsets: offsets,
             viewport: (w, h),
             viewport_scroll: i.viewport_scroll,
+            web_fonts: Arc::clone(&i.web_fonts),
             transition_starts,
             wants_transitions,
         })
@@ -322,6 +323,8 @@ struct Laid {
     scroll_offsets: HashMap<NodeId, (f32, f32)>,
     viewport: (f32, f32),
     viewport_scroll: (f32, f32),
+    /// For SVG text (`getBBox`).
+    web_fonts: Arc<WebFonts>,
 }
 
 impl Laid {
@@ -447,6 +450,16 @@ impl PageLayout for Laid {
             viewport: self.viewport,
         }
         .resolve(node)
+    }
+
+    fn svg_bounding_box(&self, doc: &Document, node: NodeId) -> Option<[f32; 4]> {
+        // The outer `<svg>` is the one with a box.
+        let mut at = Some(node);
+        while at.is_some_and(|n| !self.boxes.contains_key(&n)) {
+            at = at.and_then(|n| doc.node(n).parent());
+        }
+        let outer = at.and_then(|n| self.index().get(self.result.root.as_ref()?, n)).and_then(|f| f.replaced_content).map_or((300.0, 150.0), |r| (r.width, r.height));
+        crate::svg_text::bounding_box(doc, &self.styles, node, Some(&self.web_fonts), outer)
     }
 
     fn sized_by_image(&self, _doc: &Document, node: NodeId) -> bool {

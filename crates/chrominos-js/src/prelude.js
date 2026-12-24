@@ -186,12 +186,24 @@
   const CE = Symbol('customElement');
   const CE_ALREADY = Symbol('alreadyConstructed');
   let shadowSlots = false; // set once a shadow root exists
+  // SVG's element names (SVG 2 §4), whose elements are SVG's inside an
+  // `<svg>`. `script` and `style` stay HTML's: they work alike here.
+  const SVG_NAMES = new Set(('a animate animateMotion animateTransform circle clipPath defs desc ellipse feBlend feColorMatrix feComponentTransfer '
+    + 'feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR '
+    + 'feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence filter '
+    + 'foreignObject g image line linearGradient marker mask metadata mpath path pattern polygon polyline radialGradient rect set stop switch symbol '
+    + 'text textPath title tspan use view').split(' '));
   function wrap(id) {
     if (id === null || id === undefined) return null;
     let w = known(id);
     if (w) return w;
     const t = H('type', id);
-    if (t === 1) { const name = H('name', id); w = new (elementClasses[name] || HTMLElement)(id); if (name === 'select') w = selectProxy(w); }
+    if (t === 1) {
+      const name = H('name', id);
+      const svg = SVG_NAMES.has(name) && H('isSvg', id);
+      w = new (svg ? svgClasses[name] || SVGElement : elementClasses[name] || HTMLElement)(id);
+      if (name === 'select') w = selectProxy(w);
+    }
     else if (t === 3) w = new Text(id);
     else if (t === 8) w = new Comment(id);
     else if (t === 11) w = H('shadowHost', id) !== null ? new ShadowRoot(id) : new DocumentFragment(id);
@@ -3162,9 +3174,66 @@
     cls.prototype.toString = function () { return this.href; };
   }
   class SVGElement extends Element {
+    constructor(id) {
+      if (id === undefined) throw new TypeError(`Failed to construct '${new.target.name}': Illegal constructor`);
+      super(id);
+    }
     get namespaceURI() { return 'http://www.w3.org/2000/svg'; }
   }
-  elementClasses.svg = SVGElement;
+  // The outer `<svg>` (none for itself when it is one), and the nearest.
+  for (const k of ['ownerSVGElement', 'viewportElement']) {
+    Object.defineProperty(SVGElement.prototype, k, {
+      get() {
+        for (let p = this.parentNode; p && p.nodeType === 1 && p.localName !== 'foreignObject'; p = p.parentNode) if (p instanceof g.SVGSVGElement) return p;
+        return null;
+      },
+      enumerable: true, configurable: true,
+    });
+  }
+  // `SVGRect`: what `getBBox()` gives, a plain value.
+  const svgRects = new WeakMap();
+  class SVGRect {
+    constructor(v) { if (!Array.isArray(v)) throw new TypeError("Failed to construct 'SVGRect': Illegal constructor"); svgRects.set(this, v); }
+  }
+  ['x', 'y', 'width', 'height'].forEach((k, i) => Object.defineProperty(SVGRect.prototype, k, {
+    get() { const v = svgRects.get(this); if (!v) throw new TypeError('Illegal invocation'); return v[i]; },
+    set(n) { const v = svgRects.get(this); if (!v) throw new TypeError('Illegal invocation'); v[i] = +n; },
+    enumerable: true, configurable: true,
+  }));
+  idl(SVGRect);
+  g.SVGRect = SVGRect;
+  // SVG's element interfaces (SVG 2), parents first: `Name<Parent: tags`.
+  const svgClasses = Object.create(null);
+  const svgInterfaces = { SVGElement };
+  for (const line of ('Graphics Animation Gradient ComponentTransferFunction ClipPath:clipPath Desc:desc Filter:filter Marker:marker Mask:mask '
+    + 'Metadata:metadata MPath:mpath Pattern:pattern Script Stop:stop Style Title:title View:view '
+    + 'FEBlend:feBlend FEColorMatrix:feColorMatrix FEComponentTransfer:feComponentTransfer FEComposite:feComposite '
+    + 'FEConvolveMatrix:feConvolveMatrix FEDiffuseLighting:feDiffuseLighting FEDisplacementMap:feDisplacementMap '
+    + 'FEDistantLight:feDistantLight FEDropShadow:feDropShadow FEFlood:feFlood FEGaussianBlur:feGaussianBlur FEImage:feImage '
+    + 'FEMerge:feMerge FEMergeNode:feMergeNode FEMorphology:feMorphology FEOffset:feOffset FEPointLight:fePointLight '
+    + 'FESpecularLighting:feSpecularLighting FESpotLight:feSpotLight FETile:feTile FETurbulence:feTurbulence '
+    + 'Geometry<Graphics TextContent<Graphics A<Graphics:a Defs<Graphics:defs ForeignObject<Graphics:foreignObject G<Graphics:g '
+    + 'Image<Graphics:image SVG<Graphics:svg Symbol<Graphics:symbol Switch<Graphics:switch Use<Graphics:use '
+    + 'Circle<Geometry:circle Ellipse<Geometry:ellipse Line<Geometry:line Path<Geometry:path Polygon<Geometry:polygon '
+    + 'Polyline<Geometry:polyline Rect<Geometry:rect TextPath<TextContent:textPath TextPositioning<TextContent '
+    + 'Text<TextPositioning:text TSpan<TextPositioning:tspan Animate<Animation:animate AnimateMotion<Animation:animateMotion '
+    + 'AnimateTransform<Animation:animateTransform Set<Animation:set LinearGradient<Gradient:linearGradient RadialGradient<Gradient:radialGradient '
+    + 'FEFuncA<ComponentTransferFunction:feFuncA FEFuncB<ComponentTransferFunction:feFuncB FEFuncG<ComponentTransferFunction:feFuncG '
+    + 'FEFuncR<ComponentTransferFunction:feFuncR').split(' ')) {
+    const [, n, up, tag] = /^(\w+)(?:<(\w+))?(?::(\w+))?$/.exec(line);
+    const name = `SVG${n}Element`;
+    const cls = { [name]: class extends svgInterfaces[`SVG${up || ''}Element`] {} }[name];
+    Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    svgInterfaces[name] = cls;
+    g[name] = cls;
+    if (tag) svgClasses[tag] = cls;
+  }
+  elementClasses.svg = svgInterfaces.SVGSVGElement;
+  // getBBox() (SVG 2 §4.6.4): the geometry in the element's user space.
+  Object.defineProperty(g.SVGGraphicsElement.prototype, 'getBBox', {
+    value: { getBBox() { return new SVGRect(H('svgBBox', nid(this)) || [0, 0, 0, 0]); } }.getBBox,
+    writable: true, enumerable: true, configurable: true,
+  });
 
   // ---- document -------------------------------------------------------------
   // The document's element collections (HTML §3.1.3), as snapshots with

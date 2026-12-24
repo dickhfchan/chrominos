@@ -84,6 +84,7 @@ pub mod save;
 mod script;
 mod script_layout;
 mod svg;
+mod svg_text;
 mod transitions;
 
 /// Viewport size in CSS px (= device px; DSF 1).
@@ -672,7 +673,7 @@ impl Page {
         (self.styles, self.layout) = (styles, layout);
         (self.timings.style, self.timings.layout) = timings;
         let base = doc_base(&self.document, self.url.as_ref());
-        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref(), base.as_ref(), !script::interactive_loads());
+        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref(), base.as_ref(), !script::interactive_loads(), Some(self.web_fonts.as_ref()));
         self.images.request_css(self.layout.root.as_ref(), self.url.as_ref(), !script::interactive_loads());
 
         // Keep scroll offsets within the new scroll ranges.
@@ -720,7 +721,7 @@ impl Page {
             return false;
         }
         let base = doc_base(&self.document, self.url.as_ref());
-        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref(), base.as_ref(), false);
+        self.images.sync_svgs(&self.document, &self.styles, self.layout.root.as_ref(), base.as_ref(), false, Some(self.web_fonts.as_ref()));
         self.repaint();
         true
     }
@@ -2192,7 +2193,7 @@ impl Images {
     /// (FR-LAYOUT-15); unchanged ones keep their bitmap.
     /// `<image>` files are fetched as needed (waited for with `wait`,
     /// else drawn when [`Images::take_svg_images`] has them).
-    fn sync_svgs(&mut self, doc: &Document, styles: &chrominos_style::StyleMap, root: Option<&BoxFragment>, base: Option<&Url>, wait: bool) {
+    fn sync_svgs(&mut self, doc: &Document, styles: &chrominos_style::StyleMap, root: Option<&BoxFragment>, base: Option<&Url>, wait: bool, web_fonts: Option<&WebFonts>) {
         fn walk<'f>(f: &'f BoxFragment, doc: &Document, out: &mut Vec<&'f BoxFragment>) {
             if let (Some(n), Some(_)) = (f.node, f.replaced_content)
                 && doc.node(n).as_element().is_some_and(|e| e.local_name == "svg")
@@ -2246,7 +2247,7 @@ impl Images {
                 None
             };
             #[allow(clippy::cast_precision_loss)]
-            let src = svg::serialize(doc, styles, node, w as f32, h as f32, &mut image);
+            let src = svg::serialize(doc, styles, node, w as f32, h as f32, &mut image, web_fonts);
             if self.svg_sources.get(&node).is_some_and(|(s, ow, oh)| *s == src && *ow == w && *oh == h) {
                 continue;
             }

@@ -2917,3 +2917,12 @@ mod tests {
         assert_eq!(RectF::new(0.4, 0.6, 10.2, 10.0).snapped(), RectF::new(0.0, 1.0, 11.0, 10.0));
     }
 }
+
+/// The bounding box `[x, y, width, height]` of the geometry of an SVG
+/// document, strokes left out; `None` when it has none.
+#[must_use]
+pub fn svg_bounds(svg: &str) -> Option<[f32; 4]> {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
+    let b = tree.root().bounding_box()?;
+    Some([b.x(), b.y(), b.width(), b.height()])
+}

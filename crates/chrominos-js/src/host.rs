@@ -228,17 +228,24 @@ impl Host {
         if !name.bytes().any(|b| b.is_ascii_uppercase()) {
             return name.to_owned();
         }
-        let mut svg = self.svg_made.contains(&node);
+        if self.is_svg(node) { name.to_owned() } else { name.to_ascii_lowercase() }
+    }
+
+    /// Whether `node` is an SVG element (see [`Self::attr_name`]).
+    fn is_svg(&self, node: NodeId) -> bool {
+        if self.svg_made.contains(&node) {
+            return true;
+        }
         let mut at = Some(node);
-        while let (false, Some(n)) = (svg, at) {
+        while let Some(n) = at {
             match self.doc.node(n).as_element().map(|e| e.local_name.as_str()) {
-                Some("svg") => svg = true,
-                Some("foreignObject") if n != node => break,
+                Some("svg") => return true,
+                Some("foreignObject") if n != node => return false,
                 _ => {}
             }
             at = self.doc.node(n).parent();
         }
-        if svg { name.to_owned() } else { name.to_ascii_lowercase() }
+        false
     }
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
@@ -1577,6 +1584,17 @@ impl Host {
             // Geometry (FR-JS-5, CSSOM View): coordinates relative to the
             // viewport, as scripts see them.
             "geom" => self.geometry(self.node(arg(0))),
+            "isSvg" => HostValue::Bool(self.node(arg(0)).is_some_and(|n| self.is_svg(n))),
+            // svgBBox(el) → [x, y, width, height] in the element's user
+            // space, null when it shows nothing.
+            "svgBBox" => {
+                let Some(n) = self.node(arg(0)) else { return HostValue::Null };
+                self.lay_out();
+                match self.laid_out.as_deref().and_then(|l| l.svg_bounding_box(&self.doc, n)) {
+                    Some(b) => HostValue::Array(b.iter().map(|&v| HostValue::Number(f64::from(v))).collect()),
+                    None => HostValue::Null,
+                }
+            }
             // `getComputedStyle`: [name, value, name, value, …]; null without
             // a computed style, undefined without a layout provider.
             "computedStyle" => {

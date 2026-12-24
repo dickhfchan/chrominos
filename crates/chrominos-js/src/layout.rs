@@ -65,6 +65,12 @@ pub trait PageLayout {
     /// pairs, serialised as CSS (`getComputedStyle`, CSSOM §9), or `None`
     /// when it has no computed style (not an element, not connected).
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>>;
+    /// The bounding box `[x, y, width, height]` of an SVG graphics element
+    /// in its own user space (`getBBox()`), or `None` when it shows
+    /// nothing or is not rendered.
+    fn svg_bounding_box(&self, _doc: &Document, _node: NodeId) -> Option<[f32; 4]> {
+        None
+    }
     /// Whether `node`'s box may change size with its image's natural size
     /// (an `<img>` whose `width` or `height` is not a length): only then
     /// does an image arriving make the layout stale. True when unsure.

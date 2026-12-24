@@ -348,4 +348,15 @@ const CASES = [
   "new Promise((done) => { let n = 0, depth = 0; const step = () => { if (++n < 50) scheduler.postTask(step); }; scheduler.postTask(step); const nest = () => { if (++depth < 30) setTimeout(nest, 0); else done(n); }; setTimeout(nest, 0); })",
   // A message chain started from deep in a timer chain is not clamped.
   "new Promise((done) => { let depth = 0; const nest = () => { if (++depth < 10) { setTimeout(nest, 0); return; } const ch = new MessageChannel(); let n = 0, d2 = 0; ch.port1.onmessage = () => { if (++n < 50) ch.port2.postMessage(0); }; ch.port2.postMessage(0); const more = () => { if (++d2 < 30) setTimeout(more, 0); else done(n); }; setTimeout(more, 0); }; setTimeout(nest, 0); })",
+  // navigator.webkitTemporaryStorage / webkitPersistentStorage (Chrome's
+  // DeprecatedStorageQuota): usage and quota through callbacks.
+  "[typeof navigator.webkitTemporaryStorage, Object.prototype.toString.call(navigator.webkitTemporaryStorage), typeof DeprecatedStorageQuota, navigator.webkitTemporaryStorage === navigator.webkitTemporaryStorage, navigator.webkitTemporaryStorage === navigator.webkitPersistentStorage, Object.getPrototypeOf(navigator.webkitTemporaryStorage) === Object.getPrototypeOf(navigator.webkitPersistentStorage)].join(' | ')",
+  "(() => { const p = Object.getPrototypeOf(navigator.webkitTemporaryStorage); return Object.getOwnPropertyNames(p).sort().map((k) => k + ':' + typeof p[k] + ':' + (typeof p[k] === 'function' ? p[k].length : '') + ':' + Object.getOwnPropertyDescriptor(p, k).enumerable).join(' ') + ' | ' + Object.keys(navigator.webkitTemporaryStorage).length + ' | ' + p.constructor.name; })()",
+  "new Promise((r) => { let sync = true; const ret = navigator.webkitTemporaryStorage.queryUsageAndQuota((u, q, ...more) => r([typeof u, typeof q, u <= q, q > 0, Number.isInteger(u), Number.isInteger(q), more.length, sync, ret].join(' '))); sync = false; })",
+  "new Promise((r) => navigator.storage.estimate().then((e) => navigator.webkitTemporaryStorage.queryUsageAndQuota((u, q) => r(q === e.quota))))",
+  "new Promise((r) => navigator.storage.estimate().then((e) => navigator.webkitPersistentStorage.queryUsageAndQuota((u, q) => r((u === e.usage) + ' ' + (q === e.quota)), (x) => r('error ' + x.name))))",
+  "new Promise((r) => { const ret = navigator.webkitTemporaryStorage.requestQuota(1024, (g, ...more) => r([typeof g, g > 0, more.length, ret].join(' ')), (e) => r('error ' + e.name)); })",
+  "new Promise((r) => navigator.webkitPersistentStorage.requestQuota(1024, (g) => r(String(g)), (e) => r('error ' + e.name)))",
+  "(() => { const out = []; for (const f of [() => navigator.webkitTemporaryStorage.queryUsageAndQuota(), () => navigator.webkitTemporaryStorage.queryUsageAndQuota(1), () => navigator.webkitTemporaryStorage.requestQuota(), () => navigator.webkitTemporaryStorage.requestQuota(1), () => navigator.webkitTemporaryStorage.requestQuota(1, null, null), () => Object.getPrototypeOf(navigator.webkitTemporaryStorage).queryUsageAndQuota.call({}, () => {})]) { try { out.push(String(f())); } catch (e) { out.push(e.name + ': ' + e.message); } } return out.join(' | '); })()",
 ];
+

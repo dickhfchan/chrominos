@@ -10939,11 +10939,34 @@
       let battery = null;
       const storage = new StorageManager(KEY, {});
       Object.assign(expose, { Permissions, PermissionStatus, NetworkInformation, BatteryManager, StorageManager });
+      // Chrome's DeprecatedStorageQuota (`navigator.webkitTemporaryStorage`
+      // and `webkitPersistentStorage`, one object): the usage and quota
+      // `storage.estimate()` gives, through callbacks, in a later task.
+      // The interface has no object on the window.
+      const quotaFail = (op, why) => new TypeError(`Failed to execute '${op}' on 'DeprecatedStorageQuota': ${why}`);
+      const quotaProto = {
+        queryUsageAndQuota(success) {
+          if (this !== storageQuota) throw new TypeError('Illegal invocation');
+          if (!arguments.length) throw quotaFail('queryUsageAndQuota', '1 argument required, but only 0 present.');
+          if (typeof success !== 'function') throw quotaFail('queryUsageAndQuota', "parameter 1 is not of type 'Function'.");
+          storage.estimate().then((e) => addTimer(() => success(e.usage, e.quota), 0, [], false));
+        },
+        requestQuota(newQuotaInBytes) {
+          const success = arguments[1];
+          if (this !== storageQuota) throw new TypeError('Illegal invocation');
+          if (!arguments.length) throw quotaFail('requestQuota', '1 argument required, but only 0 present.');
+          const granted = Number(newQuotaInBytes) || 0;
+          if (typeof success === 'function') addTimer(() => success(granted), 0, [], false);
+        },
+      };
+      delete quotaProto.constructor;
+      Object.defineProperty(quotaProto, Symbol.toStringTag, { value: 'DeprecatedStorageQuota', configurable: true });
+      const storageQuota = Object.create(quotaProto);
 
       // Navigator as an interface (HTML §8.9.1): its members on the
       // prototype, the object itself with no own properties.
       function Navigator() { illegal(); }
-      const navValues = Object.assign({}, navigator, { permissions, connection, storage });
+      const navValues = Object.assign({}, navigator, { permissions, connection, storage, webkitTemporaryStorage: storageQuota, webkitPersistentStorage: storageQuota });
       navValues.getBattery = function getBattery() {
         if (!battery) battery = Promise.resolve(new BatteryManager(KEY, {}));
         return battery;

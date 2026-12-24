@@ -329,6 +329,56 @@ impl Drop for Player {
     }
 }
 
+/// How many resources that nothing plays yet are fetched at once.
+const PRELOADS: usize = 2;
+
+/// Fetches under way: `(for players that play, for the others)`.
+static FETCHING: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+/// A player's turn to fetch its resource. One that plays (`play()` was
+/// called, or `autoplay`) fetches at once; the others, which only show a
+/// first frame and a duration, go [`PRELOADS`] at a time and not while one
+/// that plays is being fetched. A page of many videos (a feed's, each
+/// `preload="metadata"`) otherwise shares the connection among all of
+/// them, and the one the user started waits for the rest. (Chrome fetches
+/// only the metadata of those; here a resource is fetched whole.)
+struct Turn {
+    playing: bool,
+}
+
+impl Turn {
+    /// Waits for `shared`'s turn; `None` when the player was dropped first.
+    fn wait(shared: &Arc<(Mutex<State>, Condvar)>) -> Option<Self> {
+        let (lock, cvar) = &**shared;
+        let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if s.stop {
+                return None;
+            }
+            {
+                let mut f = FETCHING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if s.playing {
+                    f.0 += 1;
+                    return Some(Self { playing: true });
+                }
+                if f.0 == 0 && f.1 < PRELOADS {
+                    f.1 += 1;
+                    return Some(Self { playing: false });
+                }
+            }
+            // `play()` and the drop wake it; a freed turn is looked for.
+            s = cvar.wait_timeout(s, Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut f = FETCHING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.playing { f.0 -= 1 } else { f.1 -= 1 }
+    }
+}
+
 /// Fetches and demuxes `url`, starts its sound (when `audible`), and
 /// decodes its picture, keeping [`AHEAD`] frames past the clock, until the
 /// player is dropped.
@@ -339,7 +389,18 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
         s.error = Some(msg);
         cvar.notify_all();
     };
-    let bytes = match chrominos_net::fetch(url) {
+    // A window's page: what plays is fetched first (see `Turn`).
+    let turn = if audible {
+        match Turn::wait(shared) {
+            Some(t) => Some(t),
+            None => return, // dropped while it waited
+        }
+    } else {
+        None
+    };
+    let fetched = chrominos_net::fetch(url);
+    drop(turn);
+    let bytes = match fetched {
         Ok(r) if (200..300).contains(&r.status) || r.status == 0 => r.body,
         Ok(r) => return fail(format!("HTTP {}", r.status)),
         Err(e) => return fail(format!("network error: {e}")),
@@ -891,6 +952,43 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What plays is fetched first: players that only preload go
+    /// `PRELOADS` at a time, one that plays does not wait for them, and
+    /// they do not start while it is being fetched.
+    #[test]
+    fn a_playing_player_fetches_before_those_that_preload() {
+        let player = |playing: bool| Arc::new((Mutex::new(State { playing, ..State::default() }), Condvar::new()));
+        let waits = |p: &Arc<(Mutex<State>, Condvar)>| {
+            let (p, (tx, rx)) = (Arc::clone(p), std::sync::mpsc::channel());
+            std::thread::spawn(move || {
+                let _ = tx.send(Turn::wait(&p).is_some());
+            });
+            rx
+        };
+        let held: Vec<Turn> = (0..PRELOADS).map(|_| Turn::wait(&player(false)).expect("a turn")).collect();
+        // The preload turns are taken: another preloading player waits.
+        let third = player(false);
+        let rx = waits(&third);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "a third preload waits");
+        // One that plays goes at once.
+        let playing = Turn::wait(&player(true)).expect("a turn");
+        // A freed preload turn is not taken while that fetch is under way.
+        drop(held);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "preloads wait for the playing fetch");
+        drop(playing);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "then the preload goes");
+        // `play()` on a waiting player lets it through; a dropped one stops waiting.
+        let _all: Vec<Turn> = (0..PRELOADS).map(|_| Turn::wait(&player(false)).expect("a turn")).collect();
+        let (started, dropped) = (player(false), player(false));
+        let (rx_started, rx_dropped) = (waits(&started), waits(&dropped));
+        started.0.lock().unwrap().playing = true;
+        started.1.notify_all();
+        assert_eq!(rx_started.recv_timeout(Duration::from_secs(5)), Ok(true));
+        dropped.0.lock().unwrap().stop = true;
+        dropped.1.notify_all();
+        assert_eq!(rx_dropped.recv_timeout(Duration::from_secs(5)), Ok(false));
+    }
 
     /// AV1 decodes in hardware on Apple M3 and later (ADR-0039).
     #[test]

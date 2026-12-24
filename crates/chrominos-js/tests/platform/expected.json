@@ -335,6 +335,14 @@
   "utf-16le hi",
   "50 true",
   50,
-  50
+  50,
+  "object | [object DeprecatedStorageQuota] | undefined | true | true | true",
+  "queryUsageAndQuota:function:1:true requestQuota:function:1:true | 0 | Object",
+  "number number true true true true 0 false ",
+  true,
+  "true true",
+  "number true 0 ",
+  "1024",
+  "TypeError: Failed to execute 'queryUsageAndQuota' on 'DeprecatedStorageQuota': 1 argument required, but only 0 present. | TypeError: Failed to execute 'queryUsageAndQuota' on 'DeprecatedStorageQuota': parameter 1 is not of type 'Function'. | TypeError: Failed to execute 'requestQuota' on 'DeprecatedStorageQuota': 1 argument required, but only 0 present. | undefined | undefined | TypeError: Illegal invocation"
  ]
 }

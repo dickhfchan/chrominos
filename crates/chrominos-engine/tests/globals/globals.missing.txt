@@ -124,7 +124,7 @@ MessagePort.prototype: onmessageerror +__flush
 MimeType.prototype: description enabledPlugin suffixes type
 MimeTypeArray.prototype: @iterator item length namedItem
 MutationRecord.prototype: addedNodes attributeName attributeNamespace nextSibling oldValue previousSibling removedNodes target type
-Navigator.prototype: bluetooth canShare clearAppBadge clipboard cpuPerformance credentials devicePosture doNotTrack geolocation getGamepads getInstalledRelatedApps getUserMedia hid ink install keyboard locks login managed mediaDevices mediaSession presentation productSub registerProtocolHandler requestMIDIAccess requestMediaKeySystemAccess scheduling serial serviceWorker setAppBadge share storageBuckets unregisterProtocolHandler usb userActivation vendorSub vibrate virtualKeyboard wakeLock webkitGetUserMedia webkitPersistentStorage webkitTemporaryStorage windowControlsOverlay xr
+Navigator.prototype: bluetooth canShare clearAppBadge clipboard cpuPerformance credentials devicePosture doNotTrack geolocation getGamepads getInstalledRelatedApps getUserMedia hid ink install keyboard locks login managed mediaDevices mediaSession presentation productSub registerProtocolHandler requestMIDIAccess requestMediaKeySystemAccess scheduling serial serviceWorker setAppBadge share storageBuckets unregisterProtocolHandler usb userActivation vendorSub vibrate virtualKeyboard wakeLock webkitGetUserMedia windowControlsOverlay xr
 NodeIterator.prototype: filter pointerBeforeReferenceNode referenceNode root whatToShow +__order +__step
 Path2D.prototype: +__m +__path
 Performance.prototype: eventCounts interactionCount onresourcetimingbufferfull

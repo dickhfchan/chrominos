@@ -501,7 +501,12 @@ impl Page {
         let (stylesheets, web_fonts, images) = if early {
             let sheets = collect_stylesheets(&document, base_url.as_ref(), &memo);
             let images = arrived_images(&document, base_url.as_ref(), &shared.decoded());
-            late = Some(late::Late::start(&document, base_url.as_ref(), &images, &sheets, env));
+            let on_the_way = late::Late::start(&document, base_url.as_ref(), &images, &sheets, env);
+            let mut images = images;
+            for n in on_the_way.pending() {
+                images.sizes.entry(n).or_insert(PENDING_IMAGE);
+            }
+            late = Some(on_the_way);
             (sheets, WebFonts::new(), images)
         } else {
             std::thread::scope(|scope| {
@@ -2114,6 +2119,13 @@ impl EmbedSnapshot {
         }
     }
 }
+
+/// The size layout is given for an `<img>` whose image is still on its
+/// way: no natural size, so it takes the room its `width` and `height`
+/// give it, or none, and shows nothing, as in Chrome. Its alternative
+/// text and the broken-image icon are for an image that failed (HTML
+/// §4.8.3: "unavailable" is not "broken").
+pub(crate) const PENDING_IMAGE: (f32, f32) = (0.0, 0.0);
 
 /// Decoded images of a document, by `<img>` element.
 #[derive(Default)]

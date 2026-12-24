@@ -15,7 +15,7 @@ const PAGE: &str = "<!doctype html><style>img{display:block}button{display:block
 for(const t of ['DOMContentLoaded','load'])addEventListener(t,()=>say(t+':'+document.readyState));</script>\
 <script async src=/1200/async.js></script><script defer src=/300/defer1.js></script><script defer src=/0/defer2.js></script>\
 <form action=/landed method=post><button id=b>Log in</button></form><img id=i src=/2000/a.svg>\
-<img id=bad src=/100/missing.svg alt=x>\
+<img id=bad src=/100/missing.svg alt=x><img id=slow src=/1500/a.svg alt='Alternative text'>\
 <script>document.forms[0].onsubmit=e=>{e.preventDefault();say('submit:'+document.readyState)};\
 for(const [n,ms] of [['ord1',700],['ord2',0]]){const s=document.createElement('script');s.async=false;s.src='/'+ms+'/'+n+'.js';document.head.append(s)}\
 const s=document.createElement('script');s.src='/100/free.js';document.head.append(s)</script>";
@@ -68,6 +68,11 @@ fn a_page_is_used_while_its_pictures_and_async_scripts_load() {
     let title = page.title();
     assert!(title.contains("defer1 defer2 DOMContentLoaded:interactive"), "in order: {title}");
     assert!(!title.contains(" load") && !title.contains("async"), "handed over before both: {title}");
+    // A picture on its way takes no room and shows nothing, as in Chrome:
+    // its alternative text is for one that failed (FR-LAYOUT-23).
+    let root = page.layout().root.clone().unwrap();
+    assert_eq!(image_width(&page, &root), Some(0.0), "no room yet");
+    assert!(!root.text_content().contains("Alternative text"), "no alternative text while it loads");
 
     // The click is the script's, not a form post.
     let action = page.click(20.0, 20.0);
@@ -85,7 +90,10 @@ fn a_page_is_used_while_its_pictures_and_async_scripts_load() {
     assert!(at("ord1") < at("ord2"), "async = false keeps the order: {title}");
     assert!(at("free") < at("ord1"), "others run as they come: {title}");
     assert_eq!(at("load:complete"), log.len() - 1, "load waited for every script: {title}");
-    assert_eq!(image_width(&page, page.layout().root.as_ref().unwrap()), Some(70.0), "the picture was put in");
+    let root = page.layout().root.clone().unwrap();
+    assert_eq!(image_width(&page, &root), Some(70.0), "the picture was put in");
+    let text = root.text_content();
+    assert!(!text.contains("Alternative text") && text.contains('x'), "alternative text for the broken one only: {text:?}");
 }
 
 /// The width the picture `#i` has in the page's layout.

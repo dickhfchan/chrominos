@@ -82,6 +82,11 @@ impl Late {
         Self { arrivals, images, here: Vec::new(), put_in: Instant::now() }
     }
 
+    /// The `<img>` elements whose image is on its way.
+    pub fn pending(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.images.values().flat_map(|(nodes, _)| nodes.iter().copied())
+    }
+
     /// Whether `load` has nothing to wait for here.
     pub fn settled(&self) -> bool {
         !self.images.values().any(|(_, holds)| *holds)
@@ -132,6 +137,11 @@ impl Page {
                 Arrival::Image(url, image) => {
                     for n in late.images.remove(&url).unwrap_or_default().0 {
                         // Script may have given it another image meanwhile.
+                        // No longer on its way (see `PENDING_IMAGE`).
+                        if !self.images.bitmaps.contains_key(&n) && self.images.sizes.get(&n) == Some(&crate::PENDING_IMAGE) {
+                            self.images.sizes.remove(&n);
+                            relayout = true;
+                        }
                         if source(&self.document, base.as_ref(), n).is_none_or(|u| u.as_str() != url) {
                             continue;
                         }

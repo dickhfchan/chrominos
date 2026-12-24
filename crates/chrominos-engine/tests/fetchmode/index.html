@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<!-- `fetch()`'s request modes (Fetch §5.3, §4.1): what script sees of
+     same-origin, CORS and no-cors responses. `/echo` allows no other
+     origin to read it, `/headers` any. -->
+<html><head><title>fetchmode</title></head><body><pre id="out"></pre>
+<script>
+const X = '{{X}}', out = [];
+const req = (name, f) => { let v; try { v = f(); } catch (e) { v = 'throws ' + e.name + ': ' + e.message; } out.push(name + '=' + v); };
+const show = async (name, input, init) => {
+  let v;
+  try {
+    const r = await fetch(input, init);
+    v = [r.type, r.status, r.statusText, r.ok, r.url, r.redirected, r.body === null, r.headers.has('content-type'), [...r.headers].length > 0];
+    try { const c = r.clone(); v.push('clone ' + c.type + ' ' + c.status + ' ' + (c.body === null)); } catch (e) { v.push(e.name); }
+    const t = await r.text();
+    v.push(t.length > 0, r.bodyUsed, (t.match(/sec-fetch-mode: \S+/) || ['-'])[0], (t.match(/origin: \S+/) || ['-'])[0]);
+    v = v.join();
+  } catch (e) { v = 'rejects ' + e.name + ': ' + e.message; }
+  out.push(name + '=' + v);
+};
+(async () => {
+  await show('same', '/headers?1');
+  await show('same no-cors', '/headers?2', { mode: 'no-cors' });
+  await show('same same-origin', '/headers?3', { mode: 'same-origin' });
+  await show('same no-cors post', '/headers?3b', { mode: 'no-cors', method: 'POST', body: 'a' });
+  await show('cross cors', X + '/headers?4');
+  await show('cross cors refused', X + '/echo?5');
+  await show('cross no-cors', X + '/echo?6', { mode: 'no-cors' });
+  await show('cross no-cors head', X + '/echo?7', { mode: 'no-cors', method: 'HEAD' });
+  await show('cross no-cors post', X + '/echo?8', { mode: 'no-cors', method: 'POST', body: 'b' });
+  await show('cross no-cors allowed', X + '/headers?9', { mode: 'no-cors' });
+  await show('cross no-cors 404', X + '/missing?10', { mode: 'no-cors' });
+  await show('cross no-cors include', X + '/echo?11', { mode: 'no-cors', credentials: 'include' });
+  await show('cross no-cors request', new Request(X + '/echo?12', { mode: 'no-cors' }));
+  await show('cross no-cors copied', new Request(new Request(X + '/echo?13', { mode: 'no-cors' })));
+  await show('cross same-origin', X + '/headers?14', { mode: 'same-origin' });
+  await show('cross no-cors put', X + '/echo?15', { mode: 'no-cors', method: 'PUT' });
+  await show('data no-cors', 'data:text/plain,x', { mode: 'no-cors' });
+  await show('refused port', 'http://127.0.0.1:1/', { mode: 'no-cors' });
+  req('default', () => new Request('/a').mode);
+  req('null', () => new Request('/a', { mode: undefined }).mode);
+  req('copy', () => new Request(new Request('/a', { mode: 'no-cors' })).mode);
+  req('clone', () => new Request('/a', { mode: 'no-cors' }).clone().mode);
+  req('override', () => new Request(new Request('/a', { mode: 'no-cors' }), { mode: 'cors' }).mode);
+  req('bad', () => new Request('/a', { mode: 'x' }));
+  req('navigate', () => new Request('/a', { mode: 'navigate' }));
+  req('put', () => new Request('/a', { mode: 'no-cors', method: 'PUT' }));
+  req('headers', () => [...new Request('/a', { mode: 'no-cors', headers: { 'X-A': '1', Accept: 'text/html', 'Content-Type': 'application/json', 'Accept-Language': 'en' } }).headers].join('|'));
+  req('headers text', () => [...new Request('/a', { mode: 'no-cors', method: 'POST', body: 'q', headers: { 'Content-Type': 'text/plain;charset=x' } }).headers].join('|'));
+  req('headers later', () => { const h = new Request('/a', { mode: 'no-cors' }).headers; h.set('X-B', '1'); h.append('Accept', 'a/b'); return [...h].join('|'); });
+  req('error', () => { const r = Response.error(); return [r.type, r.status, r.ok].join(); });
+  document.getElementById('out').textContent = out.join('\n');
+  document.title = 'done';
+})();
+</script>
+</body></html>

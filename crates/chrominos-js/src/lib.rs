@@ -40,6 +40,7 @@ mod compression;
 mod crypto;
 pub mod engine;
 mod host;
+mod idb;
 mod layout;
 mod mail;
 mod modules;
@@ -77,6 +78,7 @@ pub use bytecode::enable_bytecode_cache;
 /// to keep and this does nothing.
 #[cfg(not(feature = "quickjs"))]
 pub fn enable_bytecode_cache(_dir: Option<&std::path::Path>) {}
+pub use idb::{enable_indexed_db, save_indexed_db};
 pub use storage::{enable_local_storage, save_local_storage};
 /// `localStorage` by time, for Delete browsing data.
 pub mod local_storage {
@@ -390,9 +392,26 @@ fn script_source(doc: &Document, n: NodeId, base: Option<&Url>) -> Option<Result
     })
 }
 
+/// A script's MIME type and text, fetched as a subresource for `dest` in
+/// `mode` by `initiator` (the request metadata Chrome sends, Fetch
+/// §3.1.7): a worker's script, a script it imports. A response whose
+/// status is not ok fails.
+pub(crate) fn fetch_script_as(url: &Url, dest: &str, mode: &str, initiator: Option<&Url>) -> Result<(String, String), String> {
+    let sub = chrominos_net::Subresource { dest: dest.to_owned(), mode: mode.to_owned(), initiator: initiator.cloned() };
+    match chrominos_net::fetch_subresource(url, sub) {
+        Ok(r) if r.status == 0 || (200..300).contains(&r.status) => Ok((r.mime_type.clone(), r.text())),
+        Ok(r) => Err(format!("the server responded with a status of {}", r.status)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A script's text. A response whose status is not ok fails, as a network
+/// error does (HTML §8.1.4.2 "fetch a classic script": the script gets
+/// `error` and does not run). Non-HTTP schemes have no status (0).
 pub(crate) fn fetch(url: &Url) -> Result<String, String> {
     match chrominos_net::fetch(url) {
-        Ok(r) => Ok(r.text()),
+        Ok(r) if r.status == 0 || (200..300).contains(&r.status) => Ok(r.text()),
+        Ok(r) => Err(format!("the server responded with a status of {}", r.status)),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -871,7 +890,7 @@ fn boot(mut doc: Document, base: Option<Url>, opts: ScriptOptions, ctx: u64) -> 
     let sources = match (&opts.worker, &base) {
         (Some(WorkerInit { module: true, .. }), _) => vec![Source::Module],
         (Some(WorkerInit { source: Some(text), .. }), _) => vec![Source::Inline(text.clone())],
-        (Some(_), Some(url)) => vec![Source::External(url.clone(), fetch(url))],
+        (Some(w), Some(url)) => vec![Source::External(url.clone(), fetch_script_as(url, "worker", "same-origin", w.owner_url.as_ref()).map(|(_, text)| text))],
         (Some(_), None) => vec![Source::Inline(String::new())],
         (None, _) => fetch_all(&doc, &runnable, base.as_ref()),
     };
@@ -1179,6 +1198,7 @@ impl Runner {
             _ => self.opts.virtual_time_ms,
         };
         self.live_clock = Some((Instant::now(), now));
+        self.host.borrow_mut().clock = self.live_clock;
         self.host.borrow_mut().live = true;
     }
 
@@ -1493,14 +1513,17 @@ impl Runner {
     fn parse_document(&mut self, prefetched: &mut Prefetched) {
         self.host.borrow_mut().parser_driven = true;
         loop {
-            let pause = {
+            let (pause, mark) = {
                 let mut h = self.host.borrow_mut();
                 let h = &mut *h;
-                match h.parser.as_mut() {
+                let mark = h.doc.len();
+                let pause = match h.parser.as_mut() {
                     Some(p) => p.pump(&mut h.doc, false),
                     None => chrominos_html::Pause::End,
-                }
+                };
+                (pause, mark)
             };
+            self.report_parser_insertions(mark);
             let chrominos_html::Pause::Script(n) = pause else { break };
             self.host.borrow_mut().started.insert(n);
             let (classic, deferred, async_) = {
@@ -1545,6 +1568,35 @@ impl Runner {
             self.drain_pending();
             self.progress();
         }
+    }
+
+    /// Reports the nodes the parser created from arena index `mark` on to
+    /// the MutationObservers, then performs a microtask checkpoint, as the
+    /// parser does before it runs a script (HTML §13.2.6.4.4 "an end tag
+    /// whose tag name is script"): Facebook's bootstrap watches `<html>`
+    /// this way to hear of each async script's `load`.
+    fn report_parser_insertions(&mut self, mark: usize) {
+        let flat = {
+            let h = self.host.borrow();
+            if !h.mo_watch {
+                return;
+            }
+            let mut flat = Vec::new();
+            for i in mark..h.doc.len() {
+                let Some(n) = h.doc.node_id(i) else { continue };
+                let Some(parent) = h.doc.node(n).parent() else { continue };
+                if h.doc.is_connected(n) {
+                    flat.push((parent.index(), i));
+                }
+            }
+            flat
+        };
+        if flat.is_empty() {
+            return;
+        }
+        let list = flat.iter().map(|(p, c)| format!("{p},{c}")).collect::<Vec<_>>().join(",");
+        self.eval_hook(&format!("__parserAdded([{list}])"));
+        self.jobs();
     }
 
     /// Runs a script the parser stopped at, with the insertion point just
@@ -1916,6 +1968,9 @@ impl Runner {
             if self.live_clock.is_some() && started.elapsed() >= LIVE_TIMER_SLICE {
                 return;
             }
+            // The clock moves while scripts run: what they made due
+            // meanwhile is due now, not at the next poll.
+            let limit = if self.live_clock.is_some() { limit.max(self.live_now()) } else { limit };
             // Messages from workers and other contexts are tasks too; one
             // that arrived while waiting is handled (and may start another
             // exchange) before virtual time moves on.
@@ -2945,6 +3000,45 @@ document.getElementById('o').textContent = out.join(' | ');
         }
         let n: u32 = doc.text_content(by_id(&doc, "out")).parse().unwrap();
         assert!(n >= 3, "{n}");
+    }
+
+    /// In the window the page's clock moves while a script runs: a loop
+    /// that waits for it ends, a scheduler that works in slices of 5 ms
+    /// pauses (React's, which otherwise did all its work in one task), and
+    /// timers count from when they are set. It stood still during a task,
+    /// and Facebook's feed ran into the script limit.
+    #[test]
+    fn the_page_clock_moves_while_a_script_runs() {
+        let html = "<button id=b>go</button><p id=out>-</p><script>
+            document.getElementById('b').onclick = () => {
+              const t = performance.now(), d = Date.now();
+              while (performance.now() - t < 60 && Date.now() - d < 3000);
+              const e = new Event('x').timeStamp - t, spent = Date.now() - d;
+              let slices = 0, left = 30;
+              const mc = new MessageChannel();
+              mc.port1.onmessage = () => {
+                slices++;
+                const s = performance.now();
+                while (left > 0 && performance.now() - s < 5) { left--; const u = Date.now(); while (Date.now() - u < 2); }
+                if (left > 0) mc.port2.postMessage(0);
+                else document.getElementById('out').textContent = [spent < 1000, e >= 60 && e < 1000, slices > 4].join();
+              };
+              mc.port2.postMessage(0);
+            };
+          </script>";
+        let mut doc = chrominos_html::parse_with_scripting(html, true);
+        let window =
+            ScriptOptions { script_budget: Duration::from_secs(30), page_budget: Duration::from_secs(120), ..ScriptOptions::default() };
+        let (_, s) = start_session(&mut doc, None, &window);
+        let s = s.unwrap();
+        let b = by_id(&doc, "b");
+        s.dispatch(&mut doc, UserInput::Click { target: b, x: 0.0, y: 0.0 });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while doc.text_content(by_id(&doc, "out")) == "-" && Instant::now() < deadline {
+            let o = s.poll(&mut doc);
+            std::thread::sleep(o.wake_in.unwrap_or(Duration::from_millis(5)).min(Duration::from_millis(5)));
+        }
+        assert_eq!(doc.text_content(by_id(&doc, "out")), "true,true,true");
     }
 
     fn by_id(doc: &Document, id: &str) -> NodeId {

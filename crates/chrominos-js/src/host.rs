@@ -64,6 +64,12 @@ pub(crate) struct Host {
     /// Whether the load drives `parser` (it runs the external scripts the
     /// parser stops at); otherwise `document.write` runs them itself.
     pub(crate) parser_driven: bool,
+    /// A MutationObserver has observed something: the parser's insertions
+    /// are then reported as `childList` records (`__parserAdded`).
+    pub(crate) mo_watch: bool,
+    /// The wall clock the page is on, once it is: an instant, and the
+    /// page's time (`performance.now()`) at it.
+    pub(crate) clock: Option<(std::time::Instant, f64)>,
     /// An external script `document.write` added, which blocks the
     /// parser until the load runs it (HTML's "pending parsing-blocking
     /// script").
@@ -228,7 +234,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -483,6 +489,55 @@ impl Host {
 
     /// Runs one op.
     #[allow(clippy::too_many_lines)]
+    /// IndexedDB's store operations (crate::idb): `args` are the origin,
+    /// the database, then the op's own. Ranges are four arguments: lower,
+    /// upper (`null` for unbounded), lowerOpen, upperOpen.
+    fn idb_op(&self, op: &str, args: &[HostValue]) -> HostValue {
+        let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
+        let opt = |i: usize| args.get(i).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
+        let flag = |i: usize| args.get(i).is_some_and(HostValue::truthy);
+        let page = self.worker.as_ref().map_or(self.ctx, |w| w.owner);
+        let ns = crate::idb::namespace(&s(0), page);
+        let (db, t) = (s(1), s(2));
+        let flat = |rows: Vec<(String, String)>| HostValue::Array(rows.into_iter().flat_map(|(k, v)| [HostValue::String(k), HostValue::String(v)]).collect());
+        let (lo, hi) = (opt(3), opt(4));
+        let range = crate::idb::Range { lower: lo.as_deref(), upper: hi.as_deref(), lower_open: flag(5), upper_open: flag(6) };
+        match op {
+            "idbDatabases" => flat(crate::idb::databases(&ns)),
+            "idbMeta" => crate::idb::meta(&ns, &db).map_or(HostValue::Null, HostValue::String),
+            "idbSetMeta" => {
+                crate::idb::set_meta(&ns, &db, &s(2));
+                HostValue::Undefined
+            }
+            "idbDeleteDatabase" => {
+                crate::idb::delete_database(&ns, &db);
+                HostValue::Undefined
+            }
+            "idbDropTable" => {
+                crate::idb::drop_table(&ns, &db, &t);
+                HostValue::Undefined
+            }
+            "idbRenameTable" => {
+                crate::idb::rename_table(&ns, &db, &t, &s(3));
+                HostValue::Undefined
+            }
+            "idbPut" => {
+                crate::idb::put(&ns, &db, &t, &s(3), &s(4));
+                HostValue::Undefined
+            }
+            "idbGet" => crate::idb::get(&ns, &db, &t, &s(3)).map_or(HostValue::Null, HostValue::String),
+            "idbDelete" => flat(crate::idb::delete(&ns, &db, &t, &range)),
+            "idbScan" => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let limit = args.get(8).and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as usize;
+                flat(crate::idb::scan(&ns, &db, &t, &range, flag(7), limit))
+            }
+            #[allow(clippy::cast_precision_loss)]
+            "idbCount" => HostValue::Number(crate::idb::count(&ns, &db, &t, &range) as f64),
+            _ => HostValue::Undefined,
+        }
+    }
+
     pub(crate) fn call(&mut self, op: &str, args: &[HostValue]) -> HostValue {
         let arg = |i: usize| args.get(i);
         let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
@@ -640,6 +695,12 @@ impl Host {
                 id(self.doc.attach_shadow(n, mode))
             }),
             "hasShadows" => HostValue::Bool(self.doc.has_shadow_trees()),
+            // clock() → the page's time now in ms, or null on virtual time.
+            "clock" => self.clock.map_or(HostValue::Null, |(at, v)| HostValue::Number(v + at.elapsed().as_secs_f64() * 1000.0)),
+            "moWatch" => {
+                self.mo_watch = true;
+                HostValue::Undefined
+            }
             "shadowRoot" => opt(self.node(arg(0)).and_then(|n| self.doc.shadow_root(n))),
             // releaseTree(root): a detached tree whose wrappers are all
             // collected, or that never had any (ADR-0076).
@@ -1287,6 +1348,9 @@ impl Host {
                 ])
             }
             "parentOrigin" => self.parent_origin.clone().map_or(HostValue::Null, HostValue::String),
+            // ---- IndexedDB's backing store (see crate::idb) ----
+            // Each op's first two arguments: the origin and the database.
+            op if op.starts_with("idb") => self.idb_op(op, args),
             // ---- localStorage kept between runs (see crate::storage) ----
             "storageLoad" => crate::storage::load(&s(0)).map_or(HostValue::Null, HostValue::String),
             "storageSet" => {
@@ -1318,7 +1382,7 @@ impl Host {
                 let Ok(url) = Url::parse(&s(0)) else { return HostValue::Null };
                 let source = arg(1).filter(|v| !matches!(v, HostValue::Null | HostValue::Undefined)).map(|v| v.as_str().into_owned());
                 let ctx = crate::mail::new_context();
-                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), arg(3).is_some_and(HostValue::truthy), self.echo, self.limits));
+                self.workers.push(crate::worker::WorkerHandle::spawn(self.ctx, ctx, url, source, s(2), arg(3).is_some_and(HostValue::truthy), self.base.clone(), self.echo, self.limits));
                 HostValue::Number(ctx as f64)
             }
             "workerPost" => {
@@ -1362,7 +1426,7 @@ impl Host {
                 HostValue::Undefined
             }
             // importScripts(): the script's text, fetched synchronously.
-            "importScript" => match Url::parse(&s(0)).ok().map(|u| crate::fetch(&u)) {
+            "importScript" => match Url::parse(&s(0)).ok().map(|u| crate::fetch_script_as(&u, "script", "no-cors", self.base.as_ref()).map(|(_, t)| t)) {
                 Some(Ok(text)) => HostValue::String(text),
                 _ => HostValue::Null,
             },

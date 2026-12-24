@@ -1,0 +1,5 @@
+classic sec-fetch-dest=worker sec-fetch-mode=same-origin sec-fetch-site=same-origin referer=http://127.0.0.1:PORT/page.html
+dep sec-fetch-dest=worker sec-fetch-mode=cors sec-fetch-site=same-origin referer=http://127.0.0.1:PORT/m.js?module
+imports sec-fetch-dest=worker sec-fetch-mode=same-origin sec-fetch-site=same-origin referer=http://127.0.0.1:PORT/page.html
+lib sec-fetch-dest=script sec-fetch-mode=no-cors sec-fetch-site=same-origin referer=http://127.0.0.1:PORT/i.js?imports
+module sec-fetch-dest=worker sec-fetch-mode=same-origin sec-fetch-site=same-origin referer=http://127.0.0.1:PORT/page.html

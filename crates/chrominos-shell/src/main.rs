@@ -177,6 +177,8 @@ fn main() -> ExitCode {
                 chrominos_net::enable_cookie_store(&file);
                 // localStorage beside the cookies, kept or not with them.
                 chrominos_engine::enable_local_storage(&file.with_file_name("Local Storage.json"));
+                // IndexedDB databases too, one file per origin.
+                chrominos_engine::enable_indexed_db(&file.with_file_name("IndexedDB"));
             }
             // The download list beside them too (none in Incognito).
             // The download list and history beside them too (none in
@@ -185,6 +187,7 @@ fn main() -> ExitCode {
             let r = urls.and_then(|u| app::run(u, cli.remote_debugging_port, cli.auto_open_devtools_for_tabs, profile).map_err(|e| e.to_string()));
             chrominos_net::save_cookies();
             chrominos_engine::save_local_storage();
+            chrominos_engine::save_indexed_db();
             r
         }
         Some(Cmd::Render { url, output, width, height, full_page, timings, save }) => render(&url, &output, width, height, full_page, timings, save.as_deref()),

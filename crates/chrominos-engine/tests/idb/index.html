@@ -1,0 +1,255 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title></title></head><body>
+<script>
+const log = [];
+const L = (...a) => log.push(a.join(':'));
+const err = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+function show(v) {
+  if (v === undefined) return 'undef';
+  if (v === null) return 'null';
+  if (v instanceof Date) return 'D' + v.getTime();
+  if (v instanceof ArrayBuffer) return 'B' + [...new Uint8Array(v)].join('.');
+  if (ArrayBuffer.isView(v)) return v.constructor.name + '[' + [...v].join('.') + ']';
+  if (v instanceof Map) return 'Map{' + [...v].map(([k, x]) => show(k) + '=' + show(x)).join(',') + '}';
+  if (v instanceof Blob) return 'Blob' + v.size + v.type;
+  if (Array.isArray(v)) return '[' + v.map(show).join(',') + ']';
+  if (typeof v === 'object') return '{' + Object.keys(v).map((k) => k + '=' + show(v[k])).join(',') + '}';
+  if (typeof v === 'number' && Object.is(v, -0)) return '-0';
+  return String(v);
+}
+const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = (e) => { e.preventDefault(); rej(r.error); }; });
+// Settled in a later task: Chrome runs microtasks after each listener, so
+// an awaiting continuation would otherwise run between tx and db listeners.
+const done = (t) => new Promise((res) => { t.oncomplete = () => setTimeout(() => res('complete')); t.onabort = () => setTimeout(() => res('abort ' + (t.error && t.error.name))); });
+const tick = () => new Promise((r) => setTimeout(r, 0));
+function cursor(r, acts, extra) {
+  return new Promise((res) => {
+    const out = [];
+    let i = 0;
+    r.onsuccess = () => {
+      const c = r.result;
+      if (!c) { out.push('end'); res(out.join(' ')); return; }
+      out.push(show(c.key) + '/' + show(c.primaryKey) + ('value' in c ? '' : 'k'));
+      const a = acts ? acts[i++] : (x) => x.continue();
+      if (!a) { res(out.join(' ')); return; }
+      a(c, out);
+    };
+    r.onerror = (e) => { e.preventDefault(); out.push('err ' + r.error.name); res(out.join(' ')); };
+  });
+}
+
+async function main() {
+  for (const n of ['t1', 'w1']) await req(indexedDB.deleteDatabase(n));
+  L('types', typeof indexedDB, String(indexedDB), typeof IDBKeyRange, typeof IDBCursorWithValue, typeof DOMStringList, err(() => new IDBRequest()));
+  L('openerr', err(() => indexedDB.open('t1', 0)), err(() => indexedDB.open('t1', -1)));
+
+  // ---- open and upgrade ----
+  let r = indexedDB.open('t1', 2);
+  L('pending', r.readyState, err(() => r.result), err(() => r.error), String(r), r.source, r.transaction);
+  const ev = [];
+  const db = await new Promise((res, rej) => {
+    r.onupgradeneeded = (e) => {
+      ev.push('up', e.oldVersion, e.newVersion, r.readyState, r.transaction.mode, e instanceof IDBVersionChangeEvent, e.bubbles, e.cancelable);
+      const d = r.result;
+      const s = d.createObjectStore('people', { keyPath: 'id' });
+      s.createIndex('byName', 'name');
+      s.createIndex('byEmail', 'email', { unique: true });
+      s.createIndex('byTag', 'tags', { multiEntry: true });
+      s.createIndex('byPair', ['last', 'first']);
+      const a = d.createObjectStore('auto', { autoIncrement: true });
+      d.createObjectStore('autoPath', { keyPath: 'k.id', autoIncrement: true });
+      d.createObjectStore('plain');
+      ev.push(err(() => d.createObjectStore('plain')), err(() => d.createObjectStore('x', { keyPath: 'a b' })), err(() => d.createObjectStore('y', { keyPath: '', autoIncrement: true })), err(() => d.createObjectStore('z', { keyPath: ['a'], autoIncrement: true })));
+      ev.push(String([...d.objectStoreNames]), show(s.keyPath), String([...s.indexNames]), s.autoIncrement, a.autoIncrement, show(a.keyPath), show(s.index('byPair').keyPath), s.index('byTag').multiEntry, s.index('byEmail').unique);
+      ev.push(err(() => s.createIndex('byName', 'x')), err(() => s.createIndex('m', ['a', 'b'], { multiEntry: true })), err(() => s.createIndex('m', 'a..b')));
+      ev.push(String([...r.transaction.objectStoreNames]), r.transaction.db === d);
+    };
+    r.onsuccess = () => { ev.push('ok', r.readyState, r.transaction); res(r.result); };
+    r.onerror = () => rej(r.error);
+  });
+  L('open', ...ev);
+  L('db', db.name, db.version, String([...db.objectStoreNames]), String(db), db.objectStoreNames.contains('people'), db.objectStoreNames.length, db.objectStoreNames.item(0), db.objectStoreNames.item(9), db.objectStoreNames[1], String(db.objectStoreNames));
+  L('txerr', err(() => db.transaction([])), err(() => db.transaction('nope')), err(() => db.transaction('plain', 'versionchange')), err(() => db.createObjectStore('q')));
+
+  // ---- writes ----
+  let t = db.transaction(['people', 'auto', 'autoPath', 'plain'], 'readwrite');
+  L('tx', t.mode, t.durability, String([...t.objectStoreNames]), t.db === db, String(t), t.error);
+  const p = t.objectStore('people');
+  const out = [];
+  const track = (q, tag) => { q.onsuccess = () => out.push(tag + '=' + show(q.result)); q.onerror = (e) => { out.push(tag + '!' + q.error.name); e.preventDefault(); }; };
+  track(p.add({ id: 1, name: 'ann', email: 'a@x', tags: ['x', 'y', 'x'], last: 'Smith', first: 'Ann' }), 'a1');
+  track(p.add({ id: 2, name: 'bob', email: 'b@x', tags: ['y'], last: 'Jones', first: 'Bob' }), 'a2');
+  track(p.add({ id: 3, name: 'ann', email: 'c@x', tags: [], last: 'Smith', first: 'Cat' }), 'a3');
+  track(p.put({ id: 4, name: 'dan', email: 'd@x', tags: 'z', last: 'Brown', first: 'Dan' }), 'p4');
+  track(p.add({ id: 1, name: 'dup' }), 'dupkey');
+  track(p.add({ id: 5, name: 'eve', email: 'a@x' }), 'dupemail');
+  track(p.put({ id: 6, name: 'fay' }), 'p6');
+  const au = t.objectStore('auto');
+  track(au.add('one'), 'au1'); track(au.add('two'), 'au2'); track(au.put('ten', 10), 'au10'); track(au.add('next'), 'au11');
+  track(au.put('x', 'str'), 'austr'); track(au.add('after'), 'au12'); track(au.put('f', 15.5), 'au15'); track(au.add('g'), 'au16'); track(au.put('neg', -5), 'auneg'); track(au.add('h'), 'au17');
+  const ap = t.objectStore('autoPath');
+  track(ap.add({ v: 1 }), 'ap1'); track(ap.add({ k: { id: 7 }, v: 2 }), 'ap7'); track(ap.add({ k: {}, v: 3 }), 'ap8');
+  const pl = t.objectStore('plain');
+  out.push(err(() => pl.add('v')), err(() => p.add({ id: 9 }, 9)), err(() => p.add({ name: 'nokey' })), err(() => pl.add('v', {})), err(() => pl.add(() => 1, 1)), err(() => ap.add(5)), err(() => ap.add({ k: 5 })), err(() => p.add({ id: {} })));
+  track(pl.put({ d: new Date(5), m: new Map([[1, 'a']]), u: new Uint8Array([1, 2]), b: new Blob(['hi'], { type: 'text/plain' }), n: null, nested: [1, [2]], s: new Set([3]) }, 'v'), 'plv');
+  const mixed = [[1], 'b', new Date(0), -Infinity, Infinity, 0, -1, 'a', '😀', '￿', '', new Uint8Array([1]).buffer, new Uint8Array([]), new Uint8Array([0, 2]).buffer, [], [1, 'a'], ['a'], new Date(-1), 1e300, [[]]];
+  mixed.forEach((k, i) => pl.put(i, k));
+  L('commit', await done(t));
+  L('writes', ...out);
+
+  // ---- reads ----
+  t = db.transaction(['people', 'plain', 'autoPath', 'auto']);
+  const P = t.objectStore('people');
+  L('roerr', err(() => P.put({ id: 1 })), err(() => P.delete(1)), err(() => P.clear()), err(() => P.get()), err(() => P.get({})), err(() => t.objectStore('nope')), err(() => P.index('nope')), err(() => P.createIndex('a', 'a')), err(() => P.getAll(null, -1)));
+  const rr = [];
+  const q = (x, tag) => req(x).then((v) => rr.push(tag + '=' + show(v)), (e) => rr.push(tag + '!' + e.name));
+  await Promise.all([
+    q(P.get(1), 'g1'), q(P.get(99), 'g99'), q(P.getKey(IDBKeyRange.lowerBound(2, true)), 'gk'), q(P.getAllKeys(), 'keys'),
+    q(P.getAllKeys(IDBKeyRange.bound(2, 4), 2), 'keys2'), q(P.getAll(null, 1), 'all1'), q(P.count(), 'cnt'), q(P.count(IDBKeyRange.upperBound(3)), 'cnt3'), q(P.count(2), 'cnt2'),
+    q(P.index('byName').getAllKeys('ann'), 'iname'), q(P.index('byName').getKey('ann'), 'inamekey'), q(P.index('byTag').getAllKeys('y'), 'tagy'),
+    q(P.index('byTag').count(), 'tagcnt'), q(P.index('byTag').getAllKeys(), 'tagall'), q(P.index('byPair').getAllKeys(IDBKeyRange.bound(['Smith'], ['Smith', []])), 'pair'),
+    q(P.index('byEmail').getKey('b@x'), 'email'), q(P.index('byName').getAll(IDBKeyRange.only('bob')), 'bob'), q(P.get(IDBKeyRange.bound(2, 3)), 'grange'),
+    q(t.objectStore('plain').get('v'), 'struct'), q(t.objectStore('plain').getAllKeys(), 'order'), q(t.objectStore('plain').getAll(IDBKeyRange.bound('a', 'b')), 'strs'),
+    q(t.objectStore('autoPath').getAll(), 'ap'), q(t.objectStore('auto').getAllKeys(), 'auk'),
+  ]);
+  L('reads', ...rr);
+  L('done', await done(t));
+
+  // ---- cursors ----
+  t = db.transaction(['people', 'plain'], 'readonly');
+  const C = t.objectStore('people'), byName = C.index('byName'), byTag = C.index('byTag');
+  const cur = [];
+  for (const d of ['next', 'prev']) cur.push(d + '[' + await cursor(C.openCursor(null, d)) + ']');
+  for (const d of ['next', 'nextunique', 'prev', 'prevunique']) cur.push('name-' + d + '[' + await cursor(byName.openCursor(null, d)) + ']');
+  for (const d of ['nextunique', 'prevunique']) cur.push('tag-' + d + '[' + await cursor(byTag.openKeyCursor(null, d)) + ']');
+  cur.push('range[' + await cursor(C.openKeyCursor(IDBKeyRange.bound(2, 4, true), 'prev')) + ']');
+  cur.push('cont[' + await cursor(byName.openCursor(), [(c) => c.continue('dan'), (c) => c.continue()]) + ']');
+  cur.push('contprev[' + await cursor(byName.openCursor(null, 'prev'), [(c) => c.continue('ann'), (c) => c.continue()]) + ']');
+  cur.push('cpk[' + await cursor(byName.openCursor(), [(c) => c.continuePrimaryKey('ann', 3), (c) => c.continuePrimaryKey('dan', 1), (c) => c.continue()]) + ']');
+  cur.push('adv[' + await cursor(C.openCursor(), [(c) => c.advance(2), (c) => c.advance(5)]) + ']');
+  cur.push('errs[' + await cursor(byName.openCursor(), [(c, o) => {
+    o.push(err(() => c.continue('aaa')), err(() => c.advance(0)), err(() => c.continuePrimaryKey('x', {})), err(() => c.update({})), err(() => c.delete()), show(c.value && c.value.id), c.direction, c.source === byName, c.request instanceof IDBRequest);
+    c.continue();
+    o.push(err(() => c.continue()));
+  }]) + ']');
+  cur.push('storecpk[' + await cursor(C.openCursor(), [(c, o) => { o.push(err(() => c.continuePrimaryKey(1, 1))); c.advance(100); }]) + ']');
+  cur.push('dirs ' + err(() => C.openCursor(null, 'sideways')) + ' ' + err(() => byName.openCursor(null, 'nextUnique')));
+  cur.push('mixed[' + await cursor(t.objectStore('plain').openKeyCursor(IDBKeyRange.upperBound(0), 'prev')) + ']');
+  L('cursors', ...cur);
+  L('done', await done(t));
+
+  // ---- cursor writes ----
+  t = db.transaction('people', 'readwrite');
+  const W = t.objectStore('people');
+  const cw = [];
+  cw.push(await cursor(W.openCursor(), [
+    (c) => { c.continue(); },
+    (c, o) => { const u = c.update(Object.assign({}, c.value, { name: 'bobby' })); u.onsuccess = () => o.push('upd=' + show(u.result)); o.push(err(() => c.update({ id: 99 }))); c.continue(); },
+    (c, o) => { const d = c.delete(); d.onsuccess = () => o.push('del=' + show(d.result)); c.continue(); },
+    (c) => c.continue(), (c) => c.continue(), (c) => c.continue(),
+  ]));
+  cw.push(await cursor(W.openKeyCursor(), [(c, o) => { o.push(err(() => c.update({}))); c.advance(100); }]));
+  cw.push('names ' + show(await req(W.index('byName').getAllKeys())), 'keys ' + show(await req(W.getAllKeys())));
+  const dr = W.delete(IDBKeyRange.lowerBound(5));
+  cw.push('rangedel ' + show(await req(dr)), 'left ' + show(await req(W.getAllKeys())), 'emails ' + show(await req(W.index('byEmail').getAllKeys())));
+  L('cursorwrites', ...cw);
+  L('done', await done(t));
+
+  // ---- key ranges and cmp ----
+  const kr = IDBKeyRange.bound(1, 5, true, false);
+  L('kr', kr.lower, kr.upper, kr.lowerOpen, kr.upperOpen, kr.includes(1), kr.includes(5), kr.includes(3), String(kr), IDBKeyRange.only('a').lower, show(IDBKeyRange.lowerBound(2).upper), IDBKeyRange.lowerBound(2).upperOpen, IDBKeyRange.upperBound(2).lowerOpen,
+    err(() => IDBKeyRange.bound(5, 1)), err(() => IDBKeyRange.only({})), err(() => IDBKeyRange.bound(1, 1, true)), err(() => new IDBKeyRange()), err(() => kr.includes()), err(() => IDBKeyRange.only(NaN)), show(IDBKeyRange.only([1, [2]]).lower));
+  const keys = mixed.concat([-0, 'aa', new Date(NaN), new Uint8Array([1, 0]).buffer]);
+  L('cmp', keys.filter((k) => err(() => indexedDB.cmp(k, 0)) === 'ok').sort((a, b) => indexedDB.cmp(a, b)).map(show).join(' '),
+    indexedDB.cmp(-0, 0), indexedDB.cmp('a', 'b'), indexedDB.cmp([1], 1), err(() => indexedDB.cmp(NaN, 1)), err(() => indexedDB.cmp(null, 1)), err(() => indexedDB.cmp(1)), err(() => indexedDB.cmp([1, {}], 1)), err(() => indexedDB.cmp(new Date(NaN), 1)),
+    err(() => { const a = [1]; a.push(a); indexedDB.cmp(a, 1); }), err(() => indexedDB.cmp([, 1], 1)), err(() => indexedDB.cmp.call({}, 1, 2)));
+
+  // ---- transaction lifecycle ----
+  const lc = [];
+  db.onerror = (e) => lc.push('db-error ' + e.target.error.name + ' ' + (e.target instanceof IDBRequest));
+  db.onabort = (e) => lc.push('db-abort ' + (e.target instanceof IDBTransaction));
+  t = db.transaction('auto', 'readwrite');
+  const ar = t.objectStore('auto').add('z');
+  ar.onsuccess = () => lc.push('ab-add=' + ar.result);
+  const ar2 = t.objectStore('auto').add('z2');
+  ar2.onerror = () => lc.push('ab-req2 ' + ar2.error.name);
+  ar.addEventListener('success', () => { t.abort(); lc.push(err(() => t.abort())); });
+  lc.push('ab ' + await done(t), t.error);
+  t = db.transaction('auto', 'readwrite');
+  lc.push('gen-after-abort ' + show(await req(t.objectStore('auto').add('again'))));
+  await done(t);
+  t = db.transaction('people', 'readwrite');
+  t.onerror = (e) => lc.push('tx-error ' + e.target.error.name + ' ' + e.eventPhase);
+  const bad = t.objectStore('people').add({ id: 1 });
+  bad.onerror = (e) => lc.push('req-error ' + e.eventPhase + ' ' + e.bubbles + ' ' + e.cancelable);
+  lc.push('unprevented ' + await done(t), t.error && t.error.name);
+  t = db.transaction('people', 'readwrite');
+  const thrower = t.objectStore('people').get(1);
+  thrower.onsuccess = () => { throw new Error('boom'); };
+  window.onerror = () => true;
+  lc.push('thrown ' + await done(t), t.error && t.error.name);
+  t = db.transaction('plain');
+  const st = t.objectStore('plain');
+  const gv = st.get('v');
+  lc.push(err(() => gv.result), gv.readyState);
+  await tick();
+  lc.push('inactive ' + err(() => st.get('v')), err(() => t.objectStore('plain')), err(() => st.index('x')));
+  lc.push('settled ' + await done(t), gv.readyState, err(() => t.objectStore('plain')), err(() => t.abort()));
+  t = db.transaction('plain', 'readwrite');
+  t.objectStore('plain').put(1, 'c1');
+  t.commit();
+  lc.push('commit ' + err(() => t.objectStore('plain').put(2, 'c2')), await done(t));
+  // Two read-write transactions on one store run one after the other.
+  const order = [];
+  const t1 = db.transaction('plain', 'readwrite'), t2 = db.transaction('plain', 'readwrite'), t3 = db.transaction('people');
+  t2.objectStore('plain').put('t2', 'w').onsuccess = () => order.push('t2');
+  t1.objectStore('plain').put('t1', 'w').onsuccess = () => order.push('t1');
+  t3.objectStore('people').count().onsuccess = () => order.push('t3');
+  await Promise.all([done(t1), done(t2), done(t3)]);
+  t = db.transaction('plain');
+  lc.push('order ' + order.join(','), show(await req(t.objectStore('plain').get('w'))));
+  db.onerror = db.onabort = null;
+  L('lifecycle', ...lc);
+
+  // ---- versions ----
+  const vs = window.vs = [];
+  r = indexedDB.open('t1');
+  const db2 = await req(r);
+  vs.push('db2 ' + db2.version);
+  // Chrome delivers versionchange to each connection on its own, in no
+  // fixed order relative to blocked: these are compared as a set.
+  const vcs = [];
+  db.onversionchange = (e) => vcs.push('vc1 ' + e.oldVersion + ' ' + e.newVersion);
+  db2.onversionchange = (e) => { vcs.push('vc2 ' + e.oldVersion + ' ' + e.newVersion); db2.close(); };
+  r = indexedDB.open('t1', 3);
+  r.onblocked = (e) => { vs.push('blocked ' + e.oldVersion + ' ' + e.newVersion); db.close(); vs.push(err(() => db.transaction('plain'))); };
+  r.onupgradeneeded = (e) => { vs.push('up ' + e.oldVersion + ' ' + e.newVersion); r.result.deleteObjectStore('auto'); vs.push(err(() => r.result.deleteObjectStore('auto')), String([...r.result.objectStoreNames])); r.transaction.objectStore('people').deleteIndex('byTag'); r.transaction.objectStore('plain').name = 'plain2'; };
+  const db3 = await req(r);
+  vs.push('vcs ' + vcs.sort().join(','));
+  vs.push('db3 ' + db3.version + ' ' + [...db3.objectStoreNames] + ' ' + [...db3.transaction('people').objectStore('people').indexNames]);
+  vs.push('renamed ' + show(await req(db3.transaction('plain2').objectStore('plain2').get('w'))));
+  vs.push('low ' + await req(indexedDB.open('t1', 1)).then(() => 'ok', (e) => e.name));
+  db3.close();
+  r = indexedDB.open('t1', 4);
+  r.onupgradeneeded = () => { r.result.createObjectStore('tmp'); r.transaction.abort(); };
+  vs.push('aborted-upgrade ' + await req(r).then(() => 'ok', (e) => e.name), show(r.result));
+  const db4 = await req(indexedDB.open('t1'));
+  vs.push('after ' + db4.version + ' ' + [...db4.objectStoreNames]);
+  vs.push('dbs ' + (await indexedDB.databases()).filter((d) => d.name === 't1').map((d) => d.name + '@' + d.version).join(','));
+  db4.onversionchange = (e) => { vs.push('vc4 ' + e.oldVersion + ' ' + e.newVersion); db4.close(); };
+  const del = indexedDB.deleteDatabase('t1');
+  del.addEventListener('success', (e) => vs.push('deleted ' + e.oldVersion + ' ' + e.newVersion + ' ' + show(del.result) + ' ' + (e instanceof IDBVersionChangeEvent)));
+  await req(del);
+  vs.push('dbs ' + (await indexedDB.databases()).filter((d) => d.name === 't1').length);
+  L('versions', ...vs);
+
+  // ---- a worker shares the origin's databases ----
+  const w = new Worker('worker.js');
+  const wmsg = await new Promise((res) => { w.onmessage = (e) => res(e.data); });
+  const wdb = await req(indexedDB.open('w1'));
+  L('worker', wmsg, show(await req(wdb.transaction('s').objectStore('s').get('k'))));
+  wdb.close();
+}
+main().then(() => { document.title = log.join(' | '); }, (e) => { document.title = 'FAILED ' + e + ' | ' + log.join(' | '); });
+</script>
+</body></html>

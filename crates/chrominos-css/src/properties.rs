@@ -1219,6 +1219,11 @@ fn physical_name(name: &str) -> String {
         "max-inline-size" => return "max-width".into(),
         "min-block-size" => return "min-height".into(),
         "max-block-size" => return "max-height".into(),
+        // CSS Backgrounds 4 §5.1 logical corners: block side, then inline.
+        "border-start-start-radius" => return "border-top-left-radius".into(),
+        "border-start-end-radius" => return "border-top-right-radius".into(),
+        "border-end-start-radius" => return "border-bottom-left-radius".into(),
+        "border-end-end-radius" => return "border-bottom-right-radius".into(),
         _ => {}
     }
     for (logical, physical) in [("inline-start", "left"), ("inline-end", "right"), ("block-start", "top"), ("block-end", "bottom")] {
@@ -1364,13 +1369,13 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
     if let Some(rest) = name.strip_prefix("border-")
         && let Some((side, what)) = rest.split_once('-')
         && let Some(side) = side_from(side)
+        && matches!(what, "width" | "style" | "color")
     {
-        return match what {
-            "width" => Some(P::BorderWidth(side)),
-            "style" => Some(P::BorderStyle(side)),
-            "color" => Some(P::BorderColor(side)),
-            _ => None,
-        };
+        return Some(match what {
+            "width" => P::BorderWidth(side),
+            "style" => P::BorderStyle(side),
+            _ => P::BorderColor(side),
+        });
     }
     Some(match name {
         "display" => P::Display,
@@ -3098,6 +3103,11 @@ mod tests {
             vec![(PropertyId::Padding(Side::Top), px(1.0)), (PropertyId::Padding(Side::Bottom), px(2.0))]
         );
         assert_eq!(parse("padding-inline-start", "3px"), vec![(PropertyId::Padding(Side::Left), px(3.0))]);
+        assert_eq!(parse("border-start-start-radius", "9999px"), parse("border-top-left-radius", "9999px"));
+        assert_eq!(parse("border-start-end-radius", "8px"), parse("border-top-right-radius", "8px"));
+        assert_eq!(parse("border-end-start-radius", "50%"), parse("border-bottom-left-radius", "50%"));
+        assert_eq!(parse("border-end-end-radius", "2px 4px"), parse("border-bottom-right-radius", "2px 4px"));
+        assert!(!parse("border-end-end-radius", "2px").is_empty());
         assert_eq!(parse("margin-block-end", "auto").len(), 1);
         assert_eq!(parse("inset-inline-end", "0").first().map(|d| d.0), Some(PropertyId::Inset(Side::Right)));
         assert_eq!(parse("border-block-width", "2px").len(), 2);

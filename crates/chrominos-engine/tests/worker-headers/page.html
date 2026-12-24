@@ -1,0 +1,6 @@
+<!doctype html><title>x</title><script>
+let n = 0; const done = () => { if (++n === 3) document.title = 'done'; };
+new Worker('w.js?classic').onmessage = done;
+new Worker('m.js?module', { type: 'module' }).onmessage = done;
+new Worker('i.js?imports').onmessage = done;
+</script>

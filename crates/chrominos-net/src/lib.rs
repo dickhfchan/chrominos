@@ -142,6 +142,37 @@ pub fn fetch_with_body(url: &Url, body: Option<&str>) -> Result<Resource, NetErr
     fetch_inner(url, body, None)
 }
 
+/// What a subresource request is for (Fetch §2.2.5 "request"): its
+/// destination, mode and the document or worker asking. It decides the
+/// request metadata Chrome sends: `Sec-Fetch-Dest`, `Sec-Fetch-Mode`,
+/// `Sec-Fetch-Site`, `Referer` and `Accept: */*` instead of a navigation's.
+#[derive(Clone, Debug)]
+pub struct Subresource {
+    /// `Sec-Fetch-Dest`: `worker`, `sharedworker`, `script`, …
+    pub dest: String,
+    /// `Sec-Fetch-Mode`: `same-origin`, `cors`, `no-cors`.
+    pub mode: String,
+    /// The document or worker asking.
+    pub initiator: Option<Url>,
+}
+
+thread_local! {
+    static SUBRESOURCE: std::cell::RefCell<Option<Subresource>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`fetch`] for a subresource: the same HTTP cache and connection
+/// handling, with the request headers Chrome sends for `sub`. A response
+/// already in the cache is used as it is.
+///
+/// # Errors
+/// See [`NetError`].
+pub fn fetch_subresource(url: &Url, sub: Subresource) -> Result<Resource, NetError> {
+    SUBRESOURCE.with(|s| *s.borrow_mut() = Some(sub));
+    let r = fetch(url);
+    SUBRESOURCE.with(|s| *s.borrow_mut() = None);
+    r
+}
+
 /// Fetches a document for a navigation (HTML §7.4.5): as
 /// [`fetch_with_body`], with the request headers Chrome sends for one:
 /// `Referer` ([`NavigationContext::referrer`]), Fetch Metadata
@@ -403,6 +434,22 @@ fn dropped_connection(e: &NetError) -> bool {
 fn document_headers(at: &Url, nav: Option<&NavigationContext>) -> Vec<(String, String)> {
     {
         let mut headers: Vec<(String, String)> = CLIENT_HINTS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        if nav.is_none()
+            && let Some(sub) = SUBRESOURCE.with(|s| s.borrow().clone())
+        {
+            headers.push(("accept".into(), "*/*".to_owned()));
+            headers.push(("accept-language".into(), "en-US,en;q=0.9".to_owned()));
+            let ctx = NavigationContext::from_page(sub.initiator.as_ref());
+            if sub.initiator.is_some() {
+                headers.push(("sec-fetch-site".into(), ctx.site(at).to_owned()));
+            }
+            headers.push(("sec-fetch-mode".into(), sub.mode.clone()));
+            headers.push(("sec-fetch-dest".into(), sub.dest.clone()));
+            if let Some(r) = ctx.referrer(at) {
+                headers.push(("referer".into(), r));
+            }
+            return headers;
+        }
         headers.push(("accept".into(), ACCEPT.to_owned()));
         headers.push(("accept-language".into(), "en-US,en;q=0.9".to_owned()));
         if let Some(nav) = nav {

@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 pub use chrominos_gfx::VideoHole;
 /// Keeps compiled scripts on disk between runs (ADR-0029).
 pub use chrominos_js::enable_bytecode_cache;
-pub use chrominos_js::{enable_local_storage, save_local_storage};
+pub use chrominos_js::{enable_indexed_db, enable_local_storage, save_indexed_db, save_local_storage};
 /// `chrominos.send` for the browser's own pages (ADR-0042).
 pub use chrominos_js::webui;
 /// Extensions: their manifests and the browser's side of `chrome.*`

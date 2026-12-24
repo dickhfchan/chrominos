@@ -82,16 +82,34 @@ impl Length {
     pub const ZERO: Length = Length::Px(0.0);
 
     /// Builds a length from a number and unit, or `None` for unknown units.
+    ///
+    /// Units are ASCII case-insensitive. The small, large and dynamic
+    /// viewport units (`svh`, `lvh`, `dvh`, … CSS Values 4 §6.1.2) are the
+    /// viewport's: a desktop window has no retracting browser UI, so all
+    /// three are one size, as in desktop Chrome. `vi` and `vb` are `vw` and
+    /// `vh` (horizontal writing modes).
     #[must_use]
     pub fn from_unit(value: f32, unit: &str) -> Option<Self> {
+        let lower;
+        let unit = if unit.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = unit.to_ascii_lowercase();
+            lower.as_str()
+        } else {
+            unit
+        };
+        // `svh`, `lvh` and `dvh` → `vh`, and so on.
+        let unit = match unit.as_bytes() {
+            [b's' | b'l' | b'd', b'v', ..] => &unit[1..],
+            _ => unit,
+        };
         Some(match unit {
             "px" => Length::Px(value),
             "em" => Length::Em(value),
             "rem" => Length::Rem(value),
             "ex" => Length::Ex(value),
             "ch" => Length::Ch(value),
-            "vw" => Length::Vw(value),
-            "vh" => Length::Vh(value),
+            "vw" | "vi" => Length::Vw(value),
+            "vh" | "vb" => Length::Vh(value),
             "vmin" => Length::Vmin(value),
             "vmax" => Length::Vmax(value),
             "pt" => Length::Px(value * 96.0 / 72.0),

@@ -991,7 +991,7 @@ fn start_worker(id: &str, installed: Option<&str>) {
     let spawned = std::thread::Builder::new().name(format!("extension-{id}")).spawn(move || {
         set_thread_tab(None);
         let echo = std::env::var("CHROMINOS_JS_LOG").map_or(true, |v| v != "0");
-        let mut worker = crate::worker::WorkerHandle::spawn(0, ctx, url, None, String::new(), module, echo, (Duration::from_secs(600), Duration::from_secs(24 * 3600)));
+        let mut worker = crate::worker::WorkerHandle::spawn(0, ctx, url, None, String::new(), module, None, echo, (Duration::from_secs(600), Duration::from_secs(24 * 3600)));
         if let Some(m) = first {
             post(ctx, &m);
         }

@@ -1,5 +1,5 @@
 {
- "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+ "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
  "results": [
   "function",
   true,
@@ -51,6 +51,10 @@
   "9px|4px|0px",
   "rgb(1, 2, 3)|rgb(4, 5, 6)",
   "none|inline-block",
-  "block,none,false,true,none"
+  "block,none,false,true,none",
+  "110px,110,165,165px",
+  "7,9,7px,9px,5",
+  "12px,3px",
+  "--A/color --B/margin-top function --A"
  ]
 }

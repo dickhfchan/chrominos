@@ -71,9 +71,11 @@ struct Entry {
     cancel: Arc<AtomicBool>,
     thread: JoinHandle<()>,
     started: std::time::Instant,
-    /// A `no-cors` request (a subresource), whose response is not
-    /// CORS-checked.
+    /// A `no-cors` request (a subresource, or `fetch()` in that mode),
+    /// whose response is not CORS-checked.
     no_cors: bool,
+    /// A `same-origin` request, which no other origin may answer.
+    same_origin: bool,
     /// `include` credentials mode, whose response gets the stricter CORS
     /// check.
     include: bool,
@@ -158,7 +160,8 @@ impl Requests {
     /// A text body is sent as UTF-8; a binary one is a string of chars
     /// U+0000–U+00FF, one per byte (ArrayBuffer, typed array and Blob
     /// bodies). `credentials` is `"omit"`, `"same-origin"` (the default)
-    /// or `"include"`.
+    /// or `"include"`; a seventh argument is the request's mode, `"cors"`
+    /// (the default), `"no-cors"` or `"same-origin"` (Fetch §5.3).
     pub(crate) fn start(&mut self, base: Option<&Url>, args: &[HostValue]) -> HostValue {
         let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
         let Ok(url) = Url::parse(&s(1)) else { return HostValue::Null };
@@ -189,16 +192,22 @@ impl Requests {
         // cross-origin requests and with anything but GET and HEAD (Fetch
         // §3.1.7, §4.1 step 6.5); `Referer` under the default policy,
         // strict-origin-when-cross-origin.
+        // A `no-cors` GET to another origin carries no `Origin`.
+        let mode = match args.get(6).map(HostValue::as_str).as_deref() {
+            Some("no-cors") => "no-cors",
+            Some("same-origin") => "same-origin",
+            _ => "cors",
+        };
         let method = s(0).to_ascii_uppercase();
-        if !same_origin || !matches!(method.as_str(), "GET" | "HEAD") {
-            headers.push(("origin".into(), page_origin));
+        if (!same_origin && mode == "cors") || !matches!(method.as_str(), "GET" | "HEAD") {
+            headers.push(("origin".into(), page_origin.clone()));
         }
         let initiator = chrominos_net::NavigationContext::from_page(base);
         if let Some(r) = initiator.referrer(&url) {
             headers.push(("referer".into(), r));
         }
         headers.push(("sec-fetch-site".into(), initiator.site(&url).to_owned()));
-        headers.push(("sec-fetch-mode".into(), "cors".into()));
+        headers.push(("sec-fetch-mode".into(), mode.into()));
         headers.push(("sec-fetch-dest".into(), "empty".into()));
         let binary = matches!(args.get(4), Some(HostValue::Bool(true)));
         let body = match args.get(3) {
@@ -209,14 +218,24 @@ impl Requests {
         let req = chrominos_net::Request { method, url: url.clone(), headers, body, credentials };
         let (flow, cancel) = (Arc::new(Mutex::new(Flow::default())), Arc::new(AtomicBool::new(false)));
         let (f, c) = (Arc::clone(&flow), Arc::clone(&cancel));
-        let thread = std::thread::spawn(move || stream(&req, &f, &c));
+        let refused = (mode == "same-origin" && !same_origin && url.scheme() != "data").then(|| not_same_origin(&url, &page_origin));
+        let thread = std::thread::spawn(move || {
+            if let Some(why) = refused {
+                let mut f = lock(&f);
+                f.head = Some(Err(why.clone()));
+                f.end = Some(Err(why));
+                return;
+            }
+            stream(&req, &f, &c);
+        });
         HostValue::Number(f64::from(self.add(Entry {
             url,
             flow,
             cancel,
             thread,
             started: std::time::Instant::now(),
-            no_cors: false,
+            no_cors: mode == "no-cors",
+            same_origin: mode == "same-origin",
             include,
             head_seen: false,
             read_any: false,
@@ -265,6 +284,7 @@ impl Requests {
             thread,
             started: std::time::Instant::now(),
             no_cors: true,
+            same_origin: false,
             include: false,
             head_seen: false,
             read_any: false,
@@ -299,6 +319,9 @@ impl Requests {
         let e = self.running.get(&id)?;
         let head = e.flow().head.clone()?;
         Some(head.and_then(|h| {
+            if e.same_origin && !is_same_origin(base, &h.url) {
+                return Err(not_same_origin(&h.url, &page_origin(base)));
+            }
             if !e.no_cors {
                 cors_check(base, &e.url, &h, e.include)?;
             }
@@ -306,8 +329,9 @@ impl Requests {
         }))
     }
 
-    /// `netHead(id)` → `[status, statusText, url, [[name, value]…]]` once
-    /// the headers are here, `[0, message]` for a network error (including
+    /// `netHead(id)` → `[status, statusText, url, [[name, value]…], type]`
+    /// (`type` as `Response.type`: `basic`, `cors` or `opaque`) once the
+    /// headers are here, `[0, message]` for a network error (including
     /// a CORS failure, which also ends the request), or `null` while they
     /// are not. The body is then read with `netRead`, or whole with
     /// `netTake`.
@@ -319,6 +343,12 @@ impl Requests {
         {
             e.head_seen = true;
         }
+        let kind = match self.running.get(&id) {
+            Some(e) if head.as_ref().is_some_and(|h| h.as_ref().is_ok_and(|h| !is_same_origin(base, &e.url) || !is_same_origin(base, &h.url))) => {
+                if e.no_cors { "opaque" } else { "cors" }
+            }
+            _ => "basic",
+        };
         match head {
             None => HostValue::Null,
             Some(Ok(h)) => HostValue::Array(vec![
@@ -328,6 +358,7 @@ impl Requests {
                 HostValue::Array(
                     h.headers.into_iter().map(|(k, v)| HostValue::Array(vec![HostValue::String(k), HostValue::String(v)])).collect(),
                 ),
+                HostValue::String(kind.to_owned()),
             ]),
             Some(Err(msg)) => {
                 self.abort(&[HostValue::Number(f64::from(id))]);
@@ -468,14 +499,23 @@ pub(crate) fn page_origin(base: Option<&Url>) -> String {
     base.map_or_else(|| "null".to_owned(), |b| b.origin().ascii_serialization())
 }
 
+/// Whether the page at `base` may read `url` without a CORS check.
+fn is_same_origin(base: Option<&Url>, url: &Url) -> bool {
+    url.scheme() == "data" || url.origin().ascii_serialization() == page_origin(base)
+}
+
+/// Chrome's message for a `same-origin` request another origin would answer.
+fn not_same_origin(url: &Url, origin: &str) -> String {
+    format!("Fetch API cannot load {url}. Request mode is \"same-origin\" but the URL's origin is not same as the request origin {origin}.")
+}
+
 /// Fetch §4.9 "CORS check": a cross-origin response must carry
 /// `Access-Control-Allow-Origin: *` or the page's origin; when cookies were
 /// sent (`include`), exactly the page's origin and
 /// `Access-Control-Allow-Credentials: true`. The messages are Chrome's.
 fn cors_check(base: Option<&Url>, requested: &Url, resp: &chrominos_net::Response, include: bool) -> Result<(), String> {
     let origin = page_origin(base);
-    let same = |u: &Url| u.scheme() == "data" || u.origin().ascii_serialization() == origin;
-    if same(requested) && same(&resp.url) {
+    if is_same_origin(base, requested) && is_same_origin(base, &resp.url) {
         return Ok(());
     }
     let blocked = |why: &str| format!("Access to fetch at '{}' from origin '{origin}' has been blocked by CORS policy: {why}", resp.url);

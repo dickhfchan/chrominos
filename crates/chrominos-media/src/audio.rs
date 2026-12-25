@@ -9,7 +9,10 @@
 //! two drift more than [`DRIFT`] apart (after a seek, a stall or a pause).
 
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::source::{Buffer, Reader};
 use std::time::Instant;
 use symphonia_core::audio::{Channels, SampleBuffer};
 use symphonia_core::codecs::{CODEC_TYPE_AAC, CodecParameters, Decoder as _, DecoderOptions};
@@ -21,7 +24,8 @@ pub(crate) const DRIFT: f64 = 0.03;
 
 /// An AAC track ready to decode.
 pub(crate) struct AudioTrack {
-    reader: mp4::Mp4Reader<Cursor<Vec<u8>>>,
+    reader: mp4::Mp4Reader<Reader>,
+    buffer: Arc<Buffer>,
     id: u32,
     decoder: symphonia_codec_aac::AacDecoder,
     /// Samples per second, as decoded.
@@ -40,9 +44,31 @@ pub(crate) struct AudioTrack {
 
 impl AudioTrack {
     /// The file's first AAC track, or `None` without one.
+    #[cfg(test)]
     pub fn open(bytes: Vec<u8>) -> Result<Option<Self>, String> {
-        let size = bytes.len() as u64;
-        let mut reader = mp4::Mp4Reader::read_header(Cursor::new(bytes), size).map_err(|e| format!("not an MP4 file: {e}"))?;
+        Self::open_in(&Buffer::whole(bytes))
+    }
+
+    /// [`AudioTrack::open`] for a file that may still be arriving: it
+    /// opens once its header (`moov`) is here.
+    pub fn open_in(buffer: &Arc<Buffer>) -> Result<Option<Self>, String> {
+        let strict = Arc::new(AtomicBool::new(true));
+        let reader =
+            mp4::Mp4Reader::read_header(Reader::new(buffer, &strict), buffer.len()).map_err(|e| format!("not an MP4 file: {e}"))?;
+        // As for the video track: the walk keeps the packets' times only.
+        strict.store(false, Ordering::Relaxed);
+        let track = Self::read(reader, buffer);
+        strict.store(true, Ordering::Relaxed);
+        track
+    }
+
+    /// Whether a packet [`AudioTrack::decode`] could not read may be one
+    /// that has not arrived yet.
+    pub fn pending(&self) -> bool {
+        !self.buffer.complete()
+    }
+
+    fn read(mut reader: mp4::Mp4Reader<Reader>, buffer: &Arc<Buffer>) -> Result<Option<Self>, String> {
         let movie_timescale = reader.timescale().max(1);
         let Some((id, track)) =
             reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::AAC)).map(|(id, t)| (*id, t))
@@ -98,7 +124,7 @@ impl AudioTrack {
             Some((_, length)) if length > 0 => length as f64 / f64::from(movie_timescale),
             _ => (end - start).max(0) as f64 / f64::from(timescale),
         };
-        Ok(Some(Self { reader, id, decoder, rate, channels, timescale, start, packets, duration }))
+        Ok(Some(Self { reader, buffer: Arc::clone(buffer), id, decoder, rate, channels, timescale, start, packets, duration }))
     }
 
     /// Seconds for a time in track units, relative to the edit's start.

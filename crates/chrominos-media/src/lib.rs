@@ -20,6 +20,7 @@ mod mse;
 mod output;
 #[cfg(not(target_os = "macos"))]
 mod soft264;
+mod source;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 
@@ -291,7 +292,7 @@ impl Player {
         let shared = Arc::new((Mutex::new(state), Condvar::new()));
         let worker = Arc::clone(&shared);
         let u = url.clone();
-        let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || decode_loop(&u, &worker, audible));
+        let _ = std::thread::Builder::new().name("media-decode".into()).spawn(move || decode_loop(&u, &worker, audible, HEAD));
         Self { url, shared, shown: None, sized: None, source: None }
     }
 
@@ -340,13 +341,19 @@ static FETCHING: Mutex<(usize, usize)> = Mutex::new((0, 0));
 /// first frame and a duration, go [`PRELOADS`] at a time and not while one
 /// that plays is being fetched. A page of many videos (a feed's, each
 /// `preload="metadata"`) otherwise shares the connection among all of
-/// them, and the one the user started waits for the rest. (Chrome fetches
-/// only the metadata of those; here a resource is fetched whole.)
+/// them, and the one the user started waits for the rest. (The others
+/// fetch only the start of their files, ADR-0079.)
 struct Turn {
     playing: bool,
 }
 
 impl Turn {
+    /// The turn of a player that plays, which never waits.
+    fn playing() -> Self {
+        FETCHING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0 += 1;
+        Self { playing: true }
+    }
+
     /// Waits for `shared`'s turn; `None` when the player was dropped first.
     fn wait(shared: &Arc<(Mutex<State>, Condvar)>) -> Option<Self> {
         let (lock, cvar) = &**shared;
@@ -379,44 +386,138 @@ impl Drop for Turn {
     }
 }
 
+/// How much of a resource is fetched for a player that does not play yet:
+/// enough, for most files, to tell its size and duration and show its
+/// first frame (HTML §4.8.11.5: `preload="metadata"`, and what Chrome
+/// fetches for `auto` too until playback is near).
+const HEAD: usize = 256 * 1024;
+
+/// Fetches `url` into `buffer` as it arrives (ADR-0079): the first
+/// [`Buffer::wanted`](source::Buffer::wanted) bytes, then, once the player
+/// plays, the rest. Fetching stops between the two (the response is
+/// dropped, and asked for again from where it stopped with `Range`), and
+/// when the player is dropped.
+fn fetch_loop(url: &Url, buffer: &Arc<source::Buffer>, shared: &Arc<(Mutex<State>, Condvar)>) {
+    let (lock, cvar) = &**shared;
+    // Once it plays, all of it is fetched, also through a later pause.
+    let mut all = false;
+    // Whether the part wanted is here; `None` when the player was dropped.
+    let enough = |all: &mut bool| {
+        let s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *all |= s.playing;
+        (!s.stop).then(|| !*all && buffer.have() >= buffer.wanted())
+    };
+    loop {
+        // Until more of it is wanted.
+        loop {
+            match enough(&mut all) {
+                None => return buffer.finish(Err("the player was closed".into())),
+                Some(false) => break,
+                Some(true) => {
+                    let s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    drop(cvar.wait_timeout(s, Duration::from_millis(50)));
+                }
+            }
+        }
+        let Some(mut turn) = Turn::wait(shared) else { return buffer.finish(Err("the player was closed".into())) };
+        let from = buffer.have();
+        let request = chrominos_net::Request {
+            method: "GET".into(),
+            url: url.clone(),
+            headers: vec![("Range".into(), format!("bytes={from}-"))],
+            body: None,
+            credentials: true,
+        };
+        let mut response = match chrominos_net::request_streaming(&request) {
+            Ok(r) => r,
+            Err(e) => return buffer.finish(Err(format!("network error: {e}"))),
+        };
+        let header = |name: &str| response.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim());
+        // `Content-Range: bytes 0-99/1234`, or the whole of it.
+        let total = match response.status {
+            206 => header("content-range").and_then(|r| r.rsplit('/').next()?.parse::<usize>().ok()),
+            200..=299 => {
+                buffer.restart();
+                header("content-length").and_then(|l| l.parse().ok())
+            }
+            status => return buffer.finish(Err(format!("HTTP {status}"))),
+        };
+        if let Some(total) = total {
+            buffer.size(total);
+        }
+        loop {
+            match enough(&mut all) {
+                None => return buffer.finish(Err("the player was closed".into())),
+                Some(true) if !buffer.all_here() => break, // the rest when it plays
+                _ => {}
+            }
+            // What started to play no longer waits for the others.
+            if all && !turn.playing {
+                turn = Turn::playing();
+            }
+            match response.next_chunk() {
+                Ok(Some(chunk)) => buffer.push(&chunk),
+                Ok(None) => return buffer.finish(Ok(())),
+                Err(e) => return buffer.finish(Err(format!("network error: {e}"))),
+            }
+        }
+    }
+}
+
 /// Fetches and demuxes `url`, starts its sound (when `audible`), and
 /// decodes its picture, keeping [`AHEAD`] frames past the clock, until the
-/// player is dropped.
-fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) {
+/// player is dropped. A window's player asks for `head` bytes at first.
+fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool, head: usize) {
     let (lock, cvar) = &**shared;
     let fail = |msg: String| {
         let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         s.error = Some(msg);
         cvar.notify_all();
     };
-    // A window's page: what plays is fetched first (see `Turn`).
-    let turn = if audible {
-        match Turn::wait(shared) {
-            Some(t) => Some(t),
-            None => return, // dropped while it waited
-        }
+    let stopped = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stop;
+    // A window's page fetches a resource as its player needs it (see
+    // `fetch_loop`); elsewhere (a screenshot, a test) it is fetched whole.
+    let buffer = if audible && matches!(url.scheme(), "http" | "https") {
+        let buffer = source::Buffer::pending(head);
+        let (u, b, worker) = (url.clone(), Arc::clone(&buffer), Arc::clone(shared));
+        let _ = std::thread::Builder::new().name("media-fetch".into()).spawn(move || fetch_loop(&u, &b, &worker));
+        buffer
     } else {
-        None
-    };
-    let fetched = chrominos_net::fetch(url);
-    drop(turn);
-    let bytes = match fetched {
-        Ok(r) if (200..300).contains(&r.status) || r.status == 0 => r.body,
-        Ok(r) => return fail(format!("HTTP {}", r.status)),
-        Err(e) => return fail(format!("network error: {e}")),
-    };
-    let video = match demux::Track::open(bytes.clone()) {
-        Ok(t) => t,
-        Err(e) => return fail(e),
-    };
-    // A damaged sound track leaves the picture playing.
-    let sound = match audio::AudioTrack::open(bytes) {
-        Ok(t) => t,
-        Err(e) if video.is_some() => {
-            eprintln!("[media] {url}: no sound: {e}");
-            None
+        match chrominos_net::fetch(url) {
+            Ok(r) if (200..300).contains(&r.status) || r.status == 0 => source::Buffer::whole(r.body),
+            Ok(r) => return fail(format!("HTTP {}", r.status)),
+            Err(e) => return fail(format!("network error: {e}")),
         }
-        Err(e) => return fail(e),
+    };
+    // The tracks open once the file's header is here: with what was
+    // asked for at first, or with more (a long file's header, or one at
+    // the file's end).
+    let (video, sound) = loop {
+        let (have, complete) = (buffer.have(), buffer.complete());
+        let opened = demux::Track::open(&buffer).and_then(|video| {
+            // A damaged sound track leaves the picture playing.
+            match audio::AudioTrack::open_in(&buffer) {
+                Ok(sound) => Ok((video, sound)),
+                Err(e) if video.is_some() && complete => {
+                    eprintln!("[media] {url}: no sound: {e}");
+                    Ok((video, None))
+                }
+                Err(e) => Err(e),
+            }
+        });
+        match opened {
+            Ok(tracks) => break tracks,
+            Err(e) if complete => return fail(buffer.failed().unwrap_or(e)),
+            Err(_) => {
+                let more = (have * 2).max(have + head);
+                buffer.want(more);
+                while !buffer.wait_for(more, Duration::from_millis(50)) {
+                    if stopped() {
+                        return;
+                    }
+                }
+            }
+        }
     };
     let sound_duration = sound.as_ref().map(|t| t.duration);
     let Some(mut track) = video else {
@@ -482,11 +583,19 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool) 
                         s.frames.retain(|k, _| *k >= shown);
                     }
                     if !s.eof && next < track.samples.len() && s.frames.range(now..).count() < AHEAD {
-                        break;
+                        let data = track.data(next);
+                        if data.is_some() || !track.pending() {
+                            break (next, data, now);
+                        }
+                        // The sample has not arrived. The clock waits for
+                        // it (`check_end`), and a player with no frame to
+                        // show asks for more of the file.
+                        if !s.ready() && buffer.have() >= buffer.wanted() {
+                            buffer.want(buffer.have() + head);
+                        }
                     }
                     s = cvar.wait_timeout(s, Duration::from_millis(15)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
                 }
-                (next, track.data(next), micros(s.time()))
             };
             next += 1;
             let sample = track.samples[index].clone();
@@ -586,6 +695,9 @@ fn sound_loop(mut track: audio::AudioTrack, shared: &Arc<(Mutex<State>, Condvar)
             // Decode outside the queue's lock: the device reads it.
             while next < track.len() && o.queue.lock().is_ok_and(|q| q.samples.is_empty() || q.end() < now + SOUND_AHEAD) {
                 let decoded = track.decode(next);
+                if decoded.is_none() && track.pending() {
+                    break; // the packet has not arrived yet
+                }
                 next += 1;
                 let Some((time, pcm)) = decoded else { continue };
                 let mut q = o.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -988,6 +1100,115 @@ mod tests {
         dropped.0.lock().unwrap().stop = true;
         dropped.1.notify_all();
         assert_eq!(rx_dropped.recv_timeout(Duration::from_secs(5)), Ok(false));
+    }
+
+    /// ADR-0079: a window's player fetches the start of its file, which
+    /// gives its duration and first frame, and the rest only once it
+    /// plays, asking from where it stopped; a closed player stops
+    /// fetching. The server sends 1 KB every 50 ms, so how far into the
+    /// file it got tells when the player stopped reading. (The fixture's
+    /// first pictures are 12 KB into its 15 KB, after all of its sound.)
+    #[test]
+    fn a_player_fetches_the_start_and_the_rest_when_it_plays() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high-aac.faststart.mp4");
+        let file = Arc::new(std::fs::read(path).unwrap());
+        let (reached, ranges) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        {
+            let (file, reached, ranges) = (Arc::clone(&file), Arc::clone(&reached), Arc::clone(&ranges));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let (Ok(mut stream), file, reached, ranges) = (stream, Arc::clone(&file), Arc::clone(&reached), Arc::clone(&ranges)) else {
+                        continue;
+                    };
+                    std::thread::spawn(move || {
+                        let mut request = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                            request.push(byte[0]);
+                        }
+                        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        let from: usize = request
+                            .lines()
+                            .find_map(|l| l.strip_prefix("range: bytes="))
+                            .and_then(|r| r.trim().trim_end_matches('-').parse().ok())
+                            .unwrap_or(0);
+                        ranges.lock().unwrap().push(from);
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                            file.len() - from,
+                            file.len() - 1,
+                            file.len()
+                        );
+                        if stream.write_all(head.as_bytes()).is_err() {
+                            return;
+                        }
+                        let mut at = from;
+                        for piece in file[from..].chunks(1024) {
+                            if stream.write_all(piece).and_then(|()| stream.flush()).is_err() {
+                                return;
+                            }
+                            at += piece.len();
+                            reached.fetch_max(at, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    });
+                }
+            });
+        }
+        let open = |name: &str| {
+            let shared = Arc::new((Mutex::new(State { volume: 1.0, muted: true, ..State::default() }), Condvar::new()));
+            let (url, worker) = (Url::parse(&format!("http://127.0.0.1:{port}/{name}.mp4")).unwrap(), Arc::clone(&shared));
+            std::thread::spawn(move || decode_loop(&url, &worker, true, 4096));
+            shared
+        };
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let player = open("a");
+        let state = || player.0.lock().unwrap();
+        until("the first frame, from the start of the file", &|| state().ready());
+        {
+            let s = state();
+            assert_eq!((s.width, s.height, s.error.clone()), (320, 240, None));
+            assert!((s.duration.unwrap() - 2.0).abs() < 0.01);
+        }
+        // Paused, it reads no further: the server is cut off.
+        std::thread::sleep(Duration::from_millis(400));
+        let before = reached.load(Ordering::SeqCst);
+        assert!(before < file.len(), "all {before} bytes were sent before play()");
+        assert!(ranges.lock().unwrap().len() > 1, "more was asked for until the first frame was here");
+        // Playing fetches the rest, from where the first response stopped,
+        // and plays while it arrives.
+        state().playing = true;
+        player.1.notify_all();
+        until("it plays to the end", &|| {
+            let mut s = state();
+            s.check_end();
+            s.ended
+        });
+        assert_eq!(state().error, None);
+        let asked = ranges.lock().unwrap().clone();
+        assert_eq!(asked[0], 0);
+        assert!(asked.len() > 1 && asked[1..].iter().all(|from| *from >= 4096), "the rest is asked for by range: {asked:?}");
+        // A player closed while its file arrives stops fetching it.
+        let closed = open("b");
+        closed.0.lock().unwrap().playing = true;
+        closed.1.notify_all();
+        until("its response starts", &|| closed.0.lock().unwrap().duration.is_some());
+        reached.store(0, Ordering::SeqCst);
+        closed.0.lock().unwrap().stop = true;
+        closed.1.notify_all();
+        std::thread::sleep(Duration::from_millis(500));
+        let after = reached.load(Ordering::SeqCst);
+        assert!(after < file.len(), "all {after} bytes were sent to a closed player");
     }
 
     /// AV1 decodes in hardware on Apple M3 and later (ADR-0039).

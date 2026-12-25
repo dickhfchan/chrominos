@@ -97,6 +97,27 @@ pub fn shutdown() {
     }
 }
 
+/// Run in the front-end's document as it starts: makes it draw its menus
+/// itself (the » of more panels, ⋮, the right-click menus) once it has
+/// loaded. It otherwise asks its host for native menus, which a headless
+/// Chrome does not show, and of which a screencast would show nothing.
+/// (The embedder's `DevToolsAPI.setUseSoftMenu`, as Chrome calls it where
+/// it has no native menus; the front-end listens for it only once its UI
+/// is up, which `loadCompleted` tells.)
+const SOFT_MENUS: &str = "(() => {
+  const tick = () => {
+    const host = window.InspectorFrontendHost;
+    if (!host || typeof host.loadCompleted !== 'function') return setTimeout(tick, 5);
+    const loaded = host.loadCompleted;
+    host.loadCompleted = function (...args) {
+      const result = loaded.apply(this, args);
+      try { window.DevToolsAPI.setUseSoftMenu(true); } catch (e) {}
+      return result;
+    };
+  };
+  tick();
+})()";
+
 /// One tab's front-end.
 struct Docked {
     tab: u64,
@@ -182,6 +203,7 @@ impl Docked {
         self.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
         self.metrics();
         self.send("Page.navigate", json!({"url": url}));
+        self.send("Runtime.evaluate", json!({"expression": SOFT_MENUS}));
         if self.visible.load(Ordering::Relaxed) {
             self.screencast(true);
         }

@@ -1,7 +1,10 @@
 //! MP4 demuxing (ISO/IEC 14496-12 and -15): the first H.264 video track's
 //! parameter sets and samples, through the `mp4` crate.
 
-use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::source::{Buffer, Reader};
 
 /// One coded picture, in decoding order.
 #[derive(Clone, Debug)]
@@ -19,7 +22,8 @@ pub(crate) struct Sample {
 
 /// An H.264 video track ready to decode.
 pub(crate) struct Track {
-    reader: mp4::Mp4Reader<Cursor<Vec<u8>>>,
+    reader: mp4::Mp4Reader<Reader>,
+    buffer: Arc<Buffer>,
     id: u32,
     /// Units per second of the sample times.
     pub timescale: u32,
@@ -41,11 +45,23 @@ pub(crate) struct Track {
 }
 
 impl Track {
-    /// Parses `bytes` as an MP4 file and picks its first H.264 video track
-    /// (`None` without one).
-    pub fn open(bytes: Vec<u8>) -> Result<Option<Self>, String> {
-        let size = bytes.len() as u64;
-        let mut reader = mp4::Mp4Reader::read_header(Cursor::new(bytes), size).map_err(|e| format!("not an MP4 file: {e}"))?;
+    /// Parses `buffer` as an MP4 file and picks its first H.264 video
+    /// track (`None` without one). A file still arriving opens once its
+    /// header (`moov`) is here; an error before then may only mean that
+    /// it is not.
+    pub fn open(buffer: &Arc<Buffer>) -> Result<Option<Self>, String> {
+        let strict = Arc::new(AtomicBool::new(true));
+        let reader =
+            mp4::Mp4Reader::read_header(Reader::new(buffer, &strict), buffer.len()).map_err(|e| format!("not an MP4 file: {e}"))?;
+        // The sample table's walk reads each sample: those not here yet
+        // read as zeros, their times being all it keeps.
+        strict.store(false, Ordering::Relaxed);
+        let track = Self::read(reader, buffer);
+        strict.store(true, Ordering::Relaxed);
+        track
+    }
+
+    fn read(mut reader: mp4::Mp4Reader<Reader>, buffer: &Arc<Buffer>) -> Result<Option<Self>, String> {
         let Some((id, track)) =
             reader.tracks().iter().find(|(_, t)| t.media_type().ok() == Some(mp4::MediaType::H264)).map(|(id, t)| (*id, t))
         else {
@@ -85,11 +101,18 @@ impl Track {
         let end = samples.iter().map(|s| s.pts + s.duration).max().unwrap_or(0);
         #[allow(clippy::cast_precision_loss)]
         let duration = end.max(0) as f64 / f64::from(timescale);
-        Ok(Some(Self { reader, id, timescale, width, height, duration, sps, pps, nal_length_size, samples }))
+        Ok(Some(Self { reader, buffer: Arc::clone(buffer), id, timescale, width, height, duration, sps, pps, nal_length_size, samples }))
+    }
+
+    /// Whether a sample [`Track::data`] could not read may be one that
+    /// has not arrived yet.
+    pub fn pending(&self) -> bool {
+        !self.buffer.complete()
     }
 
     /// The coded bytes of sample `index` (0-based, decoding order): NAL
-    /// units with length prefixes, as stored.
+    /// units with length prefixes, as stored. `None` also for a sample
+    /// that is not here yet ([`Track::pending`]).
     pub fn data(&mut self, index: usize) -> Option<Vec<u8>> {
         let n = u32::try_from(index + 1).ok()?;
         self.reader.read_sample(self.id, n).ok().flatten().map(|s| s.bytes.to_vec())

@@ -39,6 +39,12 @@ fn computed_style_matches_chrome() {
     check("computed", include_str!("computed/cases.js"), include_str!("computed/expected.json"));
 }
 
+/// `-webkit-line-clamp` and `-webkit-box` (FR-CSS-31).
+#[test]
+fn line_clamp_and_webkit_box_match_chrome() {
+    check("clamp", include_str!("clamp/cases.js"), include_str!("clamp/expected.json"));
+}
+
 /// Colour emoji advances and line heights (FR-TEXT-7). The expected
 /// values are Apple Color Emoji's, so the suite runs on macOS only.
 #[test]

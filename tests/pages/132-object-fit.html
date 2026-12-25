@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>object-fit</title>
+<style>
+  body { margin: 10px; background: #fff; }
+  img { width: 120px; height: 50px; background: #dde; border: 2px solid #446; margin: 6px; vertical-align: top; }
+  .tall { width: 50px; height: 120px; }
+  .small { width: 200px; height: 100px; }
+</style>
+</head>
+<body>
+<!-- An 80x60 image in boxes of other shapes (CSS Images 3 §5.5). -->
+<div>
+  <img src="assets/quad-80x60.png" style="object-fit: fill">
+  <img src="assets/quad-80x60.png" style="object-fit: contain">
+  <img src="assets/quad-80x60.png" style="object-fit: cover">
+  <img src="assets/quad-80x60.png" style="object-fit: none">
+  <img src="assets/quad-80x60.png" style="object-fit: scale-down">
+</div>
+<div>
+  <img class="tall" src="assets/quad-80x60.png" style="object-fit: fill">
+  <img class="tall" src="assets/quad-80x60.png" style="object-fit: contain">
+  <img class="tall" src="assets/quad-80x60.png" style="object-fit: cover">
+  <img class="tall" src="assets/quad-80x60.png" style="object-fit: none">
+  <img class="tall" src="assets/quad-80x60.png" style="object-fit: scale-down">
+</div>
+<div>
+  <img class="small" src="assets/quad-80x60.png" style="object-fit: none">
+  <img class="small" src="assets/quad-80x60.png" style="object-fit: scale-down">
+  <img class="small" src="assets/quad-80x60.png" style="object-fit: contain">
+</div>
+</body>
+</html>

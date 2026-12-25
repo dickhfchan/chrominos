@@ -405,6 +405,9 @@ pub struct ComputedStyle {
     /// `overflow-anchor: none` (CSS Scroll Anchoring 1 §3): the box and
     /// its descendants are not scroll anchors.
     pub overflow_anchor_none: bool,
+    /// `object-fit` (CSS Images 3 §5.5): 0 `fill`, 1 `contain`, 2 `cover`,
+    /// 3 `none`, 4 `scale-down`.
+    pub object_fit: u8,
     /// The element's own `text-decoration-line` (not inherited).
     pub text_decoration_line: TextDecorationLine,
     /// `float` (forced to `none` for absolutely positioned boxes).
@@ -538,6 +541,15 @@ pub struct ComputedStyle {
     pub word_spacing: f32,
     /// `letter-spacing` in px (inherited).
     pub letter_spacing: f32,
+    /// `-webkit-line-clamp` (`None` = `none`).
+    pub line_clamp: Option<u32>,
+    /// Whether the box clamps its lines: `display: -webkit-box` (or
+    /// `-webkit-inline-box`), `-webkit-box-orient: vertical` and a
+    /// `-webkit-line-clamp`, which Chrome computes to `flow-root` (or
+    /// `inline-block`) and lays out as a block container.
+    pub clamps: bool,
+    /// The `-webkit-box-*` properties (the 2009 flexbox draft).
+    pub legacy_box: LegacyBox,
     /// `content-visibility: hidden`: the box is laid out as if empty.
     pub content_hidden: bool,
     /// `font-variant-caps: small-caps` (inherited).
@@ -684,6 +696,7 @@ impl ComputedStyle {
             max_height: LengthPercentageAuto::Auto,
             box_sizing: BoxSizing::ContentBox,
             overflow_anchor_none: false,
+            object_fit: 0,
             text_decoration_line: TextDecorationLine::NONE,
             float: Float::None,
             clear: Clear::None,
@@ -746,6 +759,9 @@ impl ComputedStyle {
             break_column: (false, false),
             word_spacing: 0.0,
             letter_spacing: 0.0,
+            line_clamp: None,
+            clamps: false,
+            legacy_box: LegacyBox::default(),
             content_hidden: false,
             small_caps: false,
             counter_reset: Vec::new(),
@@ -856,10 +872,17 @@ impl ComputedStyle {
         self.border_radius.iter().any(|&(h, v)| h != LengthPercentage::ZERO && v != LengthPercentage::ZERO)
     }
 
-    /// Whether the box is a flex container.
+    /// Whether the box is a flex container (`-webkit-box` too, which
+    /// Chrome lays out with its flexbox code).
     #[must_use]
     pub fn is_flex_container(&self) -> bool {
-        matches!(self.display, Display::Flex | Display::InlineFlex)
+        matches!(self.display, Display::Flex | Display::InlineFlex | Display::WebkitBox | Display::WebkitInlineBox)
+    }
+
+    /// Whether the box is a `-webkit-box` (or `-webkit-inline-box`).
+    #[must_use]
+    pub fn is_legacy_box(&self) -> bool {
+        matches!(self.display, Display::WebkitBox | Display::WebkitInlineBox)
     }
 
     /// Whether the box is a grid container (CSS Grid 1 §5).
@@ -910,5 +933,55 @@ impl ComputedStyle {
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self::initial()
+    }
+}
+
+/// `-webkit-box-pack`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(missing_docs)]
+pub enum BoxPack {
+    #[default]
+    Start,
+    End,
+    Center,
+    Justify,
+}
+
+/// `-webkit-box-align`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[allow(missing_docs)]
+pub enum BoxAlign {
+    #[default]
+    Stretch,
+    Start,
+    End,
+    Center,
+    Baseline,
+}
+
+/// The `-webkit-box-*` properties: how a `-webkit-box` lays out its
+/// children (Chrome maps them onto flexbox: orient and direction onto
+/// `flex-direction`, pack onto `justify-content`, align onto
+/// `align-items`, flex onto both `flex-grow` and `flex-shrink`, the
+/// ordinal group onto `order`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegacyBox {
+    /// `-webkit-box-orient: vertical`.
+    pub vertical: bool,
+    /// `-webkit-box-direction: reverse`.
+    pub reverse: bool,
+    #[allow(missing_docs)]
+    pub pack: BoxPack,
+    #[allow(missing_docs)]
+    pub align: BoxAlign,
+    /// `-webkit-box-flex`.
+    pub flex: f32,
+    /// `-webkit-box-ordinal-group`.
+    pub ordinal_group: u32,
+}
+
+impl Default for LegacyBox {
+    fn default() -> Self {
+        Self { vertical: false, reverse: false, pack: BoxPack::Start, align: BoxAlign::Stretch, flex: 0.0, ordinal_group: 1 }
     }
 }

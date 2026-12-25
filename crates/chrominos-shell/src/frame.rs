@@ -83,6 +83,9 @@ impl Scene<'_> {
             // `zoom` times larger.
             canvas.push_clip(RectF::new(-ox, self.top - oy, self.width, self.height - self.top));
             canvas.set_scale(self.scale * self.zoom);
+            // The canvas is a part of the frame: sticky boxes are placed in
+            // the whole viewport.
+            canvas.set_scrollport(Some((self.width / self.zoom, (self.height - self.top) / self.zoom)));
             canvas.draw_scrolled_with(
                 list,
                 FontContext::global(),
@@ -652,8 +655,9 @@ mod tests {
         }
         format!(
             "<!doctype html><style>body {{ margin: 0; font: 13px sans-serif }} header {{ position: fixed; top: 0; left: 0; right: 0; height: 40px; background: #333; color: white; z-index: 2 }}\
-             .t {{ transform: translateZ(0); margin-top: 50px }} .row {{ height: 31.5px; border-radius: 8px; margin: 3px 10px }} h2 {{ position: sticky; top: 40px; background: yellow; margin: 0 }}</style>\
-             <header>header</header><div class=t><h2>sticky</h2>{rows}</div>"
+             .t {{ transform: translateZ(0); margin-top: 50px }} .row {{ height: 31.5px; border-radius: 8px; margin: 3px 10px }} h2 {{ position: sticky; top: 40px; background: yellow; margin: 0 }}\
+             footer {{ position: sticky; bottom: 0; height: 30px; border: 1px solid; border-radius: 12px; background: #cfc }}</style>\
+             <header>header</header><div class=t><h2>sticky</h2>{rows}<footer>stuck to the bottom</footer></div>"
         )
     }
 

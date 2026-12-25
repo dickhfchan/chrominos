@@ -1138,6 +1138,9 @@ pub struct Canvas {
     /// Videos are left as holes for layers of their own
     /// ([`Canvas::punch_video_hole`]).
     video_holes: bool,
+    /// The scrollport sticky boxes are placed in, when the canvas is a
+    /// part of the frame ([`Canvas::set_scrollport`]).
+    scrollport: Option<(f32, f32)>,
     /// The holes left since [`Canvas::take_video_holes`].
     holes: Vec<VideoHole>,
 }
@@ -1220,6 +1223,7 @@ impl Canvas {
             next_clip_id: 0,
             scale: 1.0,
             video_holes: false,
+            scrollport: None,
             holes: Vec::new(),
         })
     }
@@ -1261,6 +1265,15 @@ impl Canvas {
             let len = data.len();
             data.copy_within(..len - n, n);
         }
+    }
+
+    /// The size (CSS px, in the list's coordinates) of the scrollport that
+    /// `position: sticky` boxes are placed in. Without it the canvas is
+    /// the scrollport: right for a whole frame, wrong for a canvas that
+    /// holds a band of one, where a box stuck to the bottom would be drawn
+    /// at the band's bottom.
+    pub fn set_scrollport(&mut self, size: Option<(f32, f32)>) {
+        self.scrollport = size;
     }
 
     /// Whether videos are left as holes for layers (the window on macOS)
@@ -1712,7 +1725,8 @@ impl Canvas {
                 DisplayItem::PushSticky(c) => {
                     // The scrollport in document coordinates.
                     #[allow(clippy::cast_precision_loss)]
-                    let (w, h) = (self.width() as f32 / self.scale - dx, self.height() as f32 / self.scale - dy);
+                    let (w, h) =
+                        self.scrollport.unwrap_or((self.width() as f32 / self.scale - dx, self.height() as f32 / self.scale - dy));
                     let (sx, sy) = c.offset(RectF::new(0.0, scroll_y, w, h));
                     offsets.push((sx, sy));
                     ox += sx;

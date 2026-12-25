@@ -1,5 +1,5 @@
 {
- "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+ "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
  "results": [
   "function",
   true,
@@ -74,6 +74,10 @@
   "134,114",
   "10,212,33,44|0",
   "94,64",
-  0
+  0,
+  "547,100|397,100|7,390",
+  "245,50|145,50|125,20",
+  "250|0",
+  "71|47"
  ]
 }

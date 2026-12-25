@@ -83,6 +83,8 @@ pub enum PropertyId {
     BoxSizing,
     /// `overflow-anchor` (CSS Scroll Anchoring 1 §3).
     OverflowAnchor,
+    /// `object-fit` (CSS Images 3 §5.5).
+    ObjectFit,
     FontFamily,
     FontSize,
     FontWeight,
@@ -220,6 +222,23 @@ pub enum PropertyId {
     BreakAfter,
     /// `word-spacing` (CSS Text 3 §8.1).
     WordSpacing,
+    /// `-webkit-line-clamp` (CSS Overflow 4 §5.2, the legacy form):
+    /// `none` or a positive integer.
+    WebkitLineClamp,
+    /// `-webkit-box-orient`: `horizontal` or `vertical` (`inline-axis` and
+    /// `block-axis` are their aliases).
+    WebkitBoxOrient,
+    /// `-webkit-box-direction`: `normal` or `reverse`.
+    WebkitBoxDirection,
+    /// `-webkit-box-pack`: `start`, `end`, `center` or `justify`.
+    WebkitBoxPack,
+    /// `-webkit-box-align`: `stretch`, `start`, `end`, `center` or
+    /// `baseline`.
+    WebkitBoxAlign,
+    /// `-webkit-box-flex`: a non-negative number.
+    WebkitBoxFlex,
+    /// `-webkit-box-ordinal-group`: a positive integer.
+    WebkitBoxOrdinalGroup,
     /// `letter-spacing` (CSS Text 3 §8.2).
     LetterSpacing,
     /// `content-visibility` (CSS Containment 2 §4): only whether it is
@@ -361,6 +380,11 @@ pub enum Display {
     TableColumn,
     TableCaption,
     Contents,
+    /// `-webkit-box` (the 2009 flexbox draft, which Chrome lays out with
+    /// its flexbox code from the `-webkit-box-*` properties).
+    WebkitBox,
+    /// `-webkit-inline-box`.
+    WebkitInlineBox,
 }
 
 /// `border-*-style`.
@@ -1024,6 +1048,9 @@ pub enum PropertyValue {
     BoxSizing(BoxSizing),
     /// `overflow-anchor`: whether it is `none`.
     OverflowAnchor(bool),
+    /// `object-fit`: 0 `fill`, 1 `contain`, 2 `cover`, 3 `none`,
+    /// 4 `scale-down`.
+    ObjectFit(u8),
     Float(Float),
     Clear(Clear),
     /// `vertical-align`.
@@ -1403,6 +1430,7 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "max-height" => P::MaxHeight,
         "box-sizing" => P::BoxSizing,
         "overflow-anchor" => P::OverflowAnchor,
+        "object-fit" => P::ObjectFit,
         "font-family" => P::FontFamily,
         "font-size" => P::FontSize,
         "font-weight" => P::FontWeight,
@@ -1422,6 +1450,13 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "break-before" | "-webkit-column-break-before" => P::BreakBefore,
         "break-after" | "-webkit-column-break-after" => P::BreakAfter,
         "word-spacing" => P::WordSpacing,
+        "-webkit-line-clamp" => P::WebkitLineClamp,
+        "-webkit-box-orient" => P::WebkitBoxOrient,
+        "-webkit-box-direction" => P::WebkitBoxDirection,
+        "-webkit-box-pack" => P::WebkitBoxPack,
+        "-webkit-box-align" => P::WebkitBoxAlign,
+        "-webkit-box-flex" => P::WebkitBoxFlex,
+        "-webkit-box-ordinal-group" => P::WebkitBoxOrdinalGroup,
         "letter-spacing" => P::LetterSpacing,
         "content" => P::Content,
         "white-space" => P::WhiteSpace,
@@ -2137,6 +2172,36 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             | "region" => false,
             _ => return None,
         }),
+        // `none` or an integer of at least 1 (Chrome rejects 0, negative
+        // and fractional values).
+        P::WebkitLineClamp => {
+            if p.keyword("none") {
+                V::ColumnCount(None)
+            } else {
+                match p.next()? {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    Token::Number { value, is_integer: true } if *value >= 1.0 => V::ColumnCount(Some(value.min(1e9) as u32)),
+                    _ => return None,
+                }
+            }
+        }
+        // Kept as their canonical keyword.
+        P::WebkitBoxOrient => V::Names(vec![
+            match keyword_of(p, &["horizontal", "vertical", "inline-axis", "block-axis"])?.as_str() {
+                "horizontal" | "inline-axis" => "horizontal",
+                _ => "vertical",
+            }
+            .to_owned(),
+        ]),
+        P::WebkitBoxDirection => V::Names(vec![keyword_of(p, &["normal", "reverse"])?]),
+        P::WebkitBoxPack => V::Names(vec![keyword_of(p, &["start", "end", "center", "justify"])?]),
+        P::WebkitBoxAlign => V::Names(vec![keyword_of(p, &["stretch", "start", "end", "center", "baseline"])?]),
+        P::WebkitBoxFlex => V::Number(non_negative_number(p)?),
+        P::WebkitBoxOrdinalGroup => match p.next()? {
+            #[allow(clippy::cast_possible_truncation)]
+            Token::Number { value, is_integer: true } if *value >= 1.0 => V::Integer(value.min(1e9) as i32),
+            _ => return None,
+        },
         // `normal` is zero.
         P::WordSpacing | P::LetterSpacing => {
             if p.keyword("normal") {
@@ -2322,6 +2387,14 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::Padding(_) => V::LengthPercentage(non_negative_lp(p)?),
         P::BorderWidth(_) => V::Length(border_width(p)?),
         P::BorderStyle(_) => V::BorderStyle(border_style(p)?),
+        P::ObjectFit => V::ObjectFit(match p.ident()?.as_str() {
+            "fill" => 0,
+            "contain" => 1,
+            "cover" => 2,
+            "none" => 3,
+            "scale-down" => 4,
+            _ => return None,
+        }),
         P::OverflowAnchor => V::OverflowAnchor(match p.ident()?.as_str() {
             "auto" => false,
             "none" => true,
@@ -2820,7 +2893,9 @@ fn display(p: &mut Parser<'_>) -> Option<Display> {
         ("inline", None | Some("flow")) => Display::Inline,
         ("inline-block", None) | ("inline", Some("flow-root")) => Display::InlineBlock,
         ("list-item", None) | ("block", Some("list-item")) => Display::ListItem,
-        ("flex" | "-webkit-flex" | "-webkit-box", None) | ("block", Some("flex")) => Display::Flex,
+        ("flex" | "-webkit-flex", None) | ("block", Some("flex")) => Display::Flex,
+        ("-webkit-box", None) => Display::WebkitBox,
+        ("-webkit-inline-box", None) => Display::WebkitInlineBox,
         ("inline-flex" | "-webkit-inline-flex", None) | ("inline", Some("flex")) => Display::InlineFlex,
         ("grid", None) => Display::Grid,
         ("inline-grid", None) => Display::InlineGrid,

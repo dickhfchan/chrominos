@@ -1558,7 +1558,7 @@ pub(crate) fn scroll_range(f: &BoxFragment) -> (f32, f32) {
         bottom = bottom.max(b);
     }
     let px = |l: chrominos_style::LengthPercentage| l.resolve(0.0);
-    let (end_x, end_y) = (px(f.style.padding[1]), px(f.style.padding[2]));
+    let (end_x, end_y) = (px(f.style.padding[1]), if f.style.clamps { 0.0 } else { px(f.style.padding[2]) });
     let mx = if f.style.overflow_x.is_scrollable() { (right + end_x - pb.right()).max(0.0) } else { 0.0 };
     let my = if f.style.overflow_y.is_scrollable() { (bottom + end_y - pb.bottom()).max(0.0) } else { 0.0 };
     (mx, my)

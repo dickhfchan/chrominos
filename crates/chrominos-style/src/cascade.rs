@@ -893,7 +893,10 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         let mut style = compute(&winners, parent, root_font_size, &env);
         style.flex_or_grid_item = parent.is_some_and(|p| {
             use chrominos_css::properties::Display;
-            matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+            matches!(
+                p.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::WebkitBox | Display::WebkitInlineBox
+            )
         }) && !matches!(style.position, crate::Position::Absolute | crate::Position::Fixed);
         // Author backgrounds and borders turn off a control's native look
         // (Blink's `LayoutTheme::IsControlStyled`).
@@ -1536,6 +1539,7 @@ fn blockify(d: Display) -> Display {
     match d {
         Display::Inline | Display::InlineBlock | Display::Contents => Display::Block,
         Display::InlineFlex => Display::Flex,
+        Display::WebkitInlineBox => Display::WebkitBox,
         Display::InlineGrid => Display::Grid,
         Display::InlineTable => Display::Table,
         Display::TableRowGroup
@@ -1762,6 +1766,14 @@ fn compute(
             w.floor()
         };
     }
+    // A vertical `-webkit-box` with `-webkit-line-clamp` is a block
+    // container that clamps its lines (CSS Overflow 4 §5.2): Chrome
+    // computes its `display` to `flow-root` (`inline-block` for the
+    // inline box).
+    if style.legacy_box.vertical && style.line_clamp.is_some() && style.is_legacy_box() {
+        style.display = if style.display == Display::WebkitInlineBox { Display::InlineBlock } else { Display::FlowRoot };
+        style.clamps = true;
+    }
     // CSS 2.1 §9.7: absolute positioning wins over float, and floated or
     // absolutely positioned boxes are blockified.
     if style.is_absolutely_positioned() {
@@ -1771,7 +1783,12 @@ fn compute(
         style.positioned_from_inline = style.is_absolutely_positioned()
             && matches!(
                 style.display,
-                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+                Display::Inline
+                    | Display::InlineBlock
+                    | Display::InlineFlex
+                    | Display::InlineGrid
+                    | Display::InlineTable
+                    | Display::WebkitInlineBox
             );
         style.display = blockify(style.display);
     }
@@ -1787,15 +1804,21 @@ fn compute(
         style.overflow_y = fix(style.overflow_y);
     }
     // Flex and grid items are blockified and do not float (CSS Flexbox §4,
-    // CSS Grid 1 §6.1).
-    if parent.is_some_and(|p| p.is_flex_container() || p.is_grid_container()) && style.display != Display::Contents {
+    // CSS Grid 1 §6.1). A `-webkit-box`'s children are not: Chrome keeps
+    // their `display`, and inline-level ones go into anonymous items.
+    if parent.is_some_and(|p| p.is_legacy_box()) && style.display != Display::Contents {
+        style.float = chrominos_css::properties::Float::None;
+    } else if parent.is_some_and(|p| p.is_flex_container() || p.is_grid_container()) && style.display != Display::Contents {
         style.float = chrominos_css::properties::Float::None;
         style.display = blockify(style.display);
     }
     // Text decorations propagate to descendants, but not into floats,
     // absolutely positioned boxes or atomic inlines (CSS 2 §16.3.1).
     if style.is_out_of_flow()
-        || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
+        || matches!(
+            style.display,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::WebkitInlineBox
+        )
     {
         style.applied_text_decorations = chrominos_css::properties::TextDecorationLine::NONE;
     }
@@ -2299,6 +2322,7 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::MaxHeight, V::LengthPercentageAuto(l)) => style.max_height = ctx.non_negative_lpa(l, fs),
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
         (P::OverflowAnchor, V::OverflowAnchor(none)) => style.overflow_anchor_none = *none,
+        (P::ObjectFit, V::ObjectFit(fit)) => style.object_fit = *fit,
         (P::FontFamily, V::FontFamily(f)) => style.font_family = Arc::from(f.clone()),
         (P::FontSize, V::FontSize(size)) => {
             let parent_size = ctx.parent.font_size;
@@ -2405,6 +2429,29 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::BreakBefore, V::ColumnFill(b)) => style.break_column.0 = *b,
         (P::BreakAfter, V::ColumnFill(b)) => style.break_column.1 = *b,
         (P::WordSpacing, V::LengthPercentage(l)) => style.word_spacing = ctx.lp(l, fs).resolve(0.0),
+        (P::WebkitLineClamp, V::ColumnCount(n)) => style.line_clamp = *n,
+        (P::WebkitBoxOrient, V::Names(k)) => style.legacy_box.vertical = k.first().is_some_and(|k| k == "vertical"),
+        (P::WebkitBoxDirection, V::Names(k)) => style.legacy_box.reverse = k.first().is_some_and(|k| k == "reverse"),
+        (P::WebkitBoxPack, V::Names(k)) => {
+            style.legacy_box.pack = match k.first().map(String::as_str) {
+                Some("end") => crate::computed::BoxPack::End,
+                Some("center") => crate::computed::BoxPack::Center,
+                Some("justify") => crate::computed::BoxPack::Justify,
+                _ => crate::computed::BoxPack::Start,
+            }
+        }
+        (P::WebkitBoxAlign, V::Names(k)) => {
+            style.legacy_box.align = match k.first().map(String::as_str) {
+                Some("start") => crate::computed::BoxAlign::Start,
+                Some("end") => crate::computed::BoxAlign::End,
+                Some("center") => crate::computed::BoxAlign::Center,
+                Some("baseline") => crate::computed::BoxAlign::Baseline,
+                _ => crate::computed::BoxAlign::Stretch,
+            }
+        }
+        (P::WebkitBoxFlex, V::Number(n)) => style.legacy_box.flex = *n,
+        #[allow(clippy::cast_sign_loss)]
+        (P::WebkitBoxOrdinalGroup, V::Integer(n)) => style.legacy_box.ordinal_group = (*n).max(1) as u32,
         (P::LetterSpacing, V::LengthPercentage(l)) => style.letter_spacing = ctx.lp(l, fs).resolve(0.0),
         (P::ContentVisibility, V::ColumnFill(b)) => style.content_hidden = *b,
         (P::FontVariantCaps, V::ColumnFill(b)) => style.small_caps = *b,
@@ -2558,6 +2605,7 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::MaxHeight => style.max_height = from.max_height,
         P::BoxSizing => style.box_sizing = from.box_sizing,
         P::OverflowAnchor => style.overflow_anchor_none = from.overflow_anchor_none,
+        P::ObjectFit => style.object_fit = from.object_fit,
         P::FontFamily => style.font_family = Arc::clone(&from.font_family),
         P::FontSize => {
             style.font_size = from.font_size;
@@ -2605,6 +2653,13 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::BreakBefore => style.break_column.0 = from.break_column.0,
         P::BreakAfter => style.break_column.1 = from.break_column.1,
         P::WordSpacing => style.word_spacing = from.word_spacing,
+        P::WebkitLineClamp => style.line_clamp = from.line_clamp,
+        P::WebkitBoxOrient => style.legacy_box.vertical = from.legacy_box.vertical,
+        P::WebkitBoxDirection => style.legacy_box.reverse = from.legacy_box.reverse,
+        P::WebkitBoxPack => style.legacy_box.pack = from.legacy_box.pack,
+        P::WebkitBoxAlign => style.legacy_box.align = from.legacy_box.align,
+        P::WebkitBoxFlex => style.legacy_box.flex = from.legacy_box.flex,
+        P::WebkitBoxOrdinalGroup => style.legacy_box.ordinal_group = from.legacy_box.ordinal_group,
         P::LetterSpacing => style.letter_spacing = from.letter_spacing,
         P::ContentVisibility => style.content_hidden = from.content_hidden,
         P::FontVariantCaps => style.small_caps = from.small_caps,

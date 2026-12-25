@@ -246,6 +246,14 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
             let content_main: f32 = if row {
                 match c.replaced {
                     Some(n) => replaced::used_size(s, n, Some(w), input.height).0,
+                    // A `-webkit-box` sizes its items to fit the box, as
+                    // Chrome does (shrink-to-fit, not max-content).
+                    None if cs.is_legacy_box() => {
+                        let (mcs, mce) = item.margins_main(true);
+                        let avail = (w - mcs.unwrap_or(0.0) - mce.unwrap_or(0.0) - bp_h).max(0.0);
+                        let (min, max) = block::content_sizes(ctx, c);
+                        min.max(avail).min(max)
+                    }
                     None => block::content_sizes(ctx, c).1,
                 }
             } else {
@@ -431,7 +439,11 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
         };
 
         for it in &mut items[l.clone()] {
+            // Items are placed from the main-start edge and mirrored below:
+            // in a reverse direction that edge is the right (or bottom),
+            // where the item's right (bottom) margin goes.
             let (ms, me) = it.margins_main(row);
+            let (ms, me) = if reverse_main { (me, ms) } else { (ms, me) };
             let ms = ms.unwrap_or(auto_margin);
             let me = me.unwrap_or(auto_margin);
             let border_main_size = it.target + it.bp_main;
@@ -441,6 +453,7 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
             // Cross axis.
             let align = it.align(cs);
             let (cms, cme) = it.margins_cross(row);
+            let (cms, cme) = if reverse_cross { (cme, cms) } else { (cms, cme) };
             let stretch = matches!(align, ItemAlignment::Stretch | ItemAlignment::Normal)
                 && cms.is_some()
                 && cme.is_some()

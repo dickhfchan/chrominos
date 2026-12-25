@@ -255,6 +255,7 @@ pub(crate) fn establishes_bfc(b: &LayoutBox) -> bool {
             b.style.display,
             Display::FlowRoot
                 | Display::Flex
+                | Display::WebkitBox
                 | Display::Grid
                 | Display::Table
                 | Display::InlineBlock
@@ -313,6 +314,17 @@ pub(crate) fn layout_block_fresh<'b>(
     let cb = input.cb;
     let cursor_y = input.cursor_y;
     let is_table = matches!(s.display, Display::Table | Display::InlineTable);
+    // `-webkit-line-clamp` (crate::clamp): a clamping box counts its lines;
+    // a formatting context of its own does not add to its parent's count.
+    let clamp_root = s.clamps && !is_table && b.replaced.is_none() && b.control.is_none();
+    let _clamp_scope = crate::clamp::enter(match s.line_clamp {
+        Some(n) if clamp_root => crate::clamp::Mode::Root(n),
+        _ if input.bfc_root || establishes_bfc(b) => crate::clamp::Mode::Barrier,
+        _ => crate::clamp::Mode::Inherit,
+    });
+    // Where the clamp's last line ends, if it is in this box: the box's
+    // automatic height stops there.
+    let mut clamp_end: Option<f32> = None;
     // A block-level table's width comes from its columns (CSS 2
     // §17.5.2.2); its margins are then solved as for a specified width.
     let table_width = (is_table && input.width_override.is_none())
@@ -452,6 +464,7 @@ pub(crate) fn layout_block_fresh<'b>(
         let y = cursor + child_strut.resolve();
         let il = inline::layout(ctx, &b.children, s, flow_width, specified_h, (content_x, y), space);
         let has_content = il.has_content();
+        clamp_end = il.clamp_height.map(|h| y + h);
         for mut f in il.fragments {
             f.translate(content_x, y);
             children.push(f);
@@ -520,7 +533,11 @@ pub(crate) fn layout_block_fresh<'b>(
                 align: block_align,
                 ..BlockInput::default()
             };
+            let clamped_before = clamp_end.is_some() || !crate::clamp::counting() || crate::clamp::reached();
             let mut out = layout_block(ctx, child, child_input, space);
+            if !clamped_before && crate::clamp::reached() && !out.collapsed_through {
+                clamp_end = Some(out.fragment.border_box.bottom());
+            }
             child_strut = out.end_strut;
             let (dx, dy) = positioned::relative_offset(&child.style, child_cb.width, child_cb.height);
             out.fragment.translate(dx, dy);
@@ -598,7 +615,29 @@ pub(crate) fn layout_block_fresh<'b>(
         children.insert(0, marker_fragment(ctx, s, marker, content_x, baseline));
     }
 
-    let natural_h = if collapse_bottom { cursor - content_y } else { cursor + child_strut.resolve() - content_y };
+    let natural_h = match clamp_end {
+        // The clamp's last line is in this box: it ends there.
+        Some(end) => end - content_y,
+        None if collapse_bottom => cursor - content_y,
+        None => cursor + child_strut.resolve() - content_y,
+    };
+    if clamp_root && let Some(line) = crate::clamp::ellipsis_line() {
+        crate::clamp::place_ellipsis(ctx, &mut children, &line);
+    }
+    // The lines after the clamp are scrollable overflow down to their line
+    // boxes' bottom (text alone reaches only its glyphs' descent): a
+    // zero-width anonymous box records that.
+    if let Some(end) = clamp_end.filter(|&e| cursor > e + 0.01) {
+        children.push(Fragment::Box(BoxFragment {
+            node: None,
+            style: Arc::new(s.inherit()),
+            kind: BoxKind::Anonymous,
+            border_box: Rect::new(content_x, end, 0.0, cursor - end),
+            children: Vec::new(),
+            replaced_content: None,
+            control: None,
+        }));
+    }
     let (natural_h, float_bottom) = match columns {
         Some(cols) if children.iter().any(crate::columns::is_spanner) => {
             // `column-span: all` (CSS Multi-column 1 §6): the content

@@ -644,7 +644,32 @@ impl Painter<'_> {
             // box (`PhysicalRect::PixelSnappedIntRect`).
             let (x0, y0) = (r.x.round(), r.y.round());
             let (x1, y1) = ((r.x + r.width).round(), (r.y + r.height).round());
-            self.dl.push(DisplayItem::Image { rect: RectF::new(x0, y0, x1 - x0, y1 - y0), bitmap: Arc::clone(bitmap) });
+            let (w, h) = (x1 - x0, y1 - y0);
+            // `object-fit` (CSS Images 3 §5.5): the image keeps its shape
+            // inside the box (`contain`), over it (`cover`), or its own
+            // size (`none`; `scale-down` is the smaller of that and
+            // `contain`), centred (`object-position`'s initial value) and
+            // clipped to the box.
+            #[allow(clippy::cast_precision_loss)]
+            let (iw, ih) = (bitmap.width() as f32, bitmap.height() as f32);
+            let fitted = (f.style.object_fit != 0 && iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0).then(|| {
+                let (contain, cover) = ((w / iw).min(h / ih), (w / iw).max(h / ih));
+                let k = match f.style.object_fit {
+                    1 => contain,
+                    2 => cover,
+                    3 => 1.0,
+                    _ => contain.min(1.0),
+                };
+                RectF::new(x0 + (w - iw * k) / 2.0, y0 + (h - ih * k) / 2.0, iw * k, ih * k)
+            });
+            match fitted {
+                Some(rect) => {
+                    self.dl.push(DisplayItem::PushClip(RectF::new(x0, y0, w, h)));
+                    self.dl.push(DisplayItem::Image { rect, bitmap: Arc::clone(bitmap) });
+                    self.dl.push(DisplayItem::PopClip);
+                }
+                None => self.dl.push(DisplayItem::Image { rect: RectF::new(x0, y0, w, h), bitmap: Arc::clone(bitmap) }),
+            }
             if clip.is_some() {
                 self.dl.push(DisplayItem::PopClip);
             }

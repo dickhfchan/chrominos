@@ -1609,6 +1609,25 @@ impl Recorder<'_> {
         for g in glyphs {
             let at = PositionedGlyph { x: (g.x + ex) * k, y: (g.y + ey) * k, ..*g };
             let Some((key, mask, (x, y))) = glyph_cache::glyph_mask(self.fonts, &at, size) else { continue };
+            if let Some(color) = &mask.color {
+                // A colour glyph (emoji): its pixels as an image, faded by
+                // the text colour's alpha (as the CPU path draws it).
+                let index = self.texture(ImageSource::Scaled(Arc::clone(color)), color.data(), mask.width, mask.height);
+                #[allow(clippy::cast_precision_loss)]
+                let rect = [x as f32, y as f32, (x + mask.width as i32) as f32, (y + mask.height as i32) as f32];
+                let bounds = RectF::new(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]).intersect(&clip);
+                self.push(
+                    Cmd::Quad {
+                        tex: Tex::Image(index),
+                        linear: false,
+                        quad: quad_instance(rect, IDENTITY, [0.0, 0.0, 1.0, 1.0], [tint[3]; 4], false, round),
+                        scissor,
+                        blend: Blend::Over,
+                    },
+                    bounds,
+                );
+                continue;
+            }
             let Some([ax, ay, w, h]) = self.raster.atlas_glyph(key, &mask) else { continue };
             #[allow(clippy::cast_precision_loss)]
             let rect = [x as f32, y as f32, (x + w as i32) as f32, (y + h as i32) as f32];

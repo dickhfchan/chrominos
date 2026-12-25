@@ -11,6 +11,12 @@
 //! anti-aliasing. The CPU path does the same there: hinted outlines are
 //! rasterised at three times the horizontal resolution and put through
 //! FreeType's default LCD filter.
+//!
+//! Colour glyphs (emoji) are images: an `sbix` (or `CBDT`) strike's PNG,
+//! decoded and scaled to the size drawn, or a `COLR` glyph painted in
+//! colour; they keep their own colours, drawn with the text colour's
+//! alpha only, as Skia draws them. Their pixels are held in the same
+//! cache, within a byte budget of their own ([`COLOR_BUDGET`]).
 
 use crate::{Color, PositionedGlyph, RectF};
 use chrominos_text::{FaceId, FontContext, OutlineBuilder};
@@ -72,7 +78,14 @@ pub struct GlyphMask {
     /// Per-channel (R, G, B) coverage for LCD text, row-major, the same
     /// size; `None` for greyscale text.
     pub lcd: Option<Vec<[u8; 3]>>,
+    /// A colour glyph's premultiplied pixels, the same size (`coverage` is
+    /// then their alpha).
+    pub color: Option<Arc<tiny_skia::Pixmap>>,
 }
+
+/// Bytes of colour glyph pixels the cache holds at most: past it, they
+/// are dropped (and drawn again from the font when met).
+pub const COLOR_BUDGET: usize = 32 << 20;
 
 /// What identifies a rasterised glyph: face, glyph, device size (bits)
 /// and sub-pixel phase.
@@ -85,10 +98,7 @@ pub type Key = (FaceId, u16, u32, u8);
 pub fn glyph_mask(fonts: &FontContext, g: &PositionedGlyph, size: f32) -> Option<(Key, Arc<GlyphMask>, (i32, i32))> {
     let (ix, phase) = pen(g.x);
     let key = (g.face, g.glyph_id, size.to_bits(), phase);
-    let mask = {
-        let mut c = cache().lock().expect("glyph cache poisoned");
-        c.entry(key).or_insert_with(|| rasterize(fonts, g.face, g.glyph_id, size, phase).map(Arc::new)).clone()
-    }?;
+    let mask = cached(fonts, key)?;
     #[allow(clippy::cast_possible_truncation)]
     let at = (ix as i32 + mask.left, g.y.round() as i32 + mask.top);
     Some((key, mask, at))
@@ -109,6 +119,29 @@ fn pen(x: f32) -> (f32, u8) {
 fn cache() -> &'static Mutex<HashMap<Key, Option<Arc<GlyphMask>>>> {
     static CACHE: OnceLock<Mutex<HashMap<Key, Option<Arc<GlyphMask>>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Bytes of colour pixels in the cache.
+static COLOR_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The cached mask for `key`, rasterised on first use.
+fn cached(fonts: &FontContext, key: Key) -> Option<Arc<GlyphMask>> {
+    use std::sync::atomic::Ordering;
+    let mut c = cache().lock().expect("glyph cache poisoned");
+    if let Some(m) = c.get(&key) {
+        return m.clone();
+    }
+    let (face, glyph, size, phase) = key;
+    let mask = rasterize(fonts, face, glyph, f32::from_bits(size), phase).map(Arc::new);
+    if let Some(p) = mask.as_ref().and_then(|m| m.color.as_ref()) {
+        let bytes = p.data().len();
+        if COLOR_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes > COLOR_BUDGET {
+            c.retain(|_, m| m.as_ref().is_none_or(|m| m.color.is_none()));
+            COLOR_BYTES.store(bytes, Ordering::Relaxed);
+        }
+    }
+    c.insert(key, mask.clone());
+    mask
 }
 
 /// Converts ttf-parser outline callbacks into a tiny-skia path (font units,
@@ -134,6 +167,12 @@ impl OutlineBuilder for PathSink {
 }
 
 fn rasterize(fonts: &FontContext, face: FaceId, glyph: u16, size: f32, phase: u8) -> Option<GlyphMask> {
+    if let Some(img) = fonts.raster_glyph(face, glyph, size) {
+        return raster_image(&img, f32::from(phase) / SUBPIXEL_STEPS);
+    }
+    if fonts.is_color_glyph(face, glyph) {
+        return crate::color_glyph::paint(fonts, face, glyph, size, f32::from(phase) / SUBPIXEL_STEPS);
+    }
     // Hinted outlines come in pixels, the others in font units.
     let mut sink = PathSink(tiny_skia::PathBuilder::new());
     let hinted = lcd_text() && fonts.outline_glyph_hinted(face, glyph, size, &mut sink);
@@ -163,7 +202,7 @@ fn rasterize(fonts: &FontContext, face: FaceId, glyph: u16, size: f32, phase: u8
     let t = to_px.post_translate(-left as f32, -top as f32);
     mask.fill_path(&path, tiny_skia::FillRule::Winding, true, t);
     let coverage = mask.take().into_iter().map(|c| lut[usize::from(c)]).collect();
-    Some(GlyphMask { left, top, width, height, coverage, lcd: None })
+    Some(GlyphMask { left, top, width, height, coverage, lcd: None, color: None })
 }
 
 /// Rasterises `path` at three samples per pixel across, filters them as
@@ -205,7 +244,105 @@ fn rasterize_lcd(
             coverage[y * w + x] = u8::try_from((u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2]) + 1) / 3).unwrap_or(255);
         }
     }
-    GlyphMask { left, top, width, height, coverage, lcd: Some(lcd) }
+    GlyphMask { left, top, width, height, coverage, lcd: Some(lcd), color: None }
+}
+
+/// A strike's image, decoded and scaled from its pixels per em to the em
+/// it is drawn for, its left edge `shift` px right of the pen.
+fn raster_image(img: &chrominos_text::RasterGlyph, shift: f32) -> Option<GlyphMask> {
+    let decoded = image::load_from_memory_with_format(&img.png, image::ImageFormat::Png).ok()?.into_rgba8();
+    let (sw, sh) = decoded.dimensions();
+    if sw == 0 || sh == 0 || img.ppem == 0 {
+        return None;
+    }
+    let mut src = decoded.into_raw();
+    for px in src.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        for c in &mut px[..3] {
+            *c = u8::try_from((u32::from(*c) * a + 127) / 255).unwrap_or(255);
+        }
+    }
+    let scale = img.em / f32::from(img.ppem);
+    // The image's top left from the pen and baseline, in device pixels.
+    #[allow(clippy::cast_precision_loss)]
+    let (x0, y0) = (f32::from(img.x) * scale + shift, -(f32::from(img.y) + sh as f32) * scale + img.dy);
+    let (left, top) = (x0.floor(), y0.floor());
+    let (fx, fy) = (x0 - left, y0 - top);
+    let (w, h, rgba) = resample(&src, sw, sh, scale, fx, fy);
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+    pixmap.data_mut().copy_from_slice(&rgba);
+    let coverage = rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    #[allow(clippy::cast_possible_truncation)]
+    Some(GlyphMask { left: left as i32, top: top as i32, width: w, height: h, coverage, lcd: None, color: Some(Arc::new(pixmap)) })
+}
+
+/// Scales premultiplied RGBA pixels by `scale`, the image's top left at
+/// `(fx, fy)` within the first pixel: each pixel the average of the source
+/// area it covers (smooth when shrinking, as Core Text draws emoji), and
+/// bilinear when growing.
+fn resample(src: &[u8], sw: u32, sh: u32, scale: f32, fx: f32, fy: f32) -> (u32, u32, Vec<u8>) {
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (w, h) = (((fx + sw as f32 * scale).ceil() as u32).max(1), ((fy + sh as f32 * scale).ceil() as u32).max(1));
+    let (swu, shu) = (sw as usize, sh as usize);
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let px = |x: usize, y: usize| &src[(y * swu + x) * 4..(y * swu + x) * 4 + 4];
+    for dy in 0..h as usize {
+        for dx in 0..w as usize {
+            let mut acc = [0f32; 4];
+            #[allow(clippy::cast_precision_loss)]
+            if scale < 1.0 {
+                // The source rectangle under this pixel.
+                let (sx0, sx1) = (((dx as f32 - fx) / scale).max(0.0), ((dx as f32 + 1.0 - fx) / scale).min(sw as f32));
+                let (sy0, sy1) = (((dy as f32 - fy) / scale).max(0.0), ((dy as f32 + 1.0 - fy) / scale).min(sh as f32));
+                if sx1 <= sx0 || sy1 <= sy0 {
+                    continue;
+                }
+                let area = 1.0 / (scale * scale);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                for y in sy0.floor() as usize..(sy1.ceil() as usize).min(shu) {
+                    let wy = (sy1.min(y as f32 + 1.0) - sy0.max(y as f32)).max(0.0);
+                    for x in sx0.floor() as usize..(sx1.ceil() as usize).min(swu) {
+                        let wx = (sx1.min(x as f32 + 1.0) - sx0.max(x as f32)).max(0.0);
+                        let p = px(x, y);
+                        for c in 0..4 {
+                            acc[c] += f32::from(p[c]) * wx * wy;
+                        }
+                    }
+                }
+                for a in &mut acc {
+                    *a /= area;
+                }
+            } else {
+                // Bilinear, from the centre of this pixel.
+                let sx = (dx as f32 + 0.5 - fx) / scale - 0.5;
+                let sy = (dy as f32 + 0.5 - fy) / scale - 0.5;
+                let (x0, y0) = (sx.floor(), sy.floor());
+                let (tx, ty) = (sx - x0, sy - y0);
+                for (ox, oy, wgt) in [(0.0, 0.0, (1.0 - tx) * (1.0 - ty)), (1.0, 0.0, tx * (1.0 - ty)), (0.0, 1.0, (1.0 - tx) * ty), (1.0, 1.0, tx * ty)] {
+                    let (x, y) = (x0 + ox, y0 + oy);
+                    if x < 0.0 || y < 0.0 || x >= sw as f32 || y >= sh as f32 {
+                        continue;
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let p = px(x as usize, y as usize);
+                    for c in 0..4 {
+                        acc[c] += f32::from(p[c]) * wgt;
+                    }
+                }
+            }
+            let i = (dy * w as usize + dx) * 4;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let a = acc[3].round().clamp(0.0, 255.0) as u8;
+            for c in 0..3 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    out[i + c] = (acc[c].round().clamp(0.0, 255.0) as u8).min(a);
+                }
+            }
+            out[i + 3] = a;
+        }
+    }
+    (w, h, out)
 }
 
 /// Draws one glyph (device coordinates) into `pixmap`, source-over.
@@ -216,11 +353,7 @@ pub(crate) fn draw_glyph(pixmap: &mut tiny_skia::Pixmap, fonts: &FontContext, g:
     let y = g.y.round();
     let (ix, phase) = pen(g.x);
     let key = (g.face, g.glyph_id, size.to_bits(), phase);
-    let mask = {
-        let mut c = cache().lock().expect("glyph cache poisoned");
-        c.entry(key).or_insert_with(|| rasterize(fonts, g.face, g.glyph_id, size, phase).map(Arc::new)).clone()
-    };
-    let Some(mask) = mask else { return };
+    let Some(mask) = cached(fonts, key) else { return };
 
     #[allow(clippy::cast_possible_truncation)]
     let (ox, oy) = (ix as i32 + mask.left, y as i32 + mask.top);
@@ -255,6 +388,19 @@ pub(crate) fn draw_glyph(pixmap: &mut tiny_skia::Pixmap, fonts: &FontContext, g:
             let a = cov * sa / 255; // source alpha 0..255
             #[allow(clippy::cast_sign_loss)]
             let i = ((py * pw + px) * 4) as usize;
+            if let Some(color) = &mask.color {
+                // A colour glyph: its own pixels, faded by the text's alpha.
+                let src = &color.data()[m * 4..m * 4 + 4];
+                let a = u32::from(src[3]) * sa / 255;
+                for c in 0..3 {
+                    let s = u32::from(src[c]) * sa / 255;
+                    let d = u32::from(data[i + c]);
+                    data[i + c] = u8::try_from(s + (d * (255 - a) + 127) / 255).unwrap_or(255);
+                }
+                let d = u32::from(data[i + 3]);
+                data[i + 3] = u8::try_from(a + (d * (255 - a) + 127) / 255).unwrap_or(255);
+                continue;
+            }
             // Premultiplied source-over, per channel for LCD text over an
             // opaque pixel (Chrome draws it greyscale over a transparent
             // one, where the sub-pixel order is unknown).

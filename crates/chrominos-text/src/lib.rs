@@ -15,9 +15,14 @@
 //! Font data is loaded lazily and interned for the life of the process (see
 //! ADR-0004); [`FontContext::global`] gives the shared instance.
 
+mod emoji;
 mod platform;
+pub mod sbix;
 pub mod webfont;
 
+pub use sbix::RasterGlyph;
+pub use ttf_parser::colr::{self, Painter};
+pub use ttf_parser::{GlyphId, RgbaColor, Transform as FontTransform};
 pub use webfont::WebFonts;
 
 use std::collections::HashMap;
@@ -115,6 +120,9 @@ struct LoadedFace {
     /// The font file and the face's index in it, for hinting; `None` for
     /// instances of variable fonts, which are drawn unhinted.
     source: Option<(&'static [u8], u32)>,
+    /// A face loaded without its large `sbix` table (Apple Color Emoji):
+    /// where to read its glyph images from (ADR-0074).
+    sbix: Option<Arc<sbix::SbixFile>>,
 }
 
 /// A font file's bytes: mapped from the file, or read into memory.
@@ -154,6 +162,25 @@ fn map_font_file(path: &std::path::Path) -> Option<memmap2::Mmap> {
 }
 
 impl LoadedFace {
+    /// The size the face is drawn at for a font size of `size` px. Core
+    /// Text draws Apple Color Emoji larger at small sizes: a quarter
+    /// larger up to 16px, then `size / 2 + 12` up to 24px, where it is
+    /// drawn at its size (measured in Chrome on macOS: 20px wide at 16px,
+    /// 21 at 18px, 22 at 20px, 24 at 24px). The emoji's advance, image and
+    /// line metrics all follow.
+    fn em(&self, size: f32) -> f32 {
+        if self.sbix.is_none() || !cfg!(target_os = "macos") {
+            return size;
+        }
+        if size <= 16.0 {
+            size * 1.25
+        } else if size < 24.0 {
+            size / 2.0 + 12.0
+        } else {
+            size
+        }
+    }
+
     /// Units per em from the `head` table (rustybuzz shadows this with an
     /// `i32` accessor, so go through ttf-parser explicitly).
     fn upem(&self) -> u16 {
@@ -181,6 +208,8 @@ struct Inner {
     /// An optical face at a size (bits of the px size).
     sized: HashMap<(FaceId, u32), Arc<rustybuzz::Face<'static>>>,
     fallback_cache: HashMap<(FaceId, char), FaceId>,
+    /// The emoji font (Apple Color Emoji on macOS), once looked for.
+    emoji_face: Option<Option<FaceId>>,
     /// Hinting instances by face and px size (bits); `None` where the face
     /// cannot be hinted.
     hinters: HashMap<(FaceId, u32), Option<Arc<skrifa::outline::HintingInstance>>>,
@@ -220,7 +249,7 @@ impl FontContext {
             // needs them, they do not stall a layout for half a second.
             let _ = std::thread::Builder::new().name("font-warm".into()).spawn(|| {
                 let ctx = FontContext::global();
-                for family in platform::FALLBACK_FAMILIES {
+                for family in platform::FALLBACK_FAMILIES.iter().chain(platform::EMOJI_FAMILIES) {
                     let q = fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() };
                     if let Some(id) = ctx.db.query(&q) {
                         ctx.load(id);
@@ -254,6 +283,32 @@ impl FontContext {
             _ => None,
         };
 
+        // A big font file with a big `sbix` table (Apple Color Emoji is
+        // 190 MB) is loaded without it, its images read when drawn.
+        let stub = path
+            .as_ref()
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > u64::from(sbix::LAZY_SBIX_BYTES) * 4))
+            .and_then(|p| sbix::stub(p, index));
+        if let Some((data, sbix)) = stub {
+            let mut inner = self.inner.write().ok()?;
+            if let Some(&id) = inner.by_db_id.get(&db_id) {
+                return Some(id);
+            }
+            // Interned for the process lifetime (ADR-0004): about 1 MB.
+            let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
+            let hb = rustybuzz::Face::from_slice(leaked, 0)?;
+            let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
+            inner.faces.push(Arc::new(LoadedFace {
+                family,
+                hb,
+                mac_ascent_hack: false,
+                optical: false,
+                source: Some((leaked, 0)),
+                sbix: Some(Arc::new(sbix)),
+            }));
+            inner.by_db_id.insert(db_id, id);
+            return Some(id);
+        }
         // The file is mapped (or read) without the lock: text in fonts
         // already loaded is shaped meanwhile.
         let known = path.as_ref().and_then(|p| self.inner.read().ok()?.data_by_path.get(p).copied());
@@ -289,7 +344,7 @@ impl FontContext {
         let hb = rustybuzz::Face::from_slice(data, index)?;
         let mac_ascent_hack = cfg!(target_os = "macos") && matches!(family.as_str(), "Times" | "Helvetica" | "Courier");
         let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
-        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack, optical: false, source: Some((data, index)) }));
+        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack, optical: false, source: Some((data, index)), sbix: None }));
         inner.by_db_id.insert(db_id, id);
         Some(id)
     }
@@ -395,6 +450,7 @@ impl FontContext {
                 mac_ascent_hack: false,
                 optical: true,
                 source: None,
+                sbix: None,
             }));
             Some(id)
         });
@@ -431,6 +487,7 @@ impl FontContext {
             mac_ascent_hack: f.mac_ascent_hack,
             optical: f.optical,
             source: None,
+            sbix: f.sbix.clone(),
         }));
         inner.instances.insert((id, weight), FaceId(n));
         FaceId(n)
@@ -488,7 +545,14 @@ impl FontContext {
         let leaked: &'static [u8] = Box::leak(sfnt.into_boxed_slice());
         let hb = rustybuzz::Face::from_slice(leaked, 0)?;
         let id = FaceId(u32::try_from(inner.faces.len()).ok()?);
-        inner.faces.push(Arc::new(LoadedFace { family, hb, mac_ascent_hack: false, optical: false, source: Some((leaked, 0)) }));
+        inner.faces.push(Arc::new(LoadedFace {
+            family,
+            hb,
+            mac_ascent_hack: false,
+            optical: false,
+            source: Some((leaked, 0)),
+            sbix: None,
+        }));
         inner.web_faces.insert(hash, id);
         Some(id)
     }
@@ -533,7 +597,7 @@ impl FontContext {
     pub fn metrics(&self, font: Font) -> FontMetrics {
         let f = self.face(font.face);
         let face = &f.hb;
-        let scale = font.size / f32::from(f.upem());
+        let scale = f.em(font.size) / f32::from(f.upem());
         let mut ascent = (f32::from(face.ascender()) * scale).round();
         let descent = (-f32::from(face.descender()) * scale).round();
         let line_gap = (f32::from(face.line_gap()) * scale).round();
@@ -576,8 +640,76 @@ impl FontContext {
         found
     }
 
+    /// The emoji font: the first of the platform's that is installed.
+    fn emoji_face(&self) -> Option<FaceId> {
+        if let Some(id) = self.inner.read().ok()?.emoji_face {
+            return id;
+        }
+        let id = platform::EMOJI_FAMILIES.iter().find_map(|fam| {
+            let q = fontdb::Query { families: &[fontdb::Family::Name(fam)], ..Default::default() };
+            self.db.query(&q).and_then(|id| self.load(id))
+        });
+        if let Ok(mut inner) = self.inner.write() {
+            inner.emoji_face = Some(id);
+        }
+        id
+    }
+
+    /// Whether `face` has a glyph for every character of `cluster` that
+    /// is drawn (joiners and selectors aside).
+    fn covers(&self, face: FaceId, cluster: &str) -> bool {
+        let f = self.face(face);
+        cluster.chars().filter(|&c| !emoji::is_sequence_mark(c) && !c.is_control()).all(|c| f.hb.glyph_index(c).is_some())
+    }
+
+    /// Finds a face for one grapheme cluster, so that a cluster is never
+    /// split between fonts (Blink's `FontFallbackIterator` works by
+    /// cluster too): the emoji font for clusters that ask for emoji
+    /// presentation, else the primary face if it has the whole cluster,
+    /// else the first fallback font that does, else one for its first
+    /// character.
+    fn face_for_cluster(&self, primary: FaceId, cluster: &str) -> FaceId {
+        let mut chars = cluster.chars();
+        let Some(first) = chars.next() else { return primary };
+        let presentation = emoji::presentation(cluster);
+        if chars.next().is_none() && presentation == emoji::Presentation::None {
+            return self.face_for_char(primary, first);
+        }
+        let emoji_face = || self.emoji_face().filter(|&e| self.face(e).hb.glyph_index(first).is_some());
+        match presentation {
+            emoji::Presentation::Emoji => {
+                if let Some(e) = emoji_face() {
+                    return e;
+                }
+            }
+            emoji::Presentation::ModifierBase if !self.covers(primary, cluster) => {
+                if let Some(e) = emoji_face() {
+                    return e;
+                }
+            }
+            _ => {}
+        }
+        if self.covers(primary, cluster) {
+            return primary;
+        }
+        let fallback = platform::FALLBACK_FAMILIES.iter().find_map(|fam| {
+            let q = fontdb::Query { families: &[fontdb::Family::Name(fam)], ..Default::default() };
+            self.db.query(&q).and_then(|id| self.load(id)).filter(|&id| self.covers(id, cluster))
+        });
+        if let Some(id) = fallback {
+            return id;
+        }
+        if presentation != emoji::Presentation::None
+            && let Some(e) = emoji_face()
+        {
+            return e;
+        }
+        self.face_for_char(primary, first)
+    }
+
     /// Shapes `text` with `font`, splitting into per-face sub-runs where
-    /// the primary face lacks glyphs. Results are cached.
+    /// the primary face lacks glyphs (by grapheme cluster). Results are
+    /// cached.
     pub fn shape(&self, text: &str, font: Font) -> Arc<ShapedRun> {
         let key = (font.face, font.size.to_bits(), text.to_owned());
         if let Some(r) = self.inner.read().expect("font cache poisoned").shape_cache.get(&key) {
@@ -587,8 +719,8 @@ impl FontContext {
         // Segment by face coverage.
         let mut seg_start = 0;
         let mut seg_face = None;
-        for (i, ch) in text.char_indices() {
-            let f = self.face_for_char(font.face, ch);
+        for (i, cluster) in unicode_segmentation::UnicodeSegmentation::grapheme_indices(text, true) {
+            let f = self.face_for_cluster(font.face, cluster);
             match seg_face {
                 None => seg_face = Some(f),
                 Some(sf) if sf != f => {
@@ -617,10 +749,13 @@ impl FontContext {
         buf.push_str(text);
         buf.guess_segment_properties();
         let out = if f.optical { rustybuzz::shape(&self.sized(face_id, size), &[], buf) } else { rustybuzz::shape(&f.hb, &[], buf) };
-        let scale = size / f32::from(f.upem());
+        let scale = f.em(size) / f32::from(f.upem());
         for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions()) {
             #[allow(clippy::cast_precision_loss)]
             let advance = pos.x_advance as f32 * scale;
+            // Bitmap glyphs advance by whole pixels (Core Text's advances
+            // for Apple Color Emoji, as Chrome lays them out).
+            let advance = if f.sbix.is_some() { advance.round() } else { advance };
             #[allow(clippy::cast_precision_loss)]
             run.glyphs.push(ShapedGlyph {
                 face: face_id,
@@ -644,6 +779,56 @@ impl FontContext {
             return self.sized(face, size).outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some();
         }
         f.hb.outline_glyph(ttf_parser::GlyphId(glyph_id), builder).is_some()
+    }
+
+    /// The colour bitmap of `glyph_id` for drawing at `size` px (device
+    /// pixels per em): from the face's `sbix` table (Apple Color Emoji,
+    /// read from the file) or its PNG `sbix`/`CBDT` strikes. `None` for
+    /// glyphs drawn from outlines.
+    #[must_use]
+    pub fn raster_glyph(&self, face: FaceId, glyph_id: u16, size: f32) -> Option<RasterGlyph> {
+        let f = self.face(face);
+        if let Some(sbix) = &f.sbix {
+            let em = f.em(size);
+            // Core Text draws Apple Color Emoji's images an eighth of an em
+            // lower than their strikes place them, and grows them (see
+            // `LoadedFace::em`) about their middle, 3/8 em up (measured
+            // in Chrome: at 16px the image spans 4px below the baseline
+            // to 16px above it, at 200px 25px below to 175px above).
+            let dy = if cfg!(target_os = "macos") { 0.125 * em - 0.375 * (size - em) } else { 0.0 };
+            return sbix.glyph(glyph_id, em).map(|g| RasterGlyph { em, dy, ..g });
+        }
+        let face: &ttf_parser::Face<'_> = &f.hb;
+        let tables = face.tables();
+        if tables.sbix.is_none() && tables.cbdt.is_none() {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let img = face.glyph_raster_image(ttf_parser::GlyphId(glyph_id), size.ceil().clamp(1.0, 65535.0) as u16)?;
+        (img.format == ttf_parser::RasterImageFormat::PNG).then(|| RasterGlyph {
+            png: img.data.to_vec(),
+            em: size,
+            dy: 0.0,
+            ppem: img.pixels_per_em,
+            x: img.x,
+            y: img.y,
+        })
+    }
+
+    /// Whether `glyph_id` is a `COLR` colour glyph.
+    #[must_use]
+    pub fn is_color_glyph(&self, face: FaceId, glyph_id: u16) -> bool {
+        self.face(face).hb.is_color_glyph(ttf_parser::GlyphId(glyph_id))
+    }
+
+    /// Paints the `COLR` (v0 or v1) colour glyph `glyph_id` with its first
+    /// palette and `foreground` for the text colour, in font units (y up).
+    /// The painter's outline calls name glyphs of the same face, whose
+    /// outlines [`Self::outline_glyph`] gives. `false` if it is not one.
+    pub fn paint_color_glyph(&self, face: FaceId, glyph_id: u16, foreground: RgbaColor, painter: &mut dyn Painter<'static>) -> bool {
+        let f = self.face(face);
+        let face: &ttf_parser::Face<'static> = &f.hb;
+        face.paint_color_glyph(ttf_parser::GlyphId(glyph_id), 0, foreground, painter).is_some()
     }
 
     /// Feeds the outline of `glyph_id` at `size` px, hinted, to `builder`,
@@ -782,6 +967,38 @@ mod tests {
         assert!(a.width > 20.0 && a.width < 60.0, "{}", a.width);
         let b = ctx().shape("Hello world", font);
         assert!(b.width > a.width);
+    }
+
+    /// Emoji come from the emoji font (Apple Color Emoji on macOS), one
+    /// face per grapheme cluster: a ZWJ sequence, a flag or a keycap is
+    /// one glyph, and its image is read from the file's `sbix` strikes.
+    #[test]
+    fn emoji_clusters_shape_with_the_emoji_font() {
+        let Some(emoji) = ctx().emoji_face() else { return };
+        let face = ctx().select(&[FamilyName::Named("Helvetica".into())], 400, false);
+        let font = Font { face, size: 16.0 };
+        let faces = |s: &str| ctx().shape(s, font).glyphs.iter().map(|g| (g.face, g.cluster)).collect::<Vec<_>>();
+        // A, 🙏, B: three runs.
+        assert_eq!(faces("A\u{1F64F}B"), [(face, 0), (emoji, 1), (face, 5)]);
+        for seq in [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", // family
+            "\u{1F44D}\u{1F3FD}",                                              // skin tone
+            "\u{1F1FA}\u{1F1F8}",                                              // flag
+            "1\u{FE0F}\u{20E3}",                                               // keycap
+            "\u{2764}\u{FE0F}",                                                // red heart
+        ] {
+            let run = ctx().shape(seq, font);
+            assert_eq!(run.glyphs.len(), 1, "{seq:?}: one glyph");
+            let g = run.glyphs[0];
+            assert_eq!(g.face, emoji, "{seq:?}");
+            let img = ctx().raster_glyph(g.face, g.glyph_id, 32.0).expect("an image");
+            assert!(img.ppem >= 32, "the strike at or above the size: {}", img.ppem);
+            assert_eq!(&img.png[1..4], b"PNG");
+        }
+        // Text-presentation emoji with no VS16 stay in a text font.
+        assert_ne!(ctx().shape("\u{2764}", font).glyphs[0].face, emoji);
+        // The emoji font is a stub of about a megabyte, not 190 MB.
+        assert!(ctx().face(emoji).hb.raw_face().data.len() < 8 << 20);
     }
 
     #[test]

@@ -746,6 +746,8 @@ dependencies = [
  "rustybuzz",
  "skrifa",
  "ttf-parser",
+ "unicode-properties",
+ "unicode-segmentation",
  "wuff",
 ]
 

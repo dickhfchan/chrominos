@@ -86,10 +86,16 @@ pub(crate) fn system_ui_substitute() -> FamilyName {
 /// Families tried, in order, for characters the selected face lacks.
 pub(crate) const FALLBACK_FAMILIES: &[&str] = &[
     "Helvetica",
-    "Arial Unicode MS",
+    // Dingbats (`❤`, `✂`) as Core Text's cascade gives them, before
+    // Arial Unicode MS's copies with its taller line metrics.
+    "Zapf Dingbats",
+    // Han, kana and Hangul from the fonts Core Text's cascade gives
+    // Chrome (PingFang's metrics make a line of Chinese 22px tall at
+    // 16px, as in Chrome), before Arial Unicode MS's.
     "PingFang SC",
     "Hiragino Sans",
     "Apple SD Gothic Neo",
+    "Arial Unicode MS",
     "Apple Symbols",
     "Menlo",
     "Segoe UI Symbol",
@@ -97,6 +103,10 @@ pub(crate) const FALLBACK_FAMILIES: &[&str] = &[
     "Noto Sans CJK SC",
     "DejaVu Sans",
 ];
+
+/// The colour emoji fonts, in order: the first installed is the emoji
+/// font (Chrome's on each platform).
+pub(crate) const EMOJI_FAMILIES: &[&str] = &["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"];
 
 /// Resolves names that platforms treat as aliases (as Blink's
 /// `FontCache::GetFamilyNameForCharacter` / alias tables do).

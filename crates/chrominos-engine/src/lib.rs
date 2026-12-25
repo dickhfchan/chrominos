@@ -2092,9 +2092,14 @@ impl Painter<'_> {
         if !media::paint_video(self.media, self.posters, canvas, id, area)
             && let Some((_, frame)) = self.frames.iter().find(|(n, _)| *n == id)
         {
+            // A frame's videos are drawn in place: the window's video
+            // layers are those of the page's own videos.
+            let holes = canvas.video_holes();
+            canvas.set_video_holes(false);
             canvas.push_clip(area);
             frame.paint_into(canvas, area.x, area.y, 0.0);
             canvas.pop_clip();
+            canvas.set_video_holes(holes);
         }
     }
 }
@@ -2116,9 +2121,13 @@ impl EmbedSnapshot {
         if let Some(v) = self.videos.get(&id) {
             media::paint_video_snapshot(v, canvas, id, area);
         } else if let Some((list, inner)) = self.frames.get(&id) {
+            // As [`Painter::paint_embed`]: no holes for a frame's videos.
+            let holes = canvas.video_holes();
+            canvas.set_video_holes(false);
             canvas.push_clip(area);
             canvas.draw_scrolled_with(list, FontContext::global(), area.x, area.y, 0.0, &mut |c, id, a| inner.paint_embed(c, id, a));
             canvas.pop_clip();
+            canvas.set_video_holes(holes);
         }
     }
 }
@@ -3952,6 +3961,45 @@ mod tests {
         poll_until_for(&mut p, 60, |p| red(p) > start.saturating_add(80));
         let later = red(&p);
         assert!(later > start + 80, "the frames advance as it plays: red {start} then {later}");
+    }
+
+    /// A playing video in a framed page is drawn in place even where the
+    /// window shows the page's own videos through layers: those layers
+    /// are the page's, and a hole for a frame's video showed nothing.
+    #[test]
+    fn a_video_in_a_frame_is_drawn_where_videos_are_left_as_holes() {
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/pages/assets/frames-320x240-high.mp4")
+            .canonicalize()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("chrominos-framed-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = dir.join("inner.html");
+        std::fs::write(
+            &inner,
+            format!(
+                "<!doctype html><body style='margin:0'><video id=v src='{}' muted autoplay></video>                 <script>document.getElementById('v').addEventListener('ended', () => parent.postMessage('ended', '*'));</script>",
+                Url::from_file_path(&clip).unwrap()
+            ),
+        )
+        .unwrap();
+        let html = format!(
+            "<!doctype html><body style='margin:0'><iframe frameborder=0 width=320 height=240 src='{}'></iframe>             <script>addEventListener('message', (e) => {{ document.title = e.data; }});</script>",
+            Url::from_file_path(&inner).unwrap()
+        );
+        let mut p = Page::from_html(&html, Some(Url::from_file_path(&inner).unwrap()), Viewport::new(400, 300));
+        poll_until_for(&mut p, 60, |p| p.title() == "ended");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(p.title(), "ended");
+        let mut canvas = Canvas::new(400, 300).unwrap();
+        canvas.clear(chrominos_gfx::Color::WHITE);
+        canvas.set_video_holes(true);
+        p.paint_into(&mut canvas, 0.0, 0.0, 0.0);
+        assert!(canvas.take_video_holes().is_empty(), "no hole for a frame's video");
+        assert!(canvas.video_holes(), "holes are still left for the page's own videos");
+        // The clip's last frame: red 255 in its lower part.
+        let px = chrominos_gfx::Image::from_canvas(&canvas).pixel(160, 200);
+        assert!(px[3] == 255 && px[0] > 200, "the frame's picture, not a hole: {px:?}");
     }
 
     /// What a streaming site asks before choosing a format: 1080p at 60

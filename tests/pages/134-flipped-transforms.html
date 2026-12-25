@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>flipped transforms</title>
+<style>
+  body { margin: 20px; font: 16px Helvetica, Arial, sans-serif; background: #fff; }
+  .flip { transform: scaleY(-1); }
+  .row { display: block; margin-bottom: 24px; width: 500px; }
+  h3 { display: inline-block; margin: 3px 0; padding-top: 5px; font-size: 22px; line-height: 28px; color: #1a0dab; font-weight: normal; }
+  .site { display: flex; align-items: center; gap: 12px; height: 36px; }
+  .dot { width: 28px; height: 28px; border-radius: 50%; background: #c33; }
+  .box { width: 120px; height: 40px; background: linear-gradient(#36c, #9cf); }
+</style>
+</head>
+<body>
+<!-- A box flipped and its child flipped back (a page reorders two rows
+     this way): both draw the right way up, in swapped places. -->
+<span class="row flip">
+  <a><h3 class="flip">The heading comes second in the markup</h3></a>
+  <div class="site flip"><div class="dot"></div><div>site name<br>address line</div></div>
+</span>
+<span class="row flip">
+  <a><h3 class="flip">Another heading</h3></a>
+  <div class="site flip"><div class="dot"></div><div>second site</div></div>
+</span>
+<div class="row"><div class="box flip"></div></div>
+<div class="row" style="transform: scaleX(-1)"><div class="box" style="transform: scaleX(-1); background: linear-gradient(90deg, #393, #cfc)"></div> mirrored text</div>
+<div class="row" style="transform: scale(-1, -1)"><span>turned half round</span></div>
+</body>
+</html>

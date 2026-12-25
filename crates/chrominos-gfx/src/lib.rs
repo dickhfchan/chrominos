@@ -770,6 +770,28 @@ enum LayerKind {
     Transform(tiny_skia::Transform, Vec<ClipEntry>),
 }
 
+/// Where a transformed group's layer lies. The group is drawn
+/// untransformed into a layer the size of the canvas and composited
+/// through `t`; what `t` brings onto the canvas is drawn where `t` takes
+/// it from, which need not be on the canvas at all: a box moved in from
+/// outside the view, a box flipped within a frame's band (a heading
+/// flipped inside a flipped row was cut where the bands met). When that
+/// place is no larger than the canvas (a translation, a flip), the layer
+/// is moved there: the device pixels to subtract from what is drawn.
+/// Otherwise the layer stays over the canvas.
+fn layer_shift(t: tiny_skia::Transform, w: f32, h: f32) -> (f32, f32) {
+    let Some(inverse) = t.invert() else { return (0.0, 0.0) };
+    let mut corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| tiny_skia::Point::from_xy(x, y));
+    inverse.map_points(&mut corners);
+    let (x0, x1) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.x), b.max(c.x)));
+    let (y0, y1) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), c| (a.min(c.y), b.max(c.y)));
+    if !(x0.is_finite() && y0.is_finite()) || x1 - x0 > w + 1.0 || y1 - y0 > h + 1.0 {
+        return (0.0, 0.0);
+    }
+    // Whole pixels: a group moved by whole pixels is not resampled.
+    (x0.round(), y0.round())
+}
+
 /// The error function (Abramowitz and Stegun 7.1.26; within 1.5e-7).
 fn erf(x: f32) -> f32 {
     let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
@@ -1396,6 +1418,12 @@ impl Canvas {
         self.video_holes = on;
     }
 
+    /// Whether playing videos are left as holes ([`Canvas::set_video_holes`]).
+    #[must_use]
+    pub fn video_holes(&self) -> bool {
+        self.video_holes
+    }
+
     /// The video holes left since the last call.
     pub fn take_video_holes(&mut self) -> Vec<VideoHole> {
         std::mem::take(&mut self.holes)
@@ -1910,6 +1938,8 @@ impl Canvas {
         let layer_depth = self.layers.len();
         let mut fixed = 0u32;
         let mut offsets: Vec<(f32, f32)> = Vec::new();
+        // How far each open transform's layer is moved ([`layer_shift`]).
+        let mut shifts: Vec<(f32, f32)> = Vec::new();
         let (mut ox, mut oy) = (0.0, 0.0);
         for item in &list.items {
             match item {
@@ -1937,7 +1967,14 @@ impl Canvas {
                     oy += sy;
                 }
                 DisplayItem::PushOpacity(alpha) => self.push_layer(LayerKind::Opacity(*alpha)),
-                DisplayItem::PopOpacity | DisplayItem::PopTransform | DisplayItem::PopMask => self.pop_layer(),
+                DisplayItem::PopOpacity | DisplayItem::PopMask => self.pop_layer(),
+                DisplayItem::PopTransform => {
+                    if let Some((sx, sy)) = shifts.pop() {
+                        ox -= sx;
+                        oy -= sy;
+                    }
+                    self.pop_layer();
+                }
                 DisplayItem::PushMask(layers) => {
                     let (ex, ey) = (dx + ox, oy + if fixed > 0 { dy } else { dy - scroll_y });
                     let mask = self.render_mask(layers, ex, ey);
@@ -1949,6 +1986,15 @@ impl Canvas {
                     let (k, ex, ey) = (self.scale, dx + ox, oy + if fixed > 0 { dy } else { dy - scroll_y });
                     let [a, b, c, d, e, f] = *m;
                     let t = tiny_skia::Transform::from_row(a, b, c, d, k * (e - a * ex - c * ey + ex), k * (f - b * ex - d * ey + ey));
+                    // The layer holds what the transform brings onto the
+                    // canvas, which is drawn somewhere else: moved by
+                    // `(bx, by)` device pixels to be in the layer.
+                    #[allow(clippy::cast_precision_loss)]
+                    let (bx, by) = layer_shift(t, self.width() as f32, self.height() as f32);
+                    let t = t.pre_translate(bx, by);
+                    shifts.push((-bx / k, -by / k));
+                    ox -= bx / k;
+                    oy -= by / k;
                     let outer = std::mem::take(&mut self.clip_stack);
                     self.push_layer(LayerKind::Transform(t, outer));
                 }
@@ -2952,6 +2998,42 @@ mod tests {
             part.pop_clip();
         }
         assert_eq!(full.data(), part.data());
+    }
+
+    #[test]
+    fn a_flipped_group_drawn_in_bands_matches_one_drawn_whole() {
+        // A row flipped upside down and a heading in it flipped back, as a
+        // page does to swap two rows; and a box brought in from below the
+        // band it lands in.
+        let mut dl = DisplayList::default();
+        dl.push(DisplayItem::FillRect { rect: RectF::new(0.0, 0.0, 200.0, 200.0), color: Color::WHITE });
+        dl.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, -1.0, 0.0, 198.0]));
+        dl.push(DisplayItem::FillRect { rect: RectF::new(20.0, 62.0, 100.0, 30.0), color: Color::rgb(0, 0, 255) });
+        dl.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, -1.0, 0.0, 154.0]));
+        dl.push(DisplayItem::FillRect { rect: RectF::new(20.0, 62.0, 60.0, 10.0), color: Color::rgb(255, 0, 0) });
+        dl.push(DisplayItem::PopTransform);
+        dl.push(DisplayItem::PopTransform);
+        dl.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, -140.0]));
+        dl.push(DisplayItem::FillRect { rect: RectF::new(150.0, 150.0, 30.0, 40.0), color: Color::BLACK });
+        dl.push(DisplayItem::PopTransform);
+        let fonts = FontContext::global();
+        let mut whole = Canvas::new(200, 200).unwrap();
+        whole.draw_scrolled(&dl, fonts, 0.0, 0.0, 0.0);
+        let whole = Image::from_canvas(&whole);
+        assert_eq!(whole.pixel(30, 125), [0, 0, 255, 255], "the row, flipped about y 99");
+        assert_eq!(whole.pixel(30, 110), [255, 0, 0, 255], "the heading, flipped twice");
+        assert_eq!(whole.pixel(160, 20), [0, 0, 0, 255], "the box moved up");
+        for band in 0..4u32 {
+            let mut c = Canvas::new(200, 50).unwrap();
+            #[allow(clippy::cast_precision_loss)]
+            c.draw_scrolled(&dl, fonts, 0.0, -(band as f32) * 50.0, 0.0);
+            let img = Image::from_canvas(&c);
+            for y in 0..50 {
+                for x in 0..200 {
+                    assert_eq!(img.pixel(x, y), whole.pixel(x, band * 50 + y), "band {band} at ({x}, {y})");
+                }
+            }
+        }
     }
 
     #[test]

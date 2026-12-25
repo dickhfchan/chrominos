@@ -182,6 +182,10 @@ struct State {
     volume: f32,
     /// `muted`: players start muted until script says otherwise.
     muted: bool,
+    /// The file is still arriving and too little of it is here to play
+    /// on: the clock waits until [`BUFFER`] seconds past the position
+    /// are (ADR-0079).
+    buffering: bool,
 }
 
 impl State {
@@ -198,7 +202,7 @@ impl State {
 
     /// Starts the clock once playback is wanted and the frame is here.
     fn run_clock(&mut self) {
-        if self.playing && self.started.is_none() && self.ready() {
+        if self.playing && self.started.is_none() && self.ready() && !self.buffering {
             self.started = Some(Instant::now());
         }
     }
@@ -207,7 +211,7 @@ impl State {
     /// while the decoder is behind it (buffering: `paused` stays false).
     fn check_end(&mut self) {
         let Some(d) = self.duration else { return };
-        if self.started.is_some() && !self.ready() && self.time() < d {
+        if self.started.is_some() && (!self.ready() || self.buffering) && self.time() < d {
             self.base = self.time();
             self.started = None;
         }
@@ -392,6 +396,13 @@ impl Drop for Turn {
 /// fetches for `auto` too until playback is near).
 const HEAD: usize = 256 * 1024;
 
+/// Seconds of a file still arriving that must be here, past the position,
+/// before the clock starts, or starts again after it ran out of data.
+/// Without it a file that arrives slower than it plays shows a frame at a
+/// time as each arrives. (Chrome likewise waits for a few seconds of data
+/// after an underflow.)
+const BUFFER: f64 = 3.0;
+
 /// Fetches `url` into `buffer` as it arrives (ADR-0079): the first
 /// [`Buffer::wanted`](source::Buffer::wanted) bytes, then, once the player
 /// plays, the rest. Fetching stops between the two (the response is
@@ -552,6 +563,7 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool, 
         }
         let mut generation = u64::MAX;
         let mut next = 0usize;
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).buffering = track.pending();
         loop {
             let (index, data, now) = {
                 let mut s = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -577,6 +589,13 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool, 
                         s.eof = false;
                         s.complete_until = i64::MIN;
                     }
+                    // A file still arriving: the clock runs only with
+                    // some seconds of it in hand.
+                    if !track.pending() {
+                        s.buffering = false;
+                    } else if s.buffering {
+                        s.buffering = track.data(track.through(s.time() + BUFFER)).is_none();
+                    }
                     let now = micros(s.time());
                     // Drop frames before the one on screen.
                     if let Some(shown) = s.frames.range(..=now).next_back().map(|(k, _)| *k) {
@@ -590,6 +609,7 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool, 
                         // The sample has not arrived. The clock waits for
                         // it (`check_end`), and a player with no frame to
                         // show asks for more of the file.
+                        s.buffering = true;
                         if !s.ready() && buffer.have() >= buffer.wanted() {
                             buffer.want(buffer.have() + head);
                         }
@@ -1209,6 +1229,23 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         let after = reached.load(Ordering::SeqCst);
         assert!(after < file.len(), "all {after} bytes were sent to a closed player");
+    }
+
+    /// A file that runs out of data mid-play holds the clock until
+    /// enough of it is here again, and a paused player is not started.
+    #[test]
+    fn the_clock_waits_while_the_file_buffers() {
+        let mut s = State { playing: true, duration: Some(10.0), ..State::default() };
+        s.run_clock();
+        assert!(s.started.is_some(), "sound-only and ready: it runs");
+        s.buffering = true;
+        s.check_end();
+        assert!(s.started.is_none() && s.playing && !s.ended, "held, not paused");
+        s.run_clock();
+        assert!(s.started.is_none());
+        s.buffering = false;
+        s.check_end();
+        assert!(s.started.is_some(), "it goes on once the data is here");
     }
 
     /// AV1 decodes in hardware on Apple M3 and later (ADR-0039).

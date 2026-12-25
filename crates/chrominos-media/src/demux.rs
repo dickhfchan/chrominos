@@ -125,6 +125,12 @@ impl Track {
         s
     }
 
+    /// The last sample, in decoding order, presented at or before time
+    /// `t` (seconds): with its bytes here, the file plays up to `t`.
+    pub fn through(&self, t: f64) -> usize {
+        self.samples.iter().rposition(|s| self.seconds(s.pts) <= t + 1e-6).unwrap_or(0)
+    }
+
     /// The sync sample to start decoding from to show time `t` (seconds):
     /// the last one presented at or before `t`.
     pub fn sync_before(&self, t: f64) -> usize {

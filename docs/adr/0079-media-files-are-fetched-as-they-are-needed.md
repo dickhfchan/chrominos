@@ -34,6 +34,10 @@ for one that plays, some way ahead of the position, while it plays.
 * Playback does not wait for the end of the file: a sample that has not
   arrived makes the decoder wait, the clock stalls as it does when
   decoding is behind (`paused` stays false), and sound does the same.
+* After a wait for data, and at the start, the clock runs only once
+  three seconds past the position are here (or the whole file): a file
+  that arrives slower than it plays otherwise showed a frame at a time as
+  each arrived (seen 2026-12-24: "lagging at the start").
 * A dropped player's fetch stops at its next chunk.
 * The turns of 2026-12-24 stay: what plays never waits, the others go
   two at a time and not while a playing player is fetching.
@@ -63,4 +67,5 @@ Not done here, and where Chrome differs:
 serves a file slowly by range: the player shows its first frame and
 duration with part of the file, the server is cut off there, `play()`
 asks from that offset and plays to the end with no error, and a closed
-player's response is cut off.
+player's response is cut off. `the_clock_waits_while_the_file_buffers`
+holds the clock while buffering without pausing.

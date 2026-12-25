@@ -749,6 +749,49 @@ impl Painter<'_> {
         }
     }
 
+    /// `box-shadow` (CSS Backgrounds 3 §6.1): the outer shadows, under the
+    /// box's background and not drawn inside its border box, or the inner
+    /// ones (`inset`), over the background inside the padding box. The
+    /// first shadow is on top, so the last is painted first.
+    fn paint_box_shadows(&mut self, f: &BoxFragment, rounded: Option<RRect>, inset: bool) {
+        for sh in f.style.box_shadow.iter().rev().filter(|sh| sh.inset == inset) {
+            if sh.color.a == 0 {
+                continue;
+            }
+            let bound = background::box_shape(f, if inset { BgBox::PaddingBox } else { BgBox::BorderBox }, rounded);
+            if inset && (bound.rect.w <= 0.0 || bound.rect.h <= 0.0) {
+                continue;
+            }
+            // An outer shadow grows by the spread, an inner one's hole
+            // shrinks by it. A corner grows in proportion while its radius
+            // is less than the spread, so that a square corner stays one
+            // (§6.1.1); a shrinking corner's radius is reduced by it.
+            let grow = if inset { -sh.spread } else { sh.spread };
+            let radius = |r: f32| {
+                if r <= 0.0 {
+                    0.0
+                } else if grow > 0.0 && r < grow {
+                    r + grow * (1.0 + (r / grow - 1.0).powi(3))
+                } else {
+                    (r + grow).max(0.0)
+                }
+            };
+            let b = bound.rect;
+            let rect = RectF::new(b.x + sh.x - grow, b.y + sh.y - grow, b.w + 2.0 * grow, b.h + 2.0 * grow);
+            // An outer shadow shrunk to nothing is not drawn; an inner one
+            // whose hole is gone covers the padding box.
+            let shape = if rect.w <= 0.0 || rect.h <= 0.0 {
+                if !inset {
+                    continue;
+                }
+                RRect::new(RectF::new(rect.x, rect.y, 0.0, 0.0), [(0.0, 0.0); 4])
+            } else {
+                RRect::new(rect, bound.radii.map(|(h, v)| (radius(h), radius(v))))
+            };
+            self.dl.push(DisplayItem::BoxShadow { shape, sigma: sh.blur / 2.0, color: color(sh.color), inset, bound });
+        }
+    }
+
     fn paint_css_background_and_borders(&mut self, f: &BoxFragment) {
         let s = &f.style;
         let bb = &f.border_box;
@@ -781,6 +824,9 @@ impl Painter<'_> {
             return;
         }
         let rounded = border_rrect(f);
+        if !economy {
+            self.paint_box_shadows(f, rounded, false);
+        }
         if !skip_bg && !s.background_color.is_transparent() {
             // The colour is clipped like the bottom layer (§3.7).
             let clip = s.background_clip.get(s.background_image.len().max(1) - 1).or(s.background_clip.last()).copied().unwrap_or(BgBox::BorderBox);
@@ -795,6 +841,9 @@ impl Painter<'_> {
         }
         if !skip_bg && !economy {
             background::paint_layers(&mut self.dl, f, rounded, self.css_images);
+        }
+        if !economy {
+            self.paint_box_shadows(f, rounded, true);
         }
         let (first, last) = match f.kind {
             BoxKind::InlineBox { first, last } => (first, last),

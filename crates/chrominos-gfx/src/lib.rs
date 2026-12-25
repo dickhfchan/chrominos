@@ -288,6 +288,23 @@ pub enum DisplayItem {
     },
     /// Intersect the clip with a rounded rectangle (ended by `PopClip`).
     PushClipRRect(RRect),
+    /// A box shadow (CSS Backgrounds 3 §6.1): `shape` blurred by a Gaussian
+    /// of standard deviation `sigma`, in `color`. An outer shadow is not
+    /// drawn inside `bound` (the border box); an inner one (`inset`) is
+    /// what lies outside `shape`, blurred, drawn inside `bound` (the
+    /// padding box).
+    BoxShadow {
+        /// The shadow's shape before the blur.
+        shape: RRect,
+        /// The blur's standard deviation (half the blur radius).
+        sigma: f32,
+        /// Colour.
+        color: Color,
+        /// Whether it is an inner shadow.
+        inset: bool,
+        /// Where an outer shadow is not drawn, and an inner one is.
+        bound: RRect,
+    },
     /// Until the matching `PopTransform`, items draw into a layer that is
     /// then composited through this affine matrix `[a, b, c, d, e, f]`
     /// (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`, document coordinates).
@@ -751,6 +768,103 @@ enum LayerKind {
     Mask(Option<(tiny_skia::Pixmap, usize, usize)>),
     /// Device-space matrix, and the clip stack outside the layer.
     Transform(tiny_skia::Transform, Vec<ClipEntry>),
+}
+
+/// The error function (Abramowitz and Stegun 7.1.26; within 1.5e-7).
+fn erf(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152) * t) + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t * (-x * x).exp();
+    y.copysign(x)
+}
+
+/// The error function, cheaper (Abramowitz and Stegun 7.1.27; within
+/// 5e-4, a tenth of a step of an 8-bit alpha).
+fn erf_fast(x: f32) -> f32 {
+    let a = x.abs();
+    let d = 1.0 + a * (0.278_393 + a * (0.230_389 + a * (0.000_972 + a * 0.078_108)));
+    let d = d * d;
+    (1.0 - 1.0 / (d * d)).copysign(x)
+}
+
+/// A rounded rectangle blurred by a Gaussian, sampled at the centres of
+/// the pixels of an area. Away from the corners the blur separates into a
+/// product of two one-dimensional ones, tabulated by column and by row;
+/// near a corner the rows the blur reaches are summed, each with the
+/// shape's extent on that row.
+struct BlurredRRect {
+    shape: RRect,
+    sigma: f32,
+    origin: (f32, f32),
+    /// The blur of the shape's horizontal extent, by column, and of its
+    /// vertical extent, by row.
+    by_col: Vec<f32>,
+    by_row: Vec<f32>,
+    /// Where the corners are: columns and rows within reach of them.
+    corner_x: (f32, f32),
+    corner_y: (f32, f32),
+}
+
+impl BlurredRRect {
+    #[allow(clippy::cast_precision_loss)]
+    fn new(shape: RRect, sigma: f32, x0: u32, y0: u32, w: u32, h: u32) -> Self {
+        let r = shape.rect;
+        let span = |lo: f32, hi: f32, p: f32| 0.5 * (erf((hi - p) / (sigma * std::f32::consts::SQRT_2)) - erf((lo - p) / (sigma * std::f32::consts::SQRT_2)));
+        let by_col = (0..w).map(|c| span(r.x, r.x + r.w, (x0 + c) as f32 + 0.5)).collect();
+        let by_row = (0..h).map(|c| span(r.y, r.y + r.h, (y0 + c) as f32 + 0.5)).collect();
+        let [tl, tr, br, bl] = shape.radii;
+        let reach = 3.0 * sigma;
+        Self {
+            shape,
+            sigma,
+            origin: (x0 as f32 + 0.5, y0 as f32 + 0.5),
+            by_col,
+            by_row,
+            // Between these the shape's rows all span its full width, and
+            // its columns its full height.
+            corner_x: (r.x + tl.0.max(bl.0) + reach, r.x + r.w - tr.0.max(br.0) - reach),
+            corner_y: (r.y + tl.1.max(tr.1) + reach, r.y + r.h - bl.1.max(br.1) - reach),
+        }
+    }
+
+    /// The shape's horizontal extent on the row at `y`.
+    fn extent(&self, y: f32) -> (f32, f32) {
+        let r = self.shape.rect;
+        let [tl, tr, br, bl] = self.shape.radii;
+        let cut = |(rx, ry): (f32, f32), d: f32| if ry > 0.0 && d > 0.0 { rx * (1.0 - (1.0 - (d / ry).min(1.0).powi(2)).sqrt()) } else { 0.0 };
+        let (top, bottom) = (y - r.y, r.y + r.h - y);
+        let left = cut(tl, tl.1 - top).max(cut(bl, bl.1 - bottom));
+        let right = cut(tr, tr.1 - top).max(cut(br, br.1 - bottom));
+        (r.x + left, r.x + r.w - right)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn at(&self, col: usize, row: usize) -> f32 {
+        let (x, y) = (self.origin.0 + col as f32, self.origin.1 + row as f32);
+        let inside = |v: f32, (lo, hi): (f32, f32)| v >= lo && v <= hi;
+        if self.shape.is_rect() || inside(x, self.corner_x) || inside(y, self.corner_y) {
+            return self.by_col[col] * self.by_row[row];
+        }
+        let (r, s) = (self.shape.rect, self.sigma);
+        let (lo, hi) = ((y - 3.0 * s).max(r.y), (y + 3.0 * s).min(r.y + r.h));
+        if hi <= lo {
+            return 0.0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = (((hi - lo) / (s * 0.5).max(0.5)).ceil() as usize).clamp(4, 24);
+        let step = (hi - lo) / n as f32;
+        let k = 1.0 / (s * std::f32::consts::SQRT_2);
+        let mut sum = 0.0;
+        for i in 0..n {
+            let (a, b) = (lo + step * i as f32, lo + step * (i + 1) as f32);
+            // The row's weight is exact; its extent is taken at its middle.
+            let weight = 0.5 * (erf_fast((b - y) * k) - erf_fast((a - y) * k));
+            let (xl, xr) = self.extent((a + b) / 2.0);
+            if xr > xl {
+                sum += weight * 0.5 * (erf_fast((xr - x) * k) - erf_fast((xl - x) * k));
+            }
+        }
+        sum
+    }
 }
 
 /// The geometry a `position: sticky` box needs to find its offset for a
@@ -1582,6 +1696,96 @@ impl Canvas {
         );
     }
 
+    /// Draws a box shadow ([`DisplayItem::BoxShadow`]), in device pixels.
+    fn box_shadow(&mut self, shape: RRect, sigma: f32, color: Color, inset: bool, bound: RRect) {
+        let reach = 3.0 * sigma;
+        let extent = if inset {
+            bound.rect
+        } else {
+            RectF::new(shape.rect.x - reach, shape.rect.y - reach, shape.rect.w + 2.0 * reach, shape.rect.h + 2.0 * reach)
+        };
+        let use_mask = self.prepare_mask(Some(extent));
+        #[allow(clippy::cast_precision_loss)]
+        let area = pixel_bounds(extent.intersect(&self.clip()), self.width() as f32, self.height() as f32);
+        if area.is_empty() {
+            return;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (x0, y0, rw, rh) = (area.x as u32, area.y as u32, area.w as u32, area.h as u32);
+        let (Some(mut sub), Some(mut edge), Some(mut tmp)) = (tiny_skia::Mask::new(rw, rh), tiny_skia::Mask::new(rw, rh), tiny_skia::Pixmap::new(rw, rh))
+        else {
+            return;
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let shift = tiny_skia::Transform::from_translate(-(x0 as f32), -(y0 as f32));
+        // `bound`'s coverage, anti-aliased.
+        if bound.rect.w > 0.0
+            && bound.rect.h > 0.0
+            && let Some(p) = bound.path()
+        {
+            edge.fill_path(&p, tiny_skia::FillRule::Winding, true, shift);
+        }
+        let sharp = sigma < 0.05;
+        let has_shape = shape.rect.w > 0.0 && shape.rect.h > 0.0;
+        if sharp
+            && has_shape
+            && let Some(p) = shape.path()
+        {
+            sub.fill_path(&p, tiny_skia::FillRule::Winding, true, shift);
+        }
+        let blur = (!sharp && has_shape).then(|| BlurredRRect::new(shape, sigma, x0, y0, rw, rh));
+        let (w, edge) = (rw as usize, edge.data());
+        for (row, line) in sub.data_mut().chunks_mut(w).enumerate() {
+            for (col, a) in line.iter_mut().enumerate() {
+                let b = edge[row * w + col];
+                // Hidden by the box (outer) or outside it (inner).
+                if (b == 255 && !inset) || (b == 0 && inset) {
+                    *a = 0;
+                    continue;
+                }
+                let v = if sharp { f32::from(*a) / 255.0 } else { blur.as_ref().map_or(0.0, |s| s.at(col, row)) };
+                let b = f32::from(b) / 255.0;
+                let alpha = if inset { (1.0 - v) * b } else { v * (1.0 - b) };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    *a = (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        // Through the clip, as `fill_path_in` does.
+        if let Some(clip) = cached_mask(&self.mask_cache, use_mask) {
+            let cw = clip.width() as usize;
+            let cd = clip.data();
+            for (row, line) in sub.data_mut().chunks_mut(w).enumerate() {
+                let start = (y0 as usize + row) * cw + x0 as usize;
+                for (a, &b) in line.iter_mut().zip(&cd[start..start + w]) {
+                    let prod = u32::from(*a) * u32::from(b) + 128;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        *a = ((prod + (prod >> 8)) >> 8) as u8;
+                    }
+                }
+            }
+        } else {
+            let c = self.clip();
+            #[allow(clippy::cast_precision_loss)]
+            for (row, line) in sub.data_mut().chunks_mut(w).enumerate() {
+                let cy = (y0 as usize + row) as f32 + 0.5;
+                for (col, a) in line.iter_mut().enumerate() {
+                    if !c.contains((x0 as usize + col) as f32 + 0.5, cy) {
+                        *a = 0;
+                    }
+                }
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        if let Some(all) = tiny_skia::Rect::from_xywh(0.0, 0.0, rw as f32, rh as f32) {
+            tmp.fill_rect(all, &Self::paint(color), tiny_skia::Transform::identity(), Some(&sub));
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        self.pixmap.draw_pixmap(x0 as i32, y0 as i32, tmp.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    }
+
     fn fill_gradient(&mut self, path: &tiny_skia::Path, g: &Gradient, dx: f32, dy: f32, k: f32) {
         let Some(shader) = gradient_shader(g, dx, dy, k) else {
             // Degenerate geometry: CSS paints the last stop's colour.
@@ -1998,6 +2202,14 @@ impl Canvas {
             }
             DisplayItem::FillRRect { rrect, .. } | DisplayItem::FillGradient { rrect, .. } => rrect.to_device(dx, dy, k).rect,
             DisplayItem::FillRing { outer, .. } => outer.to_device(dx, dy, k).rect,
+            DisplayItem::BoxShadow { shape, sigma, inset, bound, .. } => {
+                if *inset {
+                    bound.to_device(dx, dy, k).rect
+                } else {
+                    let (r, e) = (shape.to_device(dx, dy, k).rect, 3.0 * sigma * k);
+                    RectF::new(r.x - e, r.y - e, r.w + 2.0 * e, r.h + 2.0 * e)
+                }
+            }
             _ => return None,
         };
         // Anti-aliasing reaches a pixel past the geometry.
@@ -2090,6 +2302,9 @@ impl Canvas {
                 if let Some(p) = rrect.to_device(dx, dy, k).path() {
                     self.fill_gradient(&p, gradient, dx, dy, k);
                 }
+            }
+            DisplayItem::BoxShadow { shape, sigma, color, inset, bound } => {
+                self.box_shadow(shape.to_device(dx, dy, k), sigma * k, *color, *inset, bound.to_device(dx, dy, k));
             }
             DisplayItem::FillRing { outer, inner, color, wedge } => {
                 let (o, i) = (outer.to_device(dx, dy, k), inner.to_device(dx, dy, k));

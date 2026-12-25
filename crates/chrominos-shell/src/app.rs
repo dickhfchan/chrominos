@@ -2523,6 +2523,12 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        // The last tab was closed and the window is closing: what is still
+        // queued (a second click on the close button) has no tab to go to.
+        if self.browser.tabs.is_empty() {
+            event_loop.exit();
+            return;
+        }
         match event {
             UserEvent::Page { host, event } => self.page_event(host, event),
             #[cfg(target_os = "macos")]
@@ -2668,6 +2674,12 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // The last tab was closed and the window is closing: what is still
+        // queued (a second click on the close button) has no tab to go to.
+        if self.browser.tabs.is_empty() {
+            event_loop.exit();
+            return;
+        }
         if self.task_manager.as_ref().is_some_and(|t| t.window.id() == id) {
             self.task_manager_event(&event);
             return;

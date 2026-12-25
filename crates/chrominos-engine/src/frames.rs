@@ -224,7 +224,7 @@ impl Page {
     /// pointer (reCAPTCHA keeps its challenge frame hidden over the page
     /// until it has a challenge to show).
     pub(crate) fn frame_at(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
-        let n = super::hit_test(self.layout.root.as_ref()?, x, y, &self.scroll_offsets)?;
+        let n = super::hit_test(self.layout.root.as_ref()?, x, y, self.viewport_scroll, &self.scroll_offsets)?;
         if !matches!(self.frames.get(&n)?.state, FrameState::Ready(_)) {
             return None;
         }
@@ -338,7 +338,7 @@ impl Page {
                 .layout
                 .root
                 .as_ref()
-                .and_then(|r| super::hit_test(r, x, y, &self.scroll_offsets))
+                .and_then(|r| super::hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets))
                 .map_or_else(|| "nothing".to_owned(), describe);
             let frames: Vec<String> = self
                 .frames_in_paint_order()

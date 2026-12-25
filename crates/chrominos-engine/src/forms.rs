@@ -216,7 +216,7 @@ impl Page {
         if let Some(in_frame) = self.frame_text_control_at(x, y) {
             return in_frame;
         }
-        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets));
+        let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets));
         target
             .and_then(|n| self.control_ancestor(n))
             .is_some_and(|(n, ty)| matches!(ty, ControlType::Text | ControlType::TextArea) && !self.is_disabled(n))

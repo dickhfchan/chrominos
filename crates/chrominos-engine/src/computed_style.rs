@@ -276,6 +276,17 @@ impl Resolver<'_> {
         put("box-sizing", kebab(s.box_sizing));
         put("overflow-anchor", if s.overflow_anchor_none { "none" } else { "auto" }.to_owned());
         put("object-fit", ["fill", "contain", "cover", "none", "scale-down"][usize::from(s.object_fit.min(4))].to_owned());
+        put(
+            "box-shadow",
+            if s.box_shadow.is_empty() {
+                "none".to_owned()
+            } else {
+                let one = |b: &chrominos_style::computed::BoxShadow| {
+                    format!("{} {} {} {} {}{}", color(b.color), px(b.x), px(b.y), px(b.blur), px(b.spread), if b.inset { " inset" } else { "" })
+                };
+                s.box_shadow.iter().map(one).collect::<Vec<_>>().join(", ")
+            },
+        );
         put("clear", kebab(s.clear));
         put(
             "clip",

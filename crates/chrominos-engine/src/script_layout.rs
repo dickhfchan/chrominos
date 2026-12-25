@@ -459,7 +459,7 @@ impl PageLayout for Laid {
     }
 
     fn element_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.result.root.as_ref().and_then(|r| hit_test(r, x, y, &self.scroll_offsets))
+        self.result.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets))
     }
 
     fn document_size(&self) -> (f32, f32) {

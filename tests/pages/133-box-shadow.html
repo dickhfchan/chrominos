@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>box-shadow</title>
+<style>
+  body { margin: 20px; background: #fff; }
+  .row { display: flex; gap: 40px; margin-bottom: 40px; }
+  .b { width: 110px; height: 60px; background: #fff; }
+  .r { border-radius: 12px; }
+  .pill { border-radius: 30px; }
+  .dark { background: #334; }
+</style>
+</head>
+<body>
+<!-- box-shadow (CSS Backgrounds 3 §6.1): offsets, blur, spread, colour,
+     inset, lists, with square and rounded corners. -->
+<div class="row">
+  <div class="b" style="box-shadow: 0 1px 2px rgba(0,0,0,.2)"></div>
+  <div class="b r" style="box-shadow: 0 2px 12px rgba(0,0,0,.2)"></div>
+  <div class="b r" style="box-shadow: 0 12px 28px 0 rgba(0,0,0,.2), 0 2px 4px 0 rgba(0,0,0,.1)"></div>
+  <div class="b" style="box-shadow: 6px 6px 0 #c33"></div>
+  <div class="b r" style="box-shadow: 6px 6px 0 #c33"></div>
+</div>
+<div class="row">
+  <div class="b" style="box-shadow: 0 0 0 4px #36c"></div>
+  <div class="b r" style="box-shadow: 0 0 0 4px #36c"></div>
+  <div class="b r" style="box-shadow: 0 0 10px 6px rgba(40,90,200,.5)"></div>
+  <div class="b pill" style="box-shadow: 0 4px 16px rgba(0,0,0,.35)"></div>
+  <div class="b r" style="box-shadow: 8px 8px 10px -4px rgba(0,0,0,.6)"></div>
+</div>
+<div class="row">
+  <div class="b" style="box-shadow: inset 0 0 8px rgba(0,0,0,.5)"></div>
+  <div class="b r" style="box-shadow: inset 0 2px 6px rgba(0,0,0,.5)"></div>
+  <div class="b r" style="box-shadow: inset 0 0 0 3px #293"></div>
+  <div class="b r" style="border: 4px solid #999; box-shadow: inset 4px 4px 6px rgba(0,0,0,.6), 0 0 12px rgba(200,0,0,.6)"></div>
+  <div class="b pill" style="box-shadow: inset 0 -6px 10px 2px rgba(0,0,120,.4)"></div>
+</div>
+<div class="row">
+  <div class="b r" style="background: transparent; box-shadow: 0 4px 12px rgba(0,0,0,.5)"></div>
+  <div class="b" style="color: #a0a; box-shadow: 4px 4px 4px"></div>
+  <div class="b" style="border-radius: 40px 8px 20px 0; box-shadow: 0 6px 14px rgba(0,0,0,.45)"></div>
+  <div class="b dark r" style="box-shadow: 0 0 20px 2px rgba(255,180,0,.8)"></div>
+  <div class="b" style="border-radius: 50%; box-shadow: 0 0 0 3px #fff, 0 0 0 6px #e44, 0 8px 20px 6px rgba(0,0,0,.3)"></div>
+</div>
+</body>
+</html>

@@ -1250,7 +1250,7 @@ impl Page {
     /// gives it (`None` when empty).
     pub(crate) fn link_target_at(&self, x: f32, y: f32) -> Option<(Url, Option<Option<String>>)> {
         let root = self.layout.root.as_ref()?;
-        let mut node: Option<NodeId> = hit_test(root, x, y, &self.scroll_offsets);
+        let mut node: Option<NodeId> = hit_test(root, x, y, self.viewport_scroll, &self.scroll_offsets);
         while let Some(n) = node {
             if let Some(el) = self.document.node(n).as_element()
                 && el.local_name == "a"
@@ -1669,8 +1669,11 @@ fn scroll_regions_in(f: &BoxFragment, shift: (f32, f32), fixed: bool, anywhere: 
 /// `z-index: 1` is therefore hit before an absolutely positioned
 /// `z-index: auto` box drawn over it from a cousin branch (Google's
 /// sign-in field under its outline).
-pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
-    hit_context(f, x, y, offsets)
+pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, scroll: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
+    // Fixed boxes are laid out in the viewport and stay there: the point
+    // for them is the viewport's (a scrolled page's top bar was not hit,
+    // the content under it was).
+    hit_context(f, x, y, (x - scroll.0, y - scroll.1), offsets)
 }
 
 /// The point that `f`'s transform moves to `(x, y)`; `None` when the
@@ -1723,7 +1726,7 @@ struct HitLayer<'f> {
 }
 
 /// Hit tests the stacking context `f` at `(x, y)` (in `f`'s coordinates).
-fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId> {
+fn hit_context(f: &BoxFragment, x: f32, y: f32, fixed: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
     // A transformed box (always a stacking context) is hit where it is
     // drawn: the point goes back through its transform.
     let (x, y) = if f.style.has_transform() { untransformed(f, x, y)? } else { (x, y) };
@@ -1733,13 +1736,13 @@ fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<Nod
     let inner = enter(f, x, y, offsets);
     let mut layers = Vec::new();
     if let Some(base) = inner {
-        collect_hit_layers(f, base, (x, y), &[], offsets, &mut layers);
+        collect_hit_layers(f, base, fixed, &[], offsets, &mut layers);
     }
     // Stable: equal `z-index` keeps tree order; `auto` sorts as 0.
     layers.sort_by_key(|l| l.b.style.used_z_index().unwrap_or(0));
     let split = layers.partition_point(|l| l.b.style.used_z_index().unwrap_or(0) < 0);
     for l in layers[split..].iter().rev() {
-        if let Some(n) = hit_layer(l, offsets) {
+        if let Some(n) = hit_layer(l, fixed, offsets) {
             return Some(n);
         }
     }
@@ -1749,17 +1752,17 @@ fn hit_context(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<Nod
         return Some(n);
     }
     for l in layers[..split].iter().rev() {
-        if let Some(n) = hit_layer(l, offsets) {
+        if let Some(n) = hit_layer(l, fixed, offsets) {
             return Some(n);
         }
     }
     (f.border_box.contains(x, y) && hit_testable(f)).then_some(f.node).flatten()
 }
 
-fn hit_layer(l: &HitLayer<'_>, offsets: &Offsets) -> Option<NodeId> {
+fn hit_layer(l: &HitLayer<'_>, fixed: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
     let (x, y) = l.at?;
     if l.b.style.creates_stacking_context() {
-        return hit_context(l.b, x, y, offsets);
+        return hit_context(l.b, x, y, fixed, offsets);
     }
     // A positioned `z-index: auto` box: its own flow content (its layers
     // are among its context's).
@@ -3673,6 +3676,23 @@ mod tests {
         let (x, y) = at(&p, "go");
         let action = p.click(x, y);
         assert_eq!(action, PageAction::Download { url: r, name: None });
+    }
+
+    /// A `position: fixed` box stays in the viewport, so on a scrolled page
+    /// it is hit at the viewport's point (Facebook's top bar could not be
+    /// clicked once the feed had scrolled).
+    #[test]
+    fn a_fixed_box_is_hit_on_a_scrolled_page() {
+        let mut p = Page::from_html(
+            "<!doctype html><body style='margin:0'>\
+             <div><a id=l href='https://elsewhere.test/' style='position:fixed;top:0;right:0;width:40px;height:40px;z-index:3'>menu</a></div>\
+             <div style='position:relative;height:9000px'>content</div>",
+            Some(Url::parse("https://page.test/").unwrap()),
+            Viewport::new(400, 300),
+        );
+        p.set_viewport_scroll(0.0, 3000.0);
+        assert_eq!(p.click(380.0, 3020.0), PageAction::Navigate(Url::parse("https://elsewhere.test/").unwrap()));
+        assert!(!matches!(p.click(380.0, 20.0), PageAction::Navigate(_)), "it is not where it was laid out");
     }
 
     #[test]

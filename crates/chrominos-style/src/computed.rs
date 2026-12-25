@@ -305,6 +305,25 @@ pub enum RadialExtent {
     Explicit(LengthPercentage, LengthPercentage),
 }
 
+/// One computed shadow of `box-shadow`: lengths in px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadow {
+    /// The offsets.
+    pub x: f32,
+    #[allow(missing_docs)]
+    pub y: f32,
+    /// The blur radius.
+    pub blur: f32,
+    /// The spread distance.
+    pub spread: f32,
+    /// The colour.
+    pub color: Rgba,
+    /// Whether the colour is `currentcolor`.
+    pub current: bool,
+    /// Whether it is an inner shadow.
+    pub inset: bool,
+}
+
 /// The full set of computed values for one element.
 ///
 /// Field order groups inherited properties first. Side-indexed arrays use
@@ -408,6 +427,8 @@ pub struct ComputedStyle {
     /// `object-fit` (CSS Images 3 §5.5): 0 `fill`, 1 `contain`, 2 `cover`,
     /// 3 `none`, 4 `scale-down`.
     pub object_fit: u8,
+    /// `box-shadow` (CSS Backgrounds 3 §6.1), the first on top.
+    pub box_shadow: Arc<[BoxShadow]>,
     /// The element's own `text-decoration-line` (not inherited).
     pub text_decoration_line: TextDecorationLine,
     /// `float` (forced to `none` for absolutely positioned boxes).
@@ -697,6 +718,7 @@ impl ComputedStyle {
             box_sizing: BoxSizing::ContentBox,
             overflow_anchor_none: false,
             object_fit: 0,
+            box_shadow: Arc::from([]),
             text_decoration_line: TextDecorationLine::NONE,
             float: Float::None,
             clear: Clear::None,

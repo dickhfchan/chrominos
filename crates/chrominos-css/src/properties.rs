@@ -85,6 +85,8 @@ pub enum PropertyId {
     OverflowAnchor,
     /// `object-fit` (CSS Images 3 §5.5).
     ObjectFit,
+    /// `box-shadow` (CSS Backgrounds 3 §6.1).
+    BoxShadow,
     FontFamily,
     FontSize,
     FontWeight,
@@ -1006,6 +1008,23 @@ impl Easing {
     pub const EASE: Self = Self::CubicBezier([0.25, 0.1, 0.25, 1.0]);
 }
 
+/// One shadow of `box-shadow` as specified (CSS Backgrounds 3 §6.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shadow {
+    /// The horizontal and vertical offsets.
+    pub x: Length,
+    #[allow(missing_docs)]
+    pub y: Length,
+    /// The blur radius (not negative).
+    pub blur: Length,
+    /// The spread distance.
+    pub spread: Length,
+    /// The colour (`currentcolor` when left out).
+    pub color: Color,
+    /// Whether it is an inner shadow.
+    pub inset: bool,
+}
+
 /// A typed specified value. Which variant is valid depends on the
 /// [`PropertyId`] it is paired with.
 #[derive(Clone, Debug, PartialEq)]
@@ -1051,6 +1070,8 @@ pub enum PropertyValue {
     /// `object-fit`: 0 `fill`, 1 `contain`, 2 `cover`, 3 `none`,
     /// 4 `scale-down`.
     ObjectFit(u8),
+    /// `box-shadow`: the shadows, the first on top; empty for `none`.
+    BoxShadow(Vec<Shadow>),
     Float(Float),
     Clear(Clear),
     /// `vertical-align`.
@@ -1431,6 +1452,7 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "box-sizing" => P::BoxSizing,
         "overflow-anchor" => P::OverflowAnchor,
         "object-fit" => P::ObjectFit,
+        "box-shadow" | "-webkit-box-shadow" => P::BoxShadow,
         "font-family" => P::FontFamily,
         "font-size" => P::FontSize,
         "font-weight" => P::FontWeight,
@@ -2387,6 +2409,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::Padding(_) => V::LengthPercentage(non_negative_lp(p)?),
         P::BorderWidth(_) => V::Length(border_width(p)?),
         P::BorderStyle(_) => V::BorderStyle(border_style(p)?),
+        P::BoxShadow => V::BoxShadow(if p.keyword("none") { Vec::new() } else { comma_list(p, shadow)? }),
         P::ObjectFit => V::ObjectFit(match p.ident()?.as_str() {
             "fill" => 0,
             "contain" => 1,
@@ -2913,6 +2936,35 @@ fn display(p: &mut Parser<'_>) -> Option<Display> {
         ("contents", None) => Display::Contents,
         _ => return None,
     })
+}
+
+/// One `<shadow>` of `box-shadow` (CSS Backgrounds 3 §6.1): `inset`, two
+/// to four lengths (the blur not negative) and a colour, in any order.
+fn shadow(p: &mut Parser<'_>) -> Option<Shadow> {
+    let (mut inset, mut lengths, mut color) = (false, None, None);
+    loop {
+        if !inset && p.keyword("inset") {
+            inset = true;
+        } else if lengths.is_none()
+            && let Some(x) = p.try_parse(parse_length)
+        {
+            let y = p.try_parse(parse_length)?;
+            let blur = p.try_parse(parse_length);
+            if blur.as_ref().is_some_and(Length::is_negative) {
+                return None;
+            }
+            let spread = if blur.is_some() { p.try_parse(parse_length) } else { None };
+            lengths = Some((x, y, blur.unwrap_or(Length::Px(0.0)), spread.unwrap_or(Length::Px(0.0))));
+        } else if color.is_none()
+            && let Some(c) = p.try_parse(parse_color)
+        {
+            color = Some(c);
+        } else {
+            break;
+        }
+    }
+    let (x, y, blur, spread) = lengths?;
+    Some(Shadow { x, y, blur, spread, color: color.unwrap_or(Color::CurrentColor), inset })
 }
 
 fn border_width(p: &mut Parser<'_>) -> Option<Length> {

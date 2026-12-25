@@ -1747,6 +1747,12 @@ fn compute(
             }
         }
     }
+    // A shadow without a colour takes the element's (`currentcolor`),
+    // whichever of the two was declared first.
+    if style.box_shadow.iter().any(|s| s.current && s.color != style.color) {
+        let color = style.color;
+        style.box_shadow = style.box_shadow.iter().map(|s| if s.current { crate::computed::BoxShadow { color, ..*s } } else { *s }).collect();
+    }
     // Unset border colours default to currentcolor (initial value).
     for (i, set) in border_color_set.iter().enumerate() {
         if !set {
@@ -2323,6 +2329,20 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
         (P::OverflowAnchor, V::OverflowAnchor(none)) => style.overflow_anchor_none = *none,
         (P::ObjectFit, V::ObjectFit(fit)) => style.object_fit = *fit,
+        (P::BoxShadow, V::BoxShadow(list)) => {
+            style.box_shadow = list
+                .iter()
+                .map(|s| crate::computed::BoxShadow {
+                    x: ctx.length(&s.x, fs),
+                    y: ctx.length(&s.y, fs),
+                    blur: ctx.length(&s.blur, fs).max(0.0),
+                    spread: ctx.length(&s.spread, fs),
+                    color: resolve_color(s.color, style.color),
+                    current: matches!(s.color, Color::CurrentColor),
+                    inset: s.inset,
+                })
+                .collect();
+        }
         (P::FontFamily, V::FontFamily(f)) => style.font_family = Arc::from(f.clone()),
         (P::FontSize, V::FontSize(size)) => {
             let parent_size = ctx.parent.font_size;
@@ -2606,6 +2626,7 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::BoxSizing => style.box_sizing = from.box_sizing,
         P::OverflowAnchor => style.overflow_anchor_none = from.overflow_anchor_none,
         P::ObjectFit => style.object_fit = from.object_fit,
+        P::BoxShadow => style.box_shadow = Arc::clone(&from.box_shadow),
         P::FontFamily => style.font_family = Arc::clone(&from.font_family),
         P::FontSize => {
             style.font_size = from.font_size;

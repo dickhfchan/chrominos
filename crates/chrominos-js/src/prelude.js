@@ -8830,6 +8830,546 @@
       Object.defineProperties(this, { media: { value: String((init && init.media) || ''), enumerable: true }, matches: { value: !!(init && init.matches), enumerable: true } });
     }
   }
+  // ---- Web Animations (Web Animations 1; FR-JS-39) --------------------------
+  // The timing model and the object model: animations play against the
+  // document's timeline, finish, and fire their events and promises. What
+  // an effect's keyframes would draw is not drawn.
+  const waState = new WeakMap();
+  const waLive = new Set();
+  const waNum = (v, what) => { const n = Number(v); if (!Number.isFinite(n)) throw new TypeError(`Failed to set the '${what}' property: The provided double value is non-finite.`); return n; };
+  class AnimationTimeline {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get currentTime() { const s = waState.get(this); return s ? performance.now() - s.origin : null; }
+    get duration() { return null; }
+  }
+  idl(AnimationTimeline);
+  class DocumentTimeline extends AnimationTimeline {
+    constructor(options) {
+      const origin = options === undefined || options === null ? 0 : Number(options.originTime === undefined ? 0 : options.originTime);
+      if (!Number.isFinite(origin)) throw new TypeError("Failed to construct 'DocumentTimeline': Failed to read the 'originTime' property from 'DocumentTimelineOptions': The provided double value is non-finite.");
+      const t = Object.create(new.target.prototype);
+      waState.set(t, { origin });
+      return t;
+    }
+  }
+  idl(DocumentTimeline);
+  let waDocTimeline = null;
+  const waTimeline = () => waDocTimeline || (waDocTimeline = new DocumentTimeline());
+  const WA_TIMING = () => ({ delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 });
+  const waEnum = { direction: ['normal', 'reverse', 'alternate', 'alternate-reverse'], fill: ['none', 'forwards', 'backwards', 'both', 'auto'] };
+  function waApplyTiming(timing, input, op) {
+    if (input === undefined || input === null) return;
+    const fail = (m) => new TypeError(`Failed to ${op}: ${m}`);
+    for (const k of Object.keys(timing)) {
+      const v = input[k];
+      if (v === undefined) continue;
+      if (k === 'duration') {
+        if (v === 'auto') { timing.duration = 'auto'; continue; }
+        const n = Number(v);
+        if (typeof v === 'string' || Number.isNaN(n)) throw fail(`'${v}' is not a valid value for duration`);
+        if (n < 0) throw fail('duration must be non-negative or auto.');
+        timing.duration = n;
+      } else if (k === 'iterations') {
+        const n = Number(v);
+        if (Number.isNaN(n) || n < 0) throw fail('iterationCount must be non-negative.');
+        timing.iterations = n;
+      } else if (k === 'iterationStart') {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n < 0) throw fail('iterationStart must be non-negative.');
+        timing.iterationStart = n;
+      } else if (k === 'delay' || k === 'endDelay') {
+        const n = Number(v);
+        if (!Number.isFinite(n)) throw fail(`The provided double value is non-finite.`);
+        timing[k] = n;
+      } else if (k === 'easing') {
+        timing.easing = String(v);
+      } else {
+        const s = String(v);
+        if (!waEnum[k].includes(s)) throw fail(`Failed to read the '${k}' property from 'EffectTiming': The provided value '${s}' is not a valid enum value of type ${k === 'fill' ? 'FillMode' : 'PlaybackDirection'}.`);
+        timing[k] = s;
+      }
+    }
+  }
+  const waActive = (t) => {
+    const d = t.duration === 'auto' ? 0 : t.duration;
+    return d === 0 || t.iterations === 0 ? 0 : d * t.iterations;
+  };
+  const waEnd = (t) => Math.max(t.delay + waActive(t) + t.endDelay, 0);
+  class AnimationEffect {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    getTiming() { return Object.assign({}, waState.get(this).timing); }
+    getComputedTiming() {
+      const s = waState.get(this), t = s.timing;
+      const out = Object.assign({}, t);
+      const duration = t.duration === 'auto' ? 0 : t.duration;
+      const active = waActive(t), end = waEnd(t);
+      out.duration = duration;
+      out.fill = t.fill === 'auto' ? 'none' : t.fill;
+      out.activeDuration = active;
+      out.endTime = end;
+      const local = s.animation ? s.animation.currentTime : null;
+      out.localTime = local;
+      let progress = null, iteration = null;
+      if (local !== null) {
+        const rate = waState.get(s.animation).rate;
+        const before = local < t.delay || (rate < 0 && local === t.delay && t.delay !== Math.min(t.delay + active, end));
+        const after = !before && (local > Math.min(t.delay + active, end) || (rate >= 0 && local === Math.min(t.delay + active, end)));
+        const fill = out.fill;
+        let at = null;
+        if (before) { if (fill === 'backwards' || fill === 'both') at = Math.max(local - t.delay, 0); }
+        else if (after) { if (fill === 'forwards' || fill === 'both') at = Math.max(Math.min(local - t.delay, active), 0); }
+        else at = local - t.delay;
+        if (at !== null) {
+          let overall = duration === 0 ? (before ? 0 : t.iterations) : at / duration;
+          overall += t.iterationStart;
+          let simple = overall === Infinity ? t.iterationStart % 1 : overall % 1;
+          if (simple === 0 && (after || (!before && at === active)) && t.iterations !== 0 && (at > 0 || duration === 0)) simple = 1;
+          iteration = after && t.iterations === Infinity ? Infinity : (simple === 1 ? Math.floor(overall) - 1 : Math.floor(overall));
+          const backwards = t.direction === 'reverse' || (t.direction !== 'normal' && ((iteration % 2 === 1) !== (t.direction === 'alternate-reverse')));
+          progress = backwards ? 1 - simple : simple;
+        }
+      }
+      out.progress = progress;
+      out.currentIteration = iteration;
+      return out;
+    }
+    updateTiming(timing) {
+      const s = waState.get(this);
+      const next = Object.assign({}, s.timing);
+      waApplyTiming(next, timing, "execute 'updateTiming' on 'AnimationEffect'");
+      s.timing = next;
+      if (s.animation) waUpdate(s.animation, false);
+    }
+  }
+  idl(AnimationEffect);
+  const WA_KEYS = new Set(['offset', 'easing', 'composite']);
+  const waProp = (k) => (k === 'cssFloat' ? 'float' : k === 'cssOffset' ? 'offset' : k);
+  // The keyframes an argument describes (Web Animations 1 §6.5.2): a list
+  // of keyframes, or one object whose properties are lists of values.
+  function waKeyframes(input, op) {
+    if (input === null || input === undefined) return [];
+    if (typeof input !== 'object') throw new TypeError(`Failed to ${op}: Keyframes must be objects, or null or undefined`);
+    const frames = [];
+    if (typeof input[Symbol.iterator] === 'function') {
+      for (const k of input) {
+        if (k !== null && k !== undefined && typeof k !== 'object') throw new TypeError(`Failed to ${op}: Keyframes must be objects, or null or undefined`);
+        const f = { offset: null, easing: 'linear', composite: 'auto', props: {} };
+        for (const n of Object.keys(k || {})) {
+          const v = k[n];
+          if (n === 'offset') {
+            if (v === null || v === undefined) continue;
+            const o = Number(v);
+            if (!Number.isFinite(o)) throw new TypeError(`Failed to ${op}: Failed to read the 'offset' property from 'BaseKeyframe': The provided double value is non-finite.`);
+            if (o < 0 || o > 1) throw new TypeError(`Failed to ${op}: Offsets must be null or in the range [0,1].`);
+            f.offset = o;
+          } else if (n === 'easing') f.easing = String(v);
+          else if (n === 'composite') f.composite = String(v);
+          else f.props[waProp(n)] = String(v);
+        }
+        frames.push(f);
+      }
+      let last = -Infinity;
+      for (const f of frames) {
+        if (f.offset === null) continue;
+        if (f.offset < last) throw new TypeError(`Failed to ${op}: Offsets must be monotonically non-decreasing.`);
+        last = f.offset;
+      }
+      return frames;
+    }
+    const list = (v) => (Array.isArray(v) ? v : [v]);
+    const offsets = input.offset === undefined ? [] : list(input.offset);
+    const easings = input.easing === undefined ? [] : list(input.easing).map(String);
+    const composites = input.composite === undefined ? [] : list(input.composite).map(String);
+    const byOffset = new Map();
+    for (const n of Object.keys(input)) {
+      if (WA_KEYS.has(n)) continue;
+      const values = list(input[n]);
+      values.forEach((v, i) => {
+        const at = values.length === 1 ? 1 : i / (values.length - 1);
+        if (!byOffset.has(at)) byOffset.set(at, { offset: null, computed: at, easing: 'linear', composite: 'auto', props: {} });
+        byOffset.get(at).props[waProp(n)] = String(v);
+      });
+    }
+    const out = [...byOffset.values()].sort((a, b) => a.computed - b.computed);
+    out.forEach((f, i) => {
+      if (i < offsets.length && offsets[i] !== null && offsets[i] !== undefined) f.offset = Number(offsets[i]);
+      if (easings.length) f.easing = easings[i % easings.length];
+      if (composites.length) f.composite = composites[i % composites.length];
+      delete f.computed;
+    });
+    return out;
+  }
+  // Offsets of keyframes without one (§6.5.3): the first 0, the last 1 (a
+  // single keyframe 1), the rest spaced evenly between their neighbours.
+  function waComputedOffsets(frames) {
+    const o = frames.map((f) => f.offset);
+    const n = o.length;
+    if (n > 1 && o[0] === null) o[0] = 0;
+    if (n > 0 && o[n - 1] === null) o[n - 1] = 1;
+    for (let i = 1; i < n - 1; i++) {
+      if (o[i] !== null) continue;
+      let j = i;
+      while (o[j] === null) j++;
+      for (let k = i; k < j; k++) o[k] = o[i - 1] + ((o[j] - o[i - 1]) * (k - i + 1)) / (j - i + 1);
+      i = j;
+    }
+    return o;
+  }
+  class KeyframeEffect extends AnimationEffect {
+    constructor(target, keyframes, options) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'KeyframeEffect': 1 argument required, but only 0 present.");
+      const e = Object.create(new.target.prototype);
+      const op = "construct 'KeyframeEffect'";
+      if (arguments.length === 1) {
+        const from = target instanceof KeyframeEffect ? waState.get(target) : null;
+        if (!from) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'KeyframeEffect'.");
+        waState.set(e, { target: from.target, pseudo: from.pseudo, composite: from.composite, timing: Object.assign({}, from.timing),
+          frames: from.frames.map((f) => Object.assign({}, f, { props: Object.assign({}, f.props) })), animation: null });
+        return e;
+      }
+      if (target !== null && !(target instanceof Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+      const timing = WA_TIMING();
+      let composite = 'replace', pseudo = null;
+      if (typeof options === 'number') waApplyTiming(timing, { duration: options }, op);
+      else if (options !== undefined && options !== null) {
+        waApplyTiming(timing, options, op);
+        if (options.composite !== undefined) composite = String(options.composite);
+        if (options.pseudoElement !== undefined && options.pseudoElement !== null) pseudo = String(options.pseudoElement);
+      }
+      waState.set(e, { target, pseudo, composite, timing, frames: waKeyframes(keyframes, op), animation: null });
+      return e;
+    }
+    get target() { return waState.get(this).target; }
+    set target(v) { if (v !== null && !(v instanceof Element)) throw new TypeError("Failed to set the 'target' property on 'KeyframeEffect': Failed to convert value to 'Element'."); waState.get(this).target = v; }
+    get pseudoElement() { return waState.get(this).pseudo; }
+    set pseudoElement(v) { waState.get(this).pseudo = v === null || v === undefined ? null : String(v); }
+    get composite() { return waState.get(this).composite; }
+    set composite(v) { if (['replace', 'add', 'accumulate'].includes(String(v))) waState.get(this).composite = String(v); }
+    getKeyframes() {
+      const frames = waState.get(this).frames;
+      const offsets = waComputedOffsets(frames);
+      return frames.map((f, i) => Object.assign({ offset: f.offset, easing: f.easing, composite: f.composite, computedOffset: offsets[i] }, f.props));
+    }
+    setKeyframes(keyframes) { waState.get(this).frames = waKeyframes(keyframes, "execute 'setKeyframes' on 'KeyframeEffect'"); }
+  }
+  idl(KeyframeEffect);
+  const AnimationPlaybackEvent = simpleEvent('AnimationPlaybackEvent', Event, () => ({ currentTime: null, timelineTime: null }));
+  const waNow = (s) => (s.timeline ? s.timeline.currentTime : null);
+  const waEffectEnd = (s) => (s.effect ? waEnd(waState.get(s.effect).timing) : 0);
+  const waCurrent = (s) => {
+    if (s.hold !== null) return s.hold;
+    const now = waNow(s);
+    if (now === null || s.start === null) return null;
+    return (now - s.start) * s.rate;
+  };
+  const waPromise = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); promise.catch(() => {}); return { promise, resolve, reject, settled: false }; };
+  const waAbort = () => domError('AbortError', 'The user aborted a request.');
+  // "Update an animation's finished state" (§4.4.13), and the timer that
+  // brings the animation back here when it would finish.
+  function waUpdate(a, didSeek, sync) {
+    const s = waState.get(a);
+    const end = waEffectEnd(s);
+    const unconstrained = (() => { const now = waNow(s); return now === null || s.start === null ? null : (now - s.start) * s.rate; })();
+    const pendingTask = s.pending !== null;
+    if (unconstrained !== null && s.start !== null && !pendingTask) {
+      if (s.rate > 0 && unconstrained >= end) s.hold = didSeek ? unconstrained : (s.previous === null ? end : Math.max(s.previous, end));
+      else if (s.rate < 0 && unconstrained <= 0) s.hold = didSeek ? unconstrained : (s.previous === null ? 0 : Math.min(s.previous, 0));
+      else if (s.rate !== 0) {
+        if (didSeek && s.hold !== null) s.start = waNow(s) - s.hold / s.rate;
+        s.hold = null;
+      }
+    }
+    s.previous = waCurrent(s);
+    const finished = a.playState === 'finished';
+    if (finished && !s.finished.settled) {
+      // The finish notification: at once for `finish()`, otherwise in a
+      // microtask, and not at all if the animation has left the state.
+      const notify = () => {
+        s.finishing = false;
+        if (a.playState !== 'finished' || s.finished.settled) return;
+        s.finished.settled = true;
+        s.finished.resolve(a);
+        const now = waNow(s);
+        setTimeout(() => a.dispatchEvent(new AnimationPlaybackEvent('finish', { currentTime: waCurrent(s), timelineTime: now })), 0);
+        const fill = s.effect ? waState.get(s.effect).timing.fill : 'none';
+        if (fill !== 'forwards' && fill !== 'both') waLive.delete(a);
+      };
+      if (sync) notify();
+      else if (!s.finishing) {
+        s.finishing = true;
+        Promise.resolve().then(notify);
+      }
+    } else if (!finished && s.finished.settled) s.finished = waPromise();
+    if (s.timer) { clearTimeout(s.timer); s.timer = 0; }
+    const now = waCurrent(s);
+    if (!finished && now !== null && s.start !== null && s.hold === null && !pendingTask && s.rate !== 0) {
+      const left = s.rate > 0 ? (end - now) / s.rate : now / -s.rate;
+      if (Number.isFinite(left)) s.timer = setTimeout(() => { s.timer = 0; waUpdate(a, false); }, Math.max(left, 0));
+    }
+  }
+  // A pending play or pause takes effect when the animation is ready: here,
+  // in the next task.
+  function waPend(a, kind) {
+    const s = waState.get(a);
+    s.pending = kind;
+    const task = (s.task = {});
+    setTimeout(() => {
+      if (s.task !== task || s.pending !== kind) return;
+      const ready = waNow(s);
+      if (kind === 'play') {
+        if (s.hold !== null) { s.start = s.rate === 0 ? ready : ready - s.hold / s.rate; if (s.rate !== 0) s.hold = null; }
+        else if (s.start !== null && s.pendingRate !== null) { const t = (ready - s.start) * s.rate; s.rate = s.pendingRate; s.start = s.rate === 0 ? ready : ready - t / s.rate; if (s.rate === 0) s.hold = t; }
+      } else {
+        if (s.start !== null && s.hold === null) s.hold = (ready - s.start) * s.rate;
+        s.start = null;
+      }
+      if (s.pendingRate !== null) { s.rate = s.pendingRate; s.pendingRate = null; }
+      s.pending = null;
+      s.ready.settled = true;
+      s.ready.resolve(a);
+      waUpdate(a, false);
+    }, 0);
+  }
+  function waPlay(a, rewind) {
+    const s = waState.get(a);
+    const aborted = s.pending === 'pause';
+    let hadPending = s.pending !== null;
+    const rate = s.pendingRate !== null ? s.pendingRate : s.rate;
+    const now = waCurrent(s), end = waEffectEnd(s);
+    if (rate > 0 && rewind && (now === null || now < 0 || now >= end)) s.hold = 0;
+    else if (rate < 0 && rewind && (now === null || now <= 0 || now > end)) {
+      if (end === Infinity) throw domError('InvalidStateError', "Failed to execute 'play' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
+      s.hold = end;
+    } else if (rate === 0 && now === null) s.hold = 0;
+    if (s.pending !== null) { s.pending = null; s.task = null; hadPending = true; }
+    if (s.hold === null && !aborted && s.pendingRate === null) return;
+    if (s.hold !== null) s.start = null;
+    if (!hadPending) s.ready = waPromise();
+    waLive.add(a);
+    waPend(a, 'play');
+    waUpdate(a, false);
+  }
+  class Animation extends EventTarget {
+    constructor(effect, timeline) {
+      super();
+      if (effect !== undefined && effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
+      if (timeline !== undefined && timeline !== null && !(timeline instanceof AnimationTimeline)) throw new TypeError("Failed to construct 'Animation': parameter 2 is not of type 'AnimationTimeline'.");
+      const ready = waPromise();
+      ready.settled = true;
+      ready.resolve(this);
+      waState.set(this, { effect: null, timeline: timeline === undefined ? waTimeline() : timeline, start: null, hold: null, rate: 1, pendingRate: null, pending: null,
+        task: null, previous: null, ready, finished: waPromise(), finishing: false, timer: 0, id: '', replace: 'active', handlers: {} });
+      if (effect) this.effect = effect;
+    }
+    get id() { return waState.get(this).id; }
+    set id(v) { waState.get(this).id = String(v); }
+    get effect() { return waState.get(this).effect; }
+    set effect(e) {
+      if (e !== null && !(e instanceof AnimationEffect)) throw new TypeError("Failed to set the 'effect' property on 'Animation': Failed to convert value to 'AnimationEffect'.");
+      const s = waState.get(this);
+      if (s.effect === e) return;
+      if (s.effect) waState.get(s.effect).animation = null;
+      if (e) {
+        const es = waState.get(e);
+        if (es.animation && es.animation !== this) waState.get(es.animation).effect = null;
+        es.animation = this;
+      }
+      s.effect = e;
+      waUpdate(this, false);
+    }
+    get timeline() { return waState.get(this).timeline; }
+    set timeline(t) {
+      if (t !== null && !(t instanceof AnimationTimeline)) throw new TypeError("Failed to set the 'timeline' property on 'Animation': Failed to convert value to 'AnimationTimeline'.");
+      const s = waState.get(this);
+      if (s.timeline === t) return;
+      s.timeline = t;
+      if (s.start !== null) s.hold = null;
+      waUpdate(this, false);
+    }
+    get startTime() { return waState.get(this).start; }
+    set startTime(v) {
+      const s = waState.get(this);
+      const t = v === null || v === undefined ? null : waNum(v, 'startTime');
+      const now = waNow(s);
+      if (now === null && t !== null) s.hold = null;
+      const previous = waCurrent(s);
+      if (s.pendingRate !== null) { s.rate = s.pendingRate; s.pendingRate = null; }
+      s.start = t;
+      if (t !== null) { if (s.rate !== 0) s.hold = null; } else s.hold = previous;
+      if (s.pending !== null) { s.pending = null; s.task = null; s.ready.settled = true; s.ready.resolve(this); }
+      if (t !== null) waLive.add(this);
+      waUpdate(this, true);
+    }
+    get currentTime() { return waCurrent(waState.get(this)); }
+    set currentTime(v) {
+      const s = waState.get(this);
+      if (v === null || v === undefined) {
+        if (waCurrent(s) !== null) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': currentTime may not be changed from resolved to unresolved");
+        return;
+      }
+      const t = typeof v === 'number' ? waNum(v, 'currentTime') : waNum(Number(v), 'currentTime');
+      if (s.hold !== null || s.start === null || waNow(s) === null || s.rate === 0) s.hold = t;
+      else s.start = waNow(s) - t / s.rate;
+      if (waNow(s) === null) s.start = null;
+      s.previous = null;
+      if (s.pending === 'pause') {
+        s.hold = t;
+        if (s.pendingRate !== null) { s.rate = s.pendingRate; s.pendingRate = null; }
+        s.start = null;
+        s.pending = null; s.task = null;
+        s.ready.settled = true;
+        s.ready.resolve(this);
+      }
+      waUpdate(this, true);
+    }
+    get playbackRate() { const s = waState.get(this); return s.rate; }
+    set playbackRate(v) {
+      const s = waState.get(this);
+      const rate = waNum(v, 'playbackRate');
+      s.pendingRate = null;
+      const previous = waCurrent(s);
+      s.rate = rate;
+      if (previous !== null && s.hold === null && s.start !== null && rate !== 0) s.start = waNow(s) - previous / rate;
+      else if (previous !== null && rate === 0) { s.hold = previous; }
+      waUpdate(this, false);
+    }
+    get playState() {
+      const s = waState.get(this);
+      const now = waCurrent(s);
+      if (now === null && s.start === null && s.pending === null) return 'idle';
+      if (s.pending === 'pause' || (s.start === null && s.pending !== 'play')) return 'paused';
+      const rate = s.pendingRate !== null ? s.pendingRate : s.rate;
+      if (now !== null && ((rate > 0 && now >= waEffectEnd(s)) || (rate < 0 && now <= 0))) return 'finished';
+      return 'running';
+    }
+    get replaceState() { return waState.get(this).replace; }
+    get pending() { return waState.get(this).pending !== null; }
+    get ready() { return waState.get(this).ready.promise; }
+    get finished() { return waState.get(this).finished.promise; }
+    get overallProgress() {
+      const s = waState.get(this), now = waCurrent(s), end = waEffectEnd(s);
+      if (now === null || !s.effect) return null;
+      if (end === 0) return now < 0 ? 0 : 1;
+      if (end === Infinity) return 0;
+      return Math.min(Math.max(now / end, 0), 1);
+    }
+    get rangeStart() { return 'normal'; }
+    set rangeStart(v) {}
+    get rangeEnd() { return 'normal'; }
+    set rangeEnd(v) {}
+    cancel() {
+      const s = waState.get(this);
+      if (this.playState !== 'idle') {
+        if (s.pending !== null) { s.pending = null; s.task = null; }
+        if (!s.ready.settled) s.ready.reject(waAbort());
+        s.ready = waPromise();
+        s.ready.settled = true;
+        s.ready.resolve(this);
+        if (!s.finished.settled) s.finished.reject(waAbort());
+        s.finished = waPromise();
+        const now = waNow(s);
+        setTimeout(() => this.dispatchEvent(new AnimationPlaybackEvent('cancel', { currentTime: null, timelineTime: now })), 0);
+      }
+      s.hold = null;
+      s.start = null;
+      s.pendingRate = null;
+      if (s.timer) { clearTimeout(s.timer); s.timer = 0; }
+      waLive.delete(this);
+    }
+    finish() {
+      const s = waState.get(this);
+      const rate = s.pendingRate !== null ? s.pendingRate : s.rate;
+      const end = waEffectEnd(s);
+      if (rate === 0) throw domError('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with a playbackRate of 0.");
+      if (rate > 0 && end === Infinity) throw domError('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with an infinite target effect end.");
+      if (s.pendingRate !== null) { s.rate = s.pendingRate; s.pendingRate = null; }
+      const limit = rate > 0 ? end : 0;
+      s.hold = limit;
+      s.previous = null;
+      const now = waNow(s);
+      if (s.start === null && now !== null) s.start = now - limit / s.rate;
+      if (s.pending === 'pause' && s.start !== null) { s.hold = null; s.pending = null; s.task = null; s.ready.settled = true; s.ready.resolve(this); }
+      if (s.pending === 'play' && s.start !== null) { s.pending = null; s.task = null; s.ready.settled = true; s.ready.resolve(this); }
+      waLive.add(this);
+      waUpdate(this, true, true);
+    }
+    play() { waPlay(this, true); }
+    pause() {
+      const s = waState.get(this);
+      if (s.pending === 'pause' || this.playState === 'paused') return;
+      const now = waCurrent(s);
+      if (now === null) {
+        if (s.rate >= 0) s.hold = 0;
+        else {
+          if (waEffectEnd(s) === Infinity) throw domError('InvalidStateError', "Failed to execute 'pause' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
+          s.hold = waEffectEnd(s);
+        }
+      }
+      const hadPending = s.pending !== null;
+      if (hadPending) { s.pending = null; s.task = null; }
+      else s.ready = waPromise();
+      if (s.timer) { clearTimeout(s.timer); s.timer = 0; }
+      waLive.add(this);
+      waPend(this, 'pause');
+      waUpdate(this, false);
+    }
+    updatePlaybackRate(rate) {
+      const s = waState.get(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'updatePlaybackRate' on 'Animation': 1 argument required, but only 0 present.");
+      const r = waNum(rate, 'playbackRate');
+      const state = this.playState;
+      s.pendingRate = r;
+      if (s.pending !== null) return;
+      if (state === 'idle' || state === 'paused') { s.rate = r; s.pendingRate = null; }
+      else if (state === 'finished') {
+        const now = waNow(s), t = waCurrent(s);
+        s.start = r === 0 || now === null || t === null ? now : now - t / r;
+        s.rate = r; s.pendingRate = null;
+        waUpdate(this, false);
+      } else waPlay(this, false);
+    }
+    reverse() {
+      const s = waState.get(this);
+      if (!s.timeline) throw domError('InvalidStateError', "Failed to execute 'reverse' on 'Animation': Cannot reverse an animation with no active timeline.");
+      const before = s.pendingRate;
+      const rate = s.pendingRate !== null ? s.pendingRate : s.rate;
+      s.pendingRate = -rate;
+      try { waPlay(this, true); } catch (e) { s.pendingRate = before; throw e; }
+    }
+    persist() { waState.get(this).replace = 'persisted'; }
+    commitStyles() {}
+  }
+  idl(Animation);
+  handlerAttributes(Animation, ['finish', 'cancel', 'remove'], (a) => waState.get(a));
+  // What the engine's own animations would be: nothing makes one yet.
+  class CSSAnimation extends Animation {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get animationName() { return ''; }
+  }
+  idl(CSSAnimation);
+  class CSSTransition extends Animation {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get transitionProperty() { return ''; }
+  }
+  idl(CSSTransition);
+  // `Element.animate` (§6.8) and `getAnimations` (§6.9).
+  function waAnimate(el, keyframes, options) {
+    const effect = new KeyframeEffect(el, keyframes, options);
+    const a = new Animation(effect, options !== null && typeof options === 'object' && options.timeline !== undefined ? options.timeline : waTimeline());
+    if (options !== null && typeof options === 'object' && options.id !== undefined) a.id = options.id;
+    a.play();
+    return a;
+  }
+  function waAnimationsOf(root, subtree) {
+    const out = [];
+    for (const a of waLive) {
+      const s = waState.get(a);
+      const target = s.effect && waState.get(s.effect).target;
+      if (!target || a.playState === 'idle') continue;
+      if (root === null ? target.isConnected : (target === root || (subtree && root.contains(target)))) out.push(a);
+    }
+    return out;
+  }
   // ---- IndexedDB (IndexedDB 3; ADR-0071, FR-JS-30) -------------------------
   // Internal slots of the IndexedDB objects below.
   const [$$a, $$lo, $$hi, $$loOpen, $$hiOpen, $$new, $$old] = ['a', 'lo', 'hi', 'loOpen', 'hiOpen', 'new', 'old'].map((n) => Symbol(n));
@@ -10005,6 +10545,7 @@
       return m;
     },
     MediaQueryList, MediaQueryListEvent,
+    Animation, AnimationEffect, AnimationPlaybackEvent, AnimationTimeline, CSSAnimation, CSSTransition, DocumentTimeline, KeyframeEffect,
     CSS: {
       supports: () => true,
       escape: (s) => String(s).replace(/([^\w-])/g, '\\$1').replace(/^(\d)/, '\\3$1 '),
@@ -11173,8 +11714,8 @@
         setHTML: method(function setHTML(html) { this.innerHTML = html; }),
         moveBefore: method(function moveBefore(n, ref) { return this.insertBefore(n, ref); }),
         scrollIntoViewIfNeeded: method(function scrollIntoViewIfNeeded() { this.scrollIntoView(); }),
-        animate: method(function animate() { return makeAnimation(this); }),
-        getAnimations: method(function getAnimations() { return []; }),
+        animate: method(function animate(keyframes, options) { return waAnimate(this, keyframes, options); }),
+        getAnimations: method(function getAnimations(options) { return waAnimationsOf(this, !!(options && options.subtree)); }),
         setPointerCapture: method(function setPointerCapture(id) { pointerCaptures.set(id, this); }),
         releasePointerCapture: method(function releasePointerCapture(id) { if (pointerCaptures.get(id) === this) pointerCaptures.delete(id); }),
         hasPointerCapture: method(function hasPointerCapture(id) { return pointerCaptures.get(id) === this; }),
@@ -11188,17 +11729,6 @@
         for (const P of [Element.prototype, Document.prototype]) {
           if (!Object.prototype.hasOwnProperty.call(P, n)) Object.defineProperty(P, n, accessor(function () { return (this.__h && this.__h[n.slice(2)]) || null; }, function (f) { (this.__h || (this.__h = Object.create(null)))[n.slice(2)] = typeof f === 'function' ? f : null; }));
         }
-      }
-      // A finished Web Animation, for code that only awaits it.
-      function makeAnimation(el) {
-        const done = Promise.resolve();
-        const a = { effect: { target: el }, playState: 'finished', currentTime: 0, startTime: 0, playbackRate: 1, pending: false, id: '',
-          finished: null, ready: done, onfinish: null, oncancel: null, onremove: null,
-          play() {}, pause() {}, cancel() {}, finish() {}, reverse() {}, persist() {}, commitStyles() {}, updatePlaybackRate() {},
-          addEventListener() {}, removeEventListener() {} };
-        a.finished = done.then(() => a);
-        setTimeout(() => { if (typeof a.onfinish === 'function') a.onfinish({ type: 'finish', target: a }); }, 0);
-        return a;
       }
       // Node.
       Object.defineProperties(Node.prototype, {
@@ -11291,7 +11821,8 @@
         captureEvents: method(function captureEvents() {}),
         releaseEvents: method(function releaseEvents() {}),
         clear: method(function clear() {}),
-        getAnimations: method(function getAnimations() { return []; }),
+        getAnimations: method(function getAnimations() { return waAnimationsOf(null, true); }),
+        timeline: accessor(function () { return waTimeline(); }),
         moveBefore: method(function moveBefore(n, ref) { return this.insertBefore(n, ref); }),
         caretRangeFromPoint: method(function caretRangeFromPoint(x, y) {
           const el = this.elementFromPoint(x, y);
@@ -11387,7 +11918,7 @@
       Object.defineProperties(ShadowRoot.prototype, {
         getSelection: method(function getSelection() { return document.getSelection(); }),
         setHTML: method(function setHTML(h) { this.innerHTML = h; }),
-        getAnimations: method(function getAnimations() { return []; }),
+        getAnimations: method(function getAnimations() { return waAnimationsOf(this, true); }),
         onslotchange: accessor(function () { return (this.__h && this.__h.slotchange) || null; }, function (f) { (this.__h || (this.__h = Object.create(null))).slotchange = typeof f === 'function' ? f : null; }),
       });
       // HTMLTemplateElement's declarative shadow root reflections.

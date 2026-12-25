@@ -45,6 +45,12 @@ fn line_clamp_and_webkit_box_match_chrome() {
     check("clamp", include_str!("clamp/cases.js"), include_str!("clamp/expected.json"));
 }
 
+/// Web Animations' object and timing model (FR-JS-39).
+#[test]
+fn web_animations_match_chrome() {
+    check("animation", include_str!("animation/cases.js"), include_str!("animation/expected.json"));
+}
+
 /// Colour emoji advances and line heights (FR-TEXT-7). The expected
 /// values are Apple Color Emoji's, so the suite runs on macOS only.
 #[test]

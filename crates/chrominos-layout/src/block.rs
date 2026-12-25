@@ -417,7 +417,15 @@ pub(crate) fn layout_block_fresh<'b>(
         crate::columns::Columns::of(s, h.content_width)
     };
     let flow_width = columns.map_or(h.content_width, |c| c.width);
-    let child_cb = ContainingBlock { x: content_x, width: flow_width, height: if columns.is_some() { None } else { specified_h } };
+    // An inline element holding blocks is laid out as a block (the
+    // block-in-inline approximation), but is not the containing block of
+    // those blocks, and neither is an anonymous block: their percentage
+    // heights are of the nearest block container's (CSS 2 §10.5), as in
+    // a list item's `<span>` around a card of `height: 100%`.
+    let passes_height = b.replaced.is_none()
+        && (b.kind == LayoutBoxKind::AnonymousBlock || (b.kind == LayoutBoxKind::Block && s.display == chrominos_css::properties::Display::Inline));
+    let child_h = if passes_height { cb.height } else { specified_h };
+    let child_cb = ContainingBlock { x: content_x, width: flow_width, height: if columns.is_some() { None } else { child_h } };
     let mut children: Vec<Fragment> = Vec::new();
     let mut oof: Vec<OofCandidate<'b>> = Vec::new();
     let mut first_baseline = None;

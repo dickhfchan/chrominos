@@ -358,5 +358,35 @@ const CASES = [
   "new Promise((r) => { const ret = navigator.webkitTemporaryStorage.requestQuota(1024, (g, ...more) => r([typeof g, g > 0, more.length, ret].join(' ')), (e) => r('error ' + e.name)); })",
   "new Promise((r) => navigator.webkitPersistentStorage.requestQuota(1024, (g) => r(String(g)), (e) => r('error ' + e.name)))",
   "(() => { const out = []; for (const f of [() => navigator.webkitTemporaryStorage.queryUsageAndQuota(), () => navigator.webkitTemporaryStorage.queryUsageAndQuota(1), () => navigator.webkitTemporaryStorage.requestQuota(), () => navigator.webkitTemporaryStorage.requestQuota(1), () => navigator.webkitTemporaryStorage.requestQuota(1, null, null), () => Object.getPrototypeOf(navigator.webkitTemporaryStorage).queryUsageAndQuota.call({}, () => {})]) { try { out.push(String(f())); } catch (e) { out.push(e.name + ': ' + e.message); } } return out.join(' | '); })()",
+  // Nodes a page constructs (DOM §4.5, §4.7, §4.11, §4.14). claude.ai's app
+  // starts with `appendChild(new Text)`.
+  "[new Text, new Text(), new Text(undefined), new Text(null), new Text(5), new Text('a<b')].map((t) => [t.data, typeof t.data, t.nodeType, t.nodeName, t.ownerDocument === document, t.isConnected].join()).join(' ')",
+  "[new Comment, new Comment(7)].map((t) => [t.data, t.nodeType, t.nodeName, t.ownerDocument === document].join()).join(' ')",
+  "(() => { const s = document.createElement('span'); const t = s.appendChild(new Text); t.data = 'hi'; return [s.innerHTML, s.firstChild === t, t.parentNode === s].join(); })()",
+  "(() => { const f = new DocumentFragment; const t = new Text('b'); f.append('a', t); const d = document.createElement('p'); d.append(f, new Comment('c')); return [d.innerHTML, d.childNodes[1] === t, f.childNodes.length].join(); })()",
+  "(() => { class X extends Text {} const x = new X('q'); const d = document.createElement('p'); d.append(x); return [x.data, x instanceof X, d.firstChild === x].join(); })()",
+  "(() => { try { new Text(Symbol()); } catch (e) { return e.name + ': ' + e.message; } })()",
+  "[Text.length, Comment.length, DocumentFragment.length].join()",
+  // Preload links fire load and error (HTML §4.6.7.12, §4.6.7.17).
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'modulepreload', crossOrigin: '', href: 'data:text/javascript,1' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'modulepreload', href: 'data:text/css,b{}' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'modulepreload', as: 'style', href: 'data:text/css,b{}' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'modulepreload', as: 'image', href: 'data:text/javascript,1' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'preload', as: 'script', href: 'data:text/javascript,1' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'preload', as: 'style', href: 'data:text/css,b{}' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'preload', as: 'fetch', href: 'data:text/css,b{}' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'preload', href: 'data:text/javascript,1' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'preload', as: 'bogus', href: 'data:text/javascript,1' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'preload', as: 'style', media: 'print', href: 'data:text/css,b{}' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.onload = () => r('load'); l.onerror = () => r('error'); Object.assign(l, { rel: 'preload', as: 'style', type: 'text/bogus', href: 'data:text/css,b{}' }); document.head.append(l); setTimeout(() => r('none'), 300); })",
+  "new Promise((r) => { const l = document.createElement('link'); l.rel = 'preload'; l.as = 'style'; l.href = 'data:text/css,i{}'; l.onload = () => { l.onload = () => { r('sheet ' + !!l.sheet); l.remove(); }; l.rel = 'stylesheet'; }; document.head.append(l); })",
+  // The link element's reflected attributes (HTML §4.2.4).
+  "['as', 'crossOrigin', 'fetchPriority', 'referrerPolicy', 'integrity', 'hreflang', 'imageSrcset', 'imageSizes', 'target', 'charset', 'rev', 'blocking', 'sizes'].map((a) => { const l = document.createElement('link'); const out = [String(l[a])]; for (const v of ['SCRIPT', 'Bogus', 'High', 'no-referrer', 'use-credentials', 'worker', '']) { l[a] = v; out.push(String(l[a])); } return a + ' ' + out.join('|') + ' ' + l.outerHTML; }).join('\\n')",
+  // The navigation entry is named by the document's URL (Navigation Timing §4.1).
+  "(() => { const [e, ...more] = performance.getEntriesByType('navigation'); return [e.name !== '', new URL(e.name).href === e.name, more.length].join(); })()",
+  // TextEncoder.encodeInto (Encoding §8.3.2): whole characters only.
+  "[['abc', 5], ['abc', 2], ['é€😀z', 10], ['é€😀z', 8], ['é€😀z', 4], ['\\ud800x', 4], ['', 3], ['a', 0], [null, 9], [12, 9]].map(([s, n]) => { const d = new Uint8Array(n); const r = new TextEncoder().encodeInto(s, d); return r.read + ',' + r.written + ',' + [...d].join('.'); }).join(' ')",
+  "(() => { const d = new Uint8Array(8); const r = new TextEncoder().encodeInto('hi', d.subarray(3)); return JSON.stringify(r) + [...d].join(); })()",
+  "[() => new TextEncoder().encodeInto('a'), () => new TextEncoder().encodeInto('a', [1]), () => new TextEncoder().encodeInto('a', new Uint8ClampedArray(2)), () => TextEncoder.prototype.encodeInto.length].map((f) => { try { return String(f()); } catch (e) { return e.name + ': ' + e.message; } }).join('|')",
 ];
 

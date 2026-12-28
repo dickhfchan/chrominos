@@ -221,6 +221,9 @@
   const CE = Symbol('customElement');
   const CE_ALREADY = Symbol('alreadyConstructed');
   let shadowSlots = false; // set once a shadow root exists
+  // Marks a node constructor's argument as the id of a node of the host's.
+  // A page's `new Text(5)` makes a text node reading "5".
+  const NODE_ID = Symbol('nodeId');
   // SVG's element names (SVG 2 §4), whose elements are SVG's inside an
   // `<svg>`. `script` and `style` stay HTML's: they work alike here.
   const SVG_NAMES = new Set(('a animate animateMotion animateTransform circle clipPath defs desc ellipse feBlend feColorMatrix feComponentTransfer '
@@ -239,9 +242,9 @@
       w = new (svg ? svgClasses[name] || SVGElement : elementClasses[name] || HTMLElement)(id);
       if (name === 'select') w = selectProxy(w);
     }
-    else if (t === 3) w = new Text(id);
-    else if (t === 8) w = new Comment(id);
-    else if (t === 11) w = H('shadowHost', id) !== null ? new ShadowRoot(id) : new DocumentFragment(id);
+    else if (t === 3) w = new Text(id, NODE_ID);
+    else if (t === 8) w = new Comment(id, NODE_ID);
+    else if (t === 11) w = H('shadowHost', id) !== null ? new ShadowRoot(id, NODE_ID) : new DocumentFragment(id, NODE_ID);
     else if (t === 9) w = new HTMLDocument(id);
     else if (t === 10) w = new DocumentType(id);
     else w = new Node(id);
@@ -437,7 +440,7 @@
     if (n === null || n === undefined || typeof nid(n) !== 'number') throw new TypeError('parameter is not of type \'Node\'');
     return nid(n);
   };
-  const toNode = (v) => (v instanceof Node ? v : new Text(H('text', String(v))));
+  const toNode = (v) => (v instanceof Node ? v : wrap(H('text', String(v))));
   // The tree as the DOM has it, never through a node's (overridable)
   // properties: built-ins must not call page code, and polyfills such as
   // ShadyDOM override childNodes/parentNode on their own nodes.
@@ -1282,8 +1285,30 @@
     get length() { return this.data.length; }
     remove() { const p = this.parentNode; if (p) p.removeChild(this); }
   }
-  class Text extends CharacterData { get nodeName() { return '#text'; } get wholeText() { return this.data; } }
-  class Comment extends CharacterData { get nodeName() { return '#comment'; } }
+  // The nodes a page constructs (DOM §4.5, §4.7, §4.11, §4.14): `new Text`
+  // and `new Comment` take their data, '' when it is left out.
+  const nodeData = (cls, v) => {
+    if (typeof v === 'symbol') throw new TypeError(`Failed to construct '${cls}': Cannot convert a Symbol value to a string`);
+    return v === undefined ? '' : String(v);
+  };
+  const placeNew = (node) => place(nid(node), node, weak ? H('ownerRoot', nid(node)) : 0);
+  class Text extends CharacterData {
+    constructor() {
+      const known = arguments[1] === NODE_ID;
+      super(known ? arguments[0] : H('text', nodeData('Text', arguments[0])));
+      if (!known) placeNew(this);
+    }
+    get nodeName() { return '#text'; }
+    get wholeText() { return this.data; }
+  }
+  class Comment extends CharacterData {
+    constructor() {
+      const known = arguments[1] === NODE_ID;
+      super(known ? arguments[0] : H('comment', nodeData('Comment', arguments[0])));
+      if (!known) placeNew(this);
+    }
+    get nodeName() { return '#comment'; }
+  }
   // Never created in HTML documents, but polyfills patch their prototypes.
   class CDATASection extends Text { get nodeName() { return '#cdata-section'; } }
   class ProcessingInstruction extends CharacterData { get target() { return ''; } }
@@ -1308,6 +1333,11 @@
     replaceChildren(...nodes) { this.textContent = ''; this.append(...nodes); },
   };
   class DocumentFragment extends Node {
+    constructor() {
+      const known = arguments[1] === NODE_ID;
+      super(known ? arguments[0] : H('fragment'));
+      if (!known) placeNew(this);
+    }
     get nodeName() { return '#document-fragment'; }
     getElementById(id) { return this.querySelector('#' + CSS.escape(String(id))); }
   }
@@ -1692,7 +1722,7 @@
     H('setAttr', idOf(el), String(n), String(v));
     if (ce) ceCallback(el, 'attributeChangedCallback', [String(n).toLowerCase(), old, String(v), null]);
     if (moObserving) moQueue('attributes', el, { attributeName: String(n).toLowerCase(), oldValue: old });
-    if (/^(href|rel)$/i.test(n)) startLinkLoad(el);
+    if (/^(href|rel|as|media|type)$/i.test(n)) startLinkLoad(el);
     mediaAttr(el, n);
     handlerAttr(el, n, true);
   }
@@ -1897,7 +1927,7 @@
     get outerHTML() { return H('outerHTML', nid(this)); }
     set outerHTML(v) { const p = this.parentNode; if (p) { insert(p, wrap(H('parseFragment', String(v))), this); p.removeChild(this); } }
     insertAdjacentHTML(pos, html) { this.insertAdjacentElement(pos, wrap(H('parseFragment', String(html)))); }
-    insertAdjacentText(pos, text) { this.insertAdjacentElement(pos, new Text(H('text', String(text)))); }
+    insertAdjacentText(pos, text) { this.insertAdjacentElement(pos, wrap(H('text', String(text)))); }
     insertAdjacentElement(pos, el) {
       switch (String(pos).toLowerCase()) {
         case 'beforebegin': if (this.parentNode) insert(this.parentNode, el, this); break;
@@ -1949,6 +1979,24 @@
     set hidden(v) { aToggle(this, 'hidden', !!v); }
     // CSSOM View §6 (FR-JS-5): geometry from the embedder's layout of
     // the current document, relative to the viewport.
+    // CSSOM View §6: whether the element has a box, and by the options
+    // whether it can be seen. Ancestors count, across shadow roots.
+    checkVisibility(options) {
+      const o = options == null ? {} : options;
+      if (!this.isConnected) return false;
+      const own = getComputedStyle(this);
+      if (own.display === 'contents') return false;
+      if ((o.visibilityProperty || o.checkVisibilityCSS) && own.visibility !== 'visible') return false;
+      const opacity = o.opacityProperty || o.checkOpacity;
+      for (let e = this; e; e = wrap(H('assignedSlot', nid(e))) || nParent(e)) {
+        if (nType(e) === 11) e = wrap(H('shadowHost', nid(e)));
+        if (!e || nType(e) !== 1) break;
+        const cs = e === this ? own : getComputedStyle(e);
+        if (cs.display === 'none' || (e !== this && cs.contentVisibility === 'hidden')) return false;
+        if (opacity && +cs.opacity === 0) return false;
+      }
+      return true;
+    }
     getClientRects() {
       const g = geometry(this);
       // Without layout (no embedder): one empty box for a connected element.
@@ -2199,6 +2247,31 @@
     tokens('sandbox', 'sandbox', on(['HTMLIFrameElement']), ['allow-downloads', 'allow-forms', 'allow-modals', 'allow-orientation-lock', 'allow-pointer-lock',
       'allow-popups', 'allow-popups-to-escape-sandbox', 'allow-presentation', 'allow-same-origin', 'allow-scripts',
       'allow-storage-access-by-user-activation', 'allow-top-navigation', 'allow-top-navigation-by-user-activation', 'allow-top-navigation-to-custom-protocols']);
+    // The link attributes (HTML §4.2.4). `as`, `fetchPriority` and
+    // `referrerPolicy` are limited to the values Chrome knows.
+    const link = g.HTMLLinkElement.prototype;
+    for (const a of ['charset', 'hreflang', 'integrity', 'rev', 'target']) str(a, [link]);
+    for (const [name, known, fallback] of [
+      ['as', ['fetch', 'font', 'image', 'script', 'style', 'track'], ''],
+      ['fetchPriority', ['high', 'low', 'auto'], 'auto'],
+      ['referrerPolicy', ['no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin',
+        'strict-origin-when-cross-origin', 'unsafe-url'], ''],
+      ['imageSrcset', null], ['imageSizes', null],
+    ]) {
+      const attr = name.toLowerCase();
+      Object.defineProperty(link, name, {
+        get() { const v = aGet(this, attr) || ''; return known === null ? v : known.includes(v.toLowerCase()) ? v.toLowerCase() : fallback; },
+        set(v) { aSet(this, attr, v); },
+        configurable: true, enumerable: true,
+      });
+    }
+    Object.defineProperty(link, 'crossOrigin', {
+      get() { const v = aGet(this, 'crossorigin'); return v === null ? null : v.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous'; },
+      set(v) { if (v === null || v === undefined) aRemove(this, 'crossorigin'); else aSet(this, 'crossorigin', v); },
+      configurable: true, enumerable: true,
+    });
+    tokens('blocking', 'blocking', [link], ['render']);
+    tokens('sizes', 'sizes', [link], []);
     tokens('relList', 'rel', on(['HTMLLinkElement']), ['alternate', 'dns-prefetch', 'icon', 'manifest', 'modulepreload', 'next', 'preconnect', 'prefetch',
       'preload', 'stylesheet']);
     tokens('relList', 'rel', on(['HTMLAnchorElement', 'HTMLAreaElement', 'HTMLFormElement']), ['noopener', 'noreferrer', 'opener']);
@@ -3876,6 +3949,31 @@
   // UTF-8 TextEncoder / TextDecoder (Encoding §8, UTF-8 only).
   class TextEncoder {
     get encoding() { return 'utf-8'; }
+    // Encoding §8.3.2: as many whole characters as fit. `read` counts
+    // UTF-16 code units, `written` bytes.
+    encodeInto(source, destination) {
+      if (arguments.length < 2) throw new TypeError(`Failed to execute 'encodeInto' on 'TextEncoder': 2 arguments required, but only ${arguments.length} present.`);
+      if (Object.prototype.toString.call(destination) !== '[object Uint8Array]') {
+        throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'.");
+      }
+      const s = String(source), room = destination.length;
+      let read = 0, written = 0;
+      while (read < s.length) {
+        let c = s.codePointAt(read);
+        const units = c > 0xffff ? 2 : 1;
+        if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd; // lone surrogate
+        const bytes = c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        if (written + bytes > room) break;
+        if (bytes === 1) destination[written] = c;
+        else {
+          for (let k = bytes - 1; k > 0; k--) { destination[written + k] = 0x80 | (c & 63); c >>= 6; }
+          destination[written] = [0, 0, 0xc0, 0xe0, 0xf0][bytes] | c;
+        }
+        read += units;
+        written += bytes;
+      }
+      return { read, written };
+    }
     encode(s) {
       s = s === undefined ? '' : String(s);
       const out = [];
@@ -4770,9 +4868,57 @@
     const href = aGet(el, 'href');
     return rel.includes('stylesheet') && href ? href : null;
   }
+  // Preload links (HTML §4.6.7.12, §4.6.7.17): a connected `<link
+  // rel=preload as href>` or `<link rel=modulepreload href>` fetches its
+  // resource into the HTTP cache, where the real load finds it, then fires
+  // `load` or `error`. Pages wait for that event before they start
+  // (claude.ai, for the chunks of its app). Which links fetch, and what
+  // fails, are Chrome's: a `fetch` or `track` succeeds whatever its status,
+  // and a `modulepreload` takes no worker.
+  const PRELOAD_AS = ['fetch', 'font', 'image', 'script', 'style', 'track'];
+  const JS_MIME = /^(text|application)\/(x-)?(java|ecma)script$|^text\/(javascript1\.[0-5]|jscript|livescript)$/;
+  const PRELOAD_TYPES = { script: JS_MIME, style: /^text\/css$/, image: /^image\//, font: /^(font\/|application\/(x-)?font-)/ };
+  const mimeEssence = (v) => String(v || '').split(';')[0].trim().toLowerCase();
+  // `{ as, ok(status, mime) }` for a link that preloads, else null.
+  function preloadKind(el) {
+    if (el.nodeType !== 1 || H('name', nid(el)) !== 'link' || !el.isConnected || !aGet(el, 'href')) return null;
+    const rel = String(aGet(el, 'rel') || '').toLowerCase().split(/\s+/);
+    const module = rel.includes('modulepreload');
+    if (rel.includes('stylesheet') || !(module || rel.includes('preload'))) return null;
+    const media = aGet(el, 'media');
+    if (media && !g.matchMedia(media).matches) return null;
+    const as = String(aGet(el, 'as') || '').toLowerCase();
+    const fine = (status) => status >= 200 && status < 300;
+    if (module) {
+      const want = as === '' || as === 'script' ? JS_MIME : as === 'style' ? /^text\/css$/ : as === 'json' ? /^(application|text)\/json$|\+json$/ : null;
+      return { as: 'module ' + as, bad: want === null, ok: (status, mime) => fine(status) && want.test(mime) };
+    }
+    const type = mimeEssence(aGet(el, 'type'));
+    if (!PRELOAD_AS.includes(as) || (type && PRELOAD_TYPES[as] && !PRELOAD_TYPES[as].test(type))) return null;
+    return { as, bad: false, ok: (status, mime) => status > 0 && (as === 'fetch' || as === 'track' || (fine(status) && (as !== 'image' || PRELOAD_TYPES.image.test(mime)))) };
+  }
+  function startPreload(el, kind) {
+    const href = aGet(el, 'href');
+    const key = kind.as + ' ' + href;
+    if (linkLoads.get(el) === key) return;
+    linkLoads.set(el, key);
+    const id = kind.bad ? null : H('subresourceStart', href);
+    whenArrived(id, () => {
+      const head = id === null ? null : H('netHead', id);
+      if (id !== null) H('netAbort', id); // the body stays in the cache
+      if (linkLoads.get(el) !== key) return; // superseded by a new href
+      const mime = head && head[0] ? mimeEssence((head[3].find((h) => h[0].toLowerCase() === 'content-type') || [])[1]) : '';
+      el.dispatchEvent(new Event(head && kind.ok(head[0], mime) ? 'load' : 'error'));
+    });
+  }
   function startLinkLoad(el, sync) {
     const href = linkHref(el);
-    if (href === null || linkLoads.get(el) === href) return;
+    if (href === null) {
+      const kind = preloadKind(el);
+      if (kind) startPreload(el, kind);
+      return;
+    }
+    if (linkLoads.get(el) === href) return;
     linkLoads.set(el, href);
     const id = H('subresourceStart', href);
     // A data: sheet is there at once (`sheet` is set on insertion, as in
@@ -5973,7 +6119,9 @@
   timing.toJSON = function () { return Object.assign({}, this); };
   class PerformanceEntry { toJSON() { return Object.assign({}, this); } }
   const navEntry = Object.assign(Object.create(PerformanceEntry.prototype), navOffsets, {
-    name: '', entryType: 'navigation', startTime: 0, duration: 201, initiatorType: 'navigation', nextHopProtocol: 'h2',
+    // The document's URL as it was loaded, whatever `pushState` does later
+    // (claude.ai's app parses it).
+    name: href, entryType: 'navigation', startTime: 0, duration: 201, initiatorType: 'navigation', nextHopProtocol: 'h2',
     workerStart: 0, redirectStart: 0, redirectEnd: 0, redirectCount: 0, unloadEventStart: 0, unloadEventEnd: 0,
     transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, type: 'navigate', serverTiming: [],
   });
@@ -11147,6 +11295,10 @@
       // deferred scripts, then DOMContentLoaded.
       if (type === 'interactive' || (type === 'DOMContentLoaded' && docState === 'loading')) {
         startParserMedia();
+        for (const el of qsa(document, 'link')) {
+          const kind = preloadKind(el);
+          if (kind) startPreload(el, kind);
+        }
         docState = 'interactive';
         document.dispatchEvent(new Event('readystatechange'));
       }

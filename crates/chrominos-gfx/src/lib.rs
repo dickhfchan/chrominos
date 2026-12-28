@@ -1442,8 +1442,13 @@ impl Canvas {
             return false;
         }
         let k = self.scale;
-        let (x0, y0) = ((rect.x * k).round(), (rect.y * k).round());
-        let (x1, y1) = (((rect.x + rect.w) * k).round(), ((rect.y + rect.h) * k).round());
+        // Halves up whatever the sign: a band drawn on a canvas of its own
+        // sees the frame shifted by whole pixels, and must round it to the
+        // same pixel as the band above (`round` takes -129.5 down and 430.5
+        // up), or the two halves of the hole are taken for two frames.
+        let snap = |v: f32| (v + 0.5).floor();
+        let (x0, y0) = (snap(rect.x * k), snap(rect.y * k));
+        let (x1, y1) = (snap((rect.x + rect.w) * k), snap((rect.y + rect.h) * k));
         let frame = RectF::new(x0, y0, x1 - x0, y1 - y0);
         let clip = self.clip();
         let r = frame.intersect(&clip);
@@ -2853,6 +2858,26 @@ mod tests {
         c.pop_clip();
         let alpha = |x: usize, y: usize| c.data()[(y * 100 + x) * 4 + 3];
         assert_eq!((alpha(50, 40), alpha(22, 12), alpha(78, 68)), (0, 255, 255), "erased inside the circle only");
+    }
+
+    #[test]
+    fn a_hole_at_a_half_pixel_is_one_frame_in_every_band() {
+        // A Facebook reel at y 215.25 CSS px on a 2x screen: device 430.5.
+        // The band from row 0 and the band from row 560 (a canvas of its
+        // own, the frame 560 rows up) must give the same frame, or the
+        // window keeps one band's part of the hole and leaves the rest of
+        // the video white.
+        let frame_in = |band_top: f32| {
+            let mut c = Canvas::new(200, 200).unwrap();
+            c.set_scale(2.0);
+            c.set_video_holes(true);
+            assert!(c.punch_video_hole(1, RectF::new(10.0, 215.25 - band_top / 2.0, 50.0, 300.25)));
+            let mut f = c.take_video_holes()[0].frame;
+            f.y += band_top;
+            f
+        };
+        assert_eq!(frame_in(0.0), frame_in(560.0));
+        assert_eq!(frame_in(0.0), RectF::new(20.0, 431.0, 100.0, 600.0));
     }
 
     /// FR-LAYOUT-14: AVIF (what YouTube serves its thumbnails as) decodes, with

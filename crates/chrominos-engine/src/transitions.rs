@@ -190,7 +190,7 @@ fn values(s: &ComputedStyle) -> Vec<(&'static str, Option<String>)> {
     let auto = |v: &chrominos_style::LengthPercentageAuto| if v.is_auto() { None } else { key(v) };
     let mut out: Vec<(&'static str, Option<String>)> = vec![
         ("opacity", key(s.opacity)),
-        ("visibility", key(s.visibility)),
+        ("visibility", key(s.own_visibility)),
         ("transform", key(&s.transform)),
         ("transform-origin", key(s.transform_origin)),
         ("color", key(s.color)),

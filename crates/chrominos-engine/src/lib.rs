@@ -229,6 +229,8 @@ pub struct Page {
     styles: StyleMap,
     /// CSS animations running on the rendered elements.
     animations: animations::Animations,
+    /// The `visibility` they gave their elements in the last style pass.
+    animated_visibility: HashMap<NodeId, chrominos_css::properties::Visibility>,
     /// Where DevTools protocol messages for the attached client go
     /// (ADR-0041).
     devtools: Option<std::sync::mpsc::Sender<String>>,
@@ -578,6 +580,7 @@ impl Page {
             viewport,
             styles: StyleMap::default(),
             animations: animations::Animations::default(),
+            animated_visibility: HashMap::new(),
             devtools: None,
             devtools_highlight: None,
             find: None,
@@ -654,6 +657,24 @@ impl Page {
 
     /// Re-runs style, layout and paint (e.g. after a viewport change).
     pub fn update_rendering(&mut self) {
+        self.update_rendering_once();
+        // Animations of `visibility` that this pass started or stopped, or
+        // that moved on since the last: once more with what they show.
+        if self.take_animated_visibility() {
+            self.update_rendering_once();
+        }
+    }
+
+    /// Takes the `visibility` running animations give now. Returns whether
+    /// it is other than the last style pass had.
+    fn take_animated_visibility(&mut self) -> bool {
+        let now = self.animations.visibility(Instant::now());
+        let changed = now != self.animated_visibility;
+        self.animated_visibility = now;
+        changed
+    }
+
+    fn update_rendering_once(&mut self) {
         // Videos: players for new sources, and their boxes' sizes.
         self.sync_media();
         self.styled_focus = self.document.interaction.focus;
@@ -665,6 +686,7 @@ impl Page {
             scripting: script::enabled(),
             undisplayed: false,
             container_sizes: None,
+            animated_visibility: Some(&self.animated_visibility),
         };
         // Images scripts loaded since the last layout size their boxes.
         self.images.sync_canvases(&self.document);
@@ -750,11 +772,15 @@ impl Page {
         if !self.animations.next_wake(now).is_some_and(|t| t <= now) {
             return false;
         }
-        if self.animations.apply(self.layout.root.as_mut(), &self.styles, now) {
-            self.repaint();
+        let changed = self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
+        if self.take_animated_visibility() {
+            self.update_rendering();
             return true;
         }
-        false
+        if changed {
+            self.repaint();
+        }
+        changed
     }
 
     /// When the CSS animations next change what is drawn.
@@ -1068,7 +1094,7 @@ impl Page {
         if let Some(shared) = &self.script_layout {
             #[allow(clippy::cast_precision_loss)]
             let anchor = self.layout.root.as_ref().and_then(|r| anchor::Anchor::choose(r, self.viewport_scroll.1, self.viewport.height as f32, &|f| Arc::clone(&f.style)));
-            shared.update(|i| i.set(self.viewport, self.viewport_scroll, &self.scroll_offsets, &self.images.sizes, &self.web_fonts, anchor));
+            shared.update(|i| i.set(self.viewport, self.viewport_scroll, &self.scroll_offsets, &self.images.sizes, &self.web_fonts, anchor, &self.animated_visibility));
         }
     }
 
@@ -1419,6 +1445,7 @@ pub(crate) fn style_and_layout(
             scripting: ctx.scripting,
             undisplayed: ctx.undisplayed,
             container_sizes: Some(sizes),
+            animated_visibility: ctx.animated_visibility,
         };
         let styles = chrominos_style::compute_styles_cached(doc, &pass_ctx, cache);
         if style_check() {
@@ -2697,7 +2724,7 @@ mod tests {
                 }
             }
             page.update_rendering();
-            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: script::enabled(), undisplayed: false, container_sizes: None };
+            let ctx = StyleContext { author_sheets: &page.stylesheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: script::enabled(), undisplayed: false, container_sizes: None, animated_visibility: None };
             let styles = chrominos_style::compute_styles(&page.document, &ctx);
             let lctx = LayoutContext {
                 fonts: FontContext::global(),
@@ -3686,6 +3713,52 @@ mod tests {
         }
         assert!(p.script_wake().is_none(), "no frames wanted once it has ended");
         assert_eq!(p.display_list(), still.display_list(), "the element is back to its own transform");
+    }
+
+    #[test]
+    fn css_animations_of_visibility_show_and_hide() {
+        use std::time::{Duration, Instant};
+        // Content held back by a delayed animation of no duration (as
+        // claude.ai's sign-in form is): its text, and a child that says
+        // nothing of its own; one that stays hidden says so.
+        let mut p = Page::from_html(
+            "<!doctype html><style>@keyframes show { to { visibility: visible } }\
+             body { margin: 0 } div { height: 20px } #w { visibility: hidden; animation: show 0s linear .15s forwards }</style>\
+             <div id=w><div id=a>text</div><div id=b style='visibility: hidden'>no</div></div>",
+            None,
+            Viewport::new(800, 600),
+        );
+        let vis = |p: &Page, id: &str| {
+            let d = p.document();
+            let n = d.descendants(d.root()).find(|&n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some(id))).unwrap();
+            p.styles.get(n).unwrap().visibility == chrominos_css::properties::Visibility::Visible
+        };
+        assert!(!vis(&p, "w") && !vis(&p, "a"), "hidden through the delay");
+        let hidden = p.display_list().clone();
+        let end = Instant::now() + Duration::from_secs(5);
+        while p.script_wake().is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            p.poll_scripts();
+        }
+        assert!(p.script_wake().is_none(), "nothing more to wait for");
+        assert!(vis(&p, "w") && vis(&p, "a"), "shown, with what inherits it");
+        assert!(!vis(&p, "b"), "not what hides itself");
+        assert_ne!(*p.display_list(), hidden, "the text is drawn");
+        p.update_rendering();
+        assert!(vis(&p, "a"), "a later style pass keeps it");
+        // One that does not fill gives the element back its own value.
+        let mut p = Page::from_html(
+            "<!doctype html><style>@keyframes show { from, to { visibility: visible } } #w { visibility: hidden; animation: show .1s }</style><div id=w>x</div>",
+            None,
+            Viewport::new(800, 600),
+        );
+        assert!(vis(&p, "w"), "shown from its start");
+        let end = Instant::now() + Duration::from_secs(5);
+        while p.script_wake().is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            p.poll_scripts();
+        }
+        assert!(!vis(&p, "w"), "hidden again after its end");
     }
 
     /// Polls `p` until `done(p)` or 10 s pass (frames load on threads).

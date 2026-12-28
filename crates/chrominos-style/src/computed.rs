@@ -362,6 +362,9 @@ pub struct ComputedStyle {
     pub list_style_type: ListStyleType,
     /// `visibility`
     pub visibility: Visibility,
+    /// `visibility` without the element's own animation of it
+    /// ([`crate::StyleContext::animated_visibility`]).
+    pub own_visibility: Visibility,
     /// `pointer-events` (inherited)
     pub pointer_events: PointerEvents,
     /// Text decorations in effect on this element's text: the union of its
@@ -692,6 +695,7 @@ impl ComputedStyle {
             overflow_wrap: OverflowWrap::Normal,
             list_style_type: ListStyleType::Disc,
             visibility: Visibility::Visible,
+            own_visibility: Visibility::Visible,
             pointer_events: PointerEvents::Auto,
             applied_text_decorations: TextDecorationLine::NONE,
             text_decoration_color: Rgba::BLACK,
@@ -829,6 +833,7 @@ impl ComputedStyle {
             overflow_wrap: self.overflow_wrap,
             list_style_type: self.list_style_type,
             visibility: self.visibility,
+            own_visibility: self.visibility,
             pointer_events: self.pointer_events,
             border_spacing: self.border_spacing,
             border_collapse: self.border_collapse,

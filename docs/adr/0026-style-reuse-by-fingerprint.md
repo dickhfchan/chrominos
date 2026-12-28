@@ -47,6 +47,14 @@ An element's style is reused when all of these are as in the last pass:
   stylesheet set). A class used only as `.active { … }` is not part of it,
   so toggling it restyles one element; a class used as `.open .menu`
   is, and toggling it restyles the subtree.
+* **which `:has()`s hold** for it, of those its id, classes, attributes or
+  type can be tested by: their answers depend on its descendants and later
+  siblings, which no print of the element covers, so each pass tests them
+  again. Those on a selector's subject count in the element's own print,
+  the others in what it shows. A Bloom filter of the names below each
+  element, made at most once a pass, answers most of them without a walk;
+* **the `visibility` a running animation gives it**
+  (`StyleContext::animated_visibility`).
 
 The whole cache is dropped when what every style depends on changes: the
 stylesheets (by identity), the viewport, quirks mode, the defined custom

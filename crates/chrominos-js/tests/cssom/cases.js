@@ -61,6 +61,13 @@ const CASES = [
   "S('@media /* m */ print { /* in */ a { color: red } } c { content: \"/* not */\" }', (s) => texts(s.cssRules).join('|'))",
   "S('a{color:red}/*1*/b{color:blue}/*2*//*3*/c{}', (s) => [s.cssRules.length, s.cssRules[1].selectorText, s.cssRules[2].selectorText].join())",
   "S('a {} b {}', (s) => { const out = []; for (const r of s.cssRules) out.push(r.selectorText); return out.join() + ' ' + Array.prototype.indexOf.call(s.cssRules, s.cssRules[1]); })",
+  // Cascade layers (CSS Cascade 5 §6.4.3).
+  "S('@layer a { p { color: red } b { } }', (s) => { const r = s.cssRules[0]; return [r.type, String(r), r.name, r.cssRules.length, r.cssText, r instanceof CSSGroupingRule, r instanceof CSSConditionRule].join('|'); })",
+  "S('@layer { p { color: red } }', (s) => JSON.stringify([s.cssRules[0].name, s.cssRules[0].cssText]))", "S('@layer a.b { }', (s) => s.cssRules[0].name + '|' + s.cssRules[0].cssText)",
+  "S('@layer a,  b.c ;', (s) => { const r = s.cssRules[0]; return [r.type, String(r), r.nameList.join('/'), Object.isFrozen(r.nameList), r.cssText, r instanceof CSSGroupingRule, 'cssRules' in r].join('|'); })",
+  "S('@layer a { @layer b { p { color: red } } }', (s) => { const r = s.cssRules[0].cssRules[0]; return [r.name, r.parentRule === s.cssRules[0], r.parentStyleSheet === s, s.cssRules[0].cssText].join('|'); })",
+  "S('@layer a { }', (s) => { const r = s.cssRules[0]; r.insertRule('p { color: red }'); r.insertRule('b { }', 1); r.deleteRule(0); return r.cssText; })",
+  "err(() => new CSSLayerBlockRule())",
   // Inline style (CSSOM §6.7): values read back serialized, names that are
   // not properties are plain.
   "(() => { const div = document.createElement('div'); div.innerHTML = \"<a href='/a' style='color:red;float:left;opacity:.55;'>a</a>\"; const a = div.firstChild; return [a.style.opacity, a.style.cssFloat, a.style.cssText, a.getAttribute('style'), typeof a.style.removeAttribute, 'opacity' in a.style, 'nope' in a.style].join(' | '); })()",

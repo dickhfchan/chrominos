@@ -10,12 +10,15 @@
 //! the page is painted again.
 //!
 //! Animated: `transform` and `opacity`, the properties Chrome runs on its
-//! compositor and what loading spinners and fades use. Other properties
-//! keep their static values. Their events are the scripts' side
-//! (`transitions::animation_changes`). Not yet: animated values in
-//! `getComputedStyle`.
+//! compositor and what loading spinners and fades use; and `visibility`,
+//! which pages delay content with. That one is inherited and changes at
+//! most a few times in a run, so it is an input of the style pass
+//! ([`Animations::visibility`]) and the page is styled again when it
+//! changes. Other properties keep their static values. Their events are the scripts' side
+//! (`transitions::animation_changes`). Not yet: animated `transform` and
+//! `opacity` in `getComputedStyle`.
 
-use chrominos_css::properties::{DeclaredValue, Easing, PropertyId, PropertyValue};
+use chrominos_css::properties::{DeclaredValue, Easing, PropertyId, PropertyValue, Visibility};
 use chrominos_css::{Keyframes, MediaEnvironment, Stylesheet};
 use chrominos_dom::{Document, NodeId};
 use chrominos_layout::{BoxFragment, Fragment};
@@ -57,7 +60,11 @@ struct Running {
     forwards: bool,
     transform: Option<Track<Arc<[TransformOp]>>>,
     opacity: Option<Track<f32>>,
+    visibility: Option<Track<Visibility>>,
 }
+
+/// The tracks of the animated properties: `transform`, `opacity`, `visibility`.
+type Tracks = (Option<Track<Transform>>, Option<Track<f32>>, Option<Track<Visibility>>);
 
 /// An element's animated values at one moment.
 #[derive(Default)]
@@ -133,7 +140,7 @@ impl Animations {
                     }
                     _ => {}
                 }
-                let (transform, opacity) = tracks(rule, style, &parent, easing, root_font_size, env);
+                let (transform, opacity, visibility) = tracks(rule, style, &parent, easing, root_font_size, env);
                 list.push(Running {
                     name: name.clone(),
                     start,
@@ -151,6 +158,7 @@ impl Animations {
                     forwards: fill == "forwards" || fill == "both",
                     transform,
                     opacity,
+                    visibility,
                 });
             }
             if !list.is_empty() {
@@ -158,6 +166,20 @@ impl Animations {
             }
         }
         self.running = next;
+    }
+
+    /// The `visibility` the animations give their elements at `now`, for
+    /// the style pass.
+    pub(crate) fn visibility(&self, now: Instant) -> HashMap<NodeId, Visibility> {
+        let mut out = HashMap::new();
+        for (&node, list) in &self.running {
+            for r in list {
+                if let (Some(track), Some(p)) = (&r.visibility, progress(r, now)) {
+                    out.insert(node, sample(track, p, interpolate_visibility));
+                }
+            }
+        }
+        out
     }
 
     /// When the animations next change what is drawn: a frame from the
@@ -251,13 +273,14 @@ fn tracks(
     easing: Easing,
     root_font_size: f32,
     env: &MediaEnvironment,
-) -> (Option<Track<Transform>>, Option<Track<f32>>) {
+) -> Tracks {
     let mut transform: Track<Arc<[TransformOp]>> = Vec::new();
     let mut opacity: Track<f32> = Vec::new();
+    let mut visibility: Track<Visibility> = Vec::new();
     for frame in &rule.frames {
         let declares = |id: PropertyId| frame.declarations.iter().any(|d| d.property == id);
-        let (t, o) = (declares(PropertyId::Transform), declares(PropertyId::Opacity));
-        if !t && !o {
+        let (t, o, v) = (declares(PropertyId::Transform), declares(PropertyId::Opacity), declares(PropertyId::Visibility));
+        if !t && !o && !v {
             continue;
         }
         // A keyframe's own easing applies from it to the next (§4).
@@ -278,11 +301,15 @@ fn tracks(
             if o {
                 set(&mut opacity, offset, eased, computed.opacity);
             }
+            if v {
+                set(&mut visibility, offset, eased, computed.visibility);
+            }
         }
     }
     let t = finish(&mut transform, easing, &style.transform).then_some(transform);
     let o = finish(&mut opacity, easing, &style.opacity).then_some(opacity);
-    (t, o)
+    let v = finish(&mut visibility, easing, &style.own_visibility).then_some(visibility);
+    (t, o, v)
 }
 
 /// Orders a property's keyframes and adds the missing ends from the
@@ -384,6 +411,20 @@ pub(crate) fn ease(e: Easing, x: f32) -> f32 {
             }
             curve(y1, y2, (lo + hi) / 2.0)
         }
+    }
+}
+
+/// Interpolates `visibility` (CSS Display 4 §4): between `visible` and
+/// another value it is `visible` all the way, the ends excepted; other
+/// pairs swap half way.
+fn interpolate_visibility(a: Visibility, b: Visibility, k: f32) -> Visibility {
+    let either = a == Visibility::Visible || b == Visibility::Visible;
+    match k {
+        k if k <= 0.0 => a,
+        k if k >= 1.0 => b,
+        _ if either => Visibility::Visible,
+        k if k < 0.5 => a,
+        _ => b,
     }
 }
 

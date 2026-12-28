@@ -61,6 +61,8 @@ pub(crate) struct Inputs {
     styles: Option<Arc<StyleMap>>,
     /// The CSS animations running after the last script layout.
     animated: crate::transitions::Animated,
+    /// The `visibility` the page's animations give elements now.
+    animated_visibility: HashMap<NodeId, chrominos_css::properties::Visibility>,
 }
 
 /// The page's end of its scripts' layout.
@@ -88,6 +90,7 @@ impl Shared {
             layout_cache: chrominos_layout::LayoutCache::default(),
             styles: None,
             animated: HashMap::new(),
+            animated_visibility: HashMap::new(),
         })))
     }
 
@@ -117,6 +120,7 @@ impl Inputs {
         images: &ImageSizes,
         web_fonts: &Arc<WebFonts>,
         anchor: Option<crate::anchor::Anchor>,
+        animated_visibility: &HashMap<NodeId, chrominos_css::properties::Visibility>,
     ) {
         self.anchor = anchor;
         self.anchored = None;
@@ -125,6 +129,7 @@ impl Inputs {
             && self.viewport_scroll == viewport_scroll
             && self.scroll_offsets == *scroll_offsets
             && self.images == *images
+            && self.animated_visibility == *animated_visibility
             && Arc::ptr_eq(&self.web_fonts, web_fonts);
         if same {
             return;
@@ -134,6 +139,7 @@ impl Inputs {
         self.viewport_scroll = viewport_scroll;
         self.scroll_offsets.clone_from(scroll_offsets);
         self.images.clone_from(images);
+        self.animated_visibility.clone_from(animated_visibility);
         self.web_fonts = Arc::clone(web_fonts);
         self.live = true;
     }
@@ -173,7 +179,7 @@ impl chrominos_js::LayoutProvider for Shared {
         let sheets = gather_stylesheets(doc, i.base.as_ref(), &mut i.sheets);
         #[allow(clippy::cast_precision_loss)]
         let (w, h) = (i.viewport.width as f32, i.viewport.height as f32);
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h, print: false }, scripting: true, undisplayed: true, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: w, height: h, print: false }, scripting: true, undisplayed: true, container_sizes: None, animated_visibility: Some(&i.animated_visibility) };
         // Images scripts decoded size their boxes too.
         let mut images = i.images.clone();
         #[allow(clippy::cast_precision_loss)]

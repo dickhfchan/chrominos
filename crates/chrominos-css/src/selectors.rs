@@ -10,12 +10,13 @@
 //! * combinators: descendant, `>`, `+`, `~`
 //! * pseudo-classes: `:root`, `:first-child`, `:last-child`, `:only-child`,
 //!   `:first-of-type`, `:last-of-type`, `:nth-child()`, `:nth-last-child()`,
-//!   `:empty`, `:link`, `:any-link`, `:not()`, `:is()`, `:where()`;
+//!   `:empty`, `:link`, `:any-link`, `:not()`, `:is()`, `:where()`, `:has()`;
 //!   dynamic states (`:hover`, `:focus`, `:visited`, …) parse but never match,
 //!   which equals the state of a freshly loaded, un-hovered page.
 //! * pseudo-elements are parsed and exposed so the cascade can skip them.
 
 use crate::tokenizer::Token;
+use std::sync::Arc;
 
 /// What the matcher needs to know about an element.
 ///
@@ -28,6 +29,24 @@ pub trait Element: Copy {
     fn prev_sibling_element(&self) -> Option<Self>;
     /// The next sibling that is an element.
     fn next_sibling_element(&self) -> Option<Self>;
+    /// The first child that is an element (in the element's own tree).
+    fn first_child_element(&self) -> Option<Self>;
+    /// Whether `other` is this element.
+    fn is_same(&self, other: &Self) -> bool;
+    /// Whether the elements below this one (with `beside`: below its
+    /// parent) can have, between them, all that `needs` names (see
+    /// [`AncestorFilter`]): `false` only when they cannot.
+    fn may_contain(&self, _needs: &NamedParts, _beside: bool) -> bool {
+        true
+    }
+    /// What an earlier test of the `:has()` argument at address `list`
+    /// gave for this element, if the implementation keeps them (a pass
+    /// over an unchanging tree asks the same of an ancestor many times).
+    fn known_has(&self, _list: usize) -> Option<bool> {
+        None
+    }
+    /// Keeps the answer for [`Element::known_has`].
+    fn keep_has(&self, _list: usize, _holds: bool) {}
     /// The element's 1-based position among its element siblings and
     /// their number, if the implementation keeps count (else the matcher
     /// walks the siblings).
@@ -205,6 +224,12 @@ pub enum PseudoClass {
     Is(Vec<Selector>),
     /// `:where(list)` — like `:is` but zero specificity.
     Where(Vec<Selector>),
+    /// `:has(list)` (Selectors 4 §4.5): each selector is relative, its
+    /// leftmost part the [`PseudoClass::HasAnchor`] it is tested from.
+    /// Shared, so that its address names it in a pass's memo.
+    Has(Arc<Vec<Selector>>),
+    /// The element a `:has()` is tested on, inside its argument.
+    HasAnchor,
     /// `:checked`
     Checked,
     /// `:disabled`
@@ -301,7 +326,15 @@ pub struct Selector {
     /// the type, id and class selectors in the compounds a child or
     /// descendant combinator leads to (see [`AncestorFilter`]).
     ancestor_hashes: Vec<u32>,
+    /// Of a relative selector in a `:has()`.
+    named: NamedParts,
 }
+
+/// The types, ids, classes and attributes a relative selector of a
+/// `:has()` names: all are on elements between the one it is tested on
+/// and the one it finds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NamedParts(Vec<u32>);
 
 /// A Bloom filter of the tag names, ids and classes of an element's
 /// ancestors (Blink's `SelectorFilter`): most selectors with a descendant
@@ -331,6 +364,28 @@ impl AncestorFilter {
 
     fn may_have(&self, h: u32) -> bool {
         Self::bits(h).iter().all(|&(word, bit)| self.0[word] & bit != 0)
+    }
+
+    /// Adds an attribute's name.
+    pub fn add_attr(&mut self, name: &str) {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.insert(Self::hash(4, &name.to_ascii_lowercase()));
+        } else {
+            self.insert(Self::hash(4, name));
+        }
+    }
+
+    /// Adds all that `other` has.
+    pub fn merge(&mut self, other: &Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a |= b;
+        }
+    }
+
+    /// Whether all of `needs` can be in the filter.
+    #[must_use]
+    pub fn may_have_all(&self, needs: &NamedParts) -> bool {
+        needs.0.iter().all(|&h| self.may_have(h))
     }
 
     /// Adds an ancestor: its tag name, id and classes, as they are written.
@@ -406,9 +461,139 @@ pub struct ContextFeatures {
     /// ancestor or sibling): defining a custom element can then change
     /// the style of others.
     pub defined: bool,
+    /// The `:has()` arguments tested, by the compound they are in.
+    pub has: HasFeatures,
+}
+
+/// The `:has()` arguments of a set of rules, filed by what else the
+/// compound they are in asks of its element. What one gives depends on
+/// the element's descendants and later siblings, which no fingerprint of
+/// the element covers: a style pass tests it and prints the answer.
+#[derive(Clone, Debug, Default)]
+pub struct HasFeatures {
+    /// Each argument, and whether it is tested on an element other than
+    /// the one styled (an ancestor or sibling).
+    tests: Vec<(Arc<Vec<Selector>>, bool)>,
+    ids: std::collections::HashMap<String, Vec<usize>>,
+    classes: std::collections::HashMap<String, Vec<usize>>,
+    types: std::collections::HashMap<String, Vec<usize>>,
+    attrs: std::collections::HashMap<String, Vec<usize>>,
+    any: Vec<usize>,
+}
+
+impl HasFeatures {
+    fn add(&mut self, list: &Arc<Vec<Selector>>, for_others: bool, compounds: &[&[SimpleSelector]]) {
+        let i = self.tests.len();
+        self.tests.push((Arc::clone(list), for_others));
+        let key = |want: fn(&SimpleSelector) -> Option<&String>| compounds.iter().flat_map(|c| c.iter()).find_map(want);
+        let at = if let Some(id) = key(|s| if let SimpleSelector::Id(v) = s { Some(v) } else { None }) {
+            self.ids.entry(id.clone()).or_default()
+        } else if let Some(c) = key(|s| if let SimpleSelector::Class(v) = s { Some(v) } else { None }) {
+            self.classes.entry(c.clone()).or_default()
+        } else if let Some(a) = key(|s| if let SimpleSelector::Attribute { name, .. } = s { Some(name) } else { None }) {
+            self.attrs.entry(a.clone()).or_default()
+        } else if let Some(t) = key(|s| if let SimpleSelector::Type(v) = s { Some(v) } else { None }) {
+            self.types.entry(t.clone()).or_default()
+        } else {
+            &mut self.any
+        };
+        at.push(i);
+    }
+
+    /// Whether no `:has()` is tested.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tests.is_empty()
+    }
+
+    /// Calls `f` with the name (the argument's address) of each `:has()`
+    /// that holds for `el`, of those that can be tested on it: those read for the styles of others, or those
+    /// read for its own. `attrs`: the names of the element's attributes.
+    pub fn holding<'n, E: Element>(&self, el: E, attrs: impl Iterator<Item = &'n str>, for_others: bool, mut f: impl FnMut(usize)) {
+        if self.tests.is_empty() {
+            return;
+        }
+        let mut run = |list: &[usize]| {
+            for &i in list {
+                let (test, others) = &self.tests[i];
+                if *others == for_others && has_matches(test, el) {
+                    f(Arc::as_ptr(test) as usize);
+                }
+            }
+        };
+        run(&self.any);
+        if let Some(l) = self.types.get(el.local_name()) {
+            run(l);
+        }
+        if !self.ids.is_empty()
+            && let Some(l) = el.attr("id").and_then(|id| self.ids.get(id))
+        {
+            run(l);
+        }
+        if !self.classes.is_empty()
+            && let Some(classes) = el.attr("class")
+        {
+            for l in classes.split_ascii_whitespace().filter_map(|c| self.classes.get(c)) {
+                run(l);
+            }
+        }
+        if !self.attrs.is_empty() {
+            for l in attrs.filter_map(|a| self.attrs.get(a)) {
+                run(l);
+            }
+        }
+    }
 }
 
 impl ContextFeatures {
+    /// Files the `:has()`s of a compound, with those in its lists.
+    /// `outer`: the compounds the same element also has to match.
+    fn has_tests(&mut self, simple: &[SimpleSelector], outer: &[&[SimpleSelector]], own: bool) {
+        for s in simple {
+            let SimpleSelector::PseudoClass(p) = s else { continue };
+            match p {
+                PseudoClass::Has(list) => {
+                    let mut compounds = vec![simple];
+                    compounds.extend(outer);
+                    self.has.add(list, !own, &compounds);
+                    for s in list.iter() {
+                        self.has_states(s);
+                    }
+                }
+                PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    let mut around = vec![simple];
+                    around.extend(outer);
+                    for s in list {
+                        for (i, (_, inner)) in s.parts.iter().enumerate() {
+                            self.has_tests(inner, if i == 0 { &around } else { &[] }, own && i == 0);
+                        }
+                    }
+                }
+                PseudoClass::HostContext(list) | PseudoClass::Host(Some(list)) => {
+                    for (_, inner) in list.iter().flat_map(|s| &s.parts) {
+                        self.has_tests(inner, &[], false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Notes the states tested anywhere in a `:has()` argument.
+    fn has_states(&mut self, s: &Selector) {
+        for simple in s.parts.iter().flat_map(|(_, c)| c) {
+            match simple {
+                SimpleSelector::PseudoClass(PseudoClass::State(bit)) => self.dynamic |= bit,
+                SimpleSelector::PseudoClass(PseudoClass::Defined) => self.defined = true,
+                SimpleSelector::PseudoClass(PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)) => {
+                    for s in l {
+                        self.has_states(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// The [`state`] bits a compound tests on its element, with those in
     /// its `:not()`, `:is()` and `:where()` lists.
     fn state_bits(simple: &[SimpleSelector]) -> u8 {
@@ -558,6 +743,12 @@ impl ContextFeatures {
     /// Adds what `selector` reads around the element it matches.
     pub fn add(&mut self, selector: &Selector) {
         self.selector(selector, true, false, true);
+        for (i, (_, simple)) in selector.parts.iter().enumerate() {
+            self.has_tests(simple, &[], i == 0);
+        }
+        for (_, simple) in selector.slotted.iter().flat_map(|s| &s.parts) {
+            self.has_tests(simple, &[], false);
+        }
     }
 }
 
@@ -630,7 +821,12 @@ impl Selector {
 
     /// Whether `el` matches this selector (ignoring any pseudo-element).
     pub fn matches<E: Element>(&self, el: E) -> bool {
-        match_from(&self.parts, 0, el)
+        self.matches_from(el, None)
+    }
+
+    /// [`Selector::matches`], inside a `:has()` tested on `anchor`.
+    fn matches_from<E: Element>(&self, el: E, anchor: Option<E>) -> bool {
+        match_from(&self.parts, 0, el, anchor)
     }
 
     /// Whether an element whose ancestors are in `filter` can match:
@@ -656,7 +852,8 @@ fn simple_specificity(s: &SimpleSelector) -> Specificity {
         SimpleSelector::Class(_) | SimpleSelector::Attribute { .. } => Specificity(0, 1, 0),
         SimpleSelector::PseudoClass(pc) => match pc {
             PseudoClass::Not(l) | PseudoClass::Is(l) => max_of(l),
-            PseudoClass::Where(_) => Specificity(0, 0, 0),
+            PseudoClass::Has(l) => max_of(l),
+            PseudoClass::Where(_) | PseudoClass::HasAnchor => Specificity(0, 0, 0),
             PseudoClass::Host(Some(l)) | PseudoClass::HostContext(l) => Specificity(0, 1, 0) + max_of(l),
             _ => Specificity(0, 1, 0),
         },
@@ -664,29 +861,29 @@ fn simple_specificity(s: &SimpleSelector) -> Specificity {
 }
 
 /// Matches `parts[i..]` with `el` as the subject of `parts[i]`.
-fn match_from<E: Element>(parts: &[(Combinator, Vec<SimpleSelector>)], i: usize, el: E) -> bool {
+fn match_from<E: Element>(parts: &[(Combinator, Vec<SimpleSelector>)], i: usize, el: E, anchor: Option<E>) -> bool {
     let Some((_, compound)) = parts.get(i) else { return true };
-    if !compound.iter().all(|s| match_simple(s, el)) {
+    if !compound.iter().all(|s| match_simple(s, el, anchor)) {
         return false;
     }
     let Some((combinator, _)) = parts.get(i + 1) else { return true };
     match combinator {
-        Combinator::Child => el.parent_element().is_some_and(|p| match_from(parts, i + 1, p)),
+        Combinator::Child => el.parent_element().is_some_and(|p| match_from(parts, i + 1, p, anchor)),
         Combinator::Descendant => {
             let mut cur = el.parent_element();
             while let Some(p) = cur {
-                if match_from(parts, i + 1, p) {
+                if match_from(parts, i + 1, p, anchor) {
                     return true;
                 }
                 cur = p.parent_element();
             }
             false
         }
-        Combinator::NextSibling => el.prev_sibling_element().is_some_and(|s| match_from(parts, i + 1, s)),
+        Combinator::NextSibling => el.prev_sibling_element().is_some_and(|s| match_from(parts, i + 1, s, anchor)),
         Combinator::SubsequentSibling => {
             let mut cur = el.prev_sibling_element();
             while let Some(s) = cur {
-                if match_from(parts, i + 1, s) {
+                if match_from(parts, i + 1, s, anchor) {
                     return true;
                 }
                 cur = s.prev_sibling_element();
@@ -705,7 +902,58 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     diff % a == 0 && diff / a >= 0
 }
 
-fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
+/// Whether `el` has an element that one of `list`, the relative selectors
+/// of a `:has()`, finds from it (Selectors 4 §4.5).
+fn has_matches<E: Element>(list: &Arc<Vec<Selector>>, el: E) -> bool {
+    let name = Arc::as_ptr(list) as usize;
+    if let Some(known) = el.known_has(name) {
+        return known;
+    }
+    let holds = list.iter().any(|s| {
+        // How far down the subject can be: a level per `>`, or any.
+        let steps = &s.parts[1..];
+        let depth = if steps.iter().any(|(c, _)| *c == Combinator::Descendant) {
+            u32::MAX
+        } else {
+            u32::try_from(steps.iter().filter(|(c, _)| *c == Combinator::Child).count()).unwrap_or(u32::MAX)
+        };
+        let leading = steps.last().map(|(c, _)| *c);
+        if !el.may_contain(&s.named, matches!(leading, Some(Combinator::NextSibling | Combinator::SubsequentSibling))) {
+            return false;
+        }
+        match leading {
+            Some(Combinator::Child | Combinator::Descendant) => el.first_child_element().is_some_and(|c| any_from(s, c, depth - 1, el)),
+            Some(_) => el.next_sibling_element().is_some_and(|n| any_from(s, n, depth, el)),
+            None => false,
+        }
+    });
+    el.keep_has(name, holds);
+    holds
+}
+
+/// Whether `s` matches `first`, one of its later siblings, or one of
+/// their descendants at most `depth` levels below, for `:has()` on `anchor`.
+fn any_from<E: Element>(s: &Selector, first: E, depth: u32, anchor: E) -> bool {
+    // The next element to look at, and the levels left below it: no
+    // recursion, documents can be deep.
+    let mut next = vec![(first, depth)];
+    while let Some((el, below)) = next.pop() {
+        if s.matches_from(el, Some(anchor)) {
+            return true;
+        }
+        if let Some(sibling) = el.next_sibling_element() {
+            next.push((sibling, below));
+        }
+        if below > 0
+            && let Some(child) = el.first_child_element()
+        {
+            next.push((child, below - 1));
+        }
+    }
+    false
+}
+
+fn match_simple<E: Element>(s: &SimpleSelector, el: E, anchor: Option<E>) -> bool {
     if el.is_featureless() {
         return match s {
             SimpleSelector::Universal => true,
@@ -802,8 +1050,10 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E) -> bool {
                 }
                 true
             }
-            PseudoClass::Not(list) => !list.iter().any(|s| s.matches(el)),
-            PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| s.matches(el)),
+            PseudoClass::Not(list) => !list.iter().any(|s| s.matches_from(el, anchor)),
+            PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| s.matches_from(el, anchor)),
+            PseudoClass::Has(list) => has_matches(list, el),
+            PseudoClass::HasAnchor => anchor.is_some_and(|a| a.is_same(&el)),
             PseudoClass::Never | PseudoClass::Host(_) | PseudoClass::HostContext(_) => false,
             PseudoClass::State(bit) => el.state() & bit != 0,
             PseudoClass::Defined => el.is_defined(),
@@ -827,6 +1077,43 @@ pub fn parse_selector_list(tokens: &[Token]) -> Option<Vec<Selector>> {
 /// forgiving `:is()` / `:where()`.
 fn parse_forgiving_list(tokens: &[Token]) -> Vec<Selector> {
     split_commas(tokens).into_iter().filter_map(parse_selector).collect()
+}
+
+/// The argument of `:has()`: relative selectors, each starting with an
+/// optional combinator (Selectors 4 §4.5). Not forgiving; pseudo-elements
+/// and a nested `:has()` are invalid.
+fn parse_relative_list(tokens: &[Token]) -> Option<Vec<Selector>> {
+    fn nests(s: &Selector) -> bool {
+        s.parts.iter().flat_map(|(_, c)| c).any(|c| match c {
+            SimpleSelector::PseudoClass(PseudoClass::Has(_)) => true,
+            SimpleSelector::PseudoClass(PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)) => l.iter().any(nests),
+            _ => false,
+        })
+    }
+    split_commas(tokens)
+        .into_iter()
+        .map(|t| {
+            let start = t.iter().position(|t| !matches!(t, Token::Whitespace))?;
+            let (leading, rest) = match &t[start] {
+                Token::Delim('>') => (Combinator::Child, &t[start + 1..]),
+                Token::Delim('+') => (Combinator::NextSibling, &t[start + 1..]),
+                Token::Delim('~') => (Combinator::SubsequentSibling, &t[start + 1..]),
+                _ => (Combinator::Descendant, &t[start..]),
+            };
+            let mut s = parse_selector(rest).filter(|s| s.pseudo_element.is_none() && !nests(s))?;
+            for part in s.parts.iter().flat_map(|(_, c)| c) {
+                s.named.0.push(match part {
+                    SimpleSelector::Type(t) => AncestorFilter::hash(1, t),
+                    SimpleSelector::Id(id) => AncestorFilter::hash(2, id),
+                    SimpleSelector::Class(c) => AncestorFilter::hash(3, c),
+                    SimpleSelector::Attribute { name, .. } => AncestorFilter::hash(4, name),
+                    _ => continue,
+                });
+            }
+            s.parts.push((leading, vec![SimpleSelector::PseudoClass(PseudoClass::HasAnchor)]));
+            Some(s)
+        })
+        .collect()
 }
 
 fn split_commas(tokens: &[Token]) -> Vec<&[Token]> {
@@ -913,7 +1200,7 @@ fn parse_selector(tokens: &[Token]) -> Option<Selector> {
         })
         .collect::<Vec<_>>();
     let ancestor_hashes = ancestor_hashes(&parts);
-    Some(Selector { parts, pseudo_element, slotted: p.slotted.take().unwrap_or_default(), ancestor_hashes })
+    Some(Selector { parts, pseudo_element, slotted: p.slotted.take().unwrap_or_default(), ancestor_hashes, named: NamedParts::default() })
 }
 
 struct SelParser<'a> {
@@ -1103,7 +1390,8 @@ impl<'a> SelParser<'a> {
                     }
                     "host" => PseudoClass::Host(Some(parse_selector_list(args)?)),
                     "host-context" => PseudoClass::HostContext(parse_selector_list(args)?),
-                    "has" | "lang" | "dir" | "nth-of-type" | "nth-last-of-type" => PseudoClass::Never,
+                    "has" => PseudoClass::Has(Arc::new(parse_relative_list(args)?)),
+                    "lang" | "dir" | "nth-of-type" | "nth-last-of-type" => PseudoClass::Never,
                     _ => return None,
                 };
                 Some(Ok(pc))
@@ -1176,6 +1464,7 @@ impl PseudoClass {
             pseudo_element: None,
             slotted: Vec::new(),
             ancestor_hashes: Vec::new(),
+            named: NamedParts::default(),
         }])
     }
 }
@@ -1247,6 +1536,12 @@ mod tests {
             let parent = self.0.0[self.1].2;
             (self.1 + 1..self.0.0.len()).find(|&i| self.0.0[i].2 == parent).map(|i| El(self.0, i))
         }
+        fn first_child_element(&self) -> Option<Self> {
+            (0..self.0.0.len()).find(|&i| self.0.0[i].2 == Some(self.1)).map(|i| El(self.0, i))
+        }
+        fn is_same(&self, other: &Self) -> bool {
+            self.1 == other.1
+        }
         fn local_name(&self) -> &str {
             self.0.0[self.1].0
         }
@@ -1299,6 +1594,43 @@ mod tests {
     fn sel(s: &str) -> Selector {
         let mut l = parse_selector_list(&tokenize(s)).unwrap_or_else(|| panic!("parse {s}"));
         l.remove(0)
+    }
+
+    #[test]
+    fn has_looks_down_and_ahead() {
+        // html > body > ul#nav > (li, li.active > a, li)
+        for (s, i) in [
+            ("body:has(a)", 1),
+            ("ul:has(> li)", 2),
+            ("ul:has(> .active > a)", 2),
+            ("ul:has(> :nth-child(3))", 2),
+            ("ul:not(:has(> :nth-child(4)))", 2),
+            ("li:has(+ .active)", 3),
+            ("li:has(~ li:last-child)", 3),
+            ("li:has(+ li > a)", 3),
+            ("html:has(.zzz, ul a[href])", 0),
+            ("body:has(#nav) li", 6),
+            ("li:has(a) + li", 6),
+            ("ul:has(:is(.dark li) a)", 2),
+        ] {
+            assert!(m(s, i), "{s}");
+        }
+        for (s, i) in [
+            ("body:has(> a)", 1),
+            ("ul:has(> :nth-child(4))", 2),
+            ("ul:has(body a)", 2),
+            ("li:has(+ .active)", 4),
+            ("li:has(a)", 3),
+            ("li:has(+ li)", 6),
+            ("a:has(*)", 5),
+            ("ul:has(ul)", 2),
+        ] {
+            assert!(!m(s, i), "{s}");
+        }
+        assert_eq!(sel("li:has(#x, .y)").specificity(), Specificity(1, 0, 1), "its most specific argument's");
+        for bad in ["a:has()", "a:has(:has(b))", "a:has(::before)", "a:has(b, :nope)", "a:has(>)"] {
+            assert!(parse_selector_list(&tokenize(bad)).is_none(), "{bad}");
+        }
     }
 
     fn m(s: &str, i: usize) -> bool {

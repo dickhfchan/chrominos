@@ -1,7 +1,8 @@
 //! Adapts [`chrominos_dom`] elements to the selector matcher's
 //! [`chrominos_css::Element`] trait.
 
-use chrominos_css::Element;
+use chrominos_css::selectors::NamedParts;
+use chrominos_css::{AncestorFilter, Element};
 use chrominos_dom::{Document, NodeData, NodeId};
 
 /// A DOM element viewed through the selector-matching interface.
@@ -29,9 +30,45 @@ pub struct DomElement<'a> {
 #[derive(Default)]
 pub struct SiblingIndices {
     map: std::cell::RefCell<std::collections::HashMap<NodeId, (u32, u32)>>,
+    /// The answers of `:has()` arguments (by address), for each element
+    /// they were tested on.
+    has: std::cell::RefCell<std::collections::HashMap<(usize, NodeId), bool>>,
+    /// What the elements below an element have, for `:has()`.
+    below: std::cell::RefCell<std::collections::HashMap<NodeId, AncestorFilter>>,
 }
 
 impl SiblingIndices {
+    /// The names on the elements below `id`. Computed for all of its
+    /// subtree at once, so a pass that asks from the top walks it once.
+    fn below(&self, doc: &Document, id: NodeId) -> AncestorFilter {
+        let mut map = self.below.borrow_mut();
+        if let Some(f) = map.get(&id) {
+            return *f;
+        }
+        // Parents before children, then folded from the end up.
+        let mut order = vec![(id, usize::MAX)];
+        let mut i = 0;
+        while i < order.len() {
+            if !map.contains_key(&order[i].0) {
+                order.extend(doc.children(order[i].0).filter(|&c| doc.node(c).as_element().is_some()).map(|c| (c, i)));
+            }
+            i += 1;
+        }
+        let mut found = vec![AncestorFilter::default(); order.len()];
+        for i in (0..order.len()).rev() {
+            let (node, parent) = order[i];
+            let below = *map.entry(node).or_insert(found[i]);
+            if let (Some(up), Some(el)) = (found.get_mut(parent), doc.node(node).as_element()) {
+                up.merge(&below);
+                up.add(&el.local_name, el.attr("id"), el.attr("class"));
+                for a in &el.attributes {
+                    up.add_attr(&a.name);
+                }
+            }
+        }
+        map[&id]
+    }
+
     fn of(&self, doc: &Document, id: NodeId) -> Option<(u32, u32)> {
         if let Some(v) = self.map.borrow().get(&id) {
             return Some(*v);
@@ -155,6 +192,31 @@ impl Element for DomElement<'_> {
             cur = self.doc.next_sibling(c);
         }
         None
+    }
+
+    fn first_child_element(&self) -> Option<Self> {
+        let id = self.doc.children(self.id).find(|&c| self.doc.node(c).as_element().is_some_and(|e| !e.local_name.starts_with('#')))?;
+        Some(Self { doc: self.doc, id, featureless: false, scope: self.scope, indices: self.indices })
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+
+    fn may_contain(&self, needs: &NamedParts, beside: bool) -> bool {
+        let Some(indices) = self.indices else { return true };
+        let top = if beside { self.doc.node(self.id).parent() } else { Some(self.id) };
+        top.is_none_or(|t| indices.below(self.doc, t).may_have_all(needs))
+    }
+
+    fn known_has(&self, list: usize) -> Option<bool> {
+        self.indices?.has.borrow().get(&(list, self.id)).copied()
+    }
+
+    fn keep_has(&self, list: usize, holds: bool) {
+        if let Some(i) = self.indices {
+            i.has.borrow_mut().insert((list, self.id), holds);
+        }
     }
 
     fn sibling_position(&self) -> Option<(u32, u32)> {

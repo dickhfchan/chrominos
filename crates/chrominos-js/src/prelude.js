@@ -4970,6 +4970,11 @@
     if (name === 'media' || name === 'supports') {
       r = Object.create(name === 'media' ? CSSMediaRule.prototype : CSSSupportsRule.prototype);
       ruleData.set(r, { type: RULE_TYPES[name], sheet, parent, prelude, rules: null, body: own(body) });
+    } else if (name === 'layer') {
+      // CSS Cascade 5 §6.4.3: a block (named or not) groups rules, a statement only names layers.
+      r = Object.create(brace < 0 ? CSSLayerStatementRule.prototype : CSSLayerBlockRule.prototype);
+      if (brace < 0) ruleData.set(r, { type: 0, sheet, parent, prelude, names: Object.freeze(prelude.split(',').map(ws)) });
+      else ruleData.set(r, { type: 0, sheet, parent, prelude, rules: null, body: own(body) });
     } else if (name === 'import') {
       r = Object.create(CSSImportRule.prototype);
       const m = /^(?:url\(\s*)?(["']?)([^"')\s]*)\1\s*\)?\s*(.*)$/.exec(prelude) || [];
@@ -5029,8 +5034,18 @@
       case 5: case 6: return `@${d.name}${d.prelude ? ' ' + d.prelude : ''} { ${d.decls.join(' ')}${d.decls.length ? ' ' : ''}}`;
       case 3: return `@import url("${d.href}")${d.media ? ' ' + d.media : ''};`;
       case 4: case 12: case 7: return blockText(`@${d.name} ${d.prelude}`, childRules(r).map(ruleText));
-      default: return d.raw;
+      default:
+        if (d.names) return `@layer ${d.names.join(', ')};`;
+        // As Chrome writes it: an empty block has its line break, and a nested rule's own lines are not indented again.
+        if (d.name === 'layer') return `@layer${d.prelude ? ' ' + d.prelude : ''} {\n${childRules(r).map((c) => `  ${ruleText(c)}\n`).join('')}}`;
+        return d.raw;
     }
+  }
+  // A rule's text for the style engine: a layer no script has looked into
+  // is its source, which keeps what rule objects do not model (nesting).
+  function ruleSource(r) {
+    const d = RD(r);
+    return d.name === 'layer' && d.rules === null ? `@layer ${d.prelude} {${d.body}}` : ruleText(r);
   }
   function styleDecl(r) {
     const d = RD(r);
@@ -5075,6 +5090,14 @@
   class CSSConditionRule extends CSSGroupingRule { get conditionText() { return ws(RD(this).prelude); } }
   class CSSMediaRule extends CSSConditionRule { get media() { return mediaList(() => RD(this).prelude); } }
   class CSSSupportsRule extends CSSConditionRule {}
+  class CSSLayerBlockRule extends CSSGroupingRule {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get name() { return RD(this).prelude; }
+  }
+  class CSSLayerStatementRule extends CSSRule {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get nameList() { return RD(this).names; }
+  }
   class CSSImportRule extends CSSRule {
     get href() { return RD(this).href; }
     get media() { return mediaList(() => RD(this).media); }
@@ -5214,7 +5237,7 @@
     },
     has(t, k) { return typeof k === 'string' && /^\d+$/.test(k) ? Number(k) < t.__list().length : Reflect.has(t, k); },
   });
-  for (const C of [CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSPageRule,
+  for (const C of [CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSImportRule, CSSFontFaceRule, CSSPageRule,
     CSSKeyframesRule, CSSKeyframeRule, CSSRuleList, CSSStyleDeclaration, MediaList, StyleSheet, CSSStyleSheet, StyleSheetList]) {
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
     Object.defineProperty(g, C.name, { value: C, writable: true, configurable: true, enumerable: false });
@@ -5324,6 +5347,8 @@
         collectFaces(childRules(r), base, out);
       } else if (d.type === 12) {
         if (g.CSS && g.CSS.supports && !g.CSS.supports(d.prelude)) continue;
+        collectFaces(childRules(r), base, out);
+      } else if (d.name === 'layer' && !d.names) {
         collectFaces(childRules(r), base, out);
       } else if (d.type === 5) {
         const decls = {};
@@ -8485,7 +8510,7 @@
   const sheetText = (sh) => {
     const st = sheetState.get(sh);
     if (st.disabled) return '';
-    const text = st.rules ? st.rules.map(ruleText).join('\n') : String(st.source);
+    const text = st.rules ? st.rules.map(ruleSource).join('\n') : String(st.source);
     return st.media ? `@media ${st.media} {\n${text}\n}` : text;
   };
   function pushAdopted(scope) {
@@ -10998,7 +11023,7 @@
       'locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar', 'screenLeft', 'screenTop', 'moveTo', 'moveBy',
       'resizeTo', 'resizeBy', 'captureEvents', 'releaseEvents', 'stop', 'find', 'close', 'clientInformation', 'webkitURL',
       'webkitRequestAnimationFrame', 'webkitCancelAnimationFrame', 'visualViewport', 'external', 'CanvasRenderingContext2D', 'Audio', 'MediaError', 'TimeRanges',
-      'CSSRule', 'CSSStyleRule', 'CSSGroupingRule', 'CSSConditionRule', 'CSSMediaRule', 'CSSSupportsRule', 'CSSImportRule', 'CSSFontFaceRule',
+      'CSSRule', 'CSSStyleRule', 'CSSGroupingRule', 'CSSConditionRule', 'CSSMediaRule', 'CSSSupportsRule', 'CSSLayerBlockRule', 'CSSLayerStatementRule', 'CSSImportRule', 'CSSFontFaceRule',
       'CSSPageRule', 'CSSKeyframesRule', 'CSSKeyframeRule', 'CSSRuleList', 'CSSStyleDeclaration', 'MediaList', 'StyleSheet', 'CSSStyleSheet', 'StyleSheetList'];
     for (const k of Object.getOwnPropertyNames(g)) {
       if (gone.includes(k) || /^(HTML|SVG)\w*Element$/.test(k) || /^WebGL/.test(k) || /^GPU/.test(k) || (k.startsWith('on') && handlerNames.includes(k.slice(2)) && k !== 'onerror')) delete g[k];

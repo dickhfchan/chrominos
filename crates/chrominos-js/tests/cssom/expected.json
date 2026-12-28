@@ -1,5 +1,5 @@
 {
- "chrome": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+ "chrome": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
  "results": [
   "function",
   "function",
@@ -76,6 +76,13 @@
   "@media print {\n  a { color: red; }\n}|c { content: \"/* not */\"; }",
   "3,b,c",
   "a,b 1",
+  "0|[object CSSLayerBlockRule]|a|2|@layer a {\n  p { color: red; }\n  b { }\n}|true|false",
+  "[\"\",\"@layer {\\n  p { color: red; }\\n}\"]",
+  "a.b|@layer a.b {\n}",
+  "0|[object CSSLayerStatementRule]|a/b.c|true|@layer a, b.c;|false|false",
+  "b|true|true|@layer a {\n  @layer b {\n  p { color: red; }\n}\n}",
+  "@layer a {\n  b { }\n}",
+  "TypeError",
   "0.55 | left | color: red; float: left; opacity: 0.55; | color:red;float:left;opacity:.55; | undefined | true | false",
   "0.5 | opacity: 0.5;",
   "1.5px -0.5em 0px 10px | 5 | 1 | \".5\"",

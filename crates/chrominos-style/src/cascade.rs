@@ -147,6 +147,9 @@ pub struct StyleContext<'a> {
     /// container's queries are unknown (false); the engine lays out and
     /// restyles until the sizes settle ([`StyleMap::container_queries`]).
     pub container_sizes: Option<&'a HashMap<NodeId, (f32, f32)>>,
+    /// The `visibility` that running animations give elements now (CSS
+    /// Animations 1 §3): above the cascade's, and inherited from there.
+    pub animated_visibility: Option<&'a HashMap<NodeId, chrominos_css::properties::Visibility>>,
 }
 
 /// A matched declaration with its sort key.
@@ -409,7 +412,7 @@ fn is_empty_element(doc: &Document, node: NodeId) -> bool {
 
 /// The fingerprint of everything an element's own match and style read
 /// on the element.
-fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData) -> u64 {
+fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: Option<&chrominos_css::ContextFeatures>, indices: &crate::SiblingIndices) -> u64 {
     let mut h = fnv(FNV_SEED, el.local_name.as_bytes());
     for a in &el.attributes {
         h = fnv(fnv(h, a.name.as_bytes()), a.value.as_bytes());
@@ -417,12 +420,35 @@ fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData) -> u
     // Selectedness script set on an option, apart from `selected` (the
     // attribute is already in the print).
     let dirty = doc.option_state(node).map_or(0, |(selected, dirty)| 1 + u8::from(selected) + 2 * u8::from(dirty));
-    fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node), dirty])
+    h = fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node), dirty]);
+    f.map_or(h, |f| print_has(h, doc, node, el, f, indices, false))
+}
+
+/// Adds to `h` what the `:has()`s that can be tested on the element give:
+/// their answers depend on its descendants and later siblings.
+fn print_has(
+    mut h: u64,
+    doc: &Document,
+    node: NodeId,
+    el: &chrominos_dom::ElementData,
+    f: &chrominos_css::ContextFeatures,
+    indices: &crate::SiblingIndices,
+    for_others: bool,
+) -> u64 {
+    if !f.has.is_empty() {
+        let names = el.attributes.iter().map(|a| a.name.as_str());
+        // Only those that hold, in no order: a sheet added with others
+        // disturbs nothing.
+        f.has.holding(DomElement::new(doc, node).indexed(indices), names, for_others, |name| {
+            h = h.wrapping_add(fnv(FNV_SEED, &name.to_le_bytes()));
+        });
+    }
+    h
 }
 
 /// The fingerprint of what selectors matching *other* elements read on
 /// this one (see [`chrominos_css::ContextFeatures`]).
-fn print_for_others(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: &chrominos_css::ContextFeatures) -> u64 {
+fn print_for_others(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: &chrominos_css::ContextFeatures, indices: &crate::SiblingIndices) -> u64 {
     let mut h = fnv(FNV_SEED, el.local_name.as_bytes());
     for a in &el.attributes {
         let name = a.name.as_str();
@@ -453,20 +479,20 @@ fn print_for_others(doc: &Document, node: NodeId, el: &chrominos_dom::ElementDat
             h = fnv(h, &[crate::dom_adapter::interaction_state(doc, node) & mask]);
         }
     }
-    h
+    print_has(h, doc, node, el, f, indices, true)
 }
 
 /// For each of `kids` (the children of `parent`, in order) that is an
 /// element: its [`print_for_others`] and the fingerprint of its place,
 /// which covers the siblings a selector can reach from it.
-fn places(doc: &Document, parent: NodeId, kids: &[NodeId], f: &chrominos_css::ContextFeatures) -> Vec<(u64, u64)> {
+fn places(doc: &Document, parent: NodeId, kids: &[NodeId], f: &chrominos_css::ContextFeatures, indices: &crate::SiblingIndices) -> Vec<(u64, u64)> {
     let mut out = vec![(0, 0); kids.len()];
     let elements: Vec<usize> = (0..kids.len()).filter(|&i| doc.node(kids[i]).as_element().is_some()).collect();
     let base = fnv(FNV_SEED, &parent.index().to_le_bytes());
     let mut before = base;
     for (at, &i) in elements.iter().enumerate() {
         let kid = kids[i];
-        let shown = doc.node(kid).as_element().map_or(0, |el| print_for_others(doc, kid, el, f));
+        let shown = doc.node(kid).as_element().map_or(0, |el| print_for_others(doc, kid, el, f, indices));
         let mut place = fnv(base, &[u8::from(at == 0), u8::from(at + 1 == elements.len())]);
         if f.siblings || f.nth_forward {
             place = fnv(place, &before.to_le_bytes());
@@ -666,7 +692,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     let indices = crate::SiblingIndices::default();
     let mut filters: HashMap<NodeId, chrominos_css::AncestorFilter> = HashMap::new();
     let root_item = {
-        let at = cache.as_deref().map(|c| places(doc, doc.root(), &[root], &c.features)[0]).unwrap_or_default();
+        let at = cache.as_deref().map(|c| places(doc, doc.root(), &[root], &c.features, &indices)[0]).unwrap_or_default();
         Item {
             node: root,
             parent: None,
@@ -683,7 +709,13 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, containers }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
         // What the last pass kept for this element, and whether it holds.
-        let own = if cache.is_some() { own_print(doc, node, el) } else { 0 };
+        let animated = ctx.animated_visibility.and_then(|a| a.get(&node)).copied();
+        let own = if cache.is_some() {
+            let own = own_print(doc, node, el, features.as_ref(), &indices);
+            animated.map_or(own, |v| fnv(own, format!("{v:?}").as_bytes()))
+        } else {
+            0
+        };
         let own_size = if any_container_rule {
             ctx.container_sizes.and_then(|s| s.get(&node)).map(|&(w, h)| (w.to_bits(), h.to_bits()))
         } else {
@@ -732,7 +764,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         let own_shadow = if shadows { doc.shadow_root(node) } else { None };
         let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool| {
             let push = |stack: &mut Vec<Item>, kids: Vec<NodeId>, tree: NodeId, slot: Option<NodeId>| {
-                let at = features.map(|f| places(doc, node, &kids, f));
+                let at = features.map(|f| places(doc, node, &kids, f, &indices));
                 let containers = if any_container_rule { with_container(containers, node, style, ctx) } else { containers };
                 for (i, child) in kids.into_iter().enumerate().rev() {
                     let (shown_to_others, place) = at.as_ref().map_or((0, 0), |v| v[i]);
@@ -891,6 +923,10 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         let is_root = parent_style.is_none();
         let parent = parent_style.as_deref();
         let mut style = compute(&winners, parent, root_font_size, &env);
+        style.own_visibility = style.visibility;
+        if let Some(v) = animated {
+            style.visibility = v;
+        }
         style.flex_or_grid_item = parent.is_some_and(|p| {
             use chrominos_css::properties::Display;
             matches!(
@@ -2762,7 +2798,7 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse("<html><body><div id=a></div></body></html>");
         let body = doc.body().expect("body");
         let sheets = [Arc::new(Stylesheet::parse("p { color: red } .x { margin: 1px }"))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None, animated_visibility: None };
         let mut cache = StyleCache::default();
         for _ in 0..(StyleCache::SWEEP * 3) {
             let p = doc.create_element("p", vec![chrominos_dom::Attribute::new("class", "x")]);
@@ -2809,7 +2845,7 @@ mod tests {
     fn styles(html: &str, css: &str) -> (Document, StyleMap) {
         let doc = chrominos_html_for_tests::parse(html);
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None, animated_visibility: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -2822,7 +2858,7 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse("<html><body><p id=\"t\">T</p><p id=\"u\">U</p></body></html>");
         doc.injected_sheets.push("#t { color: rgb(255, 0, 0) } #u { color: rgb(255, 0, 0) !important }".into());
         let sheets = [Arc::new(Stylesheet::parse("#t { color: rgb(0, 0, 255) } #u { color: rgb(0, 0, 255) }"))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None, animated_visibility: None };
         let map = compute_styles(&doc, &ctx);
         assert_eq!(by_id(&doc, &map, "t").color, chrominos_css::values::Rgba { r: 0, g: 0, b: 255, a: 255 });
         assert_eq!(by_id(&doc, &map, "u").color, chrominos_css::values::Rgba { r: 255, g: 0, b: 0, a: 255 });
@@ -3115,7 +3151,7 @@ mod tests {
         let n = doc.descendants(doc.root()).find(|&n| doc.node(n).as_element().and_then(|e| e.id()) == Some("n")).unwrap();
         let sheets = [Arc::new(Stylesheet::parse("noscript { display: block !important }"))];
         for (scripting, shown) in [(false, true), (true, false)] {
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting, undisplayed: false, container_sizes: None };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting, undisplayed: false, container_sizes: None, animated_visibility: None };
             assert_eq!(compute_styles(&doc, &ctx).get(n).is_some(), shown, "scripting = {scripting}");
         }
     }
@@ -3130,7 +3166,7 @@ mod tests {
             "a::before { content: \"<\" attr(title) open-quote; color: red } a:after { content: close-quote counter(c) }\
              p::before { content: none } p::after { content: normal } img::before { content: 'x' }",
         ))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None, animated_visibility: None };
         let map = compute_styles(&doc, &ctx);
         let before = map.generated(id("a"), false).unwrap();
         assert_eq!(before.text, "<T\u{201C}");
@@ -3146,7 +3182,7 @@ mod tests {
         let mut doc = chrominos_html_for_tests::parse(&format!("<html><body>{html}</body></html>"));
         doc.quirks_mode = quirks;
         let sheets = [Arc::new(Stylesheet::parse(css))];
-        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None };
+        let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None, animated_visibility: None };
         let map = compute_styles(&doc, &ctx);
         (doc, map)
     }
@@ -3296,6 +3332,9 @@ mod tests {
             :target { width: 77px } p:active + p { height: 9px } input:focus { width: 31px } :focus-visible { height: 17px }
             .a:first-child .b { top: 1px } li:not(:last-child) span { top: 2px } .c + .d .f { left: 3px } :is(.a + .b) .q { left: 4px }
 [data-x]:last-child .f { top: 9px } [placeholder] + p span { left: 10px }
+            .a:has(.b) { min-width: 1px } .c:has(> .d) .f { min-width: 2px } .b:has(+ .e) { min-width: 3px } .d:has(~ .a .q) + .f { min-width: 4px }
+            div:not(:has(> :nth-child(3))) { min-height: 5px } [data-x]:has(input:checked) span { min-height: 6px } :is(.e:has(.f), .q) { min-height: 7px }
+            li:has(:hover) { max-width: 91px } :has(> .big > .em) { max-width: 92px } .c:has(:empty) ~ p { max-width: 93px }
             .e:not(:hover) > .f { right: 5px } #one:nth-child(2) td { bottom: 6px } ul:only-child li { right: 7px } :not(.c ~ .d) > .big { bottom: 8px }";
         const PLAIN: &str = "
             html { font-size: 12px } .big { font-size: 2rem } .a .b { color: blue } .a > .c { margin-left: 3px }
@@ -3429,7 +3468,7 @@ mod tests {
                         None => doc.append_text(n, "t"),
                     },
                 }
-                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes), animated_visibility: None };
                 let full = compute_styles(&doc, &ctx);
                 let cached = compute_styles_cached(&doc, &ctx, &mut cache);
                 if let Some(d) = difference(&doc, &full, &cached) {
@@ -3439,7 +3478,7 @@ mod tests {
                 computed += cache.computed;
             }
             // Nothing changed: nothing is computed.
-            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes) };
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes), animated_visibility: None };
             let again = compute_styles_cached(&doc, &ctx, &mut cache);
             assert!(difference(&doc, &compute_styles(&doc, &ctx), &again).is_none());
             assert_eq!(cache.computed, 0, "seed {seed}");
@@ -3538,7 +3577,7 @@ mod tests {
                     viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
                     scripting: false,
                     undisplayed: seed % 2 == 0,
-                    container_sizes: None,
+                    container_sizes: None, animated_visibility: None,
                 };
                 let full = compute_styles(&doc, &ctx);
                 let cached = compute_styles_cached(&doc, &ctx, &mut cache);

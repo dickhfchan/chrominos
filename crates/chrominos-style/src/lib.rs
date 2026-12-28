@@ -19,6 +19,7 @@
 //!     scripting: false,
 //!     undisplayed: false,
 //!     container_sizes: None,
+//!     animated_visibility: None,
 //! };
 //! let styles = compute_styles(&doc, &ctx);
 //! assert_eq!(styles.get(html).unwrap().color, chrominos_css::Rgba::rgb(255, 0, 0));

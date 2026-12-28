@@ -58,6 +58,7 @@ pub fn set_device_scale(scale: f32) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     DEVICE_SCALE.store((scale.clamp(1.0, 4.0) * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
     chrominos_js::set_device_scale(scale);
+    chrominos_css::media::set_device_scale(scale);
 }
 /// `ss.mmm` wall-clock time for trace lines (as `[msg]` lines show it).
 pub use chrominos_js::clock as log_clock;

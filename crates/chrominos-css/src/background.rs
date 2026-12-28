@@ -14,7 +14,7 @@ use crate::values::{Color, LengthPercentage, Parser, parse_color, parse_length_p
 pub enum BgImage {
     /// `none`.
     None,
-    /// `url()` (or an `image-set()`'s first URL), as written.
+    /// `url()` (or the URL an `image-set()` picks for the screen), as written.
     Url(String),
     /// `cross-fade()`, `element()`, conic gradients: not rendered yet.
     Unsupported,
@@ -411,13 +411,7 @@ fn image(p: &mut Parser<'_>) -> Option<BgImage> {
                         _ => Some(BgImage::None),
                     };
                 }
-                // The first candidate: its resolution is not considered.
-                "image-set" => {
-                    return image(&mut a).or_else(|| match a.next() {
-                        Some(Token::String(s)) => Some(BgImage::Url(s.clone())),
-                        _ => None,
-                    });
-                }
+                "image-set" => return image_set(&mut a),
                 "image" | "cross-fade" | "element" | "conic-gradient" | "repeating-conic-gradient" => {
                     return Some(BgImage::Unsupported);
                 }
@@ -427,6 +421,62 @@ fn image(p: &mut Parser<'_>) -> Option<BgImage> {
         }
         _ => None,
     })
+}
+
+/// The candidate of an `image-set()` for the screen (CSS Images 4 §2.4):
+/// the lowest resolution at or above the device scale, else the highest
+/// (a Retina screen takes the `2x` icons). A candidate with a `type()`
+/// other than a common image type is passed over.
+fn image_set(p: &mut Parser<'_>) -> Option<BgImage> {
+    let scale = crate::media::device_scale();
+    let mut best: Option<(f32, BgImage)> = None;
+    loop {
+        let img = image(p).or_else(|| match p.next() {
+            Some(Token::String(s)) => Some(BgImage::Url(s.clone())),
+            _ => None,
+        })?;
+        let mut res = 1.0;
+        let mut usable = true;
+        while let Some(t) = p.peek() {
+            match t {
+                Token::Comma => break,
+                Token::Dimension { value, unit } => {
+                    res = match unit.as_str() {
+                        "x" | "dppx" => *value,
+                        "dpi" => *value / 96.0,
+                        "dpcm" => *value * 2.54 / 96.0,
+                        _ => return None,
+                    };
+                    p.next();
+                }
+                Token::Function(f) if f.eq_ignore_ascii_case("type") => {
+                    p.next();
+                    let args = p.function_args();
+                    usable = matches!(
+                        args.first(),
+                        Some(Token::String(m)) if ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/svg+xml"].contains(&m.as_str())
+                    );
+                }
+                _ => return None,
+            }
+        }
+        if usable {
+            let better = match &best {
+                None => true,
+                Some((b, _)) => {
+                    if *b >= scale { res >= scale && res < *b } else { res > *b }
+                }
+            };
+            if better {
+                best = Some((res, img));
+            }
+        }
+        match p.next() {
+            Some(Token::Comma) => {}
+            None => return best.map(|b| b.1),
+            Some(_) => return None,
+        }
+    }
 }
 
 fn linear(p: &mut Parser<'_>, repeating: bool) -> Option<Gradient> {
@@ -571,6 +621,34 @@ mod tests {
         let toks = tokenize(css);
         let mut p = Parser::new(&toks);
         f(&mut p).filter(|_| p.is_exhausted())
+    }
+
+    #[test]
+    fn image_set_takes_the_candidate_for_the_screen() {
+        // Chrome 158's requests at 1x and 2x (--force-device-scale-factor):
+        // the lowest resolution covering the scale, else the highest; an
+        // unknown `type()` is passed over.
+        let sets = [
+            "image-set(\"a1.png\" 1x, \"a2.png\" 2x)",
+            "image-set(url(b2.png) 2x, url(b1.png) 1x)",
+            "image-set(url(c1.png) 1x, url(c3.png) 3x)",
+            "-webkit-image-set(url(d1.png) 1x, url(d2.png) 2x)",
+            "image-set(url(e1.png) type(\"image/foo\"), url(e2.png) 1x)",
+            "image-set(url(f1.png) 96dpi, url(f2.png) 192dpi)",
+        ];
+        let picks = |scale: f32| {
+            crate::media::set_device_scale(scale);
+            sets.map(|s| match parse(s, image) {
+                Some(BgImage::Url(u)) => u,
+                other => format!("{other:?}"),
+            })
+            .join(",")
+        };
+        let _lock = crate::media::SCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (at1, at2) = (picks(1.0), picks(2.0));
+        crate::media::set_device_scale(1.0);
+        assert_eq!(at1, "a1.png,b1.png,c1.png,d1.png,e2.png,f1.png");
+        assert_eq!(at2, "a2.png,b2.png,c3.png,d2.png,e2.png,f2.png");
     }
 
     #[test]

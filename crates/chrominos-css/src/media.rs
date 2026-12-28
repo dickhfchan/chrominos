@@ -2,12 +2,38 @@
 //!
 //! Supported: media types (`all`, `screen`, `print`), `not`/`only`, `and`,
 //! comma lists, and the features `width`, `height` (with `min-`/`max-`
-//! prefixes and range syntax `(width >= 600px)`), `orientation`,
-//! `prefers-color-scheme`, `prefers-reduced-motion`, `hover`, `pointer`.
-//! Unknown features evaluate to false, as the spec requires.
+//! prefixes and range syntax `(width >= 600px)`), `resolution` (`dpi`,
+//! `dpcm`, `dppx`, `x`; also `-webkit-device-pixel-ratio`, a number, with
+//! WebKit's `-webkit-min-`/`-webkit-max-` prefixes) against the device
+//! scale ([`set_device_scale`]), `orientation`, `prefers-color-scheme`,
+//! `prefers-reduced-motion`, `hover`, `pointer`. Unknown features
+//! evaluate to false, as the spec requires.
 
 use crate::tokenizer::Token;
 use crate::values::{Length, Parser, parse_length};
+
+/// Device pixels per CSS pixel, times 100, for `resolution`: 1 until the
+/// embedder says otherwise (headless runs and the Chrome comparisons draw
+/// at 1), as `devicePixelRatio`.
+static DEVICE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// Sets the device scale `resolution` queries see: 2 on Retina displays.
+/// Gmail's toolbar takes its sharp icons under `(min-resolution: 144dpi)`
+/// and was drawn with the 1x ones, blurred.
+pub fn set_device_scale(scale: f32) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    DEVICE_SCALE.store((scale.clamp(1.0, 4.0) * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Held by tests that change the device scale, which is the process's.
+#[cfg(test)]
+pub(crate) static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn device_scale() -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let k = DEVICE_SCALE.load(std::sync::atomic::Ordering::Relaxed) as f32;
+    k / 100.0
+}
 
 /// The environment a media query is evaluated against.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +78,8 @@ enum Cmp {
 enum Feature {
     Width(Cmp, Length),
     Height(Cmp, Length),
+    /// `resolution`, in dppx.
+    Resolution(Cmp, f32),
     Keyword(String, Option<String>),
     /// Unparseable / unknown: never matches.
     False,
@@ -136,14 +164,21 @@ fn parse_feature(tokens: &[Token]) -> Feature {
     // `name: value` form
     if let Some(Token::Colon) = p.peek() {
         p.next();
-        let (cmp, base) = if let Some(b) = name.strip_prefix("min-") {
+        let unprefixed = name.strip_prefix("-webkit-").filter(|b| b.ends_with("device-pixel-ratio")).unwrap_or(&name);
+        let (cmp, base) = if let Some(b) = unprefixed.strip_prefix("min-") {
             (Cmp::Min, b)
-        } else if let Some(b) = name.strip_prefix("max-") {
+        } else if let Some(b) = unprefixed.strip_prefix("max-") {
             (Cmp::Max, b)
         } else {
-            (Cmp::Eq, name.as_str())
+            (Cmp::Eq, unprefixed)
         };
         return match base {
+            "resolution" => parse_resolution(&mut p).map_or(Feature::False, |r| Feature::Resolution(cmp, r)),
+            // A bare number of device pixels per CSS pixel; only prefixed.
+            "device-pixel-ratio" if name.starts_with("-webkit-") => match p.next() {
+                Some(Token::Number { value, .. }) => Feature::Resolution(cmp, *value),
+                _ => Feature::False,
+            },
             "width" | "height" => match parse_length(&mut p) {
                 Some(l) if base == "width" => Feature::Width(cmp, l),
                 Some(l) => Feature::Height(cmp, l),
@@ -167,10 +202,26 @@ fn parse_feature(tokens: &[Token]) -> Feature {
         "" => return Feature::Keyword(name, None),
         _ => return Feature::False,
     };
+    if name == "resolution" {
+        return parse_resolution(&mut p).map_or(Feature::False, |r| Feature::Resolution(cmp, r));
+    }
     match (name.as_str(), parse_length(&mut p)) {
         ("width", Some(l)) => Feature::Width(cmp, l),
         ("height", Some(l)) => Feature::Height(cmp, l),
         _ => Feature::False,
+    }
+}
+
+/// A `<resolution>` in dppx (CSS Values 4 §7.4): `dpi`, `dpcm`, `dppx`, `x`.
+fn parse_resolution(p: &mut Parser<'_>) -> Option<f32> {
+    match p.next()? {
+        Token::Dimension { value, unit } => match unit.as_str() {
+            "dppx" | "x" => Some(*value),
+            "dpi" => Some(*value / 96.0),
+            "dpcm" => Some(*value * 2.54 / 96.0),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -210,6 +261,7 @@ impl MediaQuery {
         let features_ok = self.features.iter().all(|f| match f {
             Feature::Width(c, l) => compare(env.width, *c, to_px(l, env)),
             Feature::Height(c, l) => compare(env.height, *c, to_px(l, env)),
+            Feature::Resolution(c, r) => compare(device_scale(), *c, *r),
             Feature::Keyword(name, value) => match (name.as_str(), value.as_deref()) {
                 ("orientation", Some(v)) => (v == "portrait") == (env.height >= env.width),
                 ("prefers-color-scheme", Some(v)) => v == "light",
@@ -234,6 +286,29 @@ mod tests {
 
     fn m(q: &str) -> bool {
         MediaQueryList::parse(&tokenize(q)).matches(&ENV)
+    }
+
+    #[test]
+    fn resolution_follows_the_device_scale() {
+        // Chrome 158 matchMedia at 1x and 2x (--force-device-scale-factor).
+        // At 1x: a 96dpi screen.
+        let _lock = SCALE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(m("(min-resolution: 1dppx)") && m("(resolution: 96dpi)") && m("(-webkit-min-device-pixel-ratio: 1)"));
+        assert!(!m("(min-resolution: 144dpi)") && !m("(min-resolution: 2x)") && !m("(-webkit-min-device-pixel-ratio: 1.5)"));
+        set_device_scale(2.0);
+        let at2 = [
+            m("(min-resolution: 144dpi)"),
+            m("(min-resolution: 2dppx)"),
+            m("(resolution >= 2x)"),
+            m("(max-resolution: 192dpi)"),
+            m("(-webkit-min-device-pixel-ratio: 2)"),
+            m("(-webkit-device-pixel-ratio: 2)"),
+            m("(min-resolution: 75dpcm)"),
+            !m("(min-resolution: 3x)"),
+            !m("(min-device-pixel-ratio: 2)"),
+        ];
+        set_device_scale(1.0);
+        assert_eq!(at2, [true; 9]);
     }
 
     #[test]

@@ -3904,7 +3904,9 @@ document.getElementById('o').textContent = out.join(' | ');
           const a = document.getElementById('a').contentWindow, b = document.getElementById('b').contentWindow;
           document.getElementById('o').textContent = [t(() => a.JSON.parse('{"x":1}').x), t(() => a.String(5) + 1), t(() => a.Math.max(1, 2)),
             t(() => b.JSON), t(() => b.then), t(() => typeof b.postMessage), t(() => b.closed), t(() => b.length), t(() => b.frames === b),
-            t(() => b.self === b), t(() => b.document), t(() => b.foo), t(() => { b.location = 'about:blank'; return 'set'; })].join(' | ');
+            t(() => b.self === b), t(() => b.document), t(() => b.foo), t(() => { b.location = 'about:blank'; return 'set'; }),
+            t(() => b.opener), t(() => typeof b.location), t(() => b.location === b.location), t(() => b.location.href), t(() => typeof b.location.replace),
+            t(() => typeof b.location.assign), t(() => { b.location.href = 'about:blank'; return 'set'; })].join(' | ');
           </script>"#;
         let mut doc = chrominos_html::parse_with_scripting(page, true);
         let base = Url::parse("https://example.test/").unwrap();
@@ -3913,7 +3915,7 @@ document.getElementById('o').textContent = out.join(' | ');
         let pre = doc.first_child(doc.body().unwrap()).unwrap();
         assert_eq!(
             doc.text_content(pre),
-            "1 | 51 | 2 | SecurityError | undefined | function | false | 0 | true | true | SecurityError | SecurityError | set"
+            "1 | 51 | 2 | SecurityError | undefined | function | false | 0 | true | true | SecurityError | SecurityError | set | null | object | true | SecurityError | function | SecurityError | set"
         );
 
         // From inside a frame: `parent` by the embedding page's origin.

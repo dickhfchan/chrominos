@@ -6762,6 +6762,19 @@
   function remoteWindow(kind, id) {
     const key = kind + id;
     if (remoteWindows.has(key)) return remoteWindows.get(key);
+    const blocked = (k) => domError('SecurityError', `Failed to read a named property '${String(k)}' from 'Location': Blocked a frame with origin "${location.origin}" from accessing a cross-origin frame.`);
+    const crossLocation = new Proxy({ replace(url) { void url; } }, {
+      get(t, k) {
+        if (k === 'replace') return t.replace;
+        if (k === 'then' || typeof k === 'symbol') return undefined;
+        throw blocked(k);
+      },
+      set(t, k, v) {
+        if (k === 'href') return true;
+        void v;
+        throw domError('SecurityError', `Failed to set a named property '${String(k)}' on 'Location': Blocked a frame with origin "${location.origin}" from accessing a cross-origin frame.`);
+      },
+    });
     const w = {
       postMessage(data, targetOrigin, transfer) {
         if (targetOrigin && typeof targetOrigin === 'object') {
@@ -6775,9 +6788,14 @@
       focus() {},
       blur() {},
       close() {},
-      get location() { throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.'); },
-      // Setting `location` is allowed across origins; navigating another
-      // window from here is not supported yet, so it is ignored.
+      // A frame's opener: none (frames have none; a parent's is not known
+      // here). Readable across origins (HTML §7.2.1.3.1).
+      opener: null,
+      // Across origins `location` is a Location offering only `replace()`
+      // and setting `href` (HTML §7.2.1.3.1); navigating another window
+      // from here is not supported yet, so both are ignored. Gmail's script
+      // threw reading a frame's `opener`.
+      get location() { return crossLocation; },
       set location(v) { void v; },
       get document() { throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.'); },
     };

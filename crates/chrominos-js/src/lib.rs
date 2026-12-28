@@ -104,7 +104,7 @@ pub(crate) fn device_scale() -> f64 {
 }
 pub(crate) mod worker;
 
-pub use layout::{ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
+pub use layout::{AnimationChange, AnimationTiming, ElementBoxes, LayoutHandle, LayoutProvider, PageLayout, TransitionStart};
 pub use mail::{clock, set_mail_waker};
 pub use worker::WorkerInit;
 
@@ -2149,6 +2149,7 @@ impl Runner {
         let due = if self.live_clock.is_some() { None } else { Some(self.eval_hook("__nextDue()").as_number().unwrap_or(f64::INFINITY)) };
         if self.host.borrow_mut().check_transitions(due) {
             self.eval_hook("__transitions()");
+            self.eval_hook("__animations()");
         }
     }
 

@@ -11,8 +11,9 @@
 //!
 //! Animated: `transform` and `opacity`, the properties Chrome runs on its
 //! compositor and what loading spinners and fades use. Other properties
-//! keep their static values. Not yet: animation events, and animated
-//! values in `getComputedStyle`.
+//! keep their static values. Their events are the scripts' side
+//! (`transitions::animation_changes`). Not yet: animated values in
+//! `getComputedStyle`.
 
 use chrominos_css::properties::{DeclaredValue, Easing, PropertyId, PropertyValue};
 use chrominos_css::{Keyframes, MediaEnvironment, Stylesheet};

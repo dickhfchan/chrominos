@@ -82,6 +82,41 @@
       pending.push(addTimer(() => { transitions.delete(key); fire('transitionend', duration); }, endAt, [], false));
     }
   };
+  // CSS animations' events (CSS Animations 1 §4.2): a style pass that
+  // starts an animation gives `animationstart` once its delay has passed,
+  // `animationiteration` at each later iteration and `animationend` at its
+  // end; one taken away before then gives `animationcancel`. Elapsed
+  // times leave out the delay.
+  const animations = new Map();
+  const runAnimations = () => {
+    for (const [id, name, duration, delay, iterations] of hostCall('takeAnimations')) {
+      const key = id + ' ' + name;
+      animations.get(key)?.cancel();
+      if (duration === undefined) continue;
+      const el = wrap(id);
+      const began = vnow;
+      const total = duration * iterations;
+      const fire = (type, elapsedTime) => el.dispatchEvent(new AnimationEvent(type, { bubbles: true, cancelable: true, animationName: name, elapsedTime, pseudoElement: '' }));
+      const pending = new Set();
+      const at = (secs, fn) => { const t = addTimer(() => { pending.delete(t); fn(); }, Math.max(secs, 0) * 1000, [], false); pending.add(t); };
+      animations.set(key, { cancel() {
+        pending.forEach((t) => timers.delete(t));
+        animations.delete(key);
+        fire('animationcancel', Math.min(Math.max((vnow - began) / 1000 - delay, 0), total));
+      } });
+      at(delay, () => fire('animationstart', Math.min(Math.max(-delay, 0), total)));
+      // Iterations: the next one is timed when one passes, so an endless
+      // animation keeps one timer.
+      const iterate = (k) => {
+        if (duration <= 0 || k >= iterations) return;
+        const when = delay + k * duration;
+        if (when <= 0) return iterate(k + 1);
+        at(when, () => { fire('animationiteration', k * duration); iterate(k + 1); });
+      };
+      iterate(1);
+      if (Number.isFinite(total)) at(delay + total, () => { animations.delete(key); fire('animationend', total); });
+    }
+  };
   // An inline classic script put into the document by script runs before
   // the insertion returns (HTML §4.12.1.1), as global code, with
   // `document.currentScript` pointing at it; what it throws is reported
@@ -11034,6 +11069,7 @@
   const hooks = {
     __runNextTimer: runNextTimer,
     __transitions: runTransitions,
+    __animations: runAnimations,
     __fire(type) {
       if (isWorker) return; // a worker has no document to load
       // HTML §13.2.7 "the end": parsing done, `interactive`, then the

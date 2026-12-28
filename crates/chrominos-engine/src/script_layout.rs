@@ -59,6 +59,8 @@ pub(crate) struct Inputs {
     /// The styles of the last script layout: the before-change styles of
     /// the next one's transitions.
     styles: Option<Arc<StyleMap>>,
+    /// The CSS animations running after the last script layout.
+    animated: crate::transitions::Animated,
 }
 
 /// The page's end of its scripts' layout.
@@ -85,6 +87,7 @@ impl Shared {
             style_cache: chrominos_style::StyleCache::default(),
             layout_cache: chrominos_layout::LayoutCache::default(),
             styles: None,
+            animated: HashMap::new(),
         })))
     }
 
@@ -205,8 +208,12 @@ impl chrominos_js::LayoutProvider for Shared {
         let mut rendered: Vec<NodeId> = boxes.keys().copied().collect();
         rendered.sort_unstable_by_key(|n| n.index());
         let transition_starts = i.styles.as_ref().map_or_else(Vec::new, |old| crate::transitions::starts(old, &styles, &rendered));
-        let wants_transitions =
-            crate::transitions::declared(&sheets) || rendered.iter().any(|&n| styles.get(n).is_some_and(|s| crate::transitions::wanted(s)));
+        let (animated, animation_changes) =
+            crate::transitions::animation_changes(&i.animated, &styles, &rendered, &sheets, &MediaEnvironment { width: w, height: h, print: false });
+        i.animated = animated;
+        let wants_transitions = crate::transitions::declared(&sheets)
+            || crate::transitions::has_keyframes(&sheets)
+            || rendered.iter().any(|&n| styles.get(n).is_some_and(|s| crate::transitions::wanted(s)));
         i.styles = Some(Arc::clone(&styles));
         // `CHROMINOS_LAYOUT_LOG=1`: where a slow layout's time went (the
         // script host logs the total and what caused it).
@@ -252,6 +259,7 @@ impl chrominos_js::LayoutProvider for Shared {
             viewport_scroll,
             web_fonts: Arc::clone(&i.web_fonts),
             transition_starts,
+            animation_changes,
             wants_transitions,
         })
     }
@@ -349,6 +357,7 @@ struct Laid {
     result: LayoutResult,
     styles: Arc<StyleMap>,
     transition_starts: Vec<chrominos_js::TransitionStart>,
+    animation_changes: Vec<chrominos_js::AnimationChange>,
     wants_transitions: bool,
     boxes: HashMap<NodeId, Vec<Placed>>,
     /// Where each node's box is in `result`, made at the first lookup.
@@ -472,6 +481,10 @@ impl PageLayout for Laid {
 
     fn wants_transitions(&self) -> bool {
         self.wants_transitions
+    }
+
+    fn animation_changes(&self) -> Vec<chrominos_js::AnimationChange> {
+        self.animation_changes.clone()
     }
 
     fn computed_style(&self, doc: &Document, node: NodeId) -> Option<Vec<(&'static str, String)>> {

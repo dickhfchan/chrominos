@@ -88,6 +88,33 @@ pub trait PageLayout {
     fn wants_transitions(&self) -> bool {
         false
     }
+    /// The CSS animations this layout's styles start or stop, against
+    /// those of the provider's layout before it (CSS Animations 1 §4).
+    fn animation_changes(&self) -> Vec<AnimationChange> {
+        Vec::new()
+    }
+}
+
+/// A CSS animation that starts on an element or stops before its end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationChange {
+    /// The element.
+    pub node: NodeId,
+    /// The `@keyframes` name.
+    pub name: String,
+    /// Its timing when it starts; `None` when it is taken away.
+    pub start: Option<AnimationTiming>,
+}
+
+/// When a CSS animation's events fall, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimationTiming {
+    /// `animation-duration` (not negative).
+    pub duration: f32,
+    /// `animation-delay`.
+    pub delay: f32,
+    /// `animation-iteration-count` (may be infinite).
+    pub iterations: f32,
 }
 
 /// A CSS transition that starts: `property` of `node` changes over

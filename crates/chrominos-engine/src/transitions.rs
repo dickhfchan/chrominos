@@ -7,10 +7,88 @@
 use chrominos_css::properties::Easing;
 use chrominos_css::{CssRule, PropertyId, Stylesheet};
 use chrominos_dom::NodeId;
-use chrominos_js::TransitionStart;
+use chrominos_css::MediaEnvironment;
+use chrominos_js::{AnimationChange, AnimationTiming, TransitionStart};
 use chrominos_style::{ComputedStyle, LineHeight, StyleMap};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::Arc;
+
+/// The rendered elements' running CSS animations, by `@keyframes` name:
+/// what the next style pass starts and stops against.
+pub(crate) type Animated = HashMap<NodeId, Vec<String>>;
+
+/// Whether any stylesheet has a `@keyframes` rule: a script's change may
+/// then start an animation, whose events the page waits for.
+pub(crate) fn has_keyframes(sheets: &[Arc<Stylesheet>]) -> bool {
+    fn any(rules: &[CssRule]) -> bool {
+        rules.iter().any(|r| match r {
+            CssRule::Keyframes(_) => true,
+            CssRule::Media { rules, .. } => any(rules),
+            _ => false,
+        })
+    }
+    sheets.iter().any(|s| any(&s.rules))
+}
+
+/// The CSS animations a style pass starts and stops (CSS Animations 1
+/// §3.1, §4): on the elements in `rendered` (in the given order), a name
+/// of `animation-name` that has `@keyframes` and was not running before
+/// starts; one running before that is gone, or whose element is no longer
+/// rendered, is taken away. Returns what runs now, for the next pass.
+pub(crate) fn animation_changes(
+    before: &Animated,
+    styles: &StyleMap,
+    rendered: &[NodeId],
+    sheets: &[Arc<Stylesheet>],
+    env: &MediaEnvironment,
+) -> (Animated, Vec<AnimationChange>) {
+    let named = |s: &ComputedStyle| s.animation_name.iter().any(|n| n != "none");
+    let animating: Vec<NodeId> = rendered.iter().copied().filter(|&n| styles.get(n).is_some_and(|s| named(s))).collect();
+    if animating.is_empty() && before.is_empty() {
+        return (Animated::new(), Vec::new());
+    }
+    let matches = |q: &chrominos_css::media::MediaQueryList| q.matches(env);
+    let defined: HashSet<&str> = sheets.iter().flat_map(|s| s.keyframes(&matches)).map(|k| k.name.as_str()).collect();
+    let mut now = Animated::new();
+    let mut changes = Vec::new();
+    for node in animating {
+        let Some(style) = styles.get(node) else { continue };
+        let old = before.get(&node);
+        let mut names: Vec<String> = Vec::new();
+        for (i, name) in style.animation_name.iter().enumerate() {
+            if name == "none" || !defined.contains(name.as_str()) || names.contains(name) {
+                continue;
+            }
+            names.push(name.clone());
+            if old.is_some_and(|o| o.contains(name)) {
+                continue;
+            }
+            let nth = |list: &[f32], d: f32| if list.is_empty() { d } else { list[i % list.len()] };
+            let timing = AnimationTiming {
+                duration: nth(&style.animation_duration, 0.0).max(0.0),
+                delay: nth(&style.animation_delay, 0.0),
+                iterations: nth(&style.animation_iteration_count, 1.0).max(0.0),
+            };
+            changes.push(AnimationChange { node, name: name.clone(), start: Some(timing) });
+        }
+        if let Some(old) = old {
+            for name in old.iter().filter(|n| !names.contains(n)) {
+                changes.push(AnimationChange { node, name: name.clone(), start: None });
+            }
+        }
+        if !names.is_empty() {
+            now.insert(node, names);
+        }
+    }
+    // Elements no longer rendered, or no longer animated.
+    let mut gone: Vec<(&NodeId, &Vec<String>)> = before.iter().filter(|(n, _)| !now.contains_key(n) && !changes.iter().any(|c| c.node == **n)).collect();
+    gone.sort_unstable_by_key(|(n, _)| n.index());
+    for (&node, names) in gone {
+        changes.extend(names.iter().map(|name| AnimationChange { node, name: name.clone(), start: None }));
+    }
+    (now, changes)
+}
 
 /// Whether any rule sets a transition duration: the page may then start a
 /// transition by a change that asks for no layout.

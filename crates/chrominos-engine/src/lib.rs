@@ -2824,6 +2824,55 @@ mod tests {
         assert_eq!(p.title(), expected.join(" "));
     }
 
+    #[test]
+    fn css_animations_send_their_events() {
+        // FR-CSS-29. Chrome 158's events for this page, sorted, but for
+        // `animationcancel`: Chrome's came at 0.15 s, its 120 ms timer
+        // running a frame or two late; here 0.1, as the animations on the
+        // page from the start begin at the first restyle after the load,
+        // when the 30 ms timer runs, not at the first frame. `#e` names no
+        // `@keyframes`, `#f` is not rendered: no events. YouTube removed
+        // its miniplayer on `animationend` of a fade and showed an empty
+        // box for ever without it.
+        let html = "<!doctype html><style>\
+            @keyframes fade { from { opacity: 0 } to { opacity: 1 } }\
+            @keyframes spin { to { transform: rotate(1turn) } }\
+            #a { animation: fade 0.1s; }\
+            #b.on { animation: spin 50ms 3 linear; }\
+            #c { animation: fade 1s; }\
+            #c.off { animation: none; }\
+            #d { animation: fade .1s -40ms; }\
+            #e { animation: nope .1s; }\
+            #f { animation: fade .1s; display: none; }\
+            #g { animation: fade 0s; }\
+            </style><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div><div id=f></div><div id=g></div><script>\
+            const $ = (i) => document.getElementById(i), log = [];\
+            for (const t of ['animationstart', 'animationiteration', 'animationend', 'animationcancel'])\
+              document.addEventListener(t, (e) => log.push(`${e.type}:${e.target.id}:${e.animationName}:${Math.round(e.elapsedTime * 100) / 100}:${e.bubbles}:${e.cancelable}:${e.constructor.name}`));\
+            setTimeout(() => { $('b').className = 'on'; }, 30);\
+            setTimeout(() => { $('c').className = 'off'; }, 120);\
+            setTimeout(() => { document.title = log.sort().join(' '); }, 900);\
+            </script>";
+        let p = page(html);
+        let e = ":true:true:AnimationEvent";
+        let expected = [
+            "animationcancel:c:fade:0.1",
+            "animationend:a:fade:0.1",
+            "animationend:b:spin:0.15",
+            "animationend:d:fade:0.1",
+            "animationend:g:fade:0",
+            "animationiteration:b:spin:0.05",
+            "animationiteration:b:spin:0.1",
+            "animationstart:a:fade:0",
+            "animationstart:b:spin:0",
+            "animationstart:c:fade:0",
+            "animationstart:d:fade:0.04",
+            "animationstart:g:fade:0",
+        ]
+        .map(|s| format!("{s}{e}"));
+        assert_eq!(p.title(), expected.join(" "));
+    }
+
     fn find_box<'a>(f: &'a chrominos_layout::BoxFragment, doc: &Document, tag: &str) -> Option<&'a chrominos_layout::BoxFragment> {
         if f.node.and_then(|n| doc.node(n).as_element()).is_some_and(|e| e.local_name == tag) {
             return Some(f);

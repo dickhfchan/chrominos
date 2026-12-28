@@ -122,6 +122,9 @@ pub(crate) struct Host {
     pub(crate) inline_ready: Vec<NodeId>,
     /// Transitions started by a style pass whose events are not sent yet.
     transition_starts: Vec<crate::TransitionStart>,
+    /// CSS animations started or taken away by the restyles since the
+    /// prelude last took them.
+    animation_changes: Vec<crate::AnimationChange>,
     /// Whether the last style pass found the document may transition
     /// something (true before the first one).
     wants_transitions: bool,
@@ -252,7 +255,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, view_scrolled: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ordered_scripts: HashSet::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, img_changed: HashMap::new(), inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, view_scrolled: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ordered_scripts: HashSet::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, img_changed: HashMap::new(), inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), animation_changes: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -324,7 +327,7 @@ impl Host {
                 self.lay_out();
             }
         }
-        !self.transition_starts.is_empty()
+        !self.transition_starts.is_empty() || !self.animation_changes.is_empty()
     }
 
     /// How long until a restyle that was put off may run, if one waits.
@@ -401,6 +404,7 @@ impl Host {
             let t = std::time::Instant::now();
             let laid = provider.0.layout(&self.doc, &self.scrolls);
             self.transition_starts.extend(laid.transition_starts());
+            self.animation_changes.extend(laid.animation_changes());
             self.wants_transitions = laid.wants_transitions();
             self.laid_out = Some(laid);
             // It used the images as they are now.
@@ -1116,6 +1120,18 @@ impl Host {
                             HostValue::String(t.from),
                             HostValue::String(t.to),
                         ])
+                    })
+                    .collect(),
+            ),
+            "takeAnimations" => HostValue::Array(
+                std::mem::take(&mut self.animation_changes)
+                    .into_iter()
+                    .map(|a| {
+                        let mut v = vec![id(a.node), HostValue::String(a.name)];
+                        if let Some(t) = a.start {
+                            v.extend([f64::from(t.duration), f64::from(t.delay), f64::from(t.iterations)].map(HostValue::Number));
+                        }
+                        HostValue::Array(v)
                     })
                     .collect(),
             ),

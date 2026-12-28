@@ -1606,15 +1606,43 @@
       },
     });
   }
+  // One DOMTokenList per element and attribute (`el.classList === el.classList`).
+  const tokenLists = new WeakMap();
+  function tokenList(el, attr, supported) {
+    let m = tokenLists.get(el);
+    if (!m) tokenLists.set(el, (m = new Map()));
+    if (!m.has(attr)) m.set(attr, new DOMTokenList(el, attr, supported));
+    return m.get(attr);
+  }
   class DOMTokenList {
     // `supported`: the attribute's supported tokens (DOM §7.1), lower case;
     // none for `classList`, whose `supports` then throws.
-    constructor(el, attr, supported) { this.__el = el; this.__attr = attr; this.__supported = supported || null; }
+    // Tokens are also indexed properties (`list[0]`, DOM §7.1), which
+    // `Array.prototype.forEach.call(list, …)` reads: Gmail's Closure
+    // library copies a button's classes that way.
+    constructor(el, attr, supported) {
+      for (const [k, v] of [['__el', el], ['__attr', attr], ['__supported', supported || null]]) Object.defineProperty(this, k, { value: v });
+      const index = (k) => (typeof k === 'string' && /^(0|[1-9]\d*)$/.test(k) ? Number(k) : -1);
+      return new Proxy(this, {
+        get(o, k, r) { const i = index(k); return i < 0 ? Reflect.get(o, k, r) : o.__get()[i]; },
+        set(o, k, v, r) { return index(k) < 0 ? Reflect.set(o, k, v, r) : true; },
+        has(o, k) { const i = index(k); return i < 0 ? Reflect.has(o, k) : i < o.__get().length; },
+        ownKeys(o) { return [...o.__get().keys()].map(String).concat(Reflect.ownKeys(o)); },
+        getOwnPropertyDescriptor(o, k) {
+          const i = index(k);
+          if (i < 0) return Reflect.getOwnPropertyDescriptor(o, k);
+          const l = o.__get();
+          return i < l.length ? { value: l[i], writable: false, enumerable: true, configurable: true } : undefined;
+        },
+        defineProperty(o, k, d) { return index(k) < 0 ? Reflect.defineProperty(o, k, d) : false; },
+      });
+    }
     supports(t) {
       if (!this.__supported) throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
       return this.__supported.includes(String(t).toLowerCase());
     }
-    __get() { return (aGet(this.__el, this.__attr) || '').split(/\s+/).filter(Boolean); }
+    // An ordered set: a repeated token counts once.
+    __get() { return [...new Set((aGet(this.__el, this.__attr) || '').split(/[ \t\n\f\r]+/).filter(Boolean))]; }
     __set(a) { aSet(this.__el, this.__attr, a.join(' ')); }
     get length() { return this.__get().length; }
     get value() { return aGet(this.__el, this.__attr) || ''; }
@@ -1854,7 +1882,7 @@
     set id(v) { aSet(this, 'id', v); }
     get className() { return aGet(this, 'class') || ''; }
     set className(v) { aSet(this, 'class', v); }
-    get classList() { return new DOMTokenList(this, 'class'); }
+    get classList() { return tokenList(this, 'class'); }
     get innerHTML() { return H('innerHTML', nid(this)); }
     set innerHTML(v) {
       const gone = ceRemovalSet(this);
@@ -2162,7 +2190,7 @@
     const tokens = (prop, attr, protos, supported) => {
       for (const p of protos) {
         Object.defineProperty(p, prop, {
-          get() { return new DOMTokenList(this, attr, supported); },
+          get() { return tokenList(this, attr, supported); },
           set(v) { aSet(this, attr, v); },
           configurable: true, enumerable: true,
         });
@@ -11762,7 +11790,7 @@
         removeAttributeNode: method(function removeAttributeNode(a) { aRemove(this, a.name); return a; }),
         getElementsByTagNameNS: method(function getElementsByTagNameNS(_, n) { return this.getElementsByTagName(n); }),
         prefix: accessor(function () { return null; }),
-        part: accessor(function () { return new DOMTokenList(this, 'part'); }),
+        part: accessor(function () { return tokenList(this, 'part'); }),
         getHTML: method(function getHTML() { return this.innerHTML; }),
         setHTMLUnsafe: method(function setHTMLUnsafe(html) { this.innerHTML = html; }),
         setHTML: method(function setHTML(html) { this.innerHTML = html; }),

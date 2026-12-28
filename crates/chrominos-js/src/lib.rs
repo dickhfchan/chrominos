@@ -3894,6 +3894,33 @@ document.getElementById('o').textContent = out.join(' | ');
     }
 
     #[test]
+    fn class_list_tokens_are_indexed_and_a_set() {
+        // Chrome 158's answers: tokens are indexed properties that
+        // `Array.prototype` methods read, a repeated token counts once, and
+        // an element keeps one list. Gmail's Closure library copied a
+        // button's classes with `forEach.call` and got none.
+        let mut doc = chrominos_html::parse_with_scripting(
+            r#"<pre id=o></pre><div id=d class="a b  a c"></div><script>
+            const d = document.getElementById('d'), L = d.classList, t = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+            document.getElementById('o').textContent = [t(() => L[0] + ',' + L[2] + ',' + L[3]), t(() => L.length),
+              t(() => { const r = []; Array.prototype.forEach.call(L, (x) => r.push(x)); return r.join('|'); }),
+              t(() => Array.prototype.slice.call(L).join('|')), t(() => Array.prototype.indexOf.call(L, 'c')), t(() => (0 in L) + ',' + (3 in L)),
+              t(() => Object.keys(L).join('|')), t(() => d.classList === d.classList), t(() => { L.add('e'); return L[3]; }),
+              t(() => { L[0] = 'z'; return L[0]; }), t(() => L.item(9)), t(() => L.value), t(() => JSON.stringify(L))].join(' ; ');
+            </script>"#,
+            true,
+        );
+        let base = Url::parse("https://example.test/").unwrap();
+        let r = run_scripts(&mut doc, Some(&base), &ScriptOptions::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        let pre = doc.first_child(doc.body().unwrap()).unwrap();
+        assert_eq!(
+            doc.text_content(pre),
+            r#"a,c,undefined ; 3 ; a|b|c ; a|b|c ; 2 ; true,false ; 0|1|2 ; true ; e ; a ; null ; a b c e ; {"0":"a","1":"b","2":"c","3":"e"}"#
+        );
+    }
+
+    #[test]
     fn same_origin_windows_share_built_ins_and_cross_origin_ones_throw() {
         // As Chrome answers (recorded on a local page): a blank iframe's
         // window gives working `JSON`/`String`; a cross-origin one throws

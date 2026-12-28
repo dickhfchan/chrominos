@@ -225,10 +225,45 @@ struct Layer<'f> {
     sticky: Option<(RectF, Option<&'f BoxFragment>)>,
 }
 
+/// What a `position: sticky` box `b` needs for its offset, within
+/// `limit` ([`sticky_limit`] of its parent).
+#[must_use]
+pub fn sticky_constraint(b: &BoxFragment, limit: RectF) -> StickyConstraint {
+    let s = &b.style;
+    let bb = b.border_box;
+    StickyConstraint {
+        rect: RectF::new(bb.x, bb.y, bb.width, bb.height),
+        limit,
+        // Percentages are resolved against a zero basis (treated as 0px)
+        // for now.
+        inset: s.inset.map(|i| i.resolve(0.0)),
+        margin: s.margin.map(|m| m.resolve(0.0).unwrap_or(0.0)),
+    }
+}
+
+/// The sticky view rectangle of the scroll container `sc` scrolled by
+/// `scroll`: its scrollport deflated by its padding.
+#[must_use]
+pub fn sticky_view(sc: &BoxFragment, scroll: (f32, f32)) -> RectF {
+    let pb = content_box(sc);
+    RectF::new(pb.x + scroll.0, pb.y + scroll.1, pb.w, pb.h)
+}
+
+/// How far the sticky box `b`, a child of `parent`, is moved from its
+/// place: against `scroller` (the nearest scroll container, with its
+/// scroll offset) or else the viewport `view` (in document coordinates),
+/// as it is drawn. Hit testing and scripts' geometry use it.
+#[must_use]
+pub fn sticky_offset(b: &BoxFragment, parent: &BoxFragment, scroller: Option<(&BoxFragment, (f32, f32))>, view: RectF) -> (f32, f32) {
+    let c = sticky_constraint(b, sticky_limit(parent));
+    c.offset(scroller.map_or(view, |(sc, s)| sticky_view(sc, s)))
+}
+
 /// The rectangle a sticky child of `f` stays within: `f`'s content box,
 /// or for a scroll container its whole scrollable content (Blink uses the
 /// scroll container's overflow rect).
-fn sticky_limit(f: &BoxFragment) -> RectF {
+#[must_use]
+pub fn sticky_limit(f: &BoxFragment) -> RectF {
     let mut r = content_box(f);
     if f.style.is_scroll_container() {
         let bottom = child_boxes(f).filter(|c| !c.style.is_out_of_flow()).map(|c| c.border_box.bottom()).fold(r.y + r.h, f32::max);
@@ -432,23 +467,11 @@ impl Painter<'_> {
     /// Emits the offset of a sticky box: computed now against a scroll
     /// container's scrollport, or at raster time against the viewport.
     fn push_sticky(&mut self, b: &BoxFragment, (limit, scroller): (RectF, Option<&BoxFragment>)) {
-        let s = &b.style;
-        let bb = b.border_box;
-        let constraint = StickyConstraint {
-            rect: RectF::new(bb.x, bb.y, bb.width, bb.height),
-            limit,
-            // Percentages are resolved against a zero basis (treated as
-            // 0px) for now.
-            inset: s.inset.map(|i| i.resolve(0.0)),
-            margin: s.margin.map(|m| m.resolve(0.0).unwrap_or(0.0)),
-        };
+        let constraint = sticky_constraint(b, limit);
         match scroller {
             Some(sc) => {
-                // The sticky view rectangle: the scrollport deflated by the
-                // scroll container's padding.
-                let pb = content_box(sc);
                 let (sx, sy) = sc.node.and_then(|n| self.scroll.get(&n)).copied().unwrap_or((0.0, 0.0));
-                let (dx, dy) = constraint.offset(RectF::new(pb.x + sx, pb.y + sy, pb.w, pb.h));
+                let (dx, dy) = constraint.offset(sticky_view(sc, (sx, sy)));
                 self.dl.push(DisplayItem::PushOffset { dx, dy });
             }
             None => self.dl.push(DisplayItem::PushSticky(constraint)),

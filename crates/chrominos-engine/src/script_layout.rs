@@ -200,9 +200,29 @@ impl chrominos_js::LayoutProvider for Shared {
                 }
             }
         }
+        // Where script scrolled the viewport this task (the root's entry,
+        // clamped by the script host), else the embedder's, moved with
+        // the page's anchor.
+        let scripted = doc.document_element().and_then(|r| scrolls.get(&r)).copied();
+        i.anchored = None;
+        if scripted.is_none()
+            && let (Some(a), Some(root)) = (&i.anchor, &result.root)
+            && let Ok(by) = a.moved(root)
+            && by.abs() >= 0.5
+        {
+            i.anchored = Some((i.viewport_scroll.1 + by).clamp(0.0, (result.document_height - h).max(0.0)));
+        }
+        // A document that got shorter takes the view with it (CSSOM View
+        // §5: the position stays within the scrolling area).
+        let max_y = (result.document_height - h).max(0.0);
+        if scripted.is_none() && i.anchored.unwrap_or(i.viewport_scroll.1) > max_y {
+            i.anchored = Some(max_y);
+        }
+        let viewport_scroll = scripted.map_or((i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1)), |(x, y)| (x, y.min(max_y)));
         let mut boxes = HashMap::new();
         if let Some(root) = &result.root {
-            index(root, (0.0, 0.0), false, IDENTITY, &offsets, &mut boxes);
+            let view = chrominos_gfx::RectF::new(viewport_scroll.0, viewport_scroll.1, w, h);
+            index(root, (0.0, 0.0), false, IDENTITY, (view, None), &offsets, &mut boxes);
         }
         let styles = Arc::new(styles);
         let mut rendered: Vec<NodeId> = boxes.keys().copied().collect();
@@ -230,25 +250,6 @@ impl chrominos_js::LayoutProvider for Shared {
                 doc.len(),
             );
         }
-        // Where script scrolled the viewport this task (the root's entry,
-        // clamped by the script host), else the embedder's, moved with
-        // the page's anchor.
-        let scripted = doc.document_element().and_then(|r| scrolls.get(&r)).copied();
-        i.anchored = None;
-        if scripted.is_none()
-            && let (Some(a), Some(root)) = (&i.anchor, &result.root)
-            && let Ok(by) = a.moved(root)
-            && by.abs() >= 0.5
-        {
-            i.anchored = Some((i.viewport_scroll.1 + by).clamp(0.0, (result.document_height - h).max(0.0)));
-        }
-        // A document that got shorter takes the view with it (CSSOM View
-        // §5: the position stays within the scrolling area).
-        let max_y = (result.document_height - h).max(0.0);
-        if scripted.is_none() && i.anchored.unwrap_or(i.viewport_scroll.1) > max_y {
-            i.anchored = Some(max_y);
-        }
-        let viewport_scroll = scripted.map_or((i.viewport_scroll.0, i.anchored.unwrap_or(i.viewport_scroll.1)), |(x, y)| (x, y.min(max_y)));
         Box::new(Laid {
             result,
             styles,
@@ -318,19 +319,29 @@ fn transformed(r: Rect, m: [f32; 6]) -> Rect {
 
 const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
+/// The viewport in document coordinates, and the nearest scroll
+/// container with its offset: what a sticky box is placed against.
+type StickyView<'f> = (chrominos_gfx::RectF, Option<(&'f BoxFragment, (f32, f32))>);
+
 /// Records every element's boxes, in tree order. `matrix` is the product
 /// of the transforms of the boxes around `f`: client rectangles are of
 /// the transformed boxes (CSSOM View §6.1).
-fn index(
-    f: &BoxFragment,
+///
+/// `sticky` is the viewport in document coordinates and the nearest
+/// scroll container with its offset: a sticky box and what it holds are
+/// where they are drawn, stuck (CSSOM View gives the rectangles of the
+/// boxes as positioned).
+fn index<'f>(
+    f: &'f BoxFragment,
     shift: (f32, f32),
     fixed: bool,
     matrix: [f32; 6],
+    sticky: StickyView<'f>,
     offsets: &HashMap<NodeId, (f32, f32)>,
     out: &mut HashMap<NodeId, Vec<Placed>>,
 ) {
     // A fixed box escapes the scrolling of the containers around it.
-    let (shift, fixed) = if f.style.position == Position::Fixed { ((0.0, 0.0), true) } else { (shift, fixed) };
+    let (shift, fixed, sticky) = if f.style.position == Position::Fixed { ((0.0, 0.0), true, (sticky.0, None)) } else { (shift, fixed, sticky) };
     let matrix = if f.style.has_transform() { mul(matrix, chrominos_paint::transform_matrix(f)) } else { matrix };
     if let Some(n) = f.node
         && f.kind != BoxKind::Anonymous
@@ -340,14 +351,20 @@ fn index(
         out.entry(n).or_default().push(Placed { rect: Rect::new(t.x + shift.0, t.y + shift.1, t.width, t.height), laid: b, fixed });
     }
     let mut inner = shift;
-    if f.style.clips_overflow()
-        && let Some((sx, sy)) = f.node.and_then(|n| offsets.get(&n))
-    {
-        inner = (inner.0 - sx, inner.1 - sy);
+    let own = f.node.and_then(|n| offsets.get(&n)).copied().unwrap_or((0.0, 0.0));
+    if f.style.clips_overflow() {
+        inner = (inner.0 - own.0, inner.1 - own.1);
     }
+    let sticky = if f.style.is_scroll_container() { (sticky.0, Some((f, own))) } else { sticky };
     for c in &f.children {
         if let Fragment::Box(b) = c {
-            index(b, inner, fixed, matrix, offsets, out);
+            let at = if b.style.position == Position::Sticky {
+                let (dx, dy) = chrominos_paint::sticky_offset(b, f, sticky.1, sticky.0);
+                (inner.0 + dx, inner.1 + dy)
+            } else {
+                inner
+            };
+            index(b, at, fixed, matrix, sticky, offsets, out);
         }
     }
 }
@@ -468,7 +485,7 @@ impl PageLayout for Laid {
     }
 
     fn element_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.result.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets))
+        self.result.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, self.viewport, &self.scroll_offsets))
     }
 
     fn document_size(&self) -> (f32, f32) {

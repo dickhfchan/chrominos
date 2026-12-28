@@ -1237,6 +1237,12 @@ impl Page {
         })
     }
 
+    /// The viewport's size in CSS px, for hit testing sticky boxes.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn view_size(&self) -> (f32, f32) {
+        (self.viewport.width as f32, self.viewport.height as f32)
+    }
+
     /// The `href` of the link at document position `(x, y)`, resolved
     /// against the document URL.
     #[must_use]
@@ -1250,7 +1256,7 @@ impl Page {
     /// gives it (`None` when empty).
     pub(crate) fn link_target_at(&self, x: f32, y: f32) -> Option<(Url, Option<Option<String>>)> {
         let root = self.layout.root.as_ref()?;
-        let mut node: Option<NodeId> = hit_test(root, x, y, self.viewport_scroll, &self.scroll_offsets);
+        let mut node: Option<NodeId> = hit_test(root, x, y, self.viewport_scroll, self.view_size(), &self.scroll_offsets);
         while let Some(n) = node {
             if let Some(el) = self.document.node(n).as_element()
                 && el.local_name == "a"
@@ -1669,11 +1675,33 @@ fn scroll_regions_in(f: &BoxFragment, shift: (f32, f32), fixed: bool, anywhere: 
 /// `z-index: 1` is therefore hit before an absolutely positioned
 /// `z-index: auto` box drawn over it from a cousin branch (Google's
 /// sign-in field under its outline).
-pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, scroll: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
+///
+/// `scroll` and `size` are the viewport's: sticky boxes are hit where
+/// they are drawn, stuck to it (Facebook's left column, under which the
+/// feed was hit).
+pub(crate) fn hit_test(f: &BoxFragment, x: f32, y: f32, scroll: (f32, f32), size: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
     // Fixed boxes are laid out in the viewport and stay there: the point
     // for them is the viewport's (a scrolled page's top bar was not hit,
     // the content under it was).
-    hit_context(f, x, y, (x - scroll.0, y - scroll.1), offsets)
+    let hit = Hit { fixed: (x - scroll.0, y - scroll.1), view: chrominos_gfx::RectF::new(scroll.0, scroll.1, size.0, size.1), offsets };
+    hit_context(f, x, y, &hit)
+}
+
+/// What a hit test carries down: the point for fixed boxes, the viewport
+/// in document coordinates (for sticky boxes) and scroll offsets.
+struct Hit<'a> {
+    fixed: (f32, f32),
+    view: chrominos_gfx::RectF,
+    offsets: &'a Offsets,
+}
+
+/// A step on the way from a stacking context's root to one of its layers:
+/// a box that clips (and whether it clips absolutely positioned boxes,
+/// a positioned box having been passed since), or a sticky box's offset.
+#[derive(Clone, Copy)]
+enum Step<'f> {
+    Clip(&'f BoxFragment, bool),
+    Sticky(f32, f32),
 }
 
 /// The point that `f`'s transform moves to `(x, y)`; `None` when the
@@ -1726,7 +1754,8 @@ struct HitLayer<'f> {
 }
 
 /// Hit tests the stacking context `f` at `(x, y)` (in `f`'s coordinates).
-fn hit_context(f: &BoxFragment, x: f32, y: f32, fixed: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
+fn hit_context(f: &BoxFragment, x: f32, y: f32, hit: &Hit<'_>) -> Option<NodeId> {
+    let offsets = hit.offsets;
     // A transformed box (always a stacking context) is hit where it is
     // drawn: the point goes back through its transform.
     let (x, y) = if f.style.has_transform() { untransformed(f, x, y)? } else { (x, y) };
@@ -1736,13 +1765,13 @@ fn hit_context(f: &BoxFragment, x: f32, y: f32, fixed: (f32, f32), offsets: &Off
     let inner = enter(f, x, y, offsets);
     let mut layers = Vec::new();
     if let Some(base) = inner {
-        collect_hit_layers(f, base, fixed, &[], offsets, &mut layers);
+        collect_hit_layers(f, base, &[], hit, &mut layers);
     }
     // Stable: equal `z-index` keeps tree order; `auto` sorts as 0.
     layers.sort_by_key(|l| l.b.style.used_z_index().unwrap_or(0));
     let split = layers.partition_point(|l| l.b.style.used_z_index().unwrap_or(0) < 0);
     for l in layers[split..].iter().rev() {
-        if let Some(n) = hit_layer(l, fixed, offsets) {
+        if let Some(n) = hit_layer(l, hit) {
             return Some(n);
         }
     }
@@ -1752,17 +1781,18 @@ fn hit_context(f: &BoxFragment, x: f32, y: f32, fixed: (f32, f32), offsets: &Off
         return Some(n);
     }
     for l in layers[..split].iter().rev() {
-        if let Some(n) = hit_layer(l, fixed, offsets) {
+        if let Some(n) = hit_layer(l, hit) {
             return Some(n);
         }
     }
     (f.border_box.contains(x, y) && hit_testable(f)).then_some(f.node).flatten()
 }
 
-fn hit_layer(l: &HitLayer<'_>, fixed: (f32, f32), offsets: &Offsets) -> Option<NodeId> {
+fn hit_layer(l: &HitLayer<'_>, hit: &Hit<'_>) -> Option<NodeId> {
     let (x, y) = l.at?;
+    let offsets = hit.offsets;
     if l.b.style.creates_stacking_context() {
-        return hit_context(l.b, x, y, fixed, offsets);
+        return hit_context(l.b, x, y, hit);
     }
     // A positioned `z-index: auto` box: its own flow content (its layers
     // are among its context's).
@@ -1802,30 +1832,42 @@ fn hit_flow(f: &BoxFragment, x: f32, y: f32, offsets: &Offsets) -> Option<NodeId
 /// `chrominos_paint` collects them. `chain` holds the clipping boxes passed
 /// since the context root, each with whether it also clips absolutely
 /// positioned descendants (a positioned box was passed since); `base` is
-/// the point in the root's contents, `fixed_at` the point for `fixed`
-/// boxes.
-fn collect_hit_layers<'f>(
-    f: &'f BoxFragment,
-    base: (f32, f32),
-    fixed_at: (f32, f32),
-    chain: &[(&'f BoxFragment, bool)],
-    offsets: &Offsets,
-    out: &mut Vec<HitLayer<'f>>,
-) {
+/// the point in the root's contents.
+fn collect_hit_layers<'f>(f: &'f BoxFragment, base: (f32, f32), chain: &[Step<'f>], hit: &Hit<'_>, out: &mut Vec<HitLayer<'f>>) {
     use chrominos_style::Position;
+    let offsets = hit.offsets;
     for b in box_children(f) {
-        let mut inner = chain.to_vec();
+        // A fixed box escapes the scrolling and clips around it: what it
+        // holds is found from the viewport's point.
+        let (base, mut inner) = if b.style.position == Position::Fixed { (hit.fixed, Vec::new()) } else { (base, chain.to_vec()) };
+        // A sticky box is drawn moved, and so is what it holds.
+        let stuck = (b.style.position == Position::Sticky).then(|| {
+            let scroller = chain.iter().rev().find_map(|s| match s {
+                Step::Clip(c, _) if c.style.is_scroll_container() => Some(*c),
+                _ => None,
+            });
+            let scroller = scroller.map(|sc| (sc, sc.node.and_then(|n| offsets.get(&n)).copied().unwrap_or((0.0, 0.0))));
+            chrominos_paint::sticky_offset(b, f, scroller, hit.view)
+        });
         if chrominos_paint::is_layer(b) {
             let at = match b.style.position {
-                Position::Fixed => Some(fixed_at),
+                Position::Fixed => Some(hit.fixed),
                 pos => {
                     // Through each clip that applies, in order; an absolute
                     // box escapes clips its containing block is outside of.
                     let abs = pos == Position::Absolute;
-                    chain
-                        .iter()
-                        .filter(|e| !abs || e.1)
-                        .try_fold(base, |p, e| if inside_css_clip(e.0, p.0, p.1) { enter(e.0, p.0, p.1, offsets) } else { None })
+                    let p = chain.iter().try_fold(base, |p, s| match *s {
+                        Step::Clip(c, all) if !abs || all => {
+                            if inside_css_clip(c, p.0, p.1) {
+                                enter(c, p.0, p.1, offsets)
+                            } else {
+                                None
+                            }
+                        }
+                        Step::Clip(..) => Some(p),
+                        Step::Sticky(dx, dy) => Some((p.0 - dx, p.1 - dy)),
+                    });
+                    p.map(|p| stuck.map_or(p, |(dx, dy)| (p.0 - dx, p.1 - dy)))
                 }
             };
             out.push(HitLayer { b, at });
@@ -1833,15 +1875,20 @@ fn collect_hit_layers<'f>(
                 continue;
             }
             if b.style.is_positioned() {
-                for e in &mut inner {
-                    e.1 = true;
+                for s in &mut inner {
+                    if let Step::Clip(_, all) = s {
+                        *all = true;
+                    }
                 }
             }
         }
-        if b.style.clips_overflow() || chrominos_paint::css_clip(b).is_some() {
-            inner.push((b, chrominos_paint::is_layer(b)));
+        if let Some((dx, dy)) = stuck {
+            inner.push(Step::Sticky(dx, dy));
         }
-        collect_hit_layers(b, base, fixed_at, &inner, offsets, out);
+        if b.style.clips_overflow() || chrominos_paint::css_clip(b).is_some() {
+            inner.push(Step::Clip(b, chrominos_paint::is_layer(b)));
+        }
+        collect_hit_layers(b, base, &inner, hit, out);
     }
 }
 
@@ -3347,6 +3394,33 @@ mod tests {
         // b2 at scroll 700: pulled up to 1300 - 20 - 30 = 1250.
         assert_eq!(pixel_at(&p, 700.0, 5, 565), green);
         assert_eq!(pixel_at(&p, 700.0, 5, 585), white, "1250..1280 → viewport 550..580");
+    }
+
+    // FR-LAYOUT-9 (sticky)
+    #[test]
+    fn sticky_boxes_are_hit_and_measured_where_they_are_drawn() {
+        // Chrome 158's answers: on a page scrolled 1000px, a column stuck
+        // at 56px, its link and an absolute box in it are hit there and
+        // measured there; a header stuck in a scrolled fixed container
+        // too. Facebook's left column took clicks for the feed under it.
+        let mut p = page("<!doctype html><body style=\"margin:0\"><div style=\"display:flex\"><div style=\"width:200px\"><div id=s style=\"position:sticky;top:56px;height:300px;background:#eee\"><a id=l href=\"#x\" style=\"display:block;margin-top:20px;height:40px;background:#ccc\">x</a><div id=p style=\"position:absolute;top:100px;left:0;width:50px;height:30px;background:red\"></div></div></div><div id=feed style=\"width:300px;height:4000px;background:#def\"></div></div>\
+            <div id=sc style=\"position:fixed;top:100px;left:600px;width:200px;height:200px;overflow:auto\"><div style=\"height:1000px\"><div id=h style=\"position:sticky;top:0;height:30px;background:#9c9\"></div></div></div>\
+            <script>\
+            scrollTo(0, 1000); document.getElementById('sc').scrollTop = 300;\
+            const r = (i) => Math.round(document.getElementById(i).getBoundingClientRect().top);\
+            const at = (x, y) => (document.elementFromPoint(x, y) || {}).id || 'none';\
+            document.title = [r('s'), r('l'), r('p'), r('h'), at(50, 80), at(20, 170), at(250, 96), at(650, 110), at(650, 140)].join(',');\
+            </script>\
+            ");
+        assert_eq!(p.title(), "56,56,156,100,l,p,feed,h,none");
+        // The window's hit test: the link where it is drawn.
+        p.set_viewport_scroll(0.0, 1000.0);
+        let root = p.layout.root.as_ref().unwrap();
+        let id = |name: &str| by_id(root, p.document(), name).and_then(|f| f.node);
+        let at = |x: f32, y: f32| hit_test(root, x, y, p.viewport_scroll, p.view_size(), &p.scroll_offsets);
+        assert_eq!(at(50.0, 1080.0), id("l"), "the link, stuck at 56..96");
+        assert_eq!(at(20.0, 1170.0), id("p"), "the absolute box in the column");
+        assert_eq!(at(650.0, 1110.0), id("h"), "the header stuck in the fixed container");
     }
 
     // FR-LAYOUT-9 (sticky)

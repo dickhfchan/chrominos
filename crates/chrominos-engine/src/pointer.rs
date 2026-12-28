@@ -162,7 +162,7 @@ impl Page {
 
     /// The element hit at document position `(x, y)`.
     fn hit(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, &self.scroll_offsets))
+        self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, self.view_size(), &self.scroll_offsets))
     }
 
     /// The element hit at `(x, y)`; while the button is down after a

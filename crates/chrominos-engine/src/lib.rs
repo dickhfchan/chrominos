@@ -3397,6 +3397,28 @@ mod tests {
         assert_eq!(pixel_at(&p, 700.0, 5, 585), white, "1250..1280 → viewport 550..580");
     }
 
+    // FR-LAYOUT-16
+    #[test]
+    fn a_fixed_width_is_limited_by_min_and_max_width_when_sizing_the_parent() {
+        // Chrome 158's widths: an item with `width` and `min-width` (or
+        // `max-width`) gives its shrink-to-fit or flex parent the limited
+        // width. Gmail's Compose pill (a 20px ::before with min-width 56px)
+        // was 20px narrower than its label.
+        let p = page("<!doctype html><style>body{margin:0;font:14px Arial}\
+            .z0{display:flex;width:248px}\
+            .L3{display:flex;align-items:center;height:56px;padding:0 24px 0 0;min-width:96px;white-space:nowrap}\
+            .L3:before{content:\"\";display:block;height:20px;width:20px;min-width:56px}\
+            .k{display:inline-flex}.k>i{display:block;width:10px;min-width:40px;height:10px}\
+            .m{display:inline-block}.m>i{display:block;width:10px;min-width:70px;height:10px}\
+            .n{display:inline-block}.n>i{display:block;width:100px;max-width:30px;height:10px}\
+            .g{display:inline-grid}.g>i{display:block;width:10px;min-width:40px;height:10px}</style>\
+            <div class=z0><div class=L3 id=c>Compose</div></div><div><span class=k id=k><i></i>ab</span></div>\
+            <div><span class=m id=m><i></i></span></div><div><span class=n id=n><i></i></span></div><div><span class=g id=g><i></i></span></div>\
+            <script>const w = (i) => Math.round(document.getElementById(i).getBoundingClientRect().width);\
+            document.title = [w('c'), w('k'), w('m'), w('n'), w('g')].join(',');</script>");
+        assert_eq!(p.title(), "140,56,70,30,40");
+    }
+
     // FR-LAYOUT-9 (sticky)
     #[test]
     fn sticky_boxes_are_hit_and_measured_where_they_are_drawn() {

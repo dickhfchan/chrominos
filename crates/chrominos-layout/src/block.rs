@@ -1016,13 +1016,17 @@ fn contribution_uncompressed(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f3
     let pad = |i: usize| s.padding[i].resolve(0.0);
     let bp = s.border_width[1] + s.border_width[3] + pad(1) + pad(3);
     let mbp = fixed(s.margin[1]) + fixed(s.margin[3]) + bp;
-    if let LengthPercentageAuto::Px(w) = s.width {
-        let w = to_content_size(s, Some(w), bp).unwrap_or(w);
-        return (w + mbp, w + mbp);
-    }
-    let (mut min, mut max) = content_sizes(ctx, b);
     // In content-box terms: with `box-sizing: border-box` the limits
-    // include the border and padding added below.
+    // include the border and padding added below. A fixed `width` is
+    // limited by them too (CSS 2 §10.4: `max-width`, then `min-width`),
+    // as Chrome sizes `width: 20px; min-width: 56px` to 56px.
+    let (mut min, mut max) = match s.width {
+        LengthPercentageAuto::Px(w) => {
+            let w = to_content_size(s, Some(w), bp).unwrap_or(w);
+            (w, w)
+        }
+        _ => content_sizes(ctx, b),
+    };
     if let LengthPercentageAuto::Px(m) = s.max_width {
         let m = to_content_size(s, Some(m), bp).unwrap_or(m);
         min = min.min(m);

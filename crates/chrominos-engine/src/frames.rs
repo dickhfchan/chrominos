@@ -253,9 +253,10 @@ impl Page {
     }
 
     /// Sends a key to the focused frame, if any.
-    pub(crate) fn edit_frame(&mut self, key: crate::EditKey) -> Option<PageAction> {
+    pub(crate) fn edit_frame(&mut self, key: crate::EditKey, shift: bool) -> Option<PageAction> {
         let node = self.focused_frame?;
-        let action = self.frame_page(node)?.edit(key);
+        let page = self.frame_page(node)?;
+        let action = if shift { page.edit_extending(key) } else { page.edit(key) };
         Some(self.frame_action(node, action))
     }
 
@@ -282,6 +283,15 @@ impl Page {
             FrameState::Ready(p) => p.focused_control().is_some(),
             _ => false,
         })
+    }
+
+    /// Whether the focused frame's keys go to a rich-text editor; `None`
+    /// without a focused frame.
+    pub(crate) fn frame_in_rich_text(&self) -> Option<bool> {
+        match &self.frames.get(&self.focused_frame?)?.state {
+            FrameState::Ready(p) => Some(p.in_rich_text()),
+            _ => None,
+        }
     }
 
     /// Whether document point `(x, y)` is over a text control in a frame.

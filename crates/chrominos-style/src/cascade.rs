@@ -616,11 +616,6 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     };
     let Some(root) = doc.document_element() else { return map };
     let shadows = doc.has_shadow_trees();
-    // Styles are reused only where every dependency is fingerprinted: not
-    // across shadow trees.
-    if shadows && let Some(c) = cache.take() {
-        *c = StyleCache::default();
-    }
     // Sheets added or removed since the last pass, and custom element
     // names defined (or not) since: the styles they can change are
     // recomputed, the others kept.
@@ -708,6 +703,13 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     let mut stack: Vec<Item> = vec![root_item];
     while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, containers }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
+        // The flat-tree children, with their tree and slot.
+        let own_shadow = if shadows { doc.shadow_root(node) } else { None };
+        // Styles are kept only where every dependency is fingerprinted: in
+        // the document's own tree. Elements in shadow trees, shadow hosts
+        // and slotted elements are computed in every pass, and so is all
+        // below them (they are never `clean`).
+        let keeps = tree == doc.root() && slot.is_none() && own_shadow.is_none();
         // What the last pass kept for this element, and whether it holds.
         let animated = ctx.animated_visibility.and_then(|a| a.get(&node)).copied();
         let own = if cache.is_some() {
@@ -721,7 +723,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         } else {
             None
         };
-        let kept = cache.as_deref_mut().and_then(|c| c.entries[node.index()].take()).filter(|e| e.pass == last_pass && last_pass > 0);
+        let kept = cache.as_deref_mut().and_then(|c| c.entries[node.index()].take()).filter(|e| keeps && e.pass == last_pass && last_pass > 0);
         // A new place among the siblings is the element's own affair
         // unless some selector reads an ancestor's place.
         let same_place = kept.as_ref().is_some_and(|e| e.place == place);
@@ -760,8 +762,6 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 !changed_candidates.iter().any(|&i| changed_rules[i as usize].1.selectors.iter().any(|s| s.matches(dom_el)))
             });
         let features = features.as_ref();
-        // The flat-tree children, with their tree and slot.
-        let own_shadow = if shadows { doc.shadow_root(node) } else { None };
         let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool| {
             let push = |stack: &mut Vec<Item>, kids: Vec<NodeId>, tree: NodeId, slot: Option<NodeId>| {
                 let at = features.map(|f| places(doc, node, &kids, f, &indices));
@@ -838,7 +838,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             let mut matched = Vec::new();
             let matched_ref = &mut matched;
             scope.index.candidates(el, candidates);
-            collect_matches(&scope.rules, candidates, &scope.index.offsets, dom_el, pseudo, true, None, Some(&under), matched_ref, holds);
+            collect_matches(&scope.rules, candidates, &scope.index, dom_el, pseudo, true, None, Some(&under), matched_ref, holds);
             if let Some(r) = own_shadow {
                 let inner = &scopes[scope_for(r)];
                 inner.index.candidates(el, candidates);
@@ -846,7 +846,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 collect_matches(
                     &inner.rules,
                     candidates,
-                    &inner.index.offsets,
+                    &inner.index,
                     DomElement::featureless_host(doc, node),
                     pseudo,
                     false,
@@ -867,7 +867,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 collect_matches(
                     &inner.rules,
                     candidates,
-                    &inner.index.offsets,
+                    &inner.index,
                     DomElement::new(doc, s).indexed(&indices),
                     Some(PseudoElement::Slotted),
                     false,
@@ -957,7 +957,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 map.undisplayed.insert(node, Arc::clone(&style));
                 children(&mut stack, &mut host_tree, &style, true);
             }
-            if let Some(c) = cache.as_deref_mut() {
+            if let Some(c) = cache.as_deref_mut().filter(|_| keeps) {
                 c.entries[node.index()] = Some(Box::new(CacheEntry {
                     pass: last_pass + 1,
                     own,
@@ -1030,7 +1030,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             }
         }
         children(&mut stack, &mut host_tree, &style, false);
-        if let Some(c) = cache.as_deref_mut() {
+        if let Some(c) = cache.as_deref_mut().filter(|_| keeps) {
             c.entries[node.index()] = Some(Box::new(entry));
             c.computed += 1;
         }
@@ -1388,8 +1388,12 @@ fn resolve_counters(doc: &Document, map: &mut StyleMap) {
 struct RuleIndex {
     ids: HashMap<String, Vec<u32>>,
     classes: HashMap<String, Vec<u32>>,
+    attrs: HashMap<String, Vec<u32>>,
     types: HashMap<String, Vec<u32>>,
     universal: Vec<u32>,
+    /// Whether each rule has a selector for elements themselves, and one
+    /// for pseudo-elements: most have none of the kind asked for.
+    kinds: Vec<[bool; 2]>,
     /// Each rule's first declaration's position in cascade order.
     offsets: Vec<usize>,
     /// Declarations in all rules.
@@ -1402,12 +1406,16 @@ impl RuleIndex {
         let mut ix = Self {
             ids: HashMap::new(),
             classes: HashMap::new(),
+            attrs: HashMap::new(),
             types: HashMap::new(),
             universal: Vec::new(),
+            kinds: Vec::with_capacity(rules.len()),
             offsets: Vec::with_capacity(rules.len()),
             total: 0,
         };
         for (i, (_, rule, _)) in rules.iter().enumerate() {
+            let pseudo = |want: bool| rule.selectors.iter().any(|s| s.pseudo_element.is_some() == want);
+            ix.kinds.push([pseudo(false), pseudo(true)]);
             ix.offsets.push(ix.total);
             ix.total += rule.declarations.len();
             #[allow(clippy::cast_possible_truncation)]
@@ -1416,6 +1424,7 @@ impl RuleIndex {
                 let bucket = match sel.bucket_key() {
                     BucketKey::Id(k) => ix.ids.entry(k.to_ascii_lowercase()).or_default(),
                     BucketKey::Class(k) => ix.classes.entry(k.to_ascii_lowercase()).or_default(),
+                    BucketKey::Attribute(k) => ix.attrs.entry(k.to_ascii_lowercase()).or_default(),
                     BucketKey::Type(k) => ix.types.entry(k.to_ascii_lowercase()).or_default(),
                     BucketKey::Universal => &mut ix.universal,
                 };
@@ -1450,6 +1459,11 @@ impl RuleIndex {
                 if let Some(v) = self.classes.get(lower(c).as_ref()) {
                     out.extend_from_slice(v);
                 }
+            }
+        }
+        for a in &el.attributes {
+            if let Some(v) = self.attrs.get(lower(&a.name).as_ref()) {
+                out.extend_from_slice(v);
             }
         }
         out.sort_unstable();
@@ -1497,7 +1511,7 @@ fn ancestor_filter(
 fn collect_matches<'a>(
     rules: &[(Origin, &'a chrominos_css::StyleRule, u32)],
     candidates: &[u32],
-    offsets: &[usize],
+    index: &RuleIndex,
     el: DomElement<'_>,
     pseudo: Option<PseudoElement>,
     outer: bool,
@@ -1507,8 +1521,11 @@ fn collect_matches<'a>(
     containers_hold: &dyn Fn(&chrominos_css::StyleRule) -> bool,
 ) {
     for &i in candidates {
+        if !index.kinds[i as usize][usize::from(pseudo.is_some())] {
+            continue;
+        }
         let (origin, rule, layer) = &rules[i as usize];
-        let mut order = offsets[i as usize];
+        let mut order = index.offsets[i as usize];
         let order = &mut order;
         let best = rule
             .selectors
@@ -3356,7 +3373,11 @@ mod tests {
             (4, PLAIN, false),
             (5, with_containers.as_str(), true),
             (6, plain_with_containers.as_str(), false),
+            // With shadow trees, attached as it goes.
+            (7, WITH_SIBLINGS, true),
+            (8, plain_with_containers.as_str(), false),
         ] {
+            let mut hosts = 0;
             let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut rnd = |n: usize| {
                 state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -3468,6 +3489,19 @@ mod tests {
                         None => doc.append_text(n, "t"),
                     },
                 }
+                if seed >= 7 && hosts < 8 && doc.shadow_root(n).is_none() && rnd(12) == 0 {
+                    hosts += 1;
+                    let root = doc.attach_shadow(n, "open");
+                    let style = doc.create_element("style", Vec::new());
+                    doc.append_text(style, ":host { color: teal } :host(.a) { font-size: 21px } ::slotted(.b) { margin-top: 19px } .a { padding-top: 23px }");
+                    doc.append_child(root, style);
+                    let inner = doc.create_element("div", vec![chrominos_dom::Attribute::new("class", "a big")]);
+                    doc.append_child(root, inner);
+                    if hosts % 3 != 0 {
+                        let slot = doc.create_element("slot", Vec::new());
+                        doc.append_child(inner, slot);
+                    }
+                }
                 let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed, container_sizes: Some(&sizes), animated_visibility: None };
                 let full = compute_styles(&doc, &ctx);
                 let cached = compute_styles_cached(&doc, &ctx, &mut cache);
@@ -3484,6 +3518,58 @@ mod tests {
             assert_eq!(cache.computed, 0, "seed {seed}");
             assert!(reused > computed, "seed {seed}: reused {reused}, computed {computed}");
         }
+    }
+
+    /// What a pass knows of the names below each element settles most
+    /// `:has()`s without a walk, and never otherwise than a walk would.
+    #[test]
+    fn has_filters_change_no_answer() {
+        let css = ".a:has(.b) {} :has(> [data-x='2']) {} :has([DATA-Y=\"Up\"]) {} :has([data-y=up i]) {} :has([title~=w]) {} :has(#one) {} :has(#Two) {}
+            :has(:focus) {} :has(:hover) {} div:has(p:focus-visible, .c) {} :has(+ .c) {} :has(~ [title='v w'] span) {} :has(:not(.a)) {}
+            :has([style='color: red']) {} :has([class=b]) {} :has([id=one]) {} :has([title='']) {} :has(:is(ul, .d) [data-x]) {} :has([data-long='0123456789012345678901234567890123456789']) {}
+            :has(:focus-within) {} :has(:target) {} :has(> :nth-child(2)) {} :has(viewBox) {} :has([viewbox]) {}";
+        let sheet = Stylesheet::parse(css);
+        let rules: Vec<_> = sheet.style_rules(&|_| true).collect();
+        assert_eq!(rules.len(), 24);
+        let attrs = [
+            ("class", "a"), ("class", "b"), ("class", "c a"), ("class", "B d"), ("id", "one"), ("id", "Two"), ("data-x", "2"), ("data-x", "3"),
+            ("data-y", "Up"), ("data-y", "up"), ("title", "v w"), ("title", ""), ("style", "color: red"), ("viewBox", "0 0 1 1"),
+            ("data-long", "0123456789012345678901234567890123456789"),
+        ];
+        let mut state = 7u64;
+        let mut rnd = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from((state >> 33) % (n as u64)).unwrap()
+        };
+        let mut held = vec![0; rules.len()];
+        for _ in 0..300 {
+            let mut doc = Document::new();
+            let html = doc.create_element("html", Vec::new());
+            doc.append_child(doc.root(), html);
+            let mut nodes = vec![html];
+            for _ in 0..rnd(14) + 2 {
+                let (name, value) = attrs[rnd(attrs.len())];
+                let el = doc.create_element(["div", "p", "span", "ul"][rnd(4)], vec![chrominos_dom::Attribute::new(name, value)]);
+                let parent = nodes[rnd(nodes.len())];
+                doc.append_child(parent, el);
+                nodes.push(el);
+            }
+            doc.interaction.focus = Some(nodes[rnd(nodes.len())]);
+            doc.interaction.hover = Some(nodes[rnd(nodes.len())]);
+            doc.interaction.target = Some(nodes[rnd(nodes.len())]);
+            let indices = crate::SiblingIndices::default();
+            for &n in &nodes {
+                for (i, r) in rules.iter().enumerate() {
+                    let walked = r.selectors.iter().any(|s| s.matches(DomElement::new(&doc, n)));
+                    let filtered = r.selectors.iter().any(|s| s.matches(DomElement::new(&doc, n).indexed(&indices)));
+                    assert_eq!(walked, filtered, "{:?}", r.selectors);
+                    held[i] += usize::from(walked);
+                }
+            }
+        }
+        // Each is seen to hold, but for the two that name a tag and an
+        // attribute nothing has under that name.
+        assert_eq!(held.iter().enumerate().filter(|(_, n)| **n == 0).map(|(i, _)| i).collect::<Vec<_>>(), [22, 23]);
     }
 
     /// Sheets added, removed, replaced and reordered, and custom elements

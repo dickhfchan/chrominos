@@ -103,6 +103,9 @@ pub struct TextFragment {
     pub decoration_width: f32,
     /// The source text (for debugging, find-in-page and accessibility).
     pub text: String,
+    /// The DOM text node this is part of; none for generated content,
+    /// markers and ellipses. Its fragments are in text order.
+    pub node: Option<NodeId>,
 }
 
 /// A geometric list marker (`disc`, `circle`, `square`).

@@ -27,6 +27,7 @@ use crate::float::{ExclusionSpace, FloatSide};
 use crate::fragment::{BoxFragment, BoxKind, Fragment, Rect, TextFragment};
 use crate::positioned::{self, OofCandidate};
 use chrominos_css::properties::TextAlign;
+use chrominos_dom::NodeId;
 use chrominos_style::{ComputedStyle, OverflowWrap, VerticalAlign};
 use chrominos_text::{Font, FontMetrics, ShapedRun};
 use std::sync::Arc;
@@ -69,6 +70,8 @@ enum PieceKind<'b> {
         run: Arc<ShapedRun>,
         font: Font,
         metrics: FontMetrics,
+        /// The DOM text node.
+        node: Option<NodeId>,
     },
     Open(&'b LayoutBox),
     Close(&'b LayoutBox),
@@ -120,6 +123,8 @@ struct PieceBuilder<'c, 'b> {
     prev_space: bool,
     /// Available width (layout mode) or `None` (intrinsic mode).
     avail: Option<f32>,
+    /// The DOM text node whose text is being collected.
+    node: Option<NodeId>,
     /// The containing block's height, when definite: atomic inlines
     /// resolve percentage heights against it.
     cb_height: Option<f32>,
@@ -151,7 +156,10 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         let cbw = self.avail.unwrap_or(0.0);
         for child in children {
             match &child.kind {
-                LayoutBoxKind::Text(t) => self.text(t, &child.style),
+                LayoutBoxKind::Text(t) => {
+                    self.node = child.node;
+                    self.text(t, &child.style);
+                }
                 LayoutBoxKind::LineBreak => {
                     self.push(Piece {
                         kind: PieceKind::ForcedBreak,
@@ -286,7 +294,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
             0.0
         };
         let trailing = if trailing_space { (trailing + ws + ls).max(0.0) } else { trailing };
-        Piece { width: run.width, kind: PieceKind::Text { text, run, font, metrics }, style: Arc::clone(style), trailing, break_after }
+        Piece { width: run.width, kind: PieceKind::Text { text, run, font, metrics, node: self.node }, style: Arc::clone(style), trailing, break_after }
     }
 
     /// The kerning a font applies between `a` and `b` when they are shaped
@@ -700,6 +708,7 @@ pub(crate) fn layout<'b>(
         floats: Vec::new(),
         prev_space: true,
         avail: Some(avail),
+        node: None,
         cb_height,
         enclosing: vec![container.white_space.wraps()],
         gap_wraps: false,
@@ -920,7 +929,7 @@ pub(crate) fn layout<'b>(
             .collect();
         for (i, p) in line.iter().enumerate() {
             match &p.kind {
-                PieceKind::Text { text, run, font, metrics } => {
+                PieceKind::Text { text, run, font, metrics, node } => {
                     let is_last = Some(i) == last_text;
                     text_frags.push(Fragment::Text(TextFragment {
                         style: Arc::clone(&p.style),
@@ -930,6 +939,7 @@ pub(crate) fn layout<'b>(
                         run: Arc::clone(run),
                         decoration_width: p.width + if is_last { 0.0 } else { p.trailing },
                         text: text.clone(),
+                        node: *node,
                     }));
                     // The space after the line's last word is dropped
                     // (CSS Text 3 §4.1.2): the inline boxes around it
@@ -1048,6 +1058,7 @@ pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox], contain
         floats: Vec::new(),
         prev_space: true,
         avail: None,
+        node: None,
         cb_height: None,
         enclosing: vec![container.white_space.wraps()],
         gap_wraps: false,

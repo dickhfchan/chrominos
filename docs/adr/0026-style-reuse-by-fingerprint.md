@@ -59,8 +59,11 @@ An element's style is reused when all of these are as in the last pass:
 The whole cache is dropped when what every style depends on changes: the
 stylesheets (by identity), the viewport, quirks mode, the defined custom
 elements or the open popovers. A change of the root's font size makes
-every element stale (`rem`). Documents with shadow trees are styled in
-full, as before: slots are not fingerprinted.
+every element stale (`rem`). In a document with
+shadow trees only the document's own tree is reused: hosts, slotted
+elements, shadow trees and all below them are styled in every pass, since
+slots are not fingerprinted (claude.ai has one small shadow tree, and
+styling all of its page for it made each key typed cost 460 ms a layout).
 
 With `@container` rules an entry also holds a print of the element's query
 container ancestors and their sizes, and its own size if it is a container:

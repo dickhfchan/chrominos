@@ -35,7 +35,7 @@ pub trait Element: Copy {
     fn is_same(&self, other: &Self) -> bool;
     /// Whether the elements below this one (with `beside`: below its
     /// parent) can have, between them, all that `needs` names (see
-    /// [`AncestorFilter`]): `false` only when they cannot.
+    /// [`NamesBelow`]): `false` only when they cannot.
     fn may_contain(&self, _needs: &NamedParts, _beside: bool) -> bool {
         true
     }
@@ -330,11 +330,91 @@ pub struct Selector {
     named: NamedParts,
 }
 
-/// The types, ids, classes and attributes a relative selector of a
-/// `:has()` names: all are on elements between the one it is tested on
+/// The types, ids, classes, attributes and states a relative selector of
+/// a `:has()` names: all are on elements between the one it is tested on
 /// and the one it finds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NamedParts(Vec<u32>);
+
+/// A Bloom filter of what [`NamedParts`] can name, for all the elements
+/// below one: larger than an [`AncestorFilter`], for whole subtrees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamesBelow([u64; 64]);
+
+impl Default for NamesBelow {
+    fn default() -> Self {
+        Self([0; 64])
+    }
+}
+
+impl NamesBelow {
+    fn bits(h: u32) -> [(usize, u64); 2] {
+        [((h & 63) as usize, 1 << ((h >> 6) & 63)), (((h >> 12) & 63) as usize, 1 << ((h >> 18) & 63))]
+    }
+
+    fn insert(&mut self, h: u32) {
+        for (word, bit) in Self::bits(h) {
+            self.0[word] |= bit;
+        }
+    }
+
+    /// Adds an element: its tag name and the [`state`] bits that hold.
+    pub fn add(&mut self, local_name: &str, state: u8) {
+        self.insert(AncestorFilter::hash(1, local_name));
+        for bit in (0..8).map(|i| 1 << i).filter(|b| state & b != 0) {
+            self.insert(Self::state_hash(bit));
+        }
+    }
+
+    /// Adds one of its attributes.
+    pub fn add_attr(&mut self, name: &str, value: &str) {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.insert(AncestorFilter::hash(4, &name.to_ascii_lowercase()));
+        } else {
+            self.insert(AncestorFilter::hash(4, name));
+        }
+        // As written, and lower-cased for quirks mode.
+        let mut both = |kind: u8, v: &str| {
+            self.insert(AncestorFilter::hash(kind, v));
+            if v.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.insert(AncestorFilter::hash(kind, &v.to_ascii_lowercase()));
+            }
+        };
+        match name {
+            "id" => both(2, value),
+            "class" => value.split_ascii_whitespace().for_each(|c| both(3, c)),
+            _ => {
+                if let Some(h) = Self::value_hash(name, value) {
+                    self.insert(h);
+                }
+            }
+        }
+    }
+
+    /// Of an attribute with its whole value, but for those that are long
+    /// or that other parts stand for.
+    fn value_hash(name: &str, value: &str) -> Option<u32> {
+        (value.len() <= 32 && !matches!(name, "id" | "class" | "style"))
+            .then(|| AncestorFilter::hash(6, name).rotate_left(5) ^ AncestorFilter::hash(7, value))
+    }
+
+    fn state_hash(bit: u8) -> u32 {
+        AncestorFilter::hash(5, ["0", "1", "2", "3", "4", "5", "6", "7"][bit.trailing_zeros() as usize & 7])
+    }
+
+    /// Adds all that `other` has.
+    pub fn merge(&mut self, other: &Self) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a |= b;
+        }
+    }
+
+    /// Whether all of `needs` can be in the filter.
+    #[must_use]
+    pub fn may_have_all(&self, needs: &NamedParts) -> bool {
+        needs.0.iter().all(|&h| Self::bits(h).iter().all(|&(word, bit)| self.0[word] & bit != 0))
+    }
+}
 
 /// A Bloom filter of the tag names, ids and classes of an element's
 /// ancestors (Blink's `SelectorFilter`): most selectors with a descendant
@@ -364,28 +444,6 @@ impl AncestorFilter {
 
     fn may_have(&self, h: u32) -> bool {
         Self::bits(h).iter().all(|&(word, bit)| self.0[word] & bit != 0)
-    }
-
-    /// Adds an attribute's name.
-    pub fn add_attr(&mut self, name: &str) {
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.insert(Self::hash(4, &name.to_ascii_lowercase()));
-        } else {
-            self.insert(Self::hash(4, name));
-        }
-    }
-
-    /// Adds all that `other` has.
-    pub fn merge(&mut self, other: &Self) {
-        for (a, b) in self.0.iter_mut().zip(other.0) {
-            *a |= b;
-        }
-    }
-
-    /// Whether all of `needs` can be in the filter.
-    #[must_use]
-    pub fn may_have_all(&self, needs: &NamedParts) -> bool {
-        needs.0.iter().all(|&h| self.may_have(h))
     }
 
     /// Adds an ancestor: its tag name, id and classes, as they are written.
@@ -483,8 +541,6 @@ pub struct HasFeatures {
 
 impl HasFeatures {
     fn add(&mut self, list: &Arc<Vec<Selector>>, for_others: bool, compounds: &[&[SimpleSelector]]) {
-        let i = self.tests.len();
-        self.tests.push((Arc::clone(list), for_others));
         let key = |want: fn(&SimpleSelector) -> Option<&String>| compounds.iter().flat_map(|c| c.iter()).find_map(want);
         let at = if let Some(id) = key(|s| if let SimpleSelector::Id(v) = s { Some(v) } else { None }) {
             self.ids.entry(id.clone()).or_default()
@@ -497,7 +553,12 @@ impl HasFeatures {
         } else {
             &mut self.any
         };
-        at.push(i);
+        // Sheets repeat the same argument on the same class many times.
+        if at.iter().any(|&i| self.tests[i].1 == for_others && self.tests[i].0 == *list) {
+            return;
+        }
+        at.push(self.tests.len());
+        self.tests.push((Arc::clone(list), for_others));
     }
 
     /// Whether no `:has()` is tested.
@@ -774,14 +835,16 @@ fn ancestor_hashes(parts: &[(Combinator, Vec<SimpleSelector>)]) -> Vec<u32> {
 }
 
 /// Where a selector's rule is filed for fast lookup: the subject
-/// compound's id, else a class, else its type (all lower-cased), else
-/// nowhere in particular (Blink's `RuleSet` buckets).
+/// compound's id, else a class, else an attribute's name, else its type
+/// (all lower-cased), else nowhere in particular (Blink's `RuleSet` buckets).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BucketKey<'a> {
     /// `#id` on the subject.
     Id(&'a str),
     /// `.class` on the subject.
     Class(&'a str),
+    /// `[name…]` on the subject.
+    Attribute(&'a str),
     /// A type selector on the subject.
     Type(&'a str),
     /// Anything else: tested against every element.
@@ -790,7 +853,7 @@ pub enum BucketKey<'a> {
 
 impl Selector {
     /// The bucket this selector's rule goes in; an element can only match
-    /// it if it has that id, class or type.
+    /// it if it has that id, class, attribute or type.
     #[must_use]
     pub fn bucket_key(&self) -> BucketKey<'_> {
         let Some((_, subject)) = self.parts.first() else { return BucketKey::Universal };
@@ -799,6 +862,7 @@ impl Selector {
             match s {
                 SimpleSelector::Id(id) => return BucketKey::Id(id),
                 SimpleSelector::Class(c) if !matches!(key, BucketKey::Class(_)) => key = BucketKey::Class(c),
+                SimpleSelector::Attribute { name, .. } if matches!(key, BucketKey::Universal | BucketKey::Type(_)) => key = BucketKey::Attribute(name),
                 SimpleSelector::Type(t) if key == BucketKey::Universal => key = BucketKey::Type(t),
                 _ => {}
             }
@@ -905,6 +969,11 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
 /// Whether `el` has an element that one of `list`, the relative selectors
 /// of a `:has()`, finds from it (Selectors 4 §4.5).
 fn has_matches<E: Element>(list: &Arc<Vec<Selector>>, el: E) -> bool {
+    // Most are settled by what is below the element at all.
+    let beside = |s: &Selector| matches!(s.parts.last(), Some((Combinator::NextSibling | Combinator::SubsequentSibling, _)));
+    if !list.iter().any(|s| el.may_contain(&s.named, beside(s))) {
+        return false;
+    }
     let name = Arc::as_ptr(list) as usize;
     if let Some(known) = el.known_has(name) {
         return known;
@@ -918,7 +987,7 @@ fn has_matches<E: Element>(list: &Arc<Vec<Selector>>, el: E) -> bool {
             u32::try_from(steps.iter().filter(|(c, _)| *c == Combinator::Child).count()).unwrap_or(u32::MAX)
         };
         let leading = steps.last().map(|(c, _)| *c);
-        if !el.may_contain(&s.named, matches!(leading, Some(Combinator::NextSibling | Combinator::SubsequentSibling))) {
+        if !el.may_contain(&s.named, beside(s)) {
             return false;
         }
         match leading {
@@ -981,19 +1050,16 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E, anchor: Option<E>) -> boo
         SimpleSelector::Class(c) => el.has_class(c),
         SimpleSelector::Attribute { name, op, value, case_insensitive } => {
             let Some(actual) = el.attr(name) else { return false };
-            let (actual, value) = if *case_insensitive {
-                (actual.to_ascii_lowercase(), value.to_ascii_lowercase())
-            } else {
-                (actual.to_owned(), value.clone())
-            };
+            let lowered = case_insensitive.then(|| (actual.to_ascii_lowercase(), value.to_ascii_lowercase()));
+            let (actual, value) = lowered.as_ref().map_or((actual, value.as_str()), |(a, v)| (a, v));
             match op {
                 AttrOp::Exists => true,
                 AttrOp::Equals => actual == value,
                 AttrOp::Includes => actual.split_ascii_whitespace().any(|w| w == value),
-                AttrOp::DashMatch => actual == value || actual.starts_with(&format!("{value}-")),
-                AttrOp::Prefix => !value.is_empty() && actual.starts_with(&value),
-                AttrOp::Suffix => !value.is_empty() && actual.ends_with(&value),
-                AttrOp::Substring => !value.is_empty() && actual.contains(&value),
+                AttrOp::DashMatch => actual.strip_prefix(value).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+                AttrOp::Prefix => !value.is_empty() && actual.starts_with(value),
+                AttrOp::Suffix => !value.is_empty() && actual.ends_with(value),
+                AttrOp::Substring => !value.is_empty() && actual.contains(value),
             }
         }
         SimpleSelector::PseudoClass(pc) => match pc {
@@ -1102,11 +1168,15 @@ fn parse_relative_list(tokens: &[Token]) -> Option<Vec<Selector>> {
             };
             let mut s = parse_selector(rest).filter(|s| s.pseudo_element.is_none() && !nests(s))?;
             for part in s.parts.iter().flat_map(|(_, c)| c) {
+                if let SimpleSelector::Attribute { name, op: AttrOp::Equals, value, case_insensitive: false } = part {
+                    s.named.0.extend(NamesBelow::value_hash(name, value));
+                }
                 s.named.0.push(match part {
                     SimpleSelector::Type(t) => AncestorFilter::hash(1, t),
                     SimpleSelector::Id(id) => AncestorFilter::hash(2, id),
                     SimpleSelector::Class(c) => AncestorFilter::hash(3, c),
                     SimpleSelector::Attribute { name, .. } => AncestorFilter::hash(4, name),
+                    SimpleSelector::PseudoClass(PseudoClass::State(bit)) if bit.is_power_of_two() => NamesBelow::state_hash(*bit),
                     _ => continue,
                 });
             }

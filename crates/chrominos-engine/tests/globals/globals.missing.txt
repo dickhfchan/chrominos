@@ -208,7 +208,7 @@ SVGTextPositioningElement.prototype: dx dy rotate x y
 SVGUseElement.prototype: height href width x y
 SVGViewElement: SVG_ZOOMANDPAN_DISABLE SVG_ZOOMANDPAN_MAGNIFY SVG_ZOOMANDPAN_UNKNOWN
 SVGViewElement.prototype: SVG_ZOOMANDPAN_DISABLE SVG_ZOOMANDPAN_MAGNIFY SVG_ZOOMANDPAN_UNKNOWN preserveAspectRatio viewBox zoomAndPan
-Selection.prototype: baseNode baseOffset deleteFromDocument direction extentNode extentOffset getComposedRanges modify
+Selection.prototype: baseNode baseOffset direction extentNode extentOffset getComposedRanges modify
 ShadowRoot.prototype: appendHTML appendHTMLUnsafe customElementRegistry fullscreenElement:ge prependHTML prependHTMLUnsafe referenceTarget streamAppendHTML streamAppendHTMLUnsafe streamHTML streamHTMLUnsafe streamPrependHTML streamPrependHTMLUnsafe
 SourceBuffer.prototype: onabort onerror onupdate onupdateend onupdatestart +__check +__run
 SourceBufferList.prototype: onaddsourcebuffer onremovesourcebuffer

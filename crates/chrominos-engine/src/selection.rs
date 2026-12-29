@@ -121,7 +121,7 @@ impl Page {
     pub(crate) fn selection_press(&mut self, x: f32, y: f32, target: Option<chrominos_dom::NodeId>) -> bool {
         let had = self.selection.is_some_and(|s| s.anchor != s.focus);
         self.selecting = false;
-        let editable = target.is_some_and(|t| self.is_text_control_node(t));
+        let editable = target.is_some_and(|t| self.is_text_control_node(t) || self.is_editable_node(t));
         let link = self.link_at(x, y).is_some();
         if editable || (link && self.click_count < 2) {
             self.selection = None;
@@ -197,6 +197,9 @@ impl Page {
             self.repaint();
             return PageAction::Repaint;
         }
+        if self.in_rich_text() {
+            return self.edit(crate::EditKey::Command('a'));
+        }
         let Some(root) = self.layout.root.as_ref() else { return PageAction::Ignored };
         let n = flatten(root, &self.document).len();
         self.selection = Some(Selection { anchor: 0, focus: n });
@@ -215,6 +218,9 @@ impl Page {
             // A password field's value is not copied.
             let password = self.document.node(node).as_element().is_some_and(|e| e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password")));
             return (!password && !text.is_empty()).then_some(text);
+        }
+        if self.focus.is_none() && self.editing_host().is_some() {
+            return self.rich_selected_text();
         }
         let (lo, hi) = self.selection?.range();
         if lo == hi {

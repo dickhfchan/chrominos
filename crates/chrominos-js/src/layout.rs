@@ -58,6 +58,22 @@ pub trait PageLayout {
     /// The topmost element at document position `(x, y)` that takes
     /// pointer events (`document.elementFromPoint`).
     fn element_at(&self, x: f32, y: f32) -> Option<NodeId>;
+    /// The rectangles of characters `start..end` (UTF-16 offsets) of text
+    /// node `node`, one per line or run, relative to the viewport
+    /// (`Range.getClientRects()`).
+    fn text_rects(&self, _doc: &Document, _node: NodeId, _start: usize, _end: usize) -> Vec<[f32; 4]> {
+        Vec::new()
+    }
+    /// The caret at a boundary point, relative to the viewport, without a
+    /// width.
+    fn caret_rect(&self, _doc: &Document, _node: NodeId, _offset: usize) -> Option<[f32; 4]> {
+        None
+    }
+    /// The boundary point inside `scope` nearest to viewport position
+    /// `(x, y)`: in text, or in an empty block.
+    fn caret_at(&self, _doc: &Document, _scope: NodeId, _x: f32, _y: f32) -> Option<(NodeId, usize)> {
+        None
+    }
     /// The document's scrollable size (`documentElement.scrollWidth` /
     /// `scrollHeight`).
     fn document_size(&self) -> (f32, f32);

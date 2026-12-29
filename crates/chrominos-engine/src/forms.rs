@@ -43,8 +43,21 @@ pub enum EditKey {
     Home,
     /// Move the caret to the end.
     End,
+    /// Move the caret a line up (in a form control: to the start).
+    Up,
+    /// Move the caret a line down (in a form control: to the end).
+    Down,
     /// Submit the form (a text field) or insert a line break (a textarea).
     Enter,
+    /// Text from the clipboard, to insert at the caret.
+    Paste(String),
+    /// Escape, for a rich-text editor.
+    Escape,
+    /// Tab, for a rich-text editor.
+    Tab,
+    /// A letter with the command key held (undo, bold), for a rich-text
+    /// editor.
+    Command(char),
 }
 
 /// What the embedder should do after an input event.
@@ -174,7 +187,7 @@ impl Page {
         if self.frame_has_text_focus() {
             return self.focused_frame; // typing goes to the frame
         }
-        self.focus.map(|f| f.node)
+        self.focus.map(|f| f.node).or_else(|| self.editing_host())
     }
 
     /// Removes the focus. Returns whether a control had it.
@@ -196,7 +209,7 @@ impl Page {
     /// and extend the field's selection from where it was.
     pub fn edit_extending(&mut self, key: EditKey) -> PageAction {
         if let Some(f) = self.focus
-            && matches!(key, EditKey::Left | EditKey::Right | EditKey::Home | EditKey::End)
+            && matches!(key, EditKey::Left | EditKey::Right | EditKey::Home | EditKey::End | EditKey::Up | EditKey::Down)
         {
             if self.field_anchor.is_none_or(|(n, _)| n != f.node) {
                 self.field_anchor = Some((f.node, f.caret));
@@ -205,6 +218,13 @@ impl Page {
             let action = self.edit(key);
             self.extending = false;
             return action;
+        }
+        self.settle_scripts();
+        if let Some(action) = self.edit_frame(key.clone(), true) {
+            return action;
+        }
+        if self.in_rich_text() {
+            return self.edit_rich(key, true);
         }
         self.edit(key)
     }
@@ -218,20 +238,29 @@ impl Page {
         }
         let target = self.layout.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, self.view_size(), &self.scroll_offsets));
         target
-            .and_then(|n| self.control_ancestor(n))
-            .is_some_and(|(n, ty)| matches!(ty, ControlType::Text | ControlType::TextArea) && !self.is_disabled(n))
+            .is_some_and(|n| self.is_text_control_node(n) || self.is_editable_node(n))
     }
 
     /// Applies an editing key to the focused text control.
     pub fn edit(&mut self, key: EditKey) -> PageAction {
         self.settle_scripts();
-        if let Some(action) = self.edit_frame(key.clone()) {
+        if let Some(action) = self.edit_frame(key.clone(), false) {
             return action;
         }
-        if self.focus.is_none() {
+        if self.in_rich_text() {
+            return self.edit_rich(key, false);
+        }
+        if self.focus.is_none() || matches!(key, EditKey::Escape | EditKey::Tab | EditKey::Command(_)) {
             return PageAction::Ignored;
         }
         let dom_key = dom_key(&key);
+        // A form control's caret has no lines to move by.
+        let key = match key {
+            EditKey::Paste(t) => EditKey::Text(t),
+            EditKey::Up => EditKey::Home,
+            EditKey::Down => EditKey::End,
+            k => k,
+        };
         let r = self.script_input(UserInput::KeyDown(dom_key.clone()));
         if let Some(action) = r.action {
             return action;
@@ -315,7 +344,7 @@ impl Page {
                 let submitter = self.form_of(node).and_then(|f| self.first_submit_button(f));
                 return self.user_submit(node, submitter).unwrap_or(PageAction::Ignored);
             }
-            EditKey::Backspace | EditKey::Delete => {}
+            _ => {}
         }
         self.finish_edit(node, caret, &before, value, key)
     }
@@ -506,7 +535,8 @@ impl Page {
             || outcome.focus.is_some()
             || !outcome.scrolls.is_empty()
             || frames_changed
-            || self.document.interaction.focus != self.styled_focus;
+            || self.document.interaction.focus != self.styled_focus
+            || self.rich_selection() != self.painted_selection;
         match self.apply_script_outcome(outcome).action {
             Some(action) => action,
             None if changed => PageAction::Repaint,
@@ -526,7 +556,11 @@ impl Page {
                 // The pointer is the page's; the focus is the scripts'.
                 let shown = self.document.interaction;
                 self.document = document;
-                self.document.interaction = chrominos_dom::Interaction { focus: self.document.interaction.focus, ..shown };
+                self.document.interaction = chrominos_dom::Interaction {
+                    focus: self.document.interaction.focus,
+                    selection: self.document.interaction.selection,
+                    ..shown
+                };
                 Some(self.finish_task(outcome, false))
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -603,7 +637,17 @@ impl Page {
                 self.focus = None;
                 self.repaint();
             }
+            // Anything else took the focus from a text control.
+            Some(Some(_)) if self.focus.is_some() => {
+                self.focus = None;
+                self.repaint();
+            }
             _ => {}
+        }
+        // The caret of an editor moved, or came or went with the focus.
+        if self.rich_selection() != self.painted_selection {
+            self.repaint();
+            scrolled = true;
         }
         let action = match outcome.navigation {
             Some(Navigation::Url(u)) => Some(PageAction::Navigate(u)),
@@ -1047,10 +1091,10 @@ pub(crate) struct ScriptResult {
 
 /// The `KeyboardEvent` key and code for an editing key (UI Events
 /// KeyboardEvent key/code values, US layout).
-fn dom_key(key: &EditKey) -> Key {
+pub(crate) fn dom_key(key: &EditKey) -> Key {
     let named = |k: &str| Key { key: k.to_owned(), code: k.to_owned(), ..Key::default() };
     match key {
-        EditKey::Text(t) => {
+        EditKey::Text(t) | EditKey::Paste(t) => {
             let mut chars = t.chars();
             let (Some(c), None) = (chars.next(), chars.next()) else {
                 // Several characters at once: pasted or composed text.
@@ -1070,7 +1114,13 @@ fn dom_key(key: &EditKey) -> Key {
         EditKey::Right => named("ArrowRight"),
         EditKey::Home => named("Home"),
         EditKey::End => named("End"),
+        EditKey::Up => named("ArrowUp"),
+        EditKey::Down => named("ArrowDown"),
         EditKey::Enter => named("Enter"),
+        EditKey::Escape => named("Escape"),
+        EditKey::Tab => named("Tab"),
+        // Pages see Chrome on a Mac, where it is the Command key.
+        EditKey::Command(c) => Key { key: c.to_string(), code: format!("Key{}", c.to_ascii_uppercase()), meta: true, ..Key::default() },
     }
 }
 

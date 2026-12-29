@@ -568,6 +568,9 @@ pub struct Key {
     pub alt: bool,
     /// Meta/Command held.
     pub meta: bool,
+    /// What the key types into a rich-text editor, when `key` is not it
+    /// (several characters from an input method).
+    pub text: Option<String>,
 }
 
 /// User input to deliver to a page's scripts as trusted DOM events.
@@ -630,6 +633,9 @@ pub enum UserInput {
     KeyDown(Key),
     /// `keyup`.
     KeyUp(Key),
+    /// Text pasted into the focused `contenteditable` element: `paste`,
+    /// then the edit unless it was canceled.
+    Paste(String),
     /// `input` on an edited control (after the edit).
     Input {
         /// The control.
@@ -1537,13 +1543,14 @@ impl Runner {
                 if matches!(input, UserInput::KeyDown(_)) { "keydown" } else { "keyup" },
                 None,
                 format!(
-                    "{{key:{},code:{},shiftKey:{},ctrlKey:{},altKey:{},metaKey:{}}}",
+                    "{{key:{},code:{},shiftKey:{},ctrlKey:{},altKey:{},metaKey:{},text:{}}}",
                     js_string(&k.key),
                     js_string(&k.code),
                     k.shift,
                     k.ctrl,
                     k.alt,
-                    k.meta
+                    k.meta,
+                    k.text.as_deref().map_or_else(|| "null".to_owned(), js_string)
                 ),
             ),
             UserInput::Input { target, data, input_type } => (
@@ -1551,6 +1558,7 @@ impl Runner {
                 Some(*target),
                 format!("{{data:{},inputType:{}}}", data.as_deref().map_or_else(|| "null".to_owned(), js_string), js_string(input_type)),
             ),
+            UserInput::Paste(text) => ("paste", None, format!("{{text:{}}}", js_string(text))),
             UserInput::Change { target } => ("change", Some(*target), "{}".to_owned()),
             UserInput::Focus { target } => ("focus", Some(*target), "{}".to_owned()),
             UserInput::Fragment { url } => {

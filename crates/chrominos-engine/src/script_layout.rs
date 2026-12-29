@@ -397,6 +397,21 @@ impl Laid {
         self.fragments.get_or_init(|| self.result.root.as_ref().map(crate::FragmentIndex::new).unwrap_or_default())
     }
 
+    /// How far what is in element `node` is shown, in the viewport, from
+    /// where layout put it.
+    fn shown(&self, doc: &Document, node: NodeId) -> (f32, f32) {
+        let mut n = Some(node);
+        while let Some(e) = n {
+            if let Some(p) = self.boxes.get(&e).and_then(|b| b.first()) {
+                let own = self.styles.get(e).filter(|s| s.clips_overflow()).and_then(|_| self.scroll_offsets.get(&e)).copied().unwrap_or_default();
+                let view = if p.fixed { (0.0, 0.0) } else { self.viewport_scroll };
+                return (p.rect.x - p.laid.x - own.0 - view.0, p.rect.y - p.laid.y - own.1 - view.1);
+            }
+            n = doc.node(e).parent();
+        }
+        (-self.viewport_scroll.0, -self.viewport_scroll.1)
+    }
+
     /// The bounding box of an element's boxes where layout put them
     /// (scrolling moves none of the `offset*` values).
     fn bounds(&self, node: NodeId) -> Option<Rect> {
@@ -492,6 +507,30 @@ impl PageLayout for Laid {
 
     fn element_at(&self, x: f32, y: f32) -> Option<NodeId> {
         self.result.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, self.viewport, &self.scroll_offsets))
+    }
+
+    fn text_rects(&self, doc: &Document, node: NodeId, start: usize, end: usize) -> Vec<[f32; 4]> {
+        let Some(root) = self.result.root.as_ref() else { return Vec::new() };
+        let (dx, dy) = doc.node(node).parent().map_or((0.0, 0.0), |p| self.shown(doc, p));
+        crate::rich_text::pieces(root, doc, node)
+            .iter()
+            .filter(|p| p.at.first().is_some_and(|&a| a < end) && p.at.last().is_some_and(|&b| b > start))
+            .map(|p| {
+                let (a, b) = (p.x(start), p.x(end));
+                [p.frag.origin.0 + a + dx, p.top() + dy, b - a, p.height()]
+            })
+            .collect()
+    }
+
+    fn caret_rect(&self, doc: &Document, node: NodeId, offset: usize) -> Option<[f32; 4]> {
+        let r = crate::rich_text::caret(self.result.root.as_ref()?, doc, node, offset)?.rect();
+        let element = if doc.node(node).as_element().is_some() { node } else { doc.node(node).parent()? };
+        let (dx, dy) = self.shown(doc, element);
+        Some([r.x + dx, r.y + dy, 0.0, r.h])
+    }
+
+    fn caret_at(&self, doc: &Document, scope: NodeId, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        crate::rich_text::nearest(self.result.root.as_ref()?, doc, scope, (x, y), &|n| self.shown(doc, n))
     }
 
     fn document_size(&self) -> (f32, f32) {

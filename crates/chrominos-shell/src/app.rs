@@ -1679,7 +1679,7 @@ impl App {
             self.ui.omnibox.insert(line.trim());
         } else {
             // A text field drops the line breaks; a textarea keeps them.
-            self.to_active_page(move |p, _| if p.focused_control().is_some() { p.edit(EditKey::Text(text)) } else { PageAction::Ignored });
+            self.to_active_page(move |p, _| if p.focused_control().is_some() { p.edit(EditKey::Paste(text)) } else { PageAction::Ignored });
         }
         self.refresh();
     }
@@ -2022,6 +2022,17 @@ impl App {
                         }
                         return;
                     }
+                    // Undo, redo, bold…: a rich-text editor's own.
+                    "b" | "i" | "u" | "z" | "B" | "I" | "U" | "Z" if !self.ui.omnibox.focused && event.state.is_pressed() => {
+                        let shift = self.modifiers.shift_key();
+                        let key = EditKey::Command(c.chars().next().unwrap_or_default().to_ascii_lowercase());
+                        self.to_active_page(move |p, _| match p.in_rich_text() {
+                            true if shift => p.edit_extending(key),
+                            true => p.edit(key),
+                            false => PageAction::Ignored,
+                        });
+                        None
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -2110,12 +2121,19 @@ impl App {
             Key::Named(NamedKey::Delete) => Some(EditKey::Delete),
             Key::Named(NamedKey::ArrowLeft) => Some(EditKey::Left),
             Key::Named(NamedKey::ArrowRight) => Some(EditKey::Right),
-            Key::Named(NamedKey::Home | NamedKey::ArrowUp) => Some(EditKey::Home),
-            Key::Named(NamedKey::End | NamedKey::ArrowDown) => Some(EditKey::End),
+            Key::Named(NamedKey::Home) => Some(EditKey::Home),
+            Key::Named(NamedKey::End) => Some(EditKey::End),
+            Key::Named(NamedKey::ArrowUp) => Some(EditKey::Up),
+            Key::Named(NamedKey::ArrowDown) => Some(EditKey::Down),
             Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
             _ => event.text.as_ref().filter(|t| !t.chars().any(char::is_control)).map(|t| EditKey::Text(t.to_string())),
         };
-        let blur = matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Tab));
+        // They leave a form control; an editor may have a use for them.
+        let leave = match event.logical_key {
+            Key::Named(NamedKey::Escape) => Some(EditKey::Escape),
+            Key::Named(NamedKey::Tab) => Some(EditKey::Tab),
+            _ => None,
+        };
         let scroll = match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => Some(40.0),
             Key::Named(NamedKey::ArrowUp) => Some(-40.0),
@@ -2146,7 +2164,10 @@ impl App {
         let shift = self.modifiers.shift_key();
         self.to_active_page(move |p, ctx| {
             if p.focused_control().is_some() {
-                if blur {
+                if let Some(key) = leave {
+                    if p.in_rich_text() {
+                        return if shift { p.edit_extending(key) } else { p.edit(key) };
+                    }
                     return if p.blur() { PageAction::Repaint } else { PageAction::Ignored };
                 }
                 return edit.map_or(PageAction::Ignored, |e| if shift { p.edit_extending(e) } else { p.edit(e) });

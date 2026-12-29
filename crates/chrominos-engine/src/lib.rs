@@ -73,6 +73,7 @@ mod animations;
 mod computed_style;
 mod devtools;
 mod find;
+mod rich_text;
 mod selection;
 pub use find::FindResult;
 mod fonts;
@@ -275,6 +276,8 @@ pub struct Page {
     layout_cache: chrominos_layout::LayoutCache,
     /// The focused element the styles were last computed with.
     styled_focus: Option<NodeId>,
+    /// The focused editor and its selection when the page was last painted.
+    painted_selection: Option<(NodeId, chrominos_dom::DomSelection)>,
     /// A navigation the page's scripts asked for during the load.
     load_navigation: Option<Url>,
     /// Browsing contexts of the document's `<iframe>`s.
@@ -610,6 +613,7 @@ impl Page {
             printing: false,
             layout_cache: chrominos_layout::LayoutCache::default(),
             styled_focus: None,
+            painted_selection: None,
             // Timers set during load may be pending: look soon.
             script_wake: script.as_ref().map(|_| Instant::now()),
             script_task: None,
@@ -806,6 +810,8 @@ impl Page {
         self.images.sync_canvases(&self.document);
         let mut marks = self.find_marks();
         self.selection_marks(&mut marks);
+        self.rich_marks(&mut marks);
+        self.painted_selection = self.rich_selection();
         self.display_list = Arc::new(chrominos_paint::paint_document(&self.layout, self.document.body(), &self.images.bitmaps, &self.images.css, &self.scroll_offsets, &marks));
         if self.paint_caret() {
             // The focused field's text scrolled to show the caret.

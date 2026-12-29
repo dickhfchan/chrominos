@@ -76,7 +76,12 @@ fn color(c: Rgba) -> Color {
 /// ([`TextMarks::key`]), `(start x, end x, colour)` relative to the
 /// fragment's origin, drawn from the ascent to the descent.
 #[derive(Clone, Debug, Default)]
-pub struct TextMarks(HashMap<MarkKey, Vec<(f32, f32, Color)>>);
+pub struct TextMarks(HashMap<MarkKey, Vec<(f32, f32, Color)>>, Option<BoxMark>);
+
+/// A mark on a block without text to carry it (the caret in an empty
+/// paragraph): the block's element, the rectangle relative to its border
+/// box, the colour.
+pub type BoxMark = (NodeId, RectF, Color);
 
 /// Identifies a text fragment within one layout ([`TextMarks::key`]).
 pub type MarkKey = (usize, u32, u32);
@@ -92,6 +97,11 @@ impl TextMarks {
     /// The marks of fragment `key`, to add to.
     pub fn entry(&mut self, key: MarkKey) -> std::collections::hash_map::Entry<'_, MarkKey, Vec<(f32, f32, Color)>> {
         self.0.entry(key)
+    }
+
+    /// Sets the mark drawn on a block.
+    pub fn set_box(&mut self, mark: BoxMark) {
+        self.1 = Some(mark);
     }
 
     fn of(&self, t: &TextFragment) -> &[(f32, f32, Color)] {
@@ -740,6 +750,12 @@ impl Painter<'_> {
                     BoxKind::Block | BoxKind::Anonymous => self.with_contents(b, |p| p.paint_inline_content(b)),
                 },
             }
+        }
+        if let Some((node, r, c)) = self.marks.1
+            && f.node == Some(node)
+        {
+            let b = f.border_box;
+            self.dl.push(DisplayItem::FillRect { rect: RectF::new((b.x + r.x).floor(), b.y + r.y, r.w, r.h), color: c });
         }
     }
 

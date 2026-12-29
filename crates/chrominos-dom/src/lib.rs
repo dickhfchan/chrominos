@@ -319,6 +319,19 @@ pub struct Interaction {
     pub focus: Option<NodeId>,
     /// Named by the URL's fragment: `:target`.
     pub target: Option<NodeId>,
+    /// The scripts' selection (`getSelection()`), which is also the caret
+    /// and the selection of a focused `contenteditable` element.
+    pub selection: Option<DomSelection>,
+}
+
+/// A selection between two boundary points (DOM §5.2): a node, and an
+/// offset in it (UTF-16 units in text, children in an element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomSelection {
+    /// Where it began.
+    pub anchor: (NodeId, usize),
+    /// Where it ends: the caret.
+    pub focus: (NodeId, usize),
 }
 
 /// Mixes `bytes` into the running 64-bit hash `h`, eight bytes at a time,

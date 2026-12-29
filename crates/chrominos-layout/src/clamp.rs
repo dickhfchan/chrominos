@@ -219,5 +219,6 @@ pub(crate) fn place_ellipsis(ctx: &LayoutContext<'_>, children: &mut Vec<Fragmen
         run,
         decoration_width: width,
         text: "\u{2026}".to_owned(),
+        node: None,
     }));
 }

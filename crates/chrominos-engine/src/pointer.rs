@@ -89,7 +89,9 @@ impl Page {
             return repaint_if_ignored(self.frame_action(node, action));
         }
         self.focused_frame = None;
-        let target = self.hit(x, y);
+        // A press on nothing is on the root: it takes an editor's focus.
+        let root = self.editing_host().and_then(|_| self.document.document_element());
+        let target = self.hit(x, y).or(root);
         self.pressed = Some(Pressed::Doc(target));
         let mut styled = if self.interact(|i| i.active = target) { PageAction::Repaint } else { PageAction::Ignored };
         // A press starts a selection, or clears the one there was.

@@ -1658,6 +1658,46 @@ impl Host {
                 let Some(layout) = self.laid_out() else { return HostValue::Null };
                 opt(layout.element_at(x + sx, y + sy))
             }
+            // textRects(text, start, end) → [x, y, width, height, …].
+            "textRects" => {
+                let Some(n) = self.node(arg(0)).filter(|&n| self.is_connected(n)) else { return HostValue::Array(Vec::new()) };
+                let (a, b) = (offset(arg(1)), offset(arg(2)));
+                self.lay_out();
+                let rects = self.laid_out.as_deref().map_or_else(Vec::new, |l| l.text_rects(&self.doc, n, a, b));
+                HostValue::Array(rects.iter().flatten().map(|&v| HostValue::Number(f64::from(v))).collect())
+            }
+            // caretRect(node, offset) → [x, y, 0, height], null when it is
+            // not rendered.
+            "caretRect" => {
+                let Some(n) = self.node(arg(0)).filter(|&n| self.is_connected(n)) else { return HostValue::Null };
+                let off = offset(arg(1));
+                self.lay_out();
+                match self.laid_out.as_deref().and_then(|l| l.caret_rect(&self.doc, n, off)) {
+                    Some(r) => HostValue::Array(r.iter().map(|&v| HostValue::Number(f64::from(v))).collect()),
+                    None => HostValue::Null,
+                }
+            }
+            // caretAt(scope, x, y) → [node, offset] or null.
+            "caretAt" => {
+                let Some(n) = self.node(arg(0)).filter(|&n| self.is_connected(n)) else { return HostValue::Null };
+                #[allow(clippy::cast_possible_truncation)]
+                let num = |v: Option<&HostValue>| v.and_then(HostValue::as_number).unwrap_or(0.0) as f32;
+                let (x, y) = (num(arg(1)), num(arg(2)));
+                self.lay_out();
+                match self.laid_out.as_deref().and_then(|l| l.caret_at(&self.doc, n, x, y)) {
+                    #[allow(clippy::cast_precision_loss)]
+                    Some((n, o)) => HostValue::Array(vec![HostValue::Number(n.index() as f64), HostValue::Number(o as f64)]),
+                    None => HostValue::Null,
+                }
+            }
+            // selection(anchor, offset, focus, offset), or without nodes
+            // when nothing is selected: the embedder draws it.
+            "selection" => {
+                let ends = self.node(arg(0)).zip(self.node(arg(2)));
+                self.doc.interaction.selection =
+                    ends.map(|(a, f)| chrominos_dom::DomSelection { anchor: (a, offset(arg(1))), focus: (f, offset(arg(3))) });
+                HostValue::Undefined
+            }
             // `scrollTop`/`scrollLeft` set, or `scrollTo()` on an element:
             // either axis may be left as it is (null).
             "scrollSet" => {
@@ -2117,4 +2157,10 @@ mod tests {
         assert_eq!(h.call("getAttr", &[HostValue::String("x".into())]), HostValue::Null);
         assert_eq!(h.call("nonsense", &[]), HostValue::Undefined);
     }
+}
+
+/// An offset in a node, from a script.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn offset(v: Option<&HostValue>) -> usize {
+    v.and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as usize
 }

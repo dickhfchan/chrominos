@@ -205,6 +205,7 @@ impl Page {
             return self.pointer_script(input);
         }
         self.share_layout_inputs();
+        self.lend_frames(true);
         let Some(session) = self.script.as_ref() else { return PageAction::Ignored };
         let copy = self.document.clone();
         self.script_task = session.dispatch_start(&mut self.document, input);

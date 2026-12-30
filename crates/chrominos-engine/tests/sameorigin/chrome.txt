@@ -1,0 +1,7 @@
+onload /ref.html
+true,9,body,true,true,true,complete,ref
+true,2,1,2,,true
+inner load
+appended
+onload /dest.html
+msg /dest.html?a=1&b=two

@@ -513,6 +513,10 @@ pub fn start_session(doc: &mut Document, base: Option<&Url>, opts: &ScriptOption
         if let Some(mut run) = runner {
             while let Ok(cmd) = cmd_rx.recv() {
                 let _ = match cmd {
+                    Command::Lend(docs) => {
+                        run.host.borrow_mut().lent = docs;
+                        Ok(())
+                    }
                     Command::Dispatch(doc, input, reply) => reply.send(run.user_input(doc, &input)),
                     Command::Poll(doc, reply) => reply.send(run.poll(doc)),
                 };
@@ -729,6 +733,44 @@ pub struct InputOutcome {
     /// DevTools protocol replies and events (JSON) for the embedder to
     /// send to the attached client (ADR-0041).
     pub devtools: Vec<String>,
+    /// The frame documents lent with [`ScriptSession::lend`], given back
+    /// as the task left them.
+    pub lent: Vec<LentDocument>,
+}
+
+/// A same-origin frame's document, lent to its parent's scripts for one
+/// task (FR-FRAME-1, ADR-0080): a frame's page runs on a thread of its
+/// own, yet the parent reaches into its document synchronously
+/// (`frame.contentDocument`, `contentWindow.location`), as HTML lets a
+/// same-origin window. The scripts see its nodes under ids tagged with
+/// `slot` ([`FRAME_TAG`]); the embedder keeps the frame's own scripts
+/// still while it is lent.
+#[derive(Clone)]
+pub struct LentDocument {
+    /// The `<iframe>` in the parent's document.
+    pub frame: NodeId,
+    /// 1 to 511, the same while the frame shows this document.
+    pub slot: u32,
+    /// The frame's document.
+    pub document: Document,
+    /// The frame document's URL.
+    pub url: Option<Url>,
+    /// Out: the parent's scripts changed the document.
+    pub changed: bool,
+    /// Out: a navigation they started in the frame (`form.submit()` of
+    /// one of its forms, setting its `location`).
+    pub navigation: Option<Navigation>,
+}
+
+/// A lent frame document's node ids are `slot × FRAME_TAG + index` to the
+/// scripts: above every own id and every millisecond time a page passes
+/// (2⁴⁴ ms is past the year 2500), and below 2⁵³ for 511 slots.
+pub const FRAME_TAG: f64 = 17_592_186_044_416.0; // 2^44
+
+impl std::fmt::Debug for LentDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LentDocument").field("frame", &self.frame).field("slot", &self.slot).field("changed", &self.changed).finish_non_exhaustive()
+    }
 }
 
 /// A `postMessage` to another window (HTML §9.4.3), as structured-clone
@@ -790,6 +832,7 @@ impl Drop for ScriptSession {
 }
 
 enum Command {
+    Lend(Vec<LentDocument>),
     Dispatch(Document, UserInput, std::sync::mpsc::Sender<(Document, InputOutcome)>),
     Poll(Document, std::sync::mpsc::Sender<(Document, InputOutcome)>),
 }
@@ -829,6 +872,7 @@ impl ScriptSession {
                 *doc = d;
                 None
             }
+            Err(std::sync::mpsc::SendError(Command::Lend(_))) => None
         }
     }
 
@@ -843,7 +887,25 @@ impl ScriptSession {
                 *doc = d;
                 None
             }
+            Err(std::sync::mpsc::SendError(Command::Lend(_))) => None
         }
+    }
+
+    /// Lends `docs` (same-origin frames' documents) to the scripts for
+    /// the next task ([`ScriptSession::dispatch`], [`ScriptSession::poll`]
+    /// or one started); its [`InputOutcome::lent`] gives them back. They
+    /// come back at once when the session's thread has gone.
+    ///
+    /// # Errors
+    /// The documents, when the session's thread has gone.
+    pub fn lend(&self, docs: Vec<LentDocument>) -> Result<(), Vec<LentDocument>> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        self.tx.send(Command::Lend(docs)).map_err(|std::sync::mpsc::SendError(c)| match c {
+            Command::Lend(d) => d,
+            _ => Vec::new(),
+        })
     }
 
     /// Whether another context (a worker, a frame holding one end of a
@@ -1388,6 +1450,7 @@ impl Runner {
             messages: std::mem::take(&mut h.outbox),
             scrolls: std::mem::take(&mut h.scrolls).into_iter().map(|(n, (x, y))| (n, x, y)).collect(),
             devtools: std::mem::take(&mut h.devtools_out),
+            lent: std::mem::take(&mut h.lent),
         };
         let h = &mut *h;
         h.canvas.flush(&mut h.doc);

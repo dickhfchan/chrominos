@@ -610,11 +610,28 @@
     if (ceDefs.size && nRoot(parent, true) instanceof Document) for (const n of inserted) ceConnected(n);
     slotChangeAfter(slotChangeBefore(parent, null));
     startImageLoads(inserted);
+    if (nRoot(parent, true) instanceof Document) blankFramesLoad(inserted);
     if (added && added.length) {
       moQueue('childList', parent, { addedNodes: added, previousSibling: sibling(added[0], -1, false), nextSibling: sibling(added[added.length - 1], 1, false) });
     }
     startLinkLoads(isFrag ? parent : child);
     return child;
+  }
+  // An `<iframe>` that loads no URL (no `src`, or `about:blank`) gets a
+  // new about:blank window and its `load` event as it is connected,
+  // before the insertion returns (HTML §4.8.5 "process the iframe
+  // attributes" on initial insertion), each time it is.
+  function blankFramesLoad(nodes) {
+    for (const n of nodes) {
+      if (nType(n) !== 1) continue;
+      for (const f of list(H('blankFramesIn', nid(n)))) {
+        if (!f.isConnected) continue;
+        blankWindows.delete(f);
+        const e = new Event('load');
+        e[EV].trusted = true;
+        f.dispatchEvent(e);
+      }
+    }
   }
   function qsa(scope, sel) {
     const r = H('qsa', nid(scope), String(sel));
@@ -3217,7 +3234,8 @@
           const id = aGet(this, 'id');
           const sel = 'button,fieldset,input,object,output,select,textarea';
           const owned = (e) => { const f = aGet(e, 'form'); return f === null ? e.closest('form') === this : !!id && f === id; };
-          const all = id ? qsa(document, sel) : qsa(this, sel);
+          // A control names its form by id within the form's own tree.
+          const all = id ? qsa(nRoot(this, false), sel) : qsa(this, sel);
           return all.filter((e) => !(e.localName === 'input' && String(aGet(e, 'type')).toLowerCase() === 'image') && owned(e));
         });
         const matching = (n) => items().filter((e) => aGet(e, 'id') === n || aGet(e, 'name') === n);
@@ -3671,7 +3689,7 @@
   // ---- document -------------------------------------------------------------
   // The document's element collections (HTML §3.1.3), as snapshots with
   // item() and namedItem() (by id, then name).
-  const collection = (sel) => liveHTMLCollection(document, 'sel:' + sel, () => qsa(document, sel));
+  const collection = (sel, d = document) => liveHTMLCollection(d, 'sel:' + sel, () => qsa(d, sel));
   // `document.all` (HTML §2.7.2.1, HTMLAllCollection): every element in
   // tree order, indexable, callable and looked up by id or name; it has
   // [[IsHTMLDDA]], so it is falsy and `typeof` gives "undefined" (code
@@ -3728,14 +3746,14 @@
       for (let n = top; n; n = n.parentElement) out.push(n);
       return out;
     }
-    get scripts() { return collection('script'); }
-    get images() { return collection('img'); }
-    get links() { return collection('a[href], area[href]'); }
-    get forms() { return collection('form'); }
-    get anchors() { return collection('a[name]'); }
-    get embeds() { return collection('embed'); }
-    get plugins() { return collection('embed'); }
-    get applets() { return collection('applet'); }
+    get scripts() { return collection('script', this); }
+    get images() { return collection('img', this); }
+    get links() { return collection('a[href], area[href]', this); }
+    get forms() { return collection('form', this); }
+    get anchors() { return collection('a[name]', this); }
+    get embeds() { return collection('embed', this); }
+    get plugins() { return collection('embed', this); }
+    get applets() { return collection('applet', this); }
     // Only when the engine can give it [[IsHTMLDDA]]: a truthy
     // `document.all` would send legacy pages down their old-IE paths.
     get all() { return markHTMLDDA || newHTMLDDA ? documentAll(this) : undefined; }
@@ -3821,6 +3839,34 @@
     }
   }
   defineMixin(Document, parentNodeMixin);
+  // A same-origin frame's document lent to this page (ADR-0080): its
+  // node ids carry the frame's slot (FRAME_TAG), and the members of
+  // Document that name no node to the host work in it inside a scope.
+  const FRAME_TAG = 2 ** 44;
+  const docSlot = (d) => { const i = nid(d); return i >= FRAME_TAG ? Math.floor(i / FRAME_TAG) : 0; };
+  function inDocScope(d, f) {
+    const slot = docSlot(d);
+    if (!slot) return f();
+    H('docScope', slot);
+    try { return f(); } finally { H('docScope', 0); }
+  }
+  for (const k of ['documentElement', 'head', 'body', 'URL', 'documentURI', 'defaultView']) {
+    const d = Object.getOwnPropertyDescriptor(Document.prototype, k);
+    const own = d.get;
+    const get = k === 'URL' || k === 'documentURI'
+      ? Object.getOwnPropertyDescriptor({ get [k]() { return docSlot(this) ? inDocScope(this, () => H('docUrl')) : own.call(this); } }, k).get
+      : k === 'defaultView'
+        ? Object.getOwnPropertyDescriptor({ get [k]() { if (!docSlot(this)) return own.call(this); const f = H('docFrame', nid(this)); return f === null ? null : remoteWindow('frame', f); } }, k).get
+        : Object.getOwnPropertyDescriptor({ get [k]() { return inDocScope(this, () => own.call(this)); } }, k).get;
+    Object.defineProperty(Document.prototype, k, Object.assign(d, { get }));
+  }
+  for (const k of ['getElementById', 'createElement', 'createElementNS', 'createTextNode', 'createComment', 'createDocumentFragment']) {
+    const d = Object.getOwnPropertyDescriptor(Document.prototype, k);
+    const m = d.value;
+    const f = { [k](...a) { return inDocScope(this, () => m.apply(this, a)); } }[k];
+    Object.defineProperty(f, 'length', { value: m.length });
+    Object.defineProperty(Document.prototype, k, Object.assign(d, { value: f }));
+  }
   // Runs the scripts the parser stops at while parsing written text,
   // each before the parser goes on (`docWriteResume`).
   function runWritten(r) {
@@ -7975,9 +8021,17 @@
       // and setting `href` (HTML §7.2.1.3.1); navigating another window
       // from here is not supported yet, so both are ignored. Gmail's script
       // threw reading a frame's `opener`.
-      get location() { return crossLocation; },
-      set location(v) { void v; },
-      get document() { throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.'); },
+      // A same-origin frame's, when its document is lent (ADR-0080).
+      get location() {
+        const u = kind === 'frame' ? H('frameUrl', id) : null;
+        return u === null ? crossLocation : frameLocation(id, u);
+      },
+      set location(v) { if (kind === 'frame') H('frameNavigate', id, String(v)); },
+      get document() {
+        const d = kind === 'frame' ? H('frameDoc', id) : null;
+        if (d === null) throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.');
+        return wrap(d);
+      },
     };
     w.window = w.self = w;
     w.parent = w.top = kind === 'parent' ? w : g.top;
@@ -8003,6 +8057,18 @@
     if (kind !== 'parent') w.frames = proxy;
     remoteWindows.set(key, proxy);
     return proxy;
+  }
+  // A same-origin frame's location (HTML §7.10.5), read from its lent
+  // document's URL; setting it navigates the frame.
+  function frameLocation(id, href) {
+    const u = new URL(href);
+    const go = (v) => { H('frameNavigate', id, String(v)); };
+    return {
+      get href() { return u.href; }, set href(v) { go(v); },
+      protocol: u.protocol, host: u.host, hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search, hash: u.hash,
+      origin: u.origin, ancestorOrigins: [location.origin],
+      assign(v) { go(v); }, replace(v) { go(v); }, reload() {}, toString() { return u.href; },
+    };
   }
   // The built-ins a same-origin window shares here: ECMAScript's globals
   // and stateless Web APIs.
@@ -8097,7 +8163,12 @@
   }
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentWindow', { get() { return frameWindow(this); }, configurable: true });
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentDocument', {
-    get() { return this.isConnected && blankFrame(this) ? (blankWindow(this) || {}).document || null : null; },
+    get() {
+      if (!this.isConnected) return null;
+      if (blankFrame(this)) return (blankWindow(this) || {}).document || null;
+      const d = H('frameDoc', nid(this));
+      return d === null ? null : wrap(d);
+    },
     configurable: true,
   });
 

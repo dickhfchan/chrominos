@@ -1,0 +1,29 @@
+<!doctype html><body><script>
+const log = [];
+const f = document.createElement('iframe');
+f.width = 300; f.height = 200;
+f.onload = () => {
+  let p; try { p = f.contentWindow.location.pathname; } catch (e) { log.push('loc ' + e.name + ' ' + f.contentDocument); let d; try { d = f.contentWindow.document; } catch (e2) { d = e2.name; } log.push('doc ' + d); finish(); return; }
+  log.push('onload ' + p);
+  if (p !== '/ref.html') { landedThen(); return; }
+  const w = f.contentWindow, n = w.document;
+  log.push([f.contentDocument === n, n.nodeType, n.body.localName, n.defaultView === w, w.location.href.endsWith('/ref.html'), n.URL.endsWith('/ref.html'), n.readyState, n.title].join());
+  n.body.innerHTML = '\n<form method="GET" id="theform"></form>\n';
+  const form = n.getElementById('theform');
+  form.action = '/dest.html';
+  for (const [k, v] of [['a', '1'], ['b', 'two']]) { const i = n.createElement('input'); i.name = k; i.setAttribute('value', v); i.type = 'hidden'; form.appendChild(i); }
+  log.push([form.ownerDocument === n, form.elements.length, n.forms.length, n.querySelectorAll('input').length, document.getElementById('theform'), form.action.endsWith('/dest.html')].join());
+  const inner = n.createElement('iframe');
+  inner.frameborder = 0; inner.width = inner.height = '1';
+  inner.onload = () => { log.push('inner load'); n.getElementById('theform').submit(); };
+  n.body.appendChild(inner);
+  log.push('appended');
+};
+// The frame's message and its second load come in either order.
+let msg = null, landed = false;
+addEventListener('message', (e) => { msg = 'msg ' + e.data; if (landed) { log.push(msg); finish(); } });
+const landedThen = () => { landed = true; if (msg) { log.push(msg); finish(); } };
+function finish() { const o = document.createElement('pre'); o.id = 'out'; o.textContent = log.join('\n'); document.body.append(o); document.title = 'done'; }
+f.src = (location.search.slice(1) || '') + '/ref.html';
+document.body.appendChild(f);
+</script></body>

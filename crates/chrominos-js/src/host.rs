@@ -198,9 +198,167 @@ pub(crate) struct Host {
     /// Scroll offsets script set on scroll containers this task
     /// (`scrollTop = …`), for the embedder to apply.
     pub scrolls: std::collections::HashMap<NodeId, (f32, f32)>,
+    /// Same-origin frames' documents lent for this task (ADR-0080).
+    pub(crate) lent: Vec<crate::LentDocument>,
+    /// The lent document whose `Document` methods are running
+    /// (`docScope`): ops that name no node work in it. 0: none.
+    doc_scope: u32,
+    /// While an op works in a lent document: its slot × [`crate::FRAME_TAG`],
+    /// added to the node ids it returns.
+    foreign_base: f64,
+}
+
+/// What a host op on this document's nodes may read or change besides
+/// the document itself, set aside while an op works in a lent frame
+/// document (ADR-0080): its layout, caches by node, scripts waiting to
+/// run, the parser, the navigation and focus it asks for. Swapped in and
+/// out with [`Host::swap_foreign`]; what a frame's op leaves here is
+/// dropped (a script the parent inserts into a frame does not run).
+#[derive(Default)]
+struct ForeignState {
+    base: Option<Url>,
+    base_cache: Option<Option<Url>>,
+    layout: Option<crate::LayoutHandle>,
+    laid_out: Option<Box<dyn crate::PageLayout>>,
+    computed: HashMap<NodeId, HashMap<&'static str, String>>,
+    svg_made: HashSet<NodeId>,
+    started: HashSet<NodeId>,
+    pending: Vec<NodeId>,
+    inline_ready: Vec<NodeId>,
+    current_script: Option<NodeId>,
+    parser: Option<chrominos_html::IncrementalParser>,
+    parser_pending: Option<NodeId>,
+    parser_deferred: Vec<NodeId>,
+    parser_async: Vec<NodeId>,
+    ordered_scripts: HashSet<NodeId>,
+    img_changed: HashMap<NodeId, Option<(f32, f32)>>,
+    media: Option<chrominos_media::Media>,
+    canvas: crate::canvas::Canvases,
+    navigation: Option<crate::Navigation>,
+    focus_request: Option<Option<NodeId>>,
+    scrolls: std::collections::HashMap<NodeId, (f32, f32)>,
+    outbox: Vec<crate::OutMessage>,
+    dirty: bool,
+    style_stale: bool,
+    seen: Option<(u64, u64)>,
+    invalidated_by: Option<String>,
+}
+
+/// The ops that name no node and work in the document they are asked of
+/// (`document.body`, `createElement`…): in a lent one inside `docScope`.
+const SCOPED_OPS: &[&str] = &["documentElement", "head", "body", "byId", "create", "text", "comment", "fragment", "docUrl"];
+
+/// The slot a tagged node id belongs to (see [`crate::FRAME_TAG`]).
+fn tag_slot(v: &HostValue) -> Option<u32> {
+    match v {
+        HostValue::Number(n) if *n >= crate::FRAME_TAG && n.fract() == 0.0 && *n < 9_007_199_254_740_992.0 => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some((n / crate::FRAME_TAG).floor() as u32)
+        }
+        HostValue::Array(a) => a.iter().find_map(tag_slot),
+        _ => None,
+    }
+}
+
+/// `v` with the ids tagged `base` made the lent document's own.
+fn untag(v: &HostValue, base: f64) -> HostValue {
+    match v {
+        HostValue::Number(n) if *n >= base && *n < base + crate::FRAME_TAG && n.fract() == 0.0 => HostValue::Number(n - base),
+        HostValue::Array(a) => HostValue::Array(a.iter().map(|v| untag(v, base)).collect()),
+        v => v.clone(),
+    }
 }
 
 impl Host {
+    /// Swaps what [`ForeignState`] holds with this host's own.
+    fn swap_foreign(&mut self, f: &mut ForeignState) {
+        use std::mem::swap;
+        swap(&mut self.base, &mut f.base);
+        swap(&mut self.base_cache, &mut f.base_cache);
+        swap(&mut self.layout, &mut f.layout);
+        swap(&mut self.laid_out, &mut f.laid_out);
+        swap(&mut self.computed, &mut f.computed);
+        swap(&mut self.svg_made, &mut f.svg_made);
+        swap(&mut self.started, &mut f.started);
+        swap(&mut self.pending, &mut f.pending);
+        swap(&mut self.inline_ready, &mut f.inline_ready);
+        swap(&mut self.current_script, &mut f.current_script);
+        swap(&mut self.parser, &mut f.parser);
+        swap(&mut self.parser_pending, &mut f.parser_pending);
+        swap(&mut self.parser_deferred, &mut f.parser_deferred);
+        swap(&mut self.parser_async, &mut f.parser_async);
+        swap(&mut self.ordered_scripts, &mut f.ordered_scripts);
+        swap(&mut self.img_changed, &mut f.img_changed);
+        swap(&mut self.media, &mut f.media);
+        swap(&mut self.canvas, &mut f.canvas);
+        swap(&mut self.navigation, &mut f.navigation);
+        swap(&mut self.focus_request, &mut f.focus_request);
+        swap(&mut self.scrolls, &mut f.scrolls);
+        swap(&mut self.outbox, &mut f.outbox);
+        swap(&mut self.dirty, &mut f.dirty);
+        swap(&mut self.style_stale, &mut f.style_stale);
+        swap(&mut self.seen, &mut f.seen);
+        swap(&mut self.invalidated_by, &mut f.invalidated_by);
+    }
+
+    /// Runs one op: in a lent frame document when it names one of its
+    /// nodes (or runs in its `docScope`), else in this one.
+    pub(crate) fn call(&mut self, op: &str, args: &[HostValue]) -> HostValue {
+        if self.lent.is_empty() || self.foreign_base != 0.0 {
+            return self.call_own(op, args);
+        }
+        if op == "docScope" {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let slot = args.first().and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as u32;
+            self.doc_scope = slot;
+            return HostValue::Undefined;
+        }
+        // The `<iframe>` (in this document) whose lent document `arg 0` is.
+        if op == "docFrame" {
+            let slot = args.first().and_then(tag_slot);
+            #[allow(clippy::cast_precision_loss)]
+            return self.lent.iter().find(|l| Some(l.slot) == slot).map_or(HostValue::Null, |l| HostValue::Number(l.frame.index() as f64));
+        }
+        let slot = args.iter().find_map(tag_slot).or_else(|| (self.doc_scope != 0 && SCOPED_OPS.contains(&op)).then_some(self.doc_scope));
+        match slot.and_then(|slot| self.lent.iter().position(|l| l.slot == slot)) {
+            Some(i) => self.call_foreign(i, op, args),
+            None => self.call_own(op, args),
+        }
+    }
+
+    /// Runs `op` in lent document `i`: the document and what its ops
+    /// touch are swapped in for the op (ADR-0080).
+    fn call_foreign(&mut self, i: usize, op: &str, args: &[HostValue]) -> HostValue {
+        let base = f64::from(self.lent[i].slot) * crate::FRAME_TAG;
+        let args: Vec<HostValue> = args.iter().map(|a| untag(a, base)).collect();
+        let mut own = ForeignState { base: self.lent[i].url.clone(), ..ForeignState::default() };
+        std::mem::swap(&mut self.doc, &mut self.lent[i].document);
+        self.swap_foreign(&mut own);
+        self.foreign_base = base;
+        let version = self.doc.version();
+        let r = self.call_own(op, &args);
+        let changed = self.doc.version() != version;
+        let navigation = self.navigation.take();
+        self.foreign_base = 0.0;
+        self.swap_foreign(&mut own);
+        std::mem::swap(&mut self.doc, &mut self.lent[i].document);
+        let lent = &mut self.lent[i];
+        lent.changed |= changed;
+        if navigation.is_some() {
+            lent.navigation = navigation;
+        }
+        r
+    }
+
+    /// The lent document of the `<iframe>` named by `v`, if any.
+    fn lent_for(&mut self, v: Option<&HostValue>) -> Option<&mut crate::LentDocument> {
+        if self.foreign_base != 0.0 {
+            return None;
+        }
+        let frame = self.node(v)?;
+        self.lent.iter_mut().find(|l| l.frame == frame)
+    }
+
     /// Whether the engine still refers to a node of the detached tree at
     /// `root` though script cannot reach it: the running or a waiting
     /// script, a node the parser inserts into, or a media element with a
@@ -255,7 +413,7 @@ impl Host {
 
     pub(crate) fn new(doc: Document, base: Option<Url>, viewport: (f64, f64), echo: bool) -> Self {
         let webui = base.as_ref().is_some_and(|u| u.scheme() == "chrominos");
-        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, view_scrolled: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ordered_scripts: HashSet::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, img_changed: HashMap::new(), inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), animation_changes: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new() }
+        Self { doc, base, viewport, started: HashSet::new(), pending: Vec::new(), current_script: None, parser: None, parser_driven: false, mo_watch: false, view_scrolled: false, clock: None, parser_pending: None, parser_deferred: Vec::new(), parser_async: Vec::new(), ordered_scripts: HashSet::new(), import_map: crate::modules::ImportMap::default(), ignore_destructive_writes: 0, console: Vec::new(), echo, limits: (crate::ScriptOptions::default().script_budget, crate::ScriptOptions::default().page_budget), net: crate::net::Requests::default(), sockets: crate::websocket::Sockets::default(), navigation: None, focus_request: None, dirty: false, url_change: None, fragment_scroll: false, live: false, framed: false, parent_origin: None, window_name: String::new(), outbox: Vec::new(), ctx: 0, worker: None, workers: Vec::new(), time_zone: None, canvas: crate::canvas::Canvases::default(), layout: None, media: None, laid_out: None, computed: HashMap::new(), svg_made: HashSet::new(), seen: None, scrolls: std::collections::HashMap::new(), invalidated_by: None, img_changed: HashMap::new(), inline_ready: Vec::new(), inline_run: 0, transition_starts: Vec::new(), animation_changes: Vec::new(), wants_transitions: true, style_stale: false, next_style_check: std::time::Instant::now(), style_checked_at: f64::NEG_INFINITY, free_style_checks: 64, base_cache: None, seen_view: None, devtools_out: Vec::new(), devtools_log: std::collections::VecDeque::new(), devtools_log_on: false, webui, ext_queue: std::collections::VecDeque::new(), lent: Vec::new(), doc_scope: 0, foreign_base: 0.0 }
     }
 
     /// At the start of a task: drops the cached layout unless nothing it
@@ -596,10 +754,11 @@ impl Host {
         }
     }
 
-    pub(crate) fn call(&mut self, op: &str, args: &[HostValue]) -> HostValue {
+    fn call_own(&mut self, op: &str, args: &[HostValue]) -> HostValue {
         let arg = |i: usize| args.get(i);
         let s = |i: usize| args.get(i).map(|v| v.as_str().into_owned()).unwrap_or_default();
-        let id = |n: NodeId| HostValue::Number(n.index() as f64);
+        let tag = self.foreign_base;
+        let id = move |n: NodeId| HostValue::Number(n.index() as f64 + tag);
         let opt = |n: Option<NodeId>| n.map_or(HostValue::Null, id);
         let ids = |v: Vec<NodeId>| HostValue::Array(v.into_iter().map(id).collect());
         if matches!(
@@ -637,6 +796,43 @@ impl Host {
             }
         }
         match op {
+            // A same-origin frame's document and URL, when lent
+            // (`contentDocument`, `contentWindow.location`).
+            "frameDoc" => {
+                let Some(l) = self.lent_for(arg(0)) else { return HostValue::Null };
+                HostValue::Number(f64::from(l.slot) * crate::FRAME_TAG + l.document.root().index() as f64)
+            }
+            "frameUrl" => self.lent_for(arg(0)).and_then(|l| l.url.as_ref().map(|u| HostValue::String(u.to_string()))).unwrap_or(HostValue::Null),
+            // Setting a same-origin frame's `location`: the frame goes there.
+            "frameNavigate" => {
+                let href = s(1);
+                let Some(l) = self.lent_for(arg(0)) else { return HostValue::Bool(false) };
+                match l.url.as_ref().map_or_else(|| Url::parse(&href), |b| b.join(&href)) {
+                    Ok(u) => {
+                        l.navigation = Some(crate::Navigation::Url(u));
+                        HostValue::Bool(true)
+                    }
+                    Err(_) => HostValue::Bool(false),
+                }
+            }
+            // A lent document's URL (in its scope `base` is its URL).
+            "docUrl" => self.base.as_ref().map_or(HostValue::Null, |u| HostValue::String(u.to_string())),
+            // The `<iframe>`s at or under `arg 0` that load no URL (HTML
+            // §4.8.5: they get `load` when connected).
+            "blankFramesIn" => {
+                let Some(n) = self.node(arg(0)) else { return HostValue::Null };
+                ids(self
+                    .doc
+                    .descendants(n)
+                    .filter(|&m| {
+                        self.doc.node(m).as_element().is_some_and(|e| {
+                            e.local_name == "iframe"
+                                && e.attr("srcdoc").is_none()
+                                && e.attr("src").map(str::trim).is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("about:blank"))
+                        })
+                    })
+                    .collect())
+            }
             "documentElement" => opt(self.doc.document_element()),
             "head" => opt(self.doc.find_element("head")),
             "body" => opt(self.doc.body()),

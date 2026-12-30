@@ -35,7 +35,17 @@ pub(crate) struct Frame {
     /// The URL loaded (or being loaded).
     url: Url,
     pub(crate) state: FrameState,
+    /// The frame's slot among the page's frames (1 to 511; 0: none
+    /// free), which tags its document's node ids while the page's
+    /// scripts have it lent (ADR-0080).
+    slot: u32,
+    /// The frame's document is lent to the page's scripts (the frame
+    /// keeps a copy to show, or none): its own scripts wait.
+    lent: bool,
 }
+
+/// The most frames a page lends documents of at once.
+const MAX_SLOT: u32 = 511;
 
 pub(crate) enum FrameState {
     Loading(JoinHandle<Option<Page>>),
@@ -106,8 +116,11 @@ impl Page {
                     let nav = frame_nav(self.url.as_ref(), true);
                     let name = self.frame_name(n);
                     let parent = self.url.clone();
-                    self.frames
-                        .insert(n, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
+                    let slot = self.free_slot();
+                    self.frames.insert(
+                        n,
+                        Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)), slot, lent: false },
+                    );
                 }
             }
         }
@@ -124,7 +137,92 @@ impl Page {
         let nav = frame_nav(initiator.as_ref(), false);
         let name = self.frame_name(node);
         let parent = self.url.clone();
-        self.frames.insert(node, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)) });
+        let slot = self.frames.get(&node).map_or_else(|| self.free_slot(), |f| f.slot);
+        self.frames.insert(node, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)), slot, lent: false });
+    }
+
+    /// The lowest slot no frame of the page has (0 when all are taken).
+    fn free_slot(&self) -> u32 {
+        (1..=MAX_SLOT).find(|s| !self.frames.values().any(|f| f.slot == *s)).unwrap_or(0)
+    }
+
+    /// Lends the documents of the page's loaded same-origin frames to its
+    /// scripts for the next task (HTML §7.2.3.1: a same-origin window's
+    /// document is the scripts' to read and change; ADR-0080). With
+    /// `keep_copy` (a task that runs while the page goes on) each frame
+    /// keeps a copy to paint meanwhile. The frames' own scripts wait until
+    /// [`Page::take_back_frames`].
+    pub(crate) fn lend_frames(&mut self, keep_copy: bool) {
+        let Some(session) = self.script.as_ref() else { return };
+        let Some(mine) = self.url.as_ref().map(Url::origin).filter(|o| o.is_tuple()) else { return };
+        let mut docs = Vec::new();
+        for (&node, frame) in &mut self.frames {
+            if frame.slot == 0 || frame.lent {
+                continue;
+            }
+            let FrameState::Ready(page) = &mut frame.state else { continue };
+            if page.url().map(Url::origin) != Some(mine.clone()) {
+                continue;
+            }
+            page.settle_scripts();
+            let document = if keep_copy {
+                let copy = page.document.clone();
+                std::mem::replace(&mut page.document, copy)
+            } else {
+                std::mem::take(&mut page.document)
+            };
+            frame.lent = true;
+            let url = page.url().cloned();
+            docs.push(chrominos_js::LentDocument { frame: node, slot: frame.slot, document, url, changed: false, navigation: None });
+        }
+        if let Err(back) = session.lend(docs) {
+            self.take_back_frames(back);
+        }
+    }
+
+    /// Takes back the frame documents a script task had (see
+    /// [`Page::lend_frames`]): a frame the scripts changed is rendered
+    /// again, and a navigation they started in one (submitting one of its
+    /// forms, setting its `location`) loads in the frame. Returns whether
+    /// a frame changed.
+    pub(crate) fn take_back_frames(&mut self, docs: Vec<chrominos_js::LentDocument>) -> bool {
+        let mut changed = false;
+        let mut navigations = Vec::new();
+        for l in docs {
+            let Some(frame) = self.frames.get_mut(&l.frame) else { continue };
+            frame.lent = false;
+            let FrameState::Ready(page) = &mut frame.state else { continue };
+            page.document = l.document;
+            if l.changed {
+                page.refresh_stylesheets();
+                page.update_rendering();
+                page.sync_frames();
+                changed = true;
+            }
+            if let Some(nav) = l.navigation {
+                navigations.push((l.frame, nav));
+            }
+        }
+        // A task that ended without giving them back (its thread died):
+        // the frames go on with what they have.
+        for f in self.frames.values_mut() {
+            f.lent = false;
+        }
+        for (node, nav) in navigations {
+            let action = match nav {
+                chrominos_js::Navigation::Url(u) => Some(PageAction::Navigate(u)),
+                chrominos_js::Navigation::SubmitForm(form, submitter) => match &mut self.frames.get_mut(&node).map(|f| &mut f.state) {
+                    Some(FrameState::Ready(page)) => page.submit(form, submitter),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.frame_action(node, action);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Advances the frames' loads and event loops. Returns whether
@@ -154,6 +252,7 @@ impl Page {
                 changed = true;
             }
             if let FrameState::Ready(page) = &mut frame.state
+                && !frame.lent
                 && page.script_wake().is_some_and(|t| t <= now)
             {
                 match page.poll_scripts() {
@@ -233,6 +332,10 @@ impl Page {
     }
 
     pub(crate) fn frame_page(&mut self, node: NodeId) -> Option<&mut Page> {
+        // A task under way may have the frame's document (ADR-0080).
+        if self.frames.get(&node).is_some_and(|f| f.lent) {
+            self.settle_scripts();
+        }
         match &mut self.frames.get_mut(&node)?.state {
             FrameState::Ready(p) => Some(p),
             _ => None,

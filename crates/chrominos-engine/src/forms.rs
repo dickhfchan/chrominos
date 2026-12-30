@@ -507,6 +507,10 @@ impl Page {
     pub(crate) fn script_input(&mut self, input: UserInput) -> ScriptResult {
         self.settle_scripts();
         self.share_layout_inputs();
+        if self.script.is_none() {
+            return ScriptResult { allowed: true, changed: false, action: None };
+        }
+        self.lend_frames(false);
         let Some(session) = &self.script else { return ScriptResult { allowed: true, changed: false, action: None } };
         let outcome = session.dispatch(&mut self.document, input);
         self.apply_script_outcome(outcome)
@@ -583,6 +587,7 @@ impl Page {
         if crate::script::interactive_loads() && self.start_task() {
             return if frames_changed { PageAction::Repaint } else { PageAction::Ignored };
         }
+        self.lend_frames(false);
         let Some(session) = self.script.as_ref() else { return PageAction::Ignored };
         let outcome = session.poll(&mut self.document);
         self.finish_task(outcome, frames_changed)
@@ -593,6 +598,10 @@ impl Page {
     /// here to show, scroll and hit-test until [`Page::poll_scripts`]
     /// finds the task done. False when the script thread has gone.
     pub(crate) fn start_task(&mut self) -> bool {
+        if self.script.is_none() {
+            return false;
+        }
+        self.lend_frames(true);
         let Some(session) = self.script.as_ref() else { return false };
         let copy = self.document.clone();
         self.script_task = session.poll_start(&mut self.document);
@@ -640,6 +649,7 @@ impl Page {
             // copy stays.
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.script_task = None;
+                self.take_back_frames(Vec::new());
                 Some(PageAction::Ignored)
             }
         }
@@ -658,14 +668,16 @@ impl Page {
         }
     }
 
-    fn apply_script_outcome(&mut self, outcome: chrominos_js::InputOutcome) -> ScriptResult {
+    fn apply_script_outcome(&mut self, mut outcome: chrominos_js::InputOutcome) -> ScriptResult {
+        // A frame the scripts changed is shown changed: repaint.
+        let frames_changed = self.take_back_frames(std::mem::take(&mut outcome.lent));
         if let Some(tx) = &self.devtools {
             for m in &outcome.devtools {
                 let _ = tx.send(m.clone());
             }
         }
         self.script_wake = outcome.wake_in.map(|d| std::time::Instant::now() + d);
-        let mut scrolled = !outcome.scrolls.is_empty();
+        let mut scrolled = !outcome.scrolls.is_empty() || frames_changed;
         self.outbox.extend(outcome.messages.iter().cloned());
         if let Some(u) = outcome.url.clone() {
             self.url = Some(u); // history.pushState(): same document, new URL

@@ -1,0 +1,24 @@
+0 ab| keydown:a,keypress,beforeinput:[host@0-host@0]:insertText:"a",input:insertText:"a",keyup,keydown:b,keypress,beforeinput:[#a@1-#a@1]:insertText:"b",input:insertText:"b",keyup
+1 <p>a|</p> keydown:a,keypress,beforeinput:[p@0-p@0]:insertText:"a",input:insertText:"a",keyup
+2 <p>ab</p><p>c|</p> keydown:Enter,keypress,beforeinput:[#ab@2-#ab@2]:insertParagraph,input:insertParagraph,keyup,keydown:c,keypress,beforeinput:[p@0-p@0]:insertText:"c",input:insertText:"c",keyup
+3 <p>ab</p><p>|cd</p> keydown:Enter,keypress,beforeinput:[#abcd@2-#abcd@2]:insertParagraph,input:insertParagraph,keyup
+4 <p>|<br></br></p> keydown:Backspace,beforeinput:[#a@0-#a@1]:deleteContentBackward,input:deleteContentBackward,keyup
+5 <p>ab|cd</p> keydown:Backspace,beforeinput:[#ab@2-p@0]:deleteContentBackward,input:deleteContentBackward,keyup
+6 <p>a|</p> keydown:Delete,beforeinput:[#ab@1-#ab@2]:deleteContentForward,input:deleteContentForward,keyup
+7 ab<div>|<br></br></div> keydown:Enter,keypress,beforeinput:[#ab@2-#ab@2]:insertParagraph,input:insertParagraph,keyup
+8 <p>x|ab</p> keydown:ArrowLeft,keyup,keydown:x,keypress,beforeinput:[#ab@0-#ab@0]:insertText:"x",input:insertText:"x",keyup
+9 <p>a<b>bx|</b>c</p> keydown:x,keypress,beforeinput:[#b@1-#b@1]:insertText:"x",input:insertText:"x",keyup
+10 <p>x|c</p> keydown:x,keypress,beforeinput:[#abc@0-#abc@2]:insertText:"x",input:insertText:"x",keyup
+11 <p>a|</p> keydown:x,keypress,beforeinput:[#a@1-#a@1]:insertText:"x",keyup
+12 <p>ab<br></br>|<br></br></p> keydown:Enter,keypress,beforeinput:[#ab@2-#ab@2]:insertLineBreak,input:insertLineBreak,keyup
+13 <p>a|</p> keydown:x,keyup
+14 <p>a&nbsp;|</p> keydown:a,keypress,beforeinput:[p@0-p@0]:insertText:"a",input:insertText:"a",keyup,keydown: ,keypress,beforeinput:[#a@1-#a@1]:insertText:" ",input:insertText:" ",keyup
+15 | keydown:Backspace,beforeinput:[#ab@1-#ab@2]:deleteContentBackward,input:deleteContentBackward,keyup,keydown:Backspace,beforeinput:[#a@0-#a@1]:deleteContentBackward,input:deleteContentBackward,keyup,keydown:Backspace,beforeinput:[p@0-p@0]:deleteContentBackward,input:deleteContentBackward,keyup
+16 <p>x|</p> keydown:Backspace,beforeinput:[#x@1-p@0]:deleteContentBackward,input:deleteContentBackward,keyup
+17 <p>a|</p> keydown:ArrowRight,keyup,keydown:Delete,beforeinput:[#a@1-#a@1]:deleteContentForward,keyup
+18 <p>a b|</p> keydown: ,keypress,beforeinput:[#a@1-#a@1]:insertText:" ",input:insertText:" ",keyup,keydown: ,keypress,beforeinput:[#a @2-#a @2]:insertText:" ",input:insertText:" ",keyup,keydown:b,keypress,beforeinput:[#a @3-#a @3]:insertText:"b",input:insertText:"b",keyup
+19 <p>a&nbsp; b|</p> keydown: ,keypress,beforeinput:[#a@1-#a@1]:insertText:" ",input:insertText:" ",keyup,keydown: ,keypress,beforeinput:[#a @2-#a @2]:insertText:" ",input:insertText:" ",keyup,keydown:b,keypress,beforeinput:[#a  @3-#a  @3]:insertText:"b",input:insertText:"b",keyup
+20 <p>ax|</p> keydown:ArrowLeft,keyup,keydown:x,keypress,beforeinput:[#ab@1-#ab@2]:insertText:"x",input:insertText:"x",keyup
+21 <p>a|c</p> keydown:Backspace,beforeinput:[#b@0-#b@1]:deleteContentBackward,input:deleteContentBackward,keyup
+22 <h1>ab</h1><div>|<br></br></div> keydown:Enter,keypress,beforeinput:[#ab@2-#ab@2]:insertParagraph,input:insertParagraph,keyup
+23 <p>abx|cd</p><p>abcd</p> keydown:ArrowUp,keyup,keydown:x,keypress,beforeinput:[#abcd@2-#abcd@2]:insertText:"x",input:insertText:"x",keyup

@@ -365,6 +365,7 @@ impl FontContext {
     /// # Panics
     /// Panics if the system has no usable fonts at all.
     pub fn select_with(&self, families: &[FamilyName], weight: u16, italic: bool, web: Option<&WebFonts>) -> FaceId {
+        let in_document = web.is_some();
         let web = web.filter(|w| !w.is_empty());
         let key = (families.to_vec(), weight, italic, web.map_or(0, WebFonts::id));
         if let Some(&id) = self.inner.read().expect("font cache poisoned").query_cache.get(&key) {
@@ -373,6 +374,11 @@ impl FontContext {
         let style = if italic { fontdb::Style::Italic } else { fontdb::Style::Normal };
         let mut id = None;
         for fam in families.iter().chain(std::iter::once(&FamilyName::Serif)) {
+            // A document's text asks for this family: its `@font-face`
+            // faces count as used (they are loaded or failed, not idle).
+            if in_document && let FamilyName::Named(name) = fam {
+                webfont::note_request(name, weight, italic);
+            }
             if let (Some(web), FamilyName::Named(name)) = (web, fam)
                 && let Some(found) = web.select(name, weight, italic).map(|f| self.weighted(f, weight))
             {

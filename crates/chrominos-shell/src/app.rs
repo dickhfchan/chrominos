@@ -1679,7 +1679,7 @@ impl App {
             self.ui.omnibox.insert(line.trim());
         } else {
             // A text field drops the line breaks; a textarea keeps them.
-            self.to_active_page(move |p, _| if p.focused_control().is_some() { p.edit(EditKey::Text(text)) } else { PageAction::Ignored });
+            self.to_active_page(move |p, _| p.paste(text));
         }
         self.refresh();
     }
@@ -2115,6 +2115,21 @@ impl App {
             Key::Named(NamedKey::Enter) => Some(EditKey::Enter),
             _ => event.text.as_ref().filter(|t| !t.chars().any(char::is_control)).map(|t| EditKey::Text(t.to_string())),
         };
+        // The key as the page's scripts see it when no form field has the
+        // focus (UI Events §5): its own name (a field moves its caret to
+        // the start for ArrowUp; the page is told ArrowUp).
+        let page_key = match &event.logical_key {
+            Key::Named(NamedKey::ArrowUp) => Some(EditKey::Key("ArrowUp".to_owned())),
+            Key::Named(NamedKey::ArrowDown) => Some(EditKey::Key("ArrowDown".to_owned())),
+            Key::Named(NamedKey::Home) => Some(EditKey::Home),
+            Key::Named(NamedKey::End) => Some(EditKey::End),
+            Key::Named(NamedKey::PageUp) => Some(EditKey::Key("PageUp".to_owned())),
+            Key::Named(NamedKey::PageDown) => Some(EditKey::Key("PageDown".to_owned())),
+            Key::Named(NamedKey::Escape) => Some(EditKey::Key("Escape".to_owned())),
+            Key::Named(NamedKey::Tab) => Some(EditKey::Key("Tab".to_owned())),
+            _ => edit.clone(),
+        };
+        let mods = (self.modifiers.shift_key(), self.modifiers.control_key(), self.modifiers.alt_key(), self.modifiers.super_key());
         let blur = matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Tab));
         let scroll = match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => Some(40.0),
@@ -2145,16 +2160,22 @@ impl App {
         }
         let shift = self.modifiers.shift_key();
         self.to_active_page(move |p, ctx| {
+            p.set_key_modifiers(mods.0, mods.1, mods.2, mods.3);
             if p.focused_control().is_some() {
                 if blur {
                     return if p.blur() { PageAction::Repaint } else { PageAction::Ignored };
                 }
                 return edit.map_or(PageAction::Ignored, |e| if shift { p.edit_extending(e) } else { p.edit(e) });
             }
-            if let Some(dy) = scroll {
+            // The page sees the key first; the browser scrolls only when
+            // the page left the key to it.
+            let action = page_key.map_or(PageAction::Ignored, |k| p.edit(k));
+            if action == PageAction::Ignored
+                && let Some(dy) = scroll
+            {
                 ctx.post(PageEvent::ScrollViewport(dy));
             }
-            PageAction::Ignored
+            action
         });
     }
 }

@@ -389,11 +389,35 @@ struct CacheEntry {
     own_size: Option<(u32, u32)>,
     /// Whether it is inside a `display: none` subtree.
     undisplayed: bool,
+    /// Whether it can take one of [`PAINT_ONLY`]'s values from its parent
+    /// (`inherit`, or a `var()` that may become it).
+    reads_paint: bool,
     style: Arc<ComputedStyle>,
     /// Whether it generates boxes (its style is in the map proper).
     rendered: bool,
     placeholder: Option<Arc<ComputedStyle>>,
     generated: [Option<Generated>; 2],
+}
+
+/// Properties that are not inherited and that no element's style reads
+/// on its parent but by `inherit`: a parent's change in them alone leaves
+/// the styles of its children as they were (Blink restyles children only
+/// when what they inherit changed).
+const PAINT_ONLY: [PropertyId; 3] = [PropertyId::Opacity, PropertyId::Transform, PropertyId::TransformOrigin];
+
+/// Whether `old` and `new` differ in nothing but [`PAINT_ONLY`]'s values.
+fn paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    let mut t = new.clone();
+    t.opacity = old.opacity;
+    t.transform = Arc::clone(&old.transform);
+    t.transform_origin = old.transform_origin;
+    t == *old
+}
+
+/// Whether the declared values can take one of [`PAINT_ONLY`]'s values
+/// from the parent.
+fn reads_paint(winners: &PropMap<&DeclaredValue>) -> bool {
+    winners.iter().any(|(id, v)| PAINT_ONLY.contains(id) && !matches!(v, DeclaredValue::Value(_) | DeclaredValue::Initial))
 }
 
 fn fnv(h: u64, bytes: &[u8]) -> u64 {
@@ -616,11 +640,6 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     };
     let Some(root) = doc.document_element() else { return map };
     let shadows = doc.has_shadow_trees();
-    // Styles are reused only where every dependency is fingerprinted: not
-    // across shadow trees.
-    if shadows && let Some(c) = cache.take() {
-        *c = StyleCache::default();
-    }
     // Sheets added or removed since the last pass, and custom element
     // names defined (or not) since: the styles they can change are
     // recomputed, the others kept.
@@ -687,6 +706,9 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         clean: bool,
         /// The print of the query containers above ([`with_container`]).
         containers: u64,
+        /// The parent's style of the last pass, when it changed only in
+        /// [`PAINT_ONLY`]'s values.
+        parent_was: Option<Arc<ComputedStyle>>,
     }
     // The document does not change during the pass.
     let indices = crate::SiblingIndices::default();
@@ -703,10 +725,11 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             place: at.1,
             clean: true,
             containers: FNV_SEED,
+            parent_was: None,
         }
     };
     let mut stack: Vec<Item> = vec![root_item];
-    while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, containers }) = stack.pop() {
+    while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, containers, parent_was }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
         // What the last pass kept for this element, and whether it holds.
         let animated = ctx.animated_visibility.and_then(|a| a.get(&node)).copied();
@@ -749,11 +772,17 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                     && e.undisplayed == undisplayed
                     && match (&e.parent, &parent_style) {
                         (None, None) => true,
-                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (!e.reads_paint && parent_was.as_ref().is_some_and(|w| Arc::ptr_eq(a, w))),
                         _ => false,
                     }
             })
             && !toggled.contains(el.local_name.as_str())
+            // Styles are reused only where every dependency is
+            // fingerprinted: in a document with shadow trees, for the
+            // document's own elements, which no shadow tree's rules can
+            // match. A shadow host (`:host`), an element in a shadow tree
+            // and one assigned to a slot (`::slotted`) are computed again.
+            && (!shadows || (tree == doc.root() && slot.is_none() && doc.shadow_root(node).is_none()))
             && changed_index.as_ref().is_none_or(|ix| {
                 ix.candidates(el, &mut changed_candidates);
                 let dom_el = DomElement::new(doc, node).indexed(&indices);
@@ -762,7 +791,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         let features = features.as_ref();
         // The flat-tree children, with their tree and slot.
         let own_shadow = if shadows { doc.shadow_root(node) } else { None };
-        let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool| {
+        let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool, was: Option<&Arc<ComputedStyle>>| {
             let push = |stack: &mut Vec<Item>, kids: Vec<NodeId>, tree: NodeId, slot: Option<NodeId>| {
                 let at = features.map(|f| places(doc, node, &kids, f, &indices));
                 let containers = if any_container_rule { with_container(containers, node, style, ctx) } else { containers };
@@ -778,6 +807,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                         place,
                         clean: kids_clean,
                         containers,
+                        parent_was: was.cloned(),
                     });
                 }
             };
@@ -809,13 +839,14 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                         map.generated.insert((node, after == 1), g.clone());
                     }
                 }
-                children(&mut stack, &mut host_tree, &e.style, false);
+                children(&mut stack, &mut host_tree, &e.style, false, None);
             } else if ctx.undisplayed {
                 map.undisplayed.insert(node, Arc::clone(&e.style));
-                children(&mut stack, &mut host_tree, &e.style, true);
+                children(&mut stack, &mut host_tree, &e.style, true, None);
             }
             if let Some(c) = cache.as_deref_mut() {
                 e.pass = last_pass + 1;
+                e.parent.clone_from(&parent_style);
                 c.entries[node.index()] = Some(e);
                 c.reused += 1;
             }
@@ -955,7 +986,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             let style = share(style);
             if ctx.undisplayed {
                 map.undisplayed.insert(node, Arc::clone(&style));
-                children(&mut stack, &mut host_tree, &style, true);
+                children(&mut stack, &mut host_tree, &style, true, None);
             }
             if let Some(c) = cache.as_deref_mut() {
                 c.entries[node.index()] = Some(Box::new(CacheEntry {
@@ -968,6 +999,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                     containers,
                     own_size,
                     undisplayed,
+                    reads_paint: reads_paint(&winners),
                     style,
                     rendered: false,
                     placeholder: None,
@@ -978,6 +1010,9 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             continue;
         }
         let style = share(style);
+        // Children may keep their styles under a parent whose change
+        // they do not inherit.
+        let was = old_style.as_ref().filter(|old| !Arc::ptr_eq(old, &style) && paint_only_change(old, &style)).cloned();
         let mut entry = CacheEntry {
             pass: last_pass + 1,
             own,
@@ -988,6 +1023,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             containers,
             own_size,
             undisplayed,
+            reads_paint: reads_paint(&winners),
             style: Arc::clone(&style),
             rendered: true,
             placeholder: None,
@@ -1029,7 +1065,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 map.generated.insert((node, after), g);
             }
         }
-        children(&mut stack, &mut host_tree, &style, false);
+        children(&mut stack, &mut host_tree, &style, false, was.as_ref());
         if let Some(c) = cache.as_deref_mut() {
             c.entries[node.index()] = Some(Box::new(entry));
             c.computed += 1;
@@ -1389,6 +1425,8 @@ struct RuleIndex {
     ids: HashMap<String, Vec<u32>>,
     classes: HashMap<String, Vec<u32>>,
     types: HashMap<String, Vec<u32>>,
+    /// By lower-cased attribute name.
+    attrs: HashMap<String, Vec<u32>>,
     universal: Vec<u32>,
     /// Each rule's first declaration's position in cascade order.
     offsets: Vec<usize>,
@@ -1403,6 +1441,7 @@ impl RuleIndex {
             ids: HashMap::new(),
             classes: HashMap::new(),
             types: HashMap::new(),
+            attrs: HashMap::new(),
             universal: Vec::new(),
             offsets: Vec::with_capacity(rules.len()),
             total: 0,
@@ -1417,6 +1456,7 @@ impl RuleIndex {
                     BucketKey::Id(k) => ix.ids.entry(k.to_ascii_lowercase()).or_default(),
                     BucketKey::Class(k) => ix.classes.entry(k.to_ascii_lowercase()).or_default(),
                     BucketKey::Type(k) => ix.types.entry(k.to_ascii_lowercase()).or_default(),
+                    BucketKey::Attribute(k) => ix.attrs.entry(k.to_ascii_lowercase()).or_default(),
                     BucketKey::Universal => &mut ix.universal,
                 };
                 if bucket.last() != Some(&i) {
@@ -1448,6 +1488,13 @@ impl RuleIndex {
         if let Some(classes) = el.attr("class") {
             for c in classes.split_ascii_whitespace() {
                 if let Some(v) = self.classes.get(lower(c).as_ref()) {
+                    out.extend_from_slice(v);
+                }
+            }
+        }
+        if !self.attrs.is_empty() {
+            for a in &el.attributes {
+                if let Some(v) = self.attrs.get(lower(&a.name).as_ref()) {
                     out.extend_from_slice(v);
                 }
             }
@@ -3340,7 +3387,9 @@ mod tests {
             html { font-size: 12px } .big { font-size: 2rem } .a .b { color: blue } .a > .c { margin-left: 3px }
             li:first-child { margin-left: 9px } p:last-child { margin-bottom: 1px } .hide { display: none } .em { font-size: 1.5em }
             [data-x] .b { text-align: right } .q::before { content: 'x' } div:empty { width: 11px } #one .d { height: 5px }
-            .b:hover { margin-top: 13px } :target { width: 77px } input:focus { width: 31px }";
+.b:hover { margin-top: 13px } :target { width: 77px } input:focus { width: 31px }
+.f { opacity: 0.5 } .d { opacity: 0.4 } .e { transform: translateX(3px) } .big { transform-origin: 1px 2px }
+            li { opacity: inherit } td { transform: inherit; transform-origin: inherit }";
         let tags = ["div", "span", "p", "ul", "li", "input", "table", "tr", "td", "fieldset"];
         let classes = ["a", "b", "c", "d", "e", "f", "big", "em", "hide", "q"];
         const CONTAINERS: &str = "
@@ -3590,5 +3639,185 @@ mod tests {
             }
         }
         assert!(kept_on_add > 50, "adding a sheet kept styles {kept_on_add} times");
+    }
+
+    /// A document with shadow trees (`:host`, `::slotted`, slots, a
+    /// shadow tree's own `<style>`) changed at random between cached
+    /// passes: the styles are those of full passes, and the document's own
+    /// elements keep theirs when nothing about them changed.
+    #[test]
+    fn cached_passes_with_shadow_trees_match_full_passes() {
+        use chrominos_dom::{Attribute, NodeData};
+        const DOC: &str = ".a .b { color: blue } .host { margin-left: 4px } .a > .c { padding-left: 3px } x-h { display: block } \
+            .b:hover { margin-top: 13px } [data-x] span { left: 2px } .host .b { width: 7px } p:first-child { top: 1px } \
+            .a > div:has(.b) { margin-bottom: 2px } .c div:not(:has(> span)) .b { right: 3px } .host:has(+ .a) span { bottom: 4px } \
+            [data-x] > :is(p, span:has(.c)) { padding-bottom: 5px } .b:has(:hover) { border-top-width: 1px }";
+        const SHADOW: [&str; 3] = [
+            ":host { color: red } :host(.a) { margin-top: 9px } ::slotted(.b) { font-size: 20px } .in { width: 3px } slot { display: block } ::slotted(.z) { margin-right: 15px }",
+            ":host(.c) .in { height: 4px } ::slotted(*) { color: green } .in.b { left: 5px } :host([data-x]) slot { margin-left: 6px }",
+            ".in { color: purple } ::slotted(span) { padding-top: 8px } :host(.z) { padding-right: 11px } .in.z { top: 6px }",
+        ];
+        // `z` is only in the shadow trees' rules.
+        let classes = ["a", "b", "c", "host", "in", "z", ""];
+        for seed in 1u64..=6 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = |n: usize| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                usize::try_from((state >> 33) % (n as u64)).unwrap()
+            };
+            let mut doc = Document::new();
+            let html = doc.create_element("html", Vec::new());
+            doc.append_child(doc.root(), html);
+            let body = doc.create_element("body", Vec::new());
+            doc.append_child(html, body);
+            let mut light = vec![body];
+            let mut inside = Vec::new();
+            let mut hosts = Vec::new();
+            let mut slots = Vec::new();
+            let mut styles = Vec::new();
+            for i in 0..60 {
+                let tag = ["div", "span", "p", "x-h"][rnd(4)];
+                let el = doc.create_element(tag, vec![Attribute::new("class", classes[rnd(classes.len())])]);
+                let parent = light[rnd(light.len())];
+                doc.append_child(parent, el);
+                light.push(el);
+                if i % 9 == 4 {
+                    // A shadow host: a style, a slot (maybe named) and
+                    // elements of its own.
+                    let root = doc.attach_shadow(el, "open");
+                    let style = doc.create_element("style", Vec::new());
+                    doc.append_child(root, style);
+                    doc.append_text(style, SHADOW[rnd(SHADOW.len())]);
+                    styles.push(style);
+                    let wrap = doc.create_element("div", vec![Attribute::new("class", "in")]);
+                    doc.append_child(root, wrap);
+                    let named = rnd(2) == 0;
+                    let slot = doc.create_element("slot", if named { vec![Attribute::new("name", "s")] } else { Vec::new() });
+                    doc.append_child(wrap, slot);
+                    let other = doc.create_element("slot", Vec::new());
+                    doc.append_child(root, other);
+                    let span = doc.create_element("span", vec![Attribute::new("class", "in b")]);
+                    doc.append_child(wrap, span);
+                    inside.extend([wrap, span]);
+                    slots.extend([slot, other]);
+                    hosts.push(el);
+                }
+            }
+            let sheets = [Arc::new(Stylesheet::parse(DOC))];
+            let mut cache = StyleCache::default();
+            let (mut reused, mut computed) = (0, 0);
+            for step in 0..400 {
+                let what = rnd(10);
+                let n = match what {
+                    0..=3 => light[1 + rnd(light.len() - 1)],
+                    4 | 5 => inside[rnd(inside.len())],
+                    _ => hosts[rnd(hosts.len())],
+                };
+                match what {
+                    0 | 4 | 6 => {
+                        if let NodeData::Element(e) = doc.data_mut(n) {
+                            e.set_attr("class", classes[rnd(classes.len())]);
+                        }
+                    }
+                    1 | 7 => {
+                        if let NodeData::Element(e) = doc.data_mut(n) {
+                            if rnd(2) == 0 { e.set_attr("data-x", "1") } else { e.remove_attr("data-x") }
+                        }
+                    }
+                    2 => {
+                        // Into a slot by name, or back to the default one.
+                        if let NodeData::Element(e) = doc.data_mut(n) {
+                            if rnd(2) == 0 { e.set_attr("slot", "s") } else { e.remove_attr("slot") }
+                        }
+                    }
+                    3 => doc.interaction.hover = (rnd(3) > 0).then_some(n),
+                    9 => {
+                        // A shadow tree's sheet is replaced.
+                        let style = styles[rnd(styles.len())];
+                        let old: Vec<NodeId> = doc.children(style).collect();
+                        for t in old {
+                            doc.detach(t);
+                        }
+                        doc.append_text(style, SHADOW[rnd(SHADOW.len())]);
+                    }
+                    5 => {
+                        // A slot is renamed.
+                        let slot = slots[rnd(slots.len())];
+                        if let NodeData::Element(e) = doc.data_mut(slot) {
+                            if rnd(2) == 0 { e.set_attr("name", "s") } else { e.remove_attr("name") }
+                        }
+                    }
+                    _ => {
+                        // A child moves to another host, or out of one.
+                        let to = if rnd(2) == 0 { hosts[rnd(hosts.len())] } else { light[rnd(light.len())] };
+                        let child = light[1 + rnd(light.len() - 1)];
+                        let mut up = Some(to);
+                        let mut cycle = false;
+                        while let Some(a) = up {
+                            cycle |= a == child;
+                            up = doc.node(a).parent();
+                        }
+                        if !cycle {
+                            doc.detach(child);
+                            doc.append_child(to, child);
+                        }
+                    }
+                }
+                let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: seed % 2 == 0, container_sizes: None, animated_visibility: None };
+                let full = compute_styles(&doc, &ctx);
+                let cached = compute_styles_cached(&doc, &ctx, &mut cache);
+                if let Some(d) = difference(&doc, &full, &cached) {
+                    panic!("seed {seed}, step {step} (change {what}): {d}");
+                }
+                reused += cache.reused;
+                computed += cache.computed;
+            }
+            // Slotted elements and shadow trees are computed every pass;
+            // the document's own elements are mostly kept.
+            assert!(reused * 2 > computed, "seed {seed}: reused {reused}, computed {computed}");
+        }
+    }
+
+    /// Times a cached pass over a page of claude.ai's size (2,000
+    /// elements, 6,000 rules), with and without shadow trees: run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn cached_pass_cost() {
+        use chrominos_dom::Attribute;
+        let mut css = String::new();
+        for i in 0..6000 {
+            css.push_str(&format!(".c{} .d{} > span.e{} {{ color: red; margin-left: {}px }} ", i % 700, i % 13, i % 50, i % 9));
+        }
+        let sheets = [Arc::new(Stylesheet::parse(&css))];
+        for shadows in [0, 1, 5] {
+            let mut doc = Document::new();
+            let html = doc.create_element("html", Vec::new());
+            doc.append_child(doc.root(), html);
+            let body = doc.create_element("body", Vec::new());
+            doc.append_child(html, body);
+            let mut nodes = vec![body];
+            for i in 0..2000 {
+                let el = doc.create_element(["div", "span", "p"][i % 3], vec![Attribute::new("class", &format!("c{} d{} e{}", i % 700, i % 13, i % 50))]);
+                doc.append_child(nodes[i / 4], el);
+                nodes.push(el);
+            }
+            for k in 0..shadows {
+                let root = doc.attach_shadow(nodes[100 + k * 7], "open");
+                let style = doc.create_element("style", Vec::new());
+                doc.append_child(root, style);
+                doc.append_text(style, ":host { display: block } .x { color: blue }");
+                let x = doc.create_element("div", vec![Attribute::new("class", "x")]);
+                doc.append_child(root, x);
+            }
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: true, undisplayed: true, container_sizes: None, animated_visibility: None };
+            let mut cache = StyleCache::default();
+            let _ = compute_styles_cached(&doc, &ctx, &mut cache);
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                let _ = compute_styles_cached(&doc, &ctx, &mut cache);
+            }
+            eprintln!("{shadows} shadow trees: {:?} a cached pass ({} reused, {} computed)", t.elapsed() / 5, cache.reused, cache.computed);
+        }
     }
 }

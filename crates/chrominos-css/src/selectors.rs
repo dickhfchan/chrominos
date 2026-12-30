@@ -471,9 +471,10 @@ pub struct ContextFeatures {
 /// the element covers: a style pass tests it and prints the answer.
 #[derive(Clone, Debug, Default)]
 pub struct HasFeatures {
-    /// Each argument, and whether it is tested on an element other than
-    /// the one styled (an ancestor or sibling).
-    tests: Vec<(Arc<Vec<Selector>>, bool)>,
+    /// Each argument, whether it is tested on an element other than the
+    /// one styled (an ancestor or sibling), and what else an element must
+    /// match for the answer to matter (see [`has_gate`]).
+    tests: Vec<(Arc<Vec<Selector>>, bool, Option<Gate>)>,
     ids: std::collections::HashMap<String, Vec<usize>>,
     classes: std::collections::HashMap<String, Vec<usize>>,
     types: std::collections::HashMap<String, Vec<usize>>,
@@ -482,9 +483,9 @@ pub struct HasFeatures {
 }
 
 impl HasFeatures {
-    fn add(&mut self, list: &Arc<Vec<Selector>>, for_others: bool, compounds: &[&[SimpleSelector]]) {
+    fn add(&mut self, list: &Arc<Vec<Selector>>, for_others: bool, compounds: &[&[SimpleSelector]], gate: Option<Gate>) {
         let i = self.tests.len();
-        self.tests.push((Arc::clone(list), for_others));
+        self.tests.push((Arc::clone(list), for_others, gate));
         let key = |want: fn(&SimpleSelector) -> Option<&String>| compounds.iter().flat_map(|c| c.iter()).find_map(want);
         let at = if let Some(id) = key(|s| if let SimpleSelector::Id(v) = s { Some(v) } else { None }) {
             self.ids.entry(id.clone()).or_default()
@@ -515,8 +516,8 @@ impl HasFeatures {
         }
         let mut run = |list: &[usize]| {
             for &i in list {
-                let (test, others) = &self.tests[i];
-                if *others == for_others && has_matches(test, el) {
+                let (test, others, gate) = &self.tests[i];
+                if *others == for_others && gate.as_ref().is_none_or(|g| match_from(g, 0, el, None)) && has_matches(test, el) {
                     f(Arc::as_ptr(test) as usize);
                 }
             }
@@ -548,14 +549,16 @@ impl HasFeatures {
 impl ContextFeatures {
     /// Files the `:has()`s of a compound, with those in its lists.
     /// `outer`: the compounds the same element also has to match.
-    fn has_tests(&mut self, simple: &[SimpleSelector], outer: &[&[SimpleSelector]], own: bool) {
+    /// `gate`: what the element must match for the `:has()`s found to
+    /// make a difference, if known.
+    fn has_tests(&mut self, simple: &[SimpleSelector], outer: &[&[SimpleSelector]], own: bool, gate: Option<&Gate>) {
         for s in simple {
             let SimpleSelector::PseudoClass(p) = s else { continue };
             match p {
                 PseudoClass::Has(list) => {
                     let mut compounds = vec![simple];
                     compounds.extend(outer);
-                    self.has.add(list, !own, &compounds);
+                    self.has.add(list, !own, &compounds, gate.cloned());
                     for s in list.iter() {
                         self.has_states(s);
                     }
@@ -565,13 +568,13 @@ impl ContextFeatures {
                     around.extend(outer);
                     for s in list {
                         for (i, (_, inner)) in s.parts.iter().enumerate() {
-                            self.has_tests(inner, if i == 0 { &around } else { &[] }, own && i == 0);
+                            self.has_tests(inner, if i == 0 { &around } else { &[] }, own && i == 0, gate.filter(|_| i == 0));
                         }
                     }
                 }
                 PseudoClass::HostContext(list) | PseudoClass::Host(Some(list)) => {
                     for (_, inner) in list.iter().flat_map(|s| &s.parts) {
-                        self.has_tests(inner, &[], false);
+                        self.has_tests(inner, &[], false, None);
                     }
                 }
                 _ => {}
@@ -744,12 +747,78 @@ impl ContextFeatures {
     pub fn add(&mut self, selector: &Selector) {
         self.selector(selector, true, false, true);
         for (i, (_, simple)) in selector.parts.iter().enumerate() {
-            self.has_tests(simple, &[], i == 0);
+            let gate = has_gate(&selector.parts[i..]);
+            self.has_tests(simple, &[], i == 0, gate.as_ref());
         }
         for (_, simple) in selector.slotted.iter().flat_map(|s| &s.parts) {
-            self.has_tests(simple, &[], false);
+            self.has_tests(simple, &[], false, None);
         }
     }
+}
+
+/// A selector's compounds from one element leftward, without the simple
+/// selectors that hold a `:has()`: what an element must match for a
+/// `:has()` in the first compound to change whether the selector matches
+/// (Blink tests a `:has()` only where the rest of its selector led).
+type Gate = Arc<Vec<(Combinator, Vec<SimpleSelector>)>>;
+
+/// The [`Gate`] of `parts`, the compounds from the one tested leftward;
+/// `None` when it would test nothing or a shadow tree's host, which an
+/// element is not matched against alone.
+fn has_gate(parts: &[(Combinator, Vec<SimpleSelector>)]) -> Option<Gate> {
+    fn holds_has(s: &SimpleSelector) -> bool {
+        match s {
+            SimpleSelector::PseudoClass(PseudoClass::Has(_)) => true,
+            SimpleSelector::PseudoClass(PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)) => {
+                l.iter().flat_map(|s| &s.parts).flat_map(|(_, c)| c).any(holds_has)
+            }
+            _ => false,
+        }
+    }
+    fn hosted(s: &SimpleSelector) -> bool {
+        match s {
+            SimpleSelector::PseudoClass(PseudoClass::Host(_) | PseudoClass::HostContext(_)) => true,
+            SimpleSelector::PseudoClass(PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)) => {
+                l.iter().flat_map(|s| &s.parts).flat_map(|(_, c)| c).any(hosted)
+            }
+            _ => false,
+        }
+    }
+    if parts.iter().flat_map(|(_, c)| c).any(hosted) {
+        return None;
+    }
+    let gate: Vec<(Combinator, Vec<SimpleSelector>)> =
+        parts.iter().map(|(comb, c)| (*comb, c.iter().filter(|s| !holds_has(s)).cloned().collect())).collect();
+    (parts.len() > 1 || !gate[0].1.is_empty()).then(|| Arc::new(gate))
+}
+
+/// The best [`BucketKey`] of one compound: an id, else a class, else an
+/// attribute, else a type.
+fn compound_key(compound: &[SimpleSelector]) -> BucketKey<'_> {
+    let rank = |k: &BucketKey<'_>| match k {
+        BucketKey::Id(_) => 4,
+        BucketKey::Class(_) => 3,
+        BucketKey::Attribute(_) => 2,
+        BucketKey::Type(_) => 1,
+        BucketKey::Universal => 0,
+    };
+    let mut key = BucketKey::Universal;
+    for s in compound {
+        let k = match s {
+            SimpleSelector::Id(id) => BucketKey::Id(id),
+            SimpleSelector::Class(c) => BucketKey::Class(c),
+            SimpleSelector::Attribute { name, .. } => BucketKey::Attribute(name),
+            SimpleSelector::Type(t) => BucketKey::Type(t),
+            SimpleSelector::PseudoClass(PseudoClass::Is(l) | PseudoClass::Where(l)) if l.len() == 1 && l[0].pseudo_element.is_none() => {
+                l[0].parts.first().map_or(BucketKey::Universal, |(_, c)| compound_key(c))
+            }
+            _ => BucketKey::Universal,
+        };
+        if rank(&k) > rank(&key) {
+            key = k;
+        }
+    }
+    key
 }
 
 /// See [`Selector::ancestor_hashes`].
@@ -784,26 +853,21 @@ pub enum BucketKey<'a> {
     Class(&'a str),
     /// A type selector on the subject.
     Type(&'a str),
+    /// An attribute selector on the subject: the attribute's name,
+    /// lower-cased.
+    Attribute(&'a str),
     /// Anything else: tested against every element.
     Universal,
 }
 
 impl Selector {
     /// The bucket this selector's rule goes in; an element can only match
-    /// it if it has that id, class or type.
+    /// it if it has that id, class, attribute or type (Blink's
+    /// `RuleSet::FindBestRuleSetAndAdd`: id, class, attribute, tag, also
+    /// from an `:is()` or `:where()` of one selector).
     #[must_use]
     pub fn bucket_key(&self) -> BucketKey<'_> {
-        let Some((_, subject)) = self.parts.first() else { return BucketKey::Universal };
-        let mut key = BucketKey::Universal;
-        for s in subject {
-            match s {
-                SimpleSelector::Id(id) => return BucketKey::Id(id),
-                SimpleSelector::Class(c) if !matches!(key, BucketKey::Class(_)) => key = BucketKey::Class(c),
-                SimpleSelector::Type(t) if key == BucketKey::Universal => key = BucketKey::Type(t),
-                _ => {}
-            }
-        }
-        key
+        self.parts.first().map_or(BucketKey::Universal, |(_, subject)| compound_key(subject))
     }
 
     /// Specificity per [Selectors 4 §17].

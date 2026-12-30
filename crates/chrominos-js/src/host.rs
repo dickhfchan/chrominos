@@ -1317,6 +1317,9 @@ impl Host {
             // (`@font-face` fonts in the page's sheets are usually cached
             // already: the engine loads them before scripts run).
             "fontLoad" => {
+                if chrominos_text::webfont::source_state(&s(0)) == Some(true) {
+                    return HostValue::Bool(true);
+                }
                 let ok = arg(0)
                     .and_then(|v| Url::parse(&v.as_str()).ok())
                     .filter(|u| matches!(u.scheme(), "http" | "https" | "file" | "data"))
@@ -1325,6 +1328,14 @@ impl Host {
                     .and_then(|r| chrominos_text::FontContext::global().load_web_font(&r.body));
                 HostValue::Bool(ok.is_some())
             }
+            // What the engine's fetch of font `url` for rendering gave:
+            // true (loaded), false (failed) or null (not fetched).
+            "fontSourceState" => chrominos_text::webfont::source_state(&s(0)).map_or(HostValue::Null, HostValue::Bool),
+            // The families the document's text asked for, one
+            // `family\tweight\titalic` line each (lower-cased).
+            "fontRequests" => HostValue::String(
+                chrominos_text::webfont::requests().into_iter().map(|(f, w, i)| format!("{f}\t{w}\t{}", u8::from(i))).collect::<Vec<_>>().join("\n"),
+            ),
             // ---- Media Source Extensions (FR-MEDIA-4) ----
             "mediaClose" => {
                 if let (Some(m), Some(n)) = (&self.media, self.node(arg(0))) {
@@ -1513,6 +1524,22 @@ impl Host {
                 crate::mail::trace(|| format!("ctx {} {}", self.ctx, s(0)));
                 HostValue::Undefined
             }
+            // BroadcastChannel (HTML §9.6): its messages go through the
+            // process-wide registry, to this context as well as others.
+            #[allow(clippy::cast_precision_loss)]
+            "bcOpen" => HostValue::Number(crate::mail::broadcast_open(self.ctx, &s(0), &s(1)) as f64),
+            "bcPost" => {
+                if let Some(id) = num_id(arg(0)) {
+                    crate::mail::broadcast_post(id, &s(1));
+                }
+                HostValue::Undefined
+            }
+            "bcClose" => {
+                if let Some(id) = num_id(arg(0)) {
+                    crate::mail::broadcast_close(id);
+                }
+                HostValue::Undefined
+            }
             "portChannel" => HostValue::Number(crate::mail::new_channel(self.ctx) as f64),
             "portRelease" | "portAdopt" | "portPost" | "portClose" => {
                 crate::mail::trace(|| {
@@ -1657,6 +1684,48 @@ impl Host {
                 );
                 let Some(layout) = self.laid_out() else { return HostValue::Null };
                 opt(layout.element_at(x + sx, y + sy))
+            }
+            // The caret in editable content moved (or went: null).
+            "editCaret" => {
+                let at = self.node(arg(0)).map(|n| {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let o = arg(1).and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as usize;
+                    (n, o)
+                });
+                self.doc.interaction.caret = at;
+                HostValue::Undefined
+            }
+            // Where a caret at (node, offset) is drawn: [x, top, height]
+            // in viewport coordinates, or null.
+            "caretRect" => {
+                let Some(n) = self.node(arg(0)) else { return HostValue::Null };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let o = arg(1).and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as usize;
+                let (sx, sy) = self.viewport_scroll();
+                self.lay_out();
+                let Some(layout) = self.laid_out.as_deref() else { return HostValue::Null };
+                match layout.caret_rect(&self.doc, n, o) {
+                    Some((x, top, h)) => HostValue::Array(vec![HostValue::Number(f64::from(x - sx)), HostValue::Number(f64::from(top - sy)), HostValue::Number(f64::from(h))]),
+                    None => HostValue::Null,
+                }
+            }
+            // The caret position under viewport point (x, y), in the text
+            // inside element `within` (or anywhere): [text node, offset].
+            "caretAt" => {
+                let (sx, sy) = self.viewport_scroll();
+                #[allow(clippy::cast_possible_truncation)]
+                let (x, y) = (
+                    arg(0).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32,
+                    arg(1).and_then(HostValue::as_number).unwrap_or(f64::NAN) as f32,
+                );
+                let within = self.node(arg(2));
+                self.lay_out();
+                let Some(layout) = self.laid_out.as_deref() else { return HostValue::Null };
+                match layout.caret_at(&self.doc, x + sx, y + sy, within) {
+                    #[allow(clippy::cast_precision_loss)]
+                    Some((n, o)) => HostValue::Array(vec![opt(Some(n)), HostValue::Number(o as f64)]),
+                    None => HostValue::Null,
+                }
             }
             // `scrollTop`/`scrollLeft` set, or `scrollTo()` on an element:
             // either axis may be left as it is (null).

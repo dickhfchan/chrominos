@@ -494,6 +494,14 @@ impl PageLayout for Laid {
         self.result.root.as_ref().and_then(|r| hit_test(r, x, y, self.viewport_scroll, self.viewport, &self.scroll_offsets))
     }
 
+    fn caret_at(&self, doc: &chrominos_dom::Document, x: f32, y: f32, within: Option<NodeId>) -> Option<(NodeId, usize)> {
+        crate::selection::caret_at_point(self.result.root.as_ref()?, doc, x, y, within)
+    }
+
+    fn caret_rect(&self, doc: &chrominos_dom::Document, node: NodeId, offset: usize) -> Option<(f32, f32, f32)> {
+        crate::selection::caret_rect(self.result.root.as_ref()?, doc, node, offset).map(|(x, top, bottom, _)| (x, top, bottom - top))
+    }
+
     fn document_size(&self) -> (f32, f32) {
         (self.result.document_width, self.result.document_height)
     }

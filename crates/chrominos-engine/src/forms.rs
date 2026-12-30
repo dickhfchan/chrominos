@@ -45,6 +45,10 @@ pub enum EditKey {
     End,
     /// Submit the form (a text field) or insert a line break (a textarea).
     Enter,
+    /// Another key, by its `KeyboardEvent.key` name (`ArrowUp`, `Escape`,
+    /// `Tab`, `PageDown`): the page's scripts see it; a form field does
+    /// nothing with it.
+    Key(String),
 }
 
 /// What the embedder should do after an input event.
@@ -229,9 +233,9 @@ impl Page {
             return action;
         }
         if self.focus.is_none() {
-            return PageAction::Ignored;
+            return self.page_key(&key);
         }
-        let dom_key = dom_key(&key);
+        let dom_key = self.with_modifiers(dom_key(&key));
         let r = self.script_input(UserInput::KeyDown(dom_key.clone()));
         if let Some(action) = r.action {
             return action;
@@ -241,6 +245,59 @@ impl Page {
             return action;
         }
         self.script_input(UserInput::KeyUp(dom_key)).action.unwrap_or(action)
+    }
+
+    /// Pastes `text`: into the focused form field (replacing its
+    /// selection), or, with none, to the page's scripts (`paste`, then
+    /// into the editable content with the focus).
+    pub fn paste(&mut self, text: String) -> PageAction {
+        self.settle_scripts();
+        if self.focused_control().is_some() {
+            return self.edit(EditKey::Text(text));
+        }
+        if self.script.is_none() {
+            return PageAction::Ignored;
+        }
+        let r = self.script_input(UserInput::Paste(text));
+        r.action.unwrap_or(if r.allowed { PageAction::Ignored } else { PageAction::Repaint })
+    }
+
+    /// Sets the modifier keys held for the keys that follow (Shift,
+    /// Control, Alt/Option, Meta/Command), for their `KeyboardEvent`s.
+    pub fn set_key_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool, meta: bool) {
+        self.key_modifiers = [shift, ctrl, alt, meta];
+    }
+
+    fn with_modifiers(&self, mut k: chrominos_js::Key) -> chrominos_js::Key {
+        let [shift, ctrl, alt, meta] = self.key_modifiers;
+        k.shift |= shift;
+        k.ctrl = ctrl;
+        k.alt = alt;
+        k.meta = meta;
+        k
+    }
+
+    /// A key pressed with no form field focused (UI Events §5): `keydown`
+    /// (and `keypress`) at the focused element or the body, then `keyup`.
+    /// The scripts' default action edits editable content
+    /// (`contenteditable`) with the focus. [`PageAction::Ignored`] when
+    /// the key's default action was left to the browser (Space and the
+    /// arrows scroll the page); [`PageAction::Repaint`] when it was
+    /// cancelled or used.
+    fn page_key(&mut self, key: &EditKey) -> PageAction {
+        if self.script.is_none() {
+            return PageAction::Ignored;
+        }
+        let k = self.with_modifiers(dom_key(key));
+        let down = self.script_input(UserInput::KeyDown(k.clone()));
+        if let Some(action) = down.action {
+            return action;
+        }
+        let up = self.script_input(UserInput::KeyUp(k));
+        if let Some(action) = up.action {
+            return action;
+        }
+        if down.allowed { PageAction::Ignored } else { PageAction::Repaint }
     }
 
     /// The default action of an editing key (after `keydown` was not
@@ -315,7 +372,7 @@ impl Page {
                 let submitter = self.form_of(node).and_then(|f| self.first_submit_button(f));
                 return self.user_submit(node, submitter).unwrap_or(PageAction::Ignored);
             }
-            EditKey::Backspace | EditKey::Delete => {}
+            EditKey::Backspace | EditKey::Delete | EditKey::Key(_) => {}
         }
         self.finish_edit(node, caret, &before, value, key)
     }
@@ -437,7 +494,7 @@ impl Page {
         if self.script_task.is_some() {
             let Some(action) = self.take_task(false) else {
                 // Still running: frames, media and images go on meanwhile.
-                let mut frames = self.take_late() | self.poll_frames() | self.poll_media() | self.tick_animations() | self.take_svg_images();
+                let mut frames = self.take_late() | self.take_new_fonts() | self.poll_frames() | self.poll_media() | self.tick_animations() | self.take_svg_images();
                 if self.images.take_css() {
                     self.repaint();
                     frames = true;
@@ -449,7 +506,7 @@ impl Page {
             }
             return action;
         }
-        let mut frames_changed = self.take_late();
+        let mut frames_changed = self.take_late() | self.take_new_fonts();
         frames_changed |= self.poll_frames();
         // Video frames and sizes the players produced.
         if self.poll_media() {
@@ -635,7 +692,10 @@ impl Page {
     /// inside it. Returns `true` if that scroll offset changed (the caller
     /// then paints again).
     pub(crate) fn paint_caret(&mut self) -> bool {
-        let Some(Focus { node, caret }) = self.focus else { return false };
+        let Some(Focus { node, caret }) = self.focus else {
+            self.paint_editing_caret();
+            return false;
+        };
         let Some(root) = &self.layout.root else { return false };
         let Some(control) = find_fragment(root, node) else { return false };
         let Some(inner) = inner_editor(control) else { return false };
@@ -692,6 +752,26 @@ impl Page {
         }
         std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect: RectF::new(caret_x, top, 1.0, bottom - top), color });
         false
+    }
+
+    /// Paints the caret in editable content (`contenteditable`), where the
+    /// page's selection has it: one pixel wide, in the text's colour, moved
+    /// with the scroll containers around it.
+    fn paint_editing_caret(&mut self) {
+        let Some((node, offset)) = self.document.interaction.caret else { return };
+        let Some(root) = &self.layout.root else { return };
+        let Some((x, top, bottom, color)) = crate::selection::caret_rect(root, &self.document, node, offset) else { return };
+        let (mut sx, mut sy) = (0.0, 0.0);
+        let mut at = self.document.node(node).parent();
+        while let Some(a) = at {
+            if let Some(&(x, y)) = self.scroll_offsets.get(&a) {
+                sx += x;
+                sy += y;
+            }
+            at = self.document.node(a).parent();
+        }
+        let rect = RectF::new((x - sx).floor(), top - sy, 1.0, bottom - top);
+        std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect, color });
     }
 
     fn element(&self, node: NodeId) -> &chrominos_dom::ElementData {
@@ -1054,7 +1134,7 @@ fn dom_key(key: &EditKey) -> Key {
             let mut chars = t.chars();
             let (Some(c), None) = (chars.next(), chars.next()) else {
                 // Several characters at once: pasted or composed text.
-                return Key { key: "Process".to_owned(), ..Key::default() };
+                return Key { key: "Process".to_owned(), text: t.clone(), ..Key::default() };
             };
             let code = match c {
                 'a'..='z' | 'A'..='Z' => format!("Key{}", c.to_ascii_uppercase()),
@@ -1062,7 +1142,7 @@ fn dom_key(key: &EditKey) -> Key {
                 ' ' => "Space".to_owned(),
                 _ => String::new(),
             };
-            Key { key: c.to_string(), code, shift: c.is_uppercase(), ..Key::default() }
+            Key { key: c.to_string(), code, shift: c.is_uppercase(), text: c.to_string(), ..Key::default() }
         }
         EditKey::Backspace => named("Backspace"),
         EditKey::Delete => named("Delete"),
@@ -1070,7 +1150,8 @@ fn dom_key(key: &EditKey) -> Key {
         EditKey::Right => named("ArrowRight"),
         EditKey::Home => named("Home"),
         EditKey::End => named("End"),
-        EditKey::Enter => named("Enter"),
+        EditKey::Enter => Key { text: "\r".to_owned(), ..named("Enter") },
+        EditKey::Key(k) => named(k),
     }
 }
 

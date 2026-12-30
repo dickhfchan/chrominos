@@ -7,8 +7,45 @@
 //! each define their own `iconfont`.
 
 use crate::FaceId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// What became of each `@font-face` source URL the engine fetched for
+/// rendering (true: it loaded as a font), and the named families text
+/// asked for with web fonts in reach, each with the weight and style
+/// asked. Scripts read both to tell which of a document's CSS-connected
+/// faces are loaded (CSS Font Loading 3 §2.1: a face loads when text
+/// uses it). Both are process-wide, so a font another page used counts
+/// here too.
+static SOURCES: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+static REQUESTS: Mutex<Option<HashSet<(String, u16, bool)>>> = Mutex::new(None);
+
+/// Records whether the engine's fetch of font `url` gave a usable font.
+pub fn note_source(url: &str, loaded: bool) {
+    if let Ok(mut m) = SOURCES.lock() {
+        m.get_or_insert_with(HashMap::new).insert(url.to_owned(), loaded);
+    }
+}
+
+/// Whether the engine fetched font `url` (`Some(true)`: it loaded).
+#[must_use]
+pub fn source_state(url: &str) -> Option<bool> {
+    SOURCES.lock().ok()?.as_ref()?.get(url).copied()
+}
+
+/// Records that text asked for `family` at `weight` and style.
+pub(crate) fn note_request(family: &str, weight: u16, italic: bool) {
+    if let Ok(mut s) = REQUESTS.lock() {
+        s.get_or_insert_with(HashSet::new).insert((family.to_lowercase(), weight, italic));
+    }
+}
+
+/// The families text has asked for (lower-cased), with weight and style.
+#[must_use]
+pub fn requests() -> Vec<(String, u16, bool)> {
+    REQUESTS.lock().ok().and_then(|s| s.as_ref().map(|s| s.iter().cloned().collect())).unwrap_or_default()
+}
 
 /// Container formats recognised by [`decode_font`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

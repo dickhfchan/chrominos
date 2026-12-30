@@ -837,9 +837,11 @@
       const s = initFields(this, init, { data: null, inputType: '', isComposing: false, dataTransfer: null });
       s.isComposing = !!s.isComposing;
     }
-    getTargetRanges() { evState(this); return []; }
+    getTargetRanges() { evState(this); return (inputTargets.get(this) || []).slice(); }
   }
   readonly(InputEvent, ['data', 'inputType', 'isComposing', 'dataTransfer']);
+  // The ranges a `beforeinput` (and its `input`) says the edit changes.
+  const inputTargets = new WeakMap();
   idl(InputEvent);
   class FocusEvent extends UIEvent {
     constructor(type, init) { super(...arguments); initFields(this, init, { relatedTarget: null }); }
@@ -903,6 +905,13 @@
     active = to;
     // `:focus` follows at once: the handlers below may read styles.
     H('focusState', to ? nid(to) : null);
+    // Focusing an editing host puts the caret in it if it is elsewhere.
+    const host = to && editingHost(to);
+    if (host && host === to) {
+      const r = selection.__ranges[0];
+      if (!r || !host.contains(r.startContainer)) { const [n, o] = edFirstPos(host); selection.collapse(n, o); }
+    }
+    edReport();
     if (prev) {
       prev.dispatchEvent(new FocusEvent('blur', { relatedTarget: to }));
       prev.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: to }));
@@ -962,12 +971,43 @@
   // `error` event at the global (window.onerror gets its five arguments),
   // then, unless a handler cancelled it, the console.
   let reportingError = false;
+  // `CHROMINOS_JS_STACK=1` (for debugging sites): where each RangeError a
+  // script makes comes from, as the page may catch it and report another.
+  if (H('fullStacks')) {
+    const Native = g.RangeError;
+    const Logged = function RangeError(message) {
+      const e = new.target ? Reflect.construct(Native, arguments, new.target) : Native.apply(this, arguments);
+      H('log', 'info', `RangeError made: ${e.message} (${String(e.stack).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('at ')).join(' | ')})`);
+      return e;
+    };
+    Logged.prototype = Native.prototype;
+    Object.setPrototypeOf(Logged, Native);
+    Object.defineProperty(g, 'RangeError', { value: Logged, writable: true, configurable: true, enumerable: false });
+    // The engine's own RangeErrors (a deep recursion, a bad length) are
+    // not constructed by script: logged when a handler reads their name.
+    let naming = false;
+    Object.defineProperty(Native.prototype, 'name', {
+      configurable: true,
+      get() {
+        if (!naming) {
+          naming = true;
+          try { H('log', 'info', `RangeError read: ${this.message} (${String(this.stack).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('at ')).join(' | ')})`); } finally { naming = false; }
+        }
+        return 'RangeError';
+      },
+      set(v) { Object.defineProperty(this, 'name', { value: v, writable: true, configurable: true }); },
+    });
+  }
   function reportError(e) {
     let where = '';
     let frames = [];
     if (e && typeof e.stack === 'string') {
       frames = e.stack.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('at '));
       if (frames.length) where = ` (${H('fullStacks') ? frames.join(' | ') : frames[0]})`;
+      // With full stacks, where the error it wraps (`cause`) came from.
+      for (let c = e.cause, n = 0; c && typeof c.stack === 'string' && H('fullStacks') && n < 3; c = c.cause, n++) {
+        where += ` caused by ${c.name}: ${c.message} (${c.stack.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('at ')).join(' | ')})`;
+      }
     }
     let cancelled = false;
     if (!reportingError && typeof ErrorEvent === 'function') {
@@ -1230,7 +1270,7 @@
     get textContent() { return H('textContent', nid(this)); }
     set textContent(v) {
       v = v === null ? '' : String(v);
-      if (this.nodeType === 3 || this.nodeType === 8) { this.nodeValue = v; return; }
+      if (this.nodeType === 3 || this.nodeType === 8) { cdWrite(this, v); return; }
       const gone = ceRemovalSet(this);
       const olds = weak ? H('children', nid(this)) : [];
       moReplaceChildren(this, () => H('setTextContent', nid(this), v));
@@ -1240,9 +1280,7 @@
     get nodeValue() { return this.nodeType === 3 || this.nodeType === 8 ? H('textContent', nid(this)) : null; }
     set nodeValue(v) {
       if (this.nodeType !== 3 && this.nodeType !== 8) return;
-      const old = moObserving ? H('textContent', nid(this)) : null;
-      H('setTextContent', nid(this), String(v));
-      if (moObserving) moQueue('characterData', this, { oldValue: old });
+      cdWrite(this, v);
     }
     hasChildNodes() { return H('firstChild', nid(this)) !== null; }
     appendChild(c) { return insert(this, c, null); }
@@ -1279,10 +1317,21 @@
   function sibling(node, dir, elementsOnly) {
     return wrap(H(dir > 0 ? 'nextSibling' : 'prevSibling', nid(node), elementsOnly));
   }
+  // A text or comment node's data, read and replaced directly (DOM §4.10
+  // "replace data"): never through the accessors a page can redefine, as
+  // in Chrome, where a `textContent` setter calling `replaceData` does not
+  // call itself.
+  function cdRead(n) { return H('textContent', nid(n)); }
+  function cdWrite(n, v) {
+    v = v === null ? '' : String(v);
+    const old = moObserving ? H('textContent', nid(n)) : null;
+    H('setTextContent', nid(n), v);
+    if (moObserving) moQueue('characterData', n, { oldValue: old });
+  }
   class CharacterData extends Node {
-    get data() { return this.textContent; }
-    set data(v) { this.textContent = v; }
-    get length() { return this.data.length; }
+    get data() { return cdRead(this); }
+    set data(v) { cdWrite(this, v); }
+    get length() { return cdRead(this).length; }
     remove() { const p = this.parentNode; if (p) p.removeChild(this); }
   }
   // The nodes a page constructs (DOM §4.5, §4.7, §4.11, §4.14): `new Text`
@@ -1299,7 +1348,7 @@
       if (!known) placeNew(this);
     }
     get nodeName() { return '#text'; }
-    get wholeText() { return this.data; }
+    get wholeText() { return cdRead(this); }
   }
   class Comment extends CharacterData {
     constructor() {
@@ -3691,7 +3740,7 @@
     get fonts() { return fonts; }
     get URL() { return location.href; }
     get documentURI() { return location.href; }
-    get title() { const t = this.querySelector('title'); return t ? t.textContent.trim() : ''; }
+    get title() { const t = this.querySelector('title'); return t ? t.textContent.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '') : ''; }
     set title(v) {
       let t = this.querySelector('title');
       if (!t && this.head) { t = this.createElement('title'); this.head.appendChild(t); }
@@ -5466,7 +5515,7 @@
     get variant() { return FFD(this).variant; }
     get featureSettings() { return FFD(this).featureSettings; }
     get display() { return FFD(this).display; }
-    get status() { return FFD(this).status; }
+    get status() { if (FFD(this).css) allFaces(); return FFD(this).status; }
     get loaded() { return FFD(this).loaded; }
     load() {
       const d = FFD(this);
@@ -5519,7 +5568,40 @@
       const base = typeof src === 'string' ? document.baseURI : src.url;
       try { collectFaces(sheetRules(sh), base, out); } catch (e) { /* unreadable sheet */ }
     }
+    syncCssFaces(out);
     return out.concat([...addedFaces]);
+  }
+  // A CSS-connected face loads when text needs it (CSS Font Loading 3
+  // §2.1, as Chrome does): one the document's text asks for, by family,
+  // weight and style (the faces §2.5 would match for that request), takes
+  // the outcome of the engine's fetch of its source for rendering. A face
+  // the text never asks for stays "unloaded", though its file may have
+  // been fetched.
+  let fontTraces = 0;
+  function syncCssFaces(faces) {
+    const idle = faces.filter((f) => FFD(f).css && FFD(f).status === 'unloaded');
+    if (!idle.length) return;
+    const requests = String(H('fontRequests') || '').split('\n').filter(Boolean).map((l) => l.split('\t'));
+    if (!requests.length) return;
+    for (const f of idle) {
+      const d = FFD(f);
+      const src = d.sources.find((x) => x.url && (!x.format || FORMATS.includes(x.format)));
+      if (!src) continue;
+      const state = H('fontSourceState', src.url);
+      const family = d.family.toLowerCase();
+      const same = faces.filter((x) => FFD(x).family.toLowerCase() === family);
+      const used = requests.some(([fam, w, it]) => fam === family && bestFaces(same, it === '1', Number(w)).includes(f));
+      if (used && (state === null || state === undefined) && fontTraces < 6) {
+        fontTraces++;
+        let where = src.url;
+        try { const u = new URL(src.url); where = u.host + u.pathname; } catch (e) { /* as is */ }
+        H('msgTrace', `document.fonts: ${family} is used but its source was not fetched for rendering: ${where}`);
+      }
+      if (state === null || state === undefined) continue;
+      if (!used) continue;
+      d.status = state ? 'loaded' : 'error';
+      if (state) d.resolve(f); else d.reject(domError('NetworkError', 'A network error occurred.'));
+    }
   }
   // A face's weight range from its descriptor.
   function weightRange(w) {
@@ -5563,18 +5645,23 @@
     const matched = [];
     for (const [family, generic] of families) {
       if (generic) continue;
-      let cands = faces.filter((f) => FFD(f).family.toLowerCase() === family.toLowerCase() && inUnicodeRange(FFD(f).unicodeRange, text));
+      const cands = faces.filter((f) => FFD(f).family.toLowerCase() === family.toLowerCase() && inUnicodeRange(FFD(f).unicodeRange, text));
       if (!cands.length) continue;
-      // Style first: the requested style if present, else the other.
-      const want = italic ? 1 : 0;
-      const styleOf = (f) => GENERIC_STYLE[FFD(f).style.split(/\s/)[0].toLowerCase()] || 0;
-      if (cands.some((f) => styleOf(f) === want)) cands = cands.filter((f) => styleOf(f) === want);
-      // Then the nearest weight.
-      const dist = (f) => weightDistance(weightRange(FFD(f).weight), weight);
-      const best = Math.min(...cands.map(dist));
-      for (const f of cands) if (dist(f) === best && !matched.includes(f)) matched.push(f);
+      for (const f of bestFaces(cands, italic, weight)) if (!matched.includes(f)) matched.push(f);
     }
     return matched;
+  }
+  // Of one family's faces, those a request for `weight` and style uses:
+  // the requested style if any face has it, else the other; then the
+  // nearest weight (CSS Fonts 4 §5.2).
+  function bestFaces(cands, italic, weight) {
+    if (!cands.length) return [];
+    const want = italic ? 1 : 0;
+    const styleOf = (f) => GENERIC_STYLE[FFD(f).style.split(/\s/)[0].toLowerCase()] || 0;
+    if (cands.some((f) => styleOf(f) === want)) cands = cands.filter((f) => styleOf(f) === want);
+    const dist = (f) => weightDistance(weightRange(FFD(f).weight), weight);
+    const best = Math.min(...cands.map(dist));
+    return cands.filter((f) => dist(f) === best);
   }
   class FontFaceSet extends EventTarget {
     constructor() { super(); throw new TypeError('Illegal constructor'); }
@@ -5904,10 +5991,60 @@
   // Boundary points are tracked; there is no layout, so geometry is empty.
   const nodeLength = (n) => (n.nodeType === 3 || n.nodeType === 8 ? n.data.length : n.childNodes.length);
   const indexOf = (n) => Array.prototype.indexOf.call(n.parentNode.childNodes, n);
+  // AbstractRange and StaticRange (DOM §5.3, §5.4): a StaticRange holds
+  // its boundary points as given, not updated by changes to the tree.
+  const srState = new WeakMap();
+  // AbstractRange ← NodeRange ← StaticRange and Range, as Chrome has them:
+  // the offsets and `collapsed` on AbstractRange, the containers on
+  // NodeRange.
+  const rangeSlot = (r) => { const s = srState.get(r); if (!s) throw new TypeError('Illegal invocation'); return s; };
+  function AbstractRange() { throw new TypeError("Failed to construct 'AbstractRange': Illegal constructor"); }
+  function NodeRange() { throw new TypeError("Failed to construct 'NodeRange': Illegal constructor"); }
+  Object.setPrototypeOf(NodeRange, AbstractRange);
+  NodeRange.prototype = Object.create(AbstractRange.prototype, { constructor: { value: NodeRange, writable: true, configurable: true } });
+  const getter = (f) => ({ get: f, enumerable: true, configurable: true });
+  Object.defineProperties(AbstractRange.prototype, {
+    startOffset: getter(function () { return rangeSlot(this).so; }),
+    endOffset: getter(function () { return rangeSlot(this).eo; }),
+    collapsed: getter(function () { const s = rangeSlot(this); return s.sc === s.ec && s.so === s.eo; }),
+    [Symbol.toStringTag]: { value: 'AbstractRange', configurable: true },
+  });
+  Object.defineProperties(NodeRange.prototype, {
+    startContainer: getter(function () { return rangeSlot(this).sc; }),
+    endContainer: getter(function () { return rangeSlot(this).ec; }),
+    [Symbol.toStringTag]: { value: 'NodeRange', configurable: true },
+  });
+  function StaticRange(init) {
+    const F = "Failed to construct 'StaticRange': ";
+    if (!new.target) throw new TypeError(F + "Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    if (arguments.length < 1) throw new TypeError(F + '1 argument required, but only 0 present.');
+    if (init === null || typeof init !== 'object') throw new TypeError(F + "The provided value is not of type 'StaticRangeInit'.");
+    // Dictionary members are read in order of their names (WebIDL §3.2.17).
+    const v = {};
+    for (const k of ['endContainer', 'endOffset', 'startContainer', 'startOffset']) {
+      const x = init[k];
+      if (x === undefined) throw new TypeError(F + `Failed to read the '${k}' property from 'StaticRangeInit': Required member is undefined.`);
+      if (k.endsWith('Container') && !(x instanceof Node)) throw new TypeError(F + `Failed to read the '${k}' property from 'StaticRangeInit': Failed to convert value to 'Node'.`);
+      v[k] = k.endsWith('Container') ? x : Number(x) >>> 0;
+    }
+    const bad = (n) => n.nodeType === 10 || n.nodeType === 2;
+    if (bad(v.startContainer) || bad(v.endContainer)) throw domError('InvalidNodeTypeError', F + 'Neither startContainer nor endContainer can be a DocumentType or Attribute node.');
+    const r = Object.create(new.target.prototype);
+    srState.set(r, { sc: v.startContainer, so: v.startOffset, ec: v.endContainer, eo: v.endOffset });
+    return r;
+  }
+  Object.setPrototypeOf(StaticRange, NodeRange);
+  StaticRange.prototype = Object.create(NodeRange.prototype, {
+    constructor: { value: StaticRange, writable: true, configurable: true },
+    [Symbol.toStringTag]: { value: 'StaticRange', configurable: true },
+  });
+  for (const C of [AbstractRange, NodeRange, StaticRange]) Object.defineProperty(C, 'prototype', { writable: false });
+  const staticRange = (sc, so, ec, eo) => { const r = Object.create(StaticRange.prototype); srState.set(r, { sc, so, ec, eo }); return r; };
   class Range {
     constructor() {
-      this.startContainer = this.endContainer = document;
-      this.startOffset = this.endOffset = 0;
+      // Own fields over AbstractRange's getters.
+      const own = (v) => ({ value: v, writable: true, configurable: true });
+      Object.defineProperties(this, { startContainer: own(document), endContainer: own(document), startOffset: own(0), endOffset: own(0) });
     }
     get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
     get commonAncestorContainer() {
@@ -5948,9 +6085,17 @@
         this.collapse(true);
       }
     }
-    // Layout is not exposed to scripts yet: a zero rectangle.
-    getBoundingClientRect() { return new DOMRect(); }
-    getClientRects() { return this.isConnected ? [new DOMRect()] : []; }
+    // The boxes the range's text is drawn in (CSSOM View §10): for text
+    // on one line, from the caret positions at its ends; otherwise the
+    // box of the element around it.
+    getBoundingClientRect() {
+      const rs = rangeRects(this);
+      if (!rs.length) return new DOMRect();
+      let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+      for (const x of rs) { l = Math.min(l, x.left); t = Math.min(t, x.top); r = Math.max(r, x.right); b = Math.max(b, x.bottom); }
+      return new DOMRect(l, t, r - l, b - t);
+    }
+    getClientRects() { return rangeRects(this); }
     toString() {
       const c = this.startContainer;
       if (c === this.endContainer && c.nodeType === 3) return c.data.slice(this.startOffset, this.endOffset);
@@ -5960,33 +6105,687 @@
   }
   Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
   class Selection {
-    constructor() { this.__ranges = []; }
+    constructor() { this.__ranges = []; this.__back = false; }
     get rangeCount() { return this.__ranges.length; }
-    get anchorNode() { const r = this.__ranges[0]; return r ? r.startContainer : null; }
-    get anchorOffset() { const r = this.__ranges[0]; return r ? r.startOffset : 0; }
-    get focusNode() { const r = this.__ranges[0]; return r ? r.endContainer : null; }
-    get focusOffset() { const r = this.__ranges[0]; return r ? r.endOffset : 0; }
+    get anchorNode() { const r = this.__ranges[0]; return r ? (this.__back ? r.endContainer : r.startContainer) : null; }
+    get anchorOffset() { const r = this.__ranges[0]; return r ? (this.__back ? r.endOffset : r.startOffset) : 0; }
+    get focusNode() { const r = this.__ranges[0]; return r ? (this.__back ? r.startContainer : r.endContainer) : null; }
+    get focusOffset() { const r = this.__ranges[0]; return r ? (this.__back ? r.startOffset : r.endOffset) : 0; }
     get isCollapsed() { const r = this.__ranges[0]; return !r || r.collapsed; }
     get type() { return !this.__ranges.length ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; }
+    get direction() { return this.isCollapsed ? 'none' : this.__back ? 'backward' : 'forward'; }
+    get baseNode() { return this.anchorNode; }
+    get baseOffset() { return this.anchorOffset; }
+    get extentNode() { return this.focusNode; }
+    get extentOffset() { return this.focusOffset; }
     getRangeAt(i) {
       if (!this.__ranges[i]) throw domError('IndexSizeError', `${i} is not a valid index.`);
       return this.__ranges[i];
     }
-    addRange(r) { this.__ranges = [r]; }
-    removeRange() { this.__ranges = []; }
-    removeAllRanges() { this.__ranges = []; }
-    empty() { this.__ranges = []; }
-    collapse(n, o) { if (!n) { this.__ranges = []; return; } const r = new Range(); r.setStart(n, o || 0); r.setEnd(n, o || 0); this.__ranges = [r]; }
+    addRange(r) { this.__ranges = [r]; this.__back = false; selChanged(); }
+    removeRange() { this.__ranges = []; selChanged(); }
+    removeAllRanges() { this.__ranges = []; selChanged(); }
+    empty() { this.removeAllRanges(); }
+    collapse(n, o) {
+      if (!n) { this.removeAllRanges(); return; }
+      const r = new Range(); r.setStart(n, o || 0); r.setEnd(n, o || 0);
+      this.__ranges = [r]; this.__back = false; selChanged();
+    }
     setPosition(n, o) { this.collapse(n, o); }
-    collapseToStart() { const r = this.__ranges[0]; if (r) r.collapse(true); }
-    collapseToEnd() { const r = this.__ranges[0]; if (r) r.collapse(false); }
-    selectAllChildren(n) { const r = new Range(); r.selectNodeContents(n); this.__ranges = [r]; }
-    extend(n, o) { const r = this.__ranges[0]; if (r) r.setEnd(n, o || 0); }
-    setBaseAndExtent(a, ao, f, fo) { const r = new Range(); r.setStart(a, ao); r.setEnd(f, fo); this.__ranges = [r]; }
-    containsNode() { return false; }
+    collapseToStart() { const r = this.__ranges[0]; if (r) { r.collapse(true); this.__back = false; selChanged(); } }
+    collapseToEnd() { const r = this.__ranges[0]; if (r) { r.collapse(false); this.__back = false; selChanged(); } }
+    selectAllChildren(n) { const r = new Range(); r.selectNodeContents(n); this.__ranges = [r]; this.__back = false; selChanged(); }
+    extend(n, o) {
+      if (!this.__ranges[0]) throw domError('InvalidStateError', "Failed to execute 'extend' on 'Selection': This Selection object doesn't have any Ranges.");
+      this.setBaseAndExtent(this.anchorNode, this.anchorOffset, n, o || 0);
+    }
+    setBaseAndExtent(a, ao, f, fo) {
+      const r = new Range();
+      const back = edCmp(f, fo, a, ao) < 0;
+      if (back) { r.setStart(f, fo); r.setEnd(a, ao); } else { r.setStart(a, ao); r.setEnd(f, fo); }
+      this.__ranges = [r]; this.__back = back; selChanged();
+    }
+    // Selection.modify (a WebKit extension Chrome has): moves the focus, or
+    // the whole selection, by a character, a line or to a line's edge.
+    modify(alter, direction, granularity) {
+      const host = this.__ranges[0] && editingHost(this.focusNode);
+      if (!host) return;
+      const back = direction === 'backward' || direction === 'left';
+      const unit = granularity === 'line' ? 'line' : granularity === 'lineboundary' ? 'edge' : 'char';
+      edMove(host, back, String(alter).toLowerCase() === 'extend', unit);
+    }
+    containsNode(n, partly) {
+      const r = this.__ranges[0];
+      if (!r || !n || !n.parentNode) return false;
+      const p = n.parentNode, i = indexOf(n);
+      const before = edCmp(p, i, r.startContainer, r.startOffset), after = edCmp(p, i + 1, r.endContainer, r.endOffset);
+      if (partly) return edCmp(p, i, r.endContainer, r.endOffset) <= 0 && edCmp(p, i + 1, r.startContainer, r.startOffset) >= 0;
+      return before >= 0 && after <= 0;
+    }
     toString() { return this.__ranges.map(String).join(''); }
   }
   const selection = new Selection();
+  Object.setPrototypeOf(Range.prototype, NodeRange.prototype);
+  Object.setPrototypeOf(Range, NodeRange);
+  function rangeRects(r) {
+    const sc = r.startContainer;
+    if (!sc || !sc.isConnected || isWorker) return [];
+    if (sc === r.endContainer && (sc.nodeType === 3 || r.collapsed)) {
+      const a = H('caretRect', nid(sc), r.startOffset);
+      const b = r.collapsed ? a : H('caretRect', nid(sc), r.endOffset);
+      if (a && b && Math.abs(a[1] - b[1]) < 1) return [new DOMRect(a[0], a[1], Math.max(0, b[0] - a[0]), a[2])];
+    }
+    const c = r.commonAncestorContainer;
+    const e = c && (c.nodeType === 1 ? c : c.parentNode);
+    return e && e.nodeType === 1 ? [e.getBoundingClientRect()] : [];
+  }
+  // `selectionchange` at the document, once per task however often the
+  // selection changed (HTML §6.8.4 / Selection API §3); and the caret the
+  // engine draws in editable content follows the selection at once.
+  let selQueued = false;
+  function selChanged() {
+    edReport();
+    if (selQueued || isWorker) return;
+    selQueued = true;
+    addTimer(() => { selQueued = false; trustedEvent(Event, 'selectionchange', document, { bubbles: false, cancelable: false }); }, 0, []);
+  }
+
+  // ---- editing (HTML §6.8.5 contenteditable; Input Events 2) -------------
+  // The default actions of keys and clicks in editable content, done to
+  // the DOM as Chrome's editor does them: a click puts the caret under the
+  // pointer; typing inserts text at the selection (a space that would
+  // collapse as U+00A0), Enter splits the paragraph (Shift+Enter: a
+  // `<br>`), Backspace and Delete take out a character or join two
+  // paragraphs, the arrows move the caret. Each edit fires a cancelable
+  // `beforeinput` at the editing host first and `input` after, when the
+  // document changed.
+  const edBlockTags = /^(address|article|aside|blockquote|center|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|li|listing|main|menu|nav|ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul)$/;
+  const edIsBlock = (n) => !!n && n.nodeType === 1 && edBlockTags.test(n.localName);
+  const edAtomic = (n) => n.nodeType === 1 && /^(br|img|hr|input|textarea|select|button|video|audio|canvas|iframe|svg|object|embed|math)$/.test(n.localName);
+  const edLeaf = (n) => (n.nodeType === 3 && n.data.length > 0) || edAtomic(n);
+  const edCmp = (a, ao, b, bo) => {
+    if (a === b) return ao === bo ? 0 : ao < bo ? -1 : 1;
+    const pos = a.compareDocumentPosition(b);
+    if (pos & 16) {
+      let child = b;
+      while (child.parentNode !== a) child = child.parentNode;
+      return indexOf(child) < ao ? 1 : -1;
+    }
+    if (pos & 8) return -edCmp(b, bo, a, ao);
+    return pos & 4 ? -1 : 1;
+  };
+  // Whether element e is editable: the nearest contenteditable attribute
+  // up from it says so.
+  function edEditable(e) {
+    for (; e && e.nodeType === 1; e = e.parentNode) {
+      const v = aGet(e, 'contenteditable');
+      if (v === null) continue;
+      const l = v.toLowerCase();
+      return l === '' || l === 'true' || l === 'plaintext-only';
+    }
+    return false;
+  }
+  // The editing host of node n: the outermost editable element around it.
+  function editingHost(n) {
+    let e = n && (n.nodeType === 1 ? n : n.parentNode);
+    if (!e || e.nodeType !== 1 || !edEditable(e)) return null;
+    while (e.parentNode && e.parentNode.nodeType === 1 && edEditable(e.parentNode)) e = e.parentNode;
+    return e;
+  }
+  // The block around node n inside host (host itself when none is).
+  function edBlock(n, host) {
+    for (let e = n.nodeType === 1 ? n : n.parentNode; e && e !== host; e = e.parentNode) if (edIsBlock(e)) return e;
+    return host;
+  }
+  function edHasContent(el) {
+    for (const c of el.childNodes) {
+      if (c.nodeType === 3 ? c.data.length > 0 : c.nodeType === 1 && (edAtomic(c) || edHasContent(c))) return true;
+    }
+    return false;
+  }
+  // Content other than a `<br>` (a paragraph holding only a `<br>` is
+  // empty: the `<br>` is what gives it a line).
+  function edHasText(el) {
+    for (const c of el.childNodes) {
+      if (c.nodeType === 3 ? c.data.length > 0 : c.nodeType === 1 && ((edAtomic(c) && c.localName !== 'br') || edHasText(c))) return true;
+    }
+    return false;
+  }
+  // A point inside blocks rather than between them: (host, 0) before a
+  // paragraph is the paragraph's start.
+  function edNormalize(n, o) {
+    for (;;) {
+      if (n.nodeType !== 1) return [n, o];
+      const after = n.childNodes[o], before = n.childNodes[o - 1];
+      if (after && edIsBlock(after)) { n = after; o = 0; continue; }
+      if (!after && before && edIsBlock(before)) { n = before; o = before.childNodes.length; continue; }
+      return [n, o];
+    }
+  }
+  // Tree order inside root (not into atomic elements).
+  function edAfter(n, root) {
+    if (n.firstChild && !edAtomic(n)) return n.firstChild;
+    return edSkip(n, root);
+  }
+  function edSkip(n, root) {
+    for (; n && n !== root; n = n.parentNode) if (n.nextSibling) return n.nextSibling;
+    return null;
+  }
+  function edBefore(n, root) {
+    if (n === root) return null;
+    let p = n.previousSibling;
+    if (!p) return n.parentNode === root ? null : n.parentNode;
+    while (p.lastChild && !edAtomic(p)) p = p.lastChild;
+    return p;
+  }
+  // The leaf (a text with characters, or an atomic element) before or
+  // after point (n, o), inside root.
+  function edLeafBefore(n, o, root) {
+    let c;
+    if (n.nodeType === 1 && o > 0) { c = n.childNodes[o - 1]; while (c.lastChild && !edAtomic(c)) c = c.lastChild; }
+    else c = edBefore(n, root);
+    for (; c; c = edBefore(c, root)) if (edLeaf(c)) return c;
+    return null;
+  }
+  function edLeafAfter(n, o, root) {
+    let c = n.nodeType === 1 && o < n.childNodes.length ? n.childNodes[o] : edSkip(n, root);
+    for (; c; c = edAfter(c, root)) if (edLeaf(c)) return c;
+    return null;
+  }
+  // The first and last caret positions in el.
+  function edFirstPos(el) {
+    let c = el;
+    while (c.firstChild && !edAtomic(c)) c = c.firstChild;
+    if (c.nodeType === 3) return [c, 0];
+    return c === el ? [el, 0] : [c.parentNode, indexOf(c)];
+  }
+  function edLastPos(el) {
+    let c = el;
+    while (c.lastChild && !edAtomic(c)) c = c.lastChild;
+    if (c.nodeType === 3) return [c, c.length];
+    if (c === el) return [el, el.childNodes.length];
+    // Before a closing `<br>`, not after it (that is the next line).
+    return c.localName === 'br' ? [c.parentNode, indexOf(c)] : [c.parentNode, indexOf(c) + 1];
+  }
+  const edPrevChar = (s, o) => (o >= 2 && /[\udc00-\udfff]/.test(s[o - 1]) && /[\ud800-\udbff]/.test(s[o - 2]) ? o - 2 : o - 1);
+  const edNextChar = (s, o) => (o + 1 < s.length && /[\ud800-\udbff]/.test(s[o]) && /[\udc00-\udfff]/.test(s[o + 1]) ? o + 2 : o + 1);
+  // Removes the empty inline elements left around node n (and, with
+  // `blocks`, the empty blocks too) up to host.
+  function edPrune(n, host, blocks) {
+    while (n && n !== host && n.parentNode && n.nodeType === 1 && (blocks || !edIsBlock(n)) && !edHasContent(n)) { const p = n.parentNode; n.remove(); n = p; }
+  }
+  // A paragraph left with nothing gets a `<br>` to keep its line.
+  function edPlaceholder(block, host) {
+    if (block !== host && block.isConnected && !edHasContent(block)) block.appendChild(document.createElement('br'));
+  }
+  // Takes out the selected content; returns the collapsed point and
+  // whether anything went. A selection across paragraphs joins them.
+  function edDeleteSelection(host) {
+    const r = selection.__ranges[0];
+    let [sc, so] = [r.startContainer, r.startOffset];
+    if (r.collapsed) return [sc, so, false];
+    const [ec, eo] = [r.endContainer, r.endOffset];
+    if (sc === ec && sc.nodeType === 3) {
+      sc.deleteData(so, eo - so);
+      return [sc, so, true];
+    }
+    const sb = edBlock(sc, host), eb = edBlock(ec, host);
+    const common = r.commonAncestorContainer;
+    // Whole nodes inside the range go; texts at its ends are cut.
+    const whole = [];
+    for (let c = common.firstChild; c; ) {
+      const p = c.parentNode, i = indexOf(c);
+      const inside = edCmp(p, i, sc, so) >= 0 && edCmp(p, i + 1, ec, eo) <= 0;
+      if (inside) { whole.push(c); c = edSkip(c, common); continue; }
+      c = edAfter(c, common);
+    }
+    if (ec.nodeType === 3 && ec !== sc) ec.deleteData(0, eo);
+    if (sc.nodeType === 3) sc.deleteData(so, sc.length - so);
+    for (const c of whole) if (c !== sc && c !== ec && !c.contains(sc)) c.remove();
+    if (sb !== eb && eb.isConnected && sb !== host && sb.isConnected) {
+      for (const br of [...sb.querySelectorAll('br')]) if (!edHasText(sb)) br.remove();
+      const kids = [...eb.childNodes];
+      for (const k of kids) sb.appendChild(k);
+      edPrune(eb, host, true);
+    }
+    let point = sc.isConnected ? [sc, Math.min(so, nodeLength(sc))] : edFirstPos(sb.isConnected ? sb : host);
+    edPlaceholder(sb, host);
+    return [point[0], point[1], true];
+  }
+  // Moves everything after point (n, o) in block into element `into`,
+  // copying the inline elements the point is in.
+  function edSplitOff(block, n, o, into) {
+    let p, k;
+    if (n.nodeType === 3) {
+      const rest = n.data.slice(o);
+      if (rest) { n.deleteData(o, rest.length); n.parentNode.insertBefore(document.createTextNode(rest), n.nextSibling); }
+      p = n.parentNode; k = indexOf(n) + 1;
+    } else { p = n; k = o; }
+    let carry = null;
+    for (;;) {
+      const target = p === block ? into : p.cloneNode(false);
+      if (carry && edHasContent(carry)) target.appendChild(carry);
+      for (const c of [...p.childNodes].slice(k)) target.appendChild(c);
+      if (p === block) return;
+      carry = target; k = indexOf(p) + 1; p = p.parentNode;
+    }
+  }
+  // Whether white space collapses where text node t is (then a typed
+  // space that would vanish is entered as U+00A0).
+  function edCollapses(t) {
+    const el = t.parentNode;
+    if (!el || el.nodeType !== 1) return true;
+    let ws = '';
+    try { ws = String(g.getComputedStyle(el).whiteSpace || ''); } catch (e) { ws = ''; }
+    return !/^(pre|pre-wrap|break-spaces)$/.test(ws);
+  }
+  // Blink's whitespace rebalancing for the space runs touching
+  // [from, to] of text node t: a space at a paragraph's start or end, or
+  // after another space, is U+00A0; the others are plain spaces.
+  function edRebalance(t, from, to, block) {
+    if (!edCollapses(t)) return;
+    const ws = (c) => c === ' ' || c === ' ';
+    let d = t.data;
+    let a = from; while (a > 0 && ws(d[a - 1])) a--;
+    let b = to; while (b < d.length && ws(d[b])) b++;
+    for (let i = a; i < b; ) {
+      if (!ws(d[i])) { i++; continue; }
+      let j = i; while (j < b && ws(d[j])) j++;
+      const atStart = i === 0 && !edLeafBefore(t, 0, block);
+      const next = j === d.length ? edLeafAfter(t, d.length, block) : null;
+      const atEnd = j === d.length && (!next || (next.nodeType === 1 && next.localName === 'br'));
+      let run = '', prevSpace = false;
+      for (let k = i; k < j; k++) {
+        if (prevSpace || (k === i && atStart) || (k === j - 1 && atEnd)) { run += ' '; prevSpace = false; }
+        else { run += ' '; prevSpace = true; }
+      }
+      if (run !== d.slice(i, j)) { t.replaceData(i, j - i, run); d = t.data; }
+      i = j;
+    }
+  }
+  // The spaces typed into text node t at [from, to), as Chrome enters
+  // them where white space collapses: U+00A0 at a paragraph's start or
+  // end and after another space, a plain space otherwise; and a U+00A0
+  // just before the typed text turns plain once text follows it (unless
+  // a plain space is before it).
+  function edSpaces(t, from, to, block) {
+    if (!edCollapses(t)) return;
+    const ws = (c) => c === ' ' || c === '\u00a0';
+    let d = t.data;
+    const set = (i, c) => { if (d[i] !== c) { t.replaceData(i, 1, c); d = t.data; } };
+    const endOfPara = () => { const next = edLeafAfter(t, t.length, block); return !next || (next.nodeType === 1 && next.localName === 'br'); };
+    for (let i = from; i < to; i++) {
+      if (!ws(d[i])) continue;
+      const atStart = i === 0 && !edLeafBefore(t, 0, block);
+      const atEnd = i === d.length - 1 && endOfPara();
+      set(i, atStart || atEnd || (i > 0 && ws(d[i - 1])) ? '\u00a0' : ' ');
+    }
+    if (from > 0 && from < d.length && !ws(d[from]) && d[from - 1] === '\u00a0' && d[from - 2] !== ' ' && !(from === 1 && !edLeafBefore(t, 0, block))) set(from - 1, ' ');
+  }
+  function edInsertText(host, data) {
+    let [n, o] = edDeleteSelection(host);
+    [n, o] = edNormalize(n, o);
+    if (n.nodeType !== 3) {
+      const kids = n.childNodes, before = kids[o - 1], after = kids[o];
+      if (before && before.nodeType === 3) { n = before; o = before.length; }
+      else if (after && after.nodeType === 3) { n = after; o = 0; }
+      else {
+        const t = document.createTextNode('');
+        n.insertBefore(t, after || null);
+        // The `<br>` that held the empty paragraph's line goes.
+        if (after && after.localName === 'br' && !edLeafAfter(n, o + 2, edBlock(n, host)) && !edHasText(edBlock(n, host))) after.remove();
+        n = t; o = 0;
+      }
+    }
+    n.insertData(o, data);
+    edSpaces(n, o, o + data.length, edBlock(n, host));
+    selection.collapse(n, Math.min(o + data.length, n.length));
+    return true;
+  }
+  function edInsertParagraph(host) {
+    let [n, o] = edDeleteSelection(host);
+    [n, o] = edNormalize(n, o);
+    const block = edBlock(n, host);
+    let nb;
+    if (block === host) {
+      // Text right in the host: what follows the caret becomes a `<div>`.
+      nb = document.createElement('div');
+      edSplitOff(host, n, o, nb);
+      host.appendChild(nb);
+    } else {
+      // Ending a heading starts an ordinary paragraph.
+      const atEnd = !edLeafAfter(n, o, block);
+      nb = /^h[1-6]$/.test(block.localName) && atEnd ? document.createElement('div') : block.cloneNode(false);
+      if (nb.removeAttribute) nb.removeAttribute('id');
+      edSplitOff(block, n, o, nb);
+      block.parentNode.insertBefore(nb, block.nextSibling);
+      edPlaceholder(block, host);
+    }
+    edPlaceholder(nb, host);
+    if (block === host && !edHasContent(nb)) nb.appendChild(document.createElement('br'));
+    const [cn, co] = edFirstPos(nb);
+    selection.collapse(cn, co);
+    return true;
+  }
+  function edInsertLineBreak(host) {
+    let [n, o] = edDeleteSelection(host);
+    [n, o] = edNormalize(n, o);
+    const br = document.createElement('br');
+    if (n.nodeType === 3) {
+      if (o === 0) n.parentNode.insertBefore(br, n);
+      else if (o >= n.length) n.parentNode.insertBefore(br, n.nextSibling);
+      else { const rest = n.data.slice(o); n.deleteData(o, rest.length); const t = document.createTextNode(rest); n.parentNode.insertBefore(t, n.nextSibling); n.parentNode.insertBefore(br, t); }
+    } else n.insertBefore(br, n.childNodes[o] || null);
+    const block = edBlock(br, host);
+    // A `<br>` ending the paragraph needs another for the new line to show.
+    if (!edLeafAfter(br.parentNode, indexOf(br) + 1, block)) br.parentNode.insertBefore(document.createElement('br'), br.nextSibling);
+    selection.collapse(br.parentNode, indexOf(br) + 1);
+    return true;
+  }
+  // Joins block `b` to the content before it: its content moves to the
+  // end of the paragraph before, and it goes. Returns the caret point
+  // (where the two meet), or null when nothing comes before.
+  function edJoin(b, host) {
+    const prev = edLeafBefore(b, 0, host);
+    if (!prev) return null;
+    const pb = edBlock(prev, host);
+    let point;
+    if (prev.nodeType === 1 && prev.localName === 'br' && !edHasText(pb)) {
+      const p = prev.parentNode, i = indexOf(prev);
+      prev.remove();
+      point = [p, i];
+    } else point = prev.nodeType === 3 ? [prev, prev.length] : [prev.parentNode, indexOf(prev) + 1];
+    const kids = edHasText(b) ? [...b.childNodes] : [];
+    if (pb === host) {
+      let top = prev;
+      while (top.parentNode !== host) top = top.parentNode;
+      for (const k of kids.reverse()) host.insertBefore(k, top.nextSibling);
+    } else for (const k of kids) pb.appendChild(k);
+    edPrune(b, host, true);
+    if (b.isConnected) b.remove();
+    return point;
+  }
+  // Takes out an emptied text node (and the inline elements it leaves
+  // empty); the caret goes to the end of the text before it, or the start
+  // of the text after.
+  function edRemoveText(t, block, host) {
+    const before = edLeafBefore(t, 0, block), after = before ? null : edLeafAfter(t, 0, block);
+    const p = t.parentNode, i = indexOf(t);
+    t.remove();
+    edPrune(p, host);
+    if (before && before.nodeType === 3) return [before, before.length];
+    if (before) return [before.parentNode, indexOf(before) + 1];
+    if (after && after.nodeType === 3) return [after, 0];
+    if (after) return [after.parentNode, indexOf(after)];
+    return p.isConnected ? [p, Math.min(i, p.childNodes.length)] : [block, 0];
+  }
+  function edDeleteBackward(host) {
+    const r = selection.__ranges[0];
+    if (!r.collapsed) {
+      const [n, o, changed] = edDeleteSelection(host);
+      selection.collapse(n, o);
+      return changed;
+    }
+    let [n, o] = edNormalize(r.startContainer, r.startOffset);
+    const block = edBlock(n, host);
+    let leaf = null, k = 0;
+    if (n.nodeType === 3 && o > 0) { leaf = n; k = o; }
+    else {
+      leaf = edLeafBefore(n, o, block);
+      if (leaf && leaf.nodeType === 3) k = leaf.length;
+    }
+    if (leaf && leaf.nodeType === 3) {
+      const from = edPrevChar(leaf.data, k);
+      leaf.deleteData(from, k - from);
+      let point = [leaf, from];
+      if (!leaf.length) point = edRemoveText(leaf, block, host);
+      else edRebalance(leaf, from, from, block);
+      if (block !== host && !edHasContent(block)) { edPlaceholder(block, host); point = [block, 0]; }
+      if (!point[0].isConnected) point = edFirstPos(block.isConnected ? block : host);
+      selection.collapse(point[0], point[1]);
+      return true;
+    }
+    if (leaf) {
+      const p = leaf.parentNode, i = indexOf(leaf);
+      leaf.remove();
+      edPlaceholder(block, host);
+      selection.collapse(p.isConnected ? p : block, p.isConnected ? i : 0);
+      return true;
+    }
+    // At the paragraph's start: it joins the one before.
+    if (block === host) return false;
+    const point = edJoin(block, host);
+    if (point) { selection.collapse(point[0], point[1]); return true; }
+    // Nothing before: an empty first paragraph alone in the host goes.
+    if (!edHasText(block) && block.parentNode === host && host.childNodes.length === 1) {
+      block.remove();
+      selection.collapse(host, 0);
+      return true;
+    }
+    return false;
+  }
+  function edDeleteForward(host) {
+    const r = selection.__ranges[0];
+    if (!r.collapsed) {
+      const [n, o, changed] = edDeleteSelection(host);
+      selection.collapse(n, o);
+      return changed;
+    }
+    const [n, o] = edNormalize(r.startContainer, r.startOffset);
+    const block = edBlock(n, host);
+    let leaf = null, k = 0;
+    if (n.nodeType === 3 && o < n.length) { leaf = n; k = o; }
+    else {
+      leaf = edLeafAfter(n, o, block);
+      if (leaf && leaf.nodeType === 1 && leaf.localName === 'br' && !edHasText(block)) leaf = null;
+    }
+    if (leaf && leaf.nodeType === 3) {
+      const to = edNextChar(leaf.data, k);
+      leaf.deleteData(k, to - k);
+      let point = leaf === n ? [n, o] : [leaf, 0];
+      if (!leaf.length) point = edRemoveText(leaf, block, host);
+      else edRebalance(leaf, k, k, block);
+      if (block !== host && !edHasContent(block)) { edPlaceholder(block, host); point = [block, 0]; }
+      if (!point[0].isConnected) point = edFirstPos(block.isConnected ? block : host);
+      selection.collapse(point[0], point[1]);
+      return true;
+    }
+    if (leaf) {
+      leaf.remove();
+      edPlaceholder(block, host);
+      selection.collapse(n.isConnected ? n : block, n.isConnected ? Math.min(o, nodeLength(n)) : 0);
+      return true;
+    }
+    // At the paragraph's end: the next one joins it.
+    const next = edLeafAfter(block, block.childNodes.length, host);
+    if (!next) return false;
+    const nb = edBlock(next, host);
+    if (nb === host || nb === block) return false;
+    const point = edJoin(nb, host);
+    if (!point) return false;
+    selection.collapse(point[0], point[1]);
+    return true;
+  }
+  // Caret movement: a character, a line (by the layout: the position
+  // above or below the caret) or to the line's edge.
+  function edStep(host, n, o, back) {
+    [n, o] = edNormalize(n, o);
+    const block = edBlock(n, host);
+    if (n.nodeType === 3 && (back ? o > 0 : o < n.length)) return [n, back ? edPrevChar(n.data, o) : edNextChar(n.data, o)];
+    const leaf = back ? edLeafBefore(n, o, block) : edLeafAfter(n, o, block);
+    if (leaf && !(leaf.localName === 'br' && !edHasText(block))) {
+      if (leaf.nodeType === 3) return back ? [leaf, edPrevChar(leaf.data, leaf.length)] : [leaf, edNextChar(leaf.data, 0)];
+      return back ? [leaf.parentNode, indexOf(leaf)] : [leaf.parentNode, indexOf(leaf) + 1];
+    }
+    // Into the paragraph before or after.
+    const other = back ? edLeafBefore(block, 0, host) : edLeafAfter(block, block.childNodes.length, host);
+    if (!other || block === host) return [n, o];
+    const ob = edBlock(other, host);
+    return back ? edLastPos(ob) : edFirstPos(ob);
+  }
+  function edCaretRect(n, o) {
+    const c = H('caretRect', nid(n), o);
+    if (c) return c;
+    const el = n.nodeType === 1 ? n : n.parentNode;
+    const b = el.getBoundingClientRect();
+    return [b.left, b.top, b.height || 16];
+  }
+  function edMove(host, back, extend, unit) {
+    const r = selection.__ranges[0];
+    if (!r) return;
+    if (!extend && !r.collapsed && unit === 'char') {
+      if (back) selection.collapse(r.startContainer, r.startOffset); else selection.collapse(r.endContainer, r.endOffset);
+      return;
+    }
+    let [n, o] = [selection.focusNode, selection.focusOffset];
+    let to;
+    if (unit === 'char') to = edStep(host, n, o, back);
+    else {
+      const [x, top, h] = edCaretRect(n, o);
+      const hb = host.getBoundingClientRect();
+      const y = unit === 'line' ? (back ? top - h / 2 : top + h * 1.5) : top + h / 2;
+      const px = unit === 'edge' ? (back ? hb.left + 1 : hb.right - 1) : x;
+      const at = H('caretAt', px, y, nid(host));
+      to = at ? [wrap(at[0]), at[1]] : null;
+      if (!to || !to[0] || (to[0] === n && to[1] === o && unit === 'line')) to = back ? edFirstPos(host) : edLastPos(host);
+    }
+    if (extend) selection.setBaseAndExtent(selection.anchorNode, selection.anchorOffset, to[0], to[1]);
+    else selection.collapse(to[0], to[1]);
+  }
+  // The editing host the keyboard edits: the focused element's, with the
+  // selection put in it when it is elsewhere.
+  function edFocusedHost() {
+    if (!active) return null;
+    const host = editingHost(active);
+    if (!host) return null;
+    const r = selection.__ranges[0];
+    if (!r || !host.contains(r.startContainer) || !host.contains(r.endContainer)) {
+      const [n, o] = edFirstPos(host);
+      selection.collapse(n, o);
+    }
+    return host;
+  }
+  // Runs edit `inputType` (beforeinput, the change, input). Returns
+  // whether the document changed.
+  function edRun(host, inputType, data, dataTransfer) {
+    const init = { bubbles: true, cancelable: true, composed: true, inputType, data: data === undefined ? null : data, dataTransfer: dataTransfer || null };
+    const targets = edTargetRanges(host, inputType);
+    const be = new InputEvent('beforeinput', init);
+    be[EV].trusted = true;
+    inputTargets.set(be, targets);
+    if (!host.dispatchEvent(be)) return false;
+    if (!host.isConnected || !selection.__ranges[0]) return false;
+    let changed = false;
+    switch (inputType) {
+      case 'insertText': changed = edInsertText(host, data); break;
+      case 'insertFromPaste': {
+        const lines = String(data).split(/\r\n|\r|\n/);
+        lines.forEach((line, i) => {
+          if (i > 0) changed = edInsertParagraph(host) || changed;
+          if (line) changed = edInsertText(host, line) || changed;
+        });
+        break;
+      }
+      case 'insertParagraph': changed = edInsertParagraph(host); break;
+      case 'insertLineBreak': changed = edInsertLineBreak(host); break;
+      case 'deleteContentBackward': changed = edDeleteBackward(host); break;
+      case 'deleteContentForward': changed = edDeleteForward(host); break;
+      default: break;
+    }
+    if (changed && host.isConnected) trustedEvent(InputEvent, 'input', host, Object.assign({}, init, { cancelable: false }));
+    return changed;
+  }
+  // What a `beforeinput` names as the content its edit replaces (Input
+  // Events 2 §5.1.1): the selection, or for a deletion at a caret the
+  // character (or paragraph break) next to it.
+  function edTargetRanges(host, inputType) {
+    const r = selection.__ranges[0];
+    if (!r) return [];
+    let [sc, so, ec, eo] = [r.startContainer, r.startOffset, r.endContainer, r.endOffset];
+    if (r.collapsed && (inputType === 'deleteContentBackward' || inputType === 'deleteContentForward')) {
+      const back = inputType === 'deleteContentBackward';
+      const [n, o] = edNormalize(sc, so);
+      const [m, k] = edStep(host, n, o, back);
+      const block = edBlock(n, host);
+      if (m === n && k === o) return [staticRange(sc, so, sc, so)];
+      if (edBlock(m, host) !== block) {
+        // A paragraph break: from the end of one to the other's start.
+        [sc, so, ec, eo] = back ? [m, k, block, 0] : [block, block.childNodes.length, m, k];
+      } else if (m.nodeType === 3 && m !== n) {
+        // A character in the next text: named inside that text.
+        [sc, so, ec, eo] = back ? [m, k, m, m.length] : [m, 0, m, k];
+      } else [sc, so, ec, eo] = back ? [m, k, n, o] : [n, o, m, k];
+    }
+    return [staticRange(sc, so, ec, eo)];
+  }
+  // A key's default action in editable content (after keydown and
+  // keypress were not cancelled). Returns whether the key was used.
+  function edKey(init) {
+    const host = edFocusedHost();
+    if (!host) return false;
+    const k = init.key;
+    const cmd = init.metaKey || init.ctrlKey;
+    if (cmd) {
+      if (k === 'a' || k === 'A') { selection.selectAllChildren(host); return true; }
+      return false;
+    }
+    const plain = host.contentEditable === 'plaintext-only';
+    switch (k) {
+      case 'Enter': edRun(host, init.shiftKey || plain ? 'insertLineBreak' : 'insertParagraph'); return true;
+      case 'Backspace': edRun(host, 'deleteContentBackward'); return true;
+      case 'Delete': edRun(host, 'deleteContentForward'); return true;
+      case 'ArrowLeft': case 'ArrowRight': edMove(host, k === 'ArrowLeft', init.shiftKey, 'char'); return true;
+      case 'ArrowUp': case 'ArrowDown': edMove(host, k === 'ArrowUp', init.shiftKey, 'line'); return true;
+      case 'Home': case 'End': edMove(host, k === 'Home', init.shiftKey, 'edge'); return true;
+      default: break;
+    }
+    const text = init.text || (k && k.length === 1 ? k : '');
+    if (!text || /[\u0000-\u001f\u007f]/.test(text)) return false;
+    edRun(host, 'insertText', text);
+    return true;
+  }
+  // Pasted text: `paste` at the focused element first (its clipboardData
+  // carries the text), then, if not cancelled, the text goes in.
+  function edPaste(text) {
+    const target = active || document.body;
+    if (!target) return false;
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    const ok = trustedEvent(ClipboardEvent, 'paste', target, { bubbles: true, cancelable: true, composed: true, clipboardData: dt });
+    if (!ok) return true;
+    const host = edFocusedHost();
+    if (!host) return false;
+    edRun(host, 'insertFromPaste', text, dt);
+    return true;
+  }
+  // A press in editable content puts the caret under the pointer (or at
+  // the start of the empty paragraph pressed).
+  function edPress(t, x, y) {
+    const host = editingHost(t);
+    if (!host) return;
+    const el = t.nodeType === 1 ? t : t.parentNode;
+    if (el !== host && edIsBlock(el) && !edHasText(el)) { selection.collapse(el, 0); return; }
+    const at = H('caretAt', x, y, nid(host));
+    const node = at && wrap(at[0]);
+    if (node) selection.collapse(node, at[1]);
+    else { const [n, o] = edFirstPos(el); selection.collapse(n, o); }
+  }
+  // The caret the engine draws: where a collapsed selection is in the
+  // focused editing host.
+  let edShown = null;
+  function edReport() {
+    if (isWorker) return;
+    const r = selection.__ranges[0];
+    let at = null;
+    if (r && r.collapsed && active && r.startContainer.isConnected) {
+      const h = editingHost(r.startContainer);
+      if (h && (h === active || h.contains(active))) at = [r.startContainer, r.startOffset];
+    }
+    const key = at ? `${nid(at[0])}:${at[1]}` : null;
+    if (key === edShown) return;
+    edShown = key;
+    H('editCaret', at ? nid(at[0]) : null, at ? at[1] : 0);
+  }
 
   // ---- window ---------------------------------------------------------------
   // The document's URL: changed by navigation within the document
@@ -6954,6 +7753,78 @@
       this.port1.__other = this.port2;
       this.port2.__other = this.port1;
     }
+  }
+  // BroadcastChannel (HTML §9.6): a message goes to every other open
+  // channel of the same name and origin, in this context or any other of
+  // the process (pages, frames, workers), as a task of the receiver's. The
+  // registry keeps the channels in creation order, which is the order
+  // they receive in. Channels of opaque origins reach only their own
+  // context. Storage partitioning (Chrome keys channels by top-level site
+  // as well) is not modelled.
+  const bcState = new WeakMap();
+  const bcById = new Map();
+  class BroadcastChannelImpl extends EventTarget {
+    constructor(name) {
+      super();
+      const origin = String(g.origin);
+      const id = H('bcOpen', origin, String(name));
+      bcState.set(this, { name: String(name), id, closed: false, onmessage: null, onmessageerror: null });
+      if (id !== null) bcById.set(id, this);
+    }
+    get name() { return bcState.get(this).name; }
+    postMessage(message) {
+      const st = bcState.get(this);
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
+      if (st.closed) throw domError('InvalidStateError', "Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed");
+      let json;
+      try { json = JSON.stringify({ v: ser(message, new Map(), []), p: [] }); } catch (e) {
+        if (e && e.name === 'DataCloneError') throw domError('DataCloneError', String(e.message).replace("Failed to execute 'postMessage':", "Failed to execute 'postMessage' on 'BroadcastChannel':"));
+        throw e;
+      }
+      if (st.id !== null) H('bcPost', st.id, json);
+    }
+    close() {
+      const st = bcState.get(this);
+      if (st.closed) return;
+      st.closed = true;
+      if (st.id !== null) { H('bcClose', st.id); bcById.delete(st.id); }
+    }
+    get onmessage() { return bcState.get(this).onmessage; }
+    set onmessage(f) { bcState.get(this).onmessage = typeof f === 'function' || (f && typeof f === 'object') ? f : null; }
+    get onmessageerror() { return bcState.get(this).onmessageerror; }
+    set onmessageerror(f) { bcState.get(this).onmessageerror = typeof f === 'function' || (f && typeof f === 'object') ? f : null; }
+  }
+  // A Web IDL constructor: `new` is required, with Chrome's message.
+  function BroadcastChannel(name) {
+    if (!new.target) throw new TypeError("Failed to construct 'BroadcastChannel': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    if (arguments.length < 1) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
+    return Reflect.construct(BroadcastChannelImpl, [name], new.target);
+  }
+  BroadcastChannel.prototype = BroadcastChannelImpl.prototype;
+  Object.defineProperty(BroadcastChannel, 'prototype', { writable: false, enumerable: false, configurable: false });
+  Object.defineProperty(BroadcastChannelImpl.prototype, 'constructor', { value: BroadcastChannel, writable: true, configurable: true, enumerable: false });
+  Object.setPrototypeOf(BroadcastChannel, EventTarget);
+  Object.defineProperty(BroadcastChannel.prototype, Symbol.toStringTag, { value: 'BroadcastChannel', configurable: true });
+  for (const k of ['name', 'postMessage', 'close', 'onmessage', 'onmessageerror']) {
+    const d = Object.getOwnPropertyDescriptor(BroadcastChannel.prototype, k);
+    Object.defineProperty(BroadcastChannel.prototype, k, Object.assign(d, { enumerable: true }));
+  }
+  // A message for channel `id` of this context (HTML §9.6 step 7 of
+  // postMessage): dropped if the channel closed since it was sent.
+  function bcDeliver(id, origin, json) {
+    const c = bcById.get(id);
+    const st = c && bcState.get(c);
+    if (!st || st.closed) return;
+    let data;
+    try { data = deser(JSON.parse(json).v, []); } catch (e) {
+      const e2 = new MessageEvent('messageerror', { origin });
+      e2[EV].trusted = true;
+      ET.dispatchEvent.call(c, e2);
+      return;
+    }
+    const e = new MessageEvent('message', { data, origin });
+    e[EV].trusted = true;
+    ET.dispatchEvent.call(c, e);
   }
   function transferredPorts(t) {
     const a = Array.isArray(t) ? t : t && typeof t === 'object' && Array.isArray(t.transfer) ? t.transfer : [];
@@ -10730,7 +11601,7 @@
   const props = {
     crypto, Crypto, SubtleCrypto, CryptoKey, DOMRect, DOMRectReadOnly, atob, btoa, Blob, File, FileReader, FormData, ErrorEvent, Worker, NodeList, RadioNodeList, HTMLCollection, HTMLFormControlsCollection, WebSocket, CloseEvent, EventSource, MediaSource, SourceBuffer, SourceBufferList, MediaCapabilities,
     window: g, self: g, top: framed ? parentWindow : g, parent: parentWindow, frames: g, globalThis: g, MessageEvent,
-    MessageChannel, MessagePort, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
+    MessageChannel, MessagePort, BroadcastChannel, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord,
     NodeFilter, TreeWalker, NodeIterator, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry,
     indexedDB, IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
     customElements, CustomElementRegistry, HTMLUnknownElement, HTMLAllCollection, CDATASection, ProcessingInstruction,
@@ -10742,7 +11613,7 @@
     document, location, navigator, console, PromiseRejectionEvent, Performance, PerformanceEntry, Storage, localStorage, sessionStorage, MimeType, Plugin, PluginArray, MimeTypeArray,
     Node, Element, HTMLElement, SVGElement, Text, Comment, CharacterData, DocumentFragment, DocumentType, Document,
     HTMLDocument, EventTarget, Event, CustomEvent, DOMTokenList,
-    UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, ProgressEvent, Range, Selection,
+    UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, ProgressEvent, Range, Selection, AbstractRange, NodeRange, StaticRange,
     getSelection: () => selection,
     DOMException, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal,
     ReadableStream, ReadableStreamDefaultReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter,
@@ -11165,7 +12036,7 @@
       'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset',
       'screenX', 'screenY', 'screen', 'scrollTo', 'scroll', 'scrollBy', 'Image', 'Node', 'Element', 'Text', 'Comment', 'CharacterData',
       'DocumentFragment', 'DocumentType', 'Document', 'HTMLDocument', 'DOMTokenList', 'UIEvent', 'MouseEvent', 'PointerEvent',
-      'KeyboardEvent', 'InputEvent', 'FocusEvent', 'Range', 'Selection', 'MutationObserver', 'WebKitMutationObserver', 'MutationRecord',
+      'KeyboardEvent', 'InputEvent', 'FocusEvent', 'Range', 'AbstractRange', 'NodeRange', 'StaticRange', 'Selection', 'MutationObserver', 'WebKitMutationObserver', 'MutationRecord',
       'Storage', 'MimeType', 'Plugin', 'PluginArray', 'MimeTypeArray', 'requestIdleCallback', 'cancelIdleCallback',
       'Window', 'BarProp', 'VisualViewport', 'constructor', 'originAgentCluster', 'closed', 'opener', 'status', 'length', 'event',
       'locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar', 'screenLeft', 'screenTop', 'moveTo', 'moveBy',
@@ -11372,6 +12243,7 @@
             let f = t;
             while (f && !(f instanceof Element && isFocusable(f))) f = f.parentNode;
             moveFocus(f || null);
+            edPress(t, init.clientX, init.clientY);
           }
           ptr.down = t;
           ptr.downOk = down;
@@ -11397,9 +12269,15 @@
         }
         case 'keydown': {
           const ok = fire(KeyboardEvent, 'keydown', {});
-          const printable = init.key.length === 1 || init.key === 'Enter';
-          return printable && ok ? fire(KeyboardEvent, 'keypress', {}) : ok;
+          const printable = (init.key.length === 1 || init.key === 'Enter') && !init.metaKey && !init.ctrlKey;
+          const go = printable && ok ? fire(KeyboardEvent, 'keypress', {}) : ok;
+          // In editable content the key's default action is the edit (a
+          // form control's is the engine's).
+          if (go && edKey(init)) return false;
+          return go;
         }
+        case 'paste':
+          return !edPaste(String(init.text));
         case 'keyup':
           return fire(KeyboardEvent, 'keyup', {});
         case 'focus':
@@ -11460,6 +12338,8 @@
       const w = workers.get(id);
       if (w) ET.dispatchEvent.call(w, new ErrorEvent('error', { message: msg, cancelable: true }));
     },
+    // For BroadcastChannel `id` of this context.
+    __broadcastMessage(id, origin, json) { bcDeliver(id, origin, json); },
     // For a port whose other end is in another context.
     __portMessage(ch, end, json) {
       const p = remotePorts.get(ch + ':' + end);
@@ -12009,15 +12889,16 @@
       // CharacterData (DOM §4.10) and Text.
       const cdIndex = (cd, offset, op) => {
         offset = Number(offset) >>> 0;
-        if (offset > cd.length) throw domError('IndexSizeError', `Failed to execute '${op}' on 'CharacterData': The offset ${offset} is greater than the node's length (${cd.length}).`);
+        const length = cdRead(cd).length;
+        if (offset > length) throw domError('IndexSizeError', `Failed to execute '${op}' on 'CharacterData': The offset ${offset} is greater than the node's length (${length}).`);
         return offset;
       };
       Object.defineProperties(CharacterData.prototype, {
-        appendData: method(function appendData(s) { this.data += String(s); }),
-        insertData: method(function insertData(o, s) { o = cdIndex(this, o, 'insertData'); this.data = this.data.slice(0, o) + String(s) + this.data.slice(o); }),
-        deleteData: method(function deleteData(o, n) { o = cdIndex(this, o, 'deleteData'); this.data = this.data.slice(0, o) + this.data.slice(o + (Number(n) >>> 0)); }),
-        replaceData: method(function replaceData(o, n, s) { o = cdIndex(this, o, 'replaceData'); this.data = this.data.slice(0, o) + String(s) + this.data.slice(o + (Number(n) >>> 0)); }),
-        substringData: method(function substringData(o, n) { o = cdIndex(this, o, 'substringData'); return this.data.substr(o, Number(n) >>> 0); }),
+        appendData: method(function appendData(s) { cdWrite(this, cdRead(this) + String(s)); }),
+        insertData: method(function insertData(o, s) { o = cdIndex(this, o, 'insertData'); const d = cdRead(this); cdWrite(this, d.slice(0, o) + String(s) + d.slice(o)); }),
+        deleteData: method(function deleteData(o, n) { o = cdIndex(this, o, 'deleteData'); const d = cdRead(this); cdWrite(this, d.slice(0, o) + d.slice(o + (Number(n) >>> 0))); }),
+        replaceData: method(function replaceData(o, n, s) { o = cdIndex(this, o, 'replaceData'); const d = cdRead(this); cdWrite(this, d.slice(0, o) + String(s) + d.slice(o + (Number(n) >>> 0))); }),
+        substringData: method(function substringData(o, n) { o = cdIndex(this, o, 'substringData'); return cdRead(this).substr(o, Number(n) >>> 0); }),
         before: method(Element.prototype.before),
         after: method(Element.prototype.after),
         replaceWith: method(Element.prototype.replaceWith),
@@ -12026,8 +12907,9 @@
       });
       Object.defineProperty(Text.prototype, 'splitText', method(function splitText(o) {
         o = cdIndex(this, o, 'splitText');
-        const rest = document.createTextNode(this.data.slice(o));
-        this.data = this.data.slice(0, o);
+        const d = cdRead(this);
+        const rest = document.createTextNode(d.slice(o));
+        cdWrite(this, d.slice(0, o));
         if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
         return rest;
       }));
@@ -12084,11 +12966,13 @@
         timeline: accessor(function () { return waTimeline(); }),
         moveBefore: method(function moveBefore(n, ref) { return this.insertBefore(n, ref); }),
         caretRangeFromPoint: method(function caretRangeFromPoint(x, y) {
-          const el = this.elementFromPoint(x, y);
+          const at = H('caretAt', Number(x), Number(y), null);
+          const node = at && wrap(at[0]);
+          const el = node || this.elementFromPoint(x, y);
           if (!el) return null;
           const r = new Range();
-          r.setStart(el, 0);
-          r.setEnd(el, 0);
+          r.setStart(el, node ? at[1] : 0);
+          r.setEnd(el, node ? at[1] : 0);
           return r;
         }),
       });

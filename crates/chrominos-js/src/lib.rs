@@ -568,6 +568,9 @@ pub struct Key {
     pub alt: bool,
     /// Meta/Command held.
     pub meta: bool,
+    /// The text the key enters, if any (a character, `\r` for Enter, or
+    /// several characters from an input method).
+    pub text: String,
 }
 
 /// User input to deliver to a page's scripts as trusted DOM events.
@@ -630,6 +633,10 @@ pub enum UserInput {
     KeyDown(Key),
     /// `keyup`.
     KeyUp(Key),
+    /// The user pasted text with no form field focused: `paste` at the
+    /// focused element, then, uncancelled, the text goes into the
+    /// editable content with the focus (`insertFromPaste`).
+    Paste(String),
     /// `input` on an edited control (after the edit).
     Input {
         /// The control.
@@ -1417,6 +1424,7 @@ impl Runner {
                     mail::Mail::FromWorker(id, data) => format!("__workerMessage({id}, {})", js_string(&data)),
                     mail::Mail::WorkerError(id, msg) => format!("__workerError({id}, {})", js_string(&msg)),
                     mail::Mail::Port { channel, end, data } => format!("__portMessage({channel}, {end}, {})", js_string(&data)),
+                    mail::Mail::Broadcast { id, origin, data } => format!("__broadcastMessage({id}, {}, {})", js_string(&origin), js_string(&data)),
                     mail::Mail::Extension(data) => {
                         self.host.borrow_mut().ext_queue.push_back(data);
                         "__extMail()".to_owned()
@@ -1537,9 +1545,10 @@ impl Runner {
                 if matches!(input, UserInput::KeyDown(_)) { "keydown" } else { "keyup" },
                 None,
                 format!(
-                    "{{key:{},code:{},shiftKey:{},ctrlKey:{},altKey:{},metaKey:{}}}",
+                    "{{key:{},code:{},text:{},shiftKey:{},ctrlKey:{},altKey:{},metaKey:{}}}",
                     js_string(&k.key),
                     js_string(&k.code),
+                    js_string(&k.text),
                     k.shift,
                     k.ctrl,
                     k.alt,
@@ -1552,6 +1561,7 @@ impl Runner {
                 format!("{{data:{},inputType:{}}}", data.as_deref().map_or_else(|| "null".to_owned(), js_string), js_string(input_type)),
             ),
             UserInput::Change { target } => ("change", Some(*target), "{}".to_owned()),
+            UserInput::Paste(text) => ("paste", None, format!("{{text:{}}}", js_string(text))),
             UserInput::Focus { target } => ("focus", Some(*target), "{}".to_owned()),
             UserInput::Fragment { url } => {
                 self.eval_hook(&format!("__fragment({})", js_string(url)));
@@ -4168,6 +4178,23 @@ out();
              </script>");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(output(&doc), "sync:0 listener:1 onmessage:1 window:hello:1 back:2 via port");
+    }
+
+    #[test]
+    fn broadcast_channels_carry_the_senders_origin() {
+        // HTML §9.6: the event's origin is the sender's; a page of an
+        // opaque origin still reaches its own other channels.
+        let page = "<body><script>\
+             const a = new BroadcastChannel('o'), b = new BroadcastChannel('o');\
+             b.onmessage = (e) => { const o = document.createElement('output'); o.textContent = [e.data, e.origin, e.origin === self.origin].join(' '); document.body.append(o); a.close(); b.close(); };\
+             a.postMessage('hi');\
+             </script>";
+        let (doc, r) = run_at(page, "https://example.test/x");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "hi https://example.test true");
+        let (doc, r) = run(page);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(output(&doc), "hi null true");
     }
 
     #[test]

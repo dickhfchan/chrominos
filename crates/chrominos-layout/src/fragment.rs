@@ -103,6 +103,11 @@ pub struct TextFragment {
     pub decoration_width: f32,
     /// The source text (for debugging, find-in-page and accessibility).
     pub text: String,
+    /// The DOM text node `text` comes from and the character offset in
+    /// its text (after `text-transform`) where `text` starts: for placing
+    /// a caret under a point (`caretRangeFromPoint`, a click in editable
+    /// content). `None` for generated text.
+    pub source: Option<(NodeId, usize)>,
 }
 
 /// A geometric list marker (`disc`, `circle`, `square`).

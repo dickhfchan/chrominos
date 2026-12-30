@@ -1,6 +1,8 @@
 //! `@font-face` loading (FR-CSS-12): Blink's `FontFaceSet` /
 //! `RemoteFontFaceSource`, simplified to "load everything before first
-//! layout", which is what Chrome's screenshots show once fonts settle.
+//! layout", which is what Chrome's screenshots show once fonts settle, and
+//! again whenever scripts change the stylesheets' `@font-face` rules
+//! ([`faces_key`]).
 
 use chrominos_css::{CssRule, FontFaceSource, MediaEnvironment, MediaQueryList, Stylesheet};
 use chrominos_net::Url;
@@ -94,7 +96,30 @@ fn load_url(url: &str) -> Option<FaceId> {
     if let Ok(mut c) = cache.lock() {
         c.insert(url.to_owned(), face);
     }
+    if std::env::var_os("CHROMINOS_NAV_LOG").is_some() {
+        eprintln!("[nav] web font for rendering: {} {}", url.split(['?', '#']).next().unwrap_or(""), if face.is_some() { "loaded" } else { "failed" });
+    }
+    chrominos_text::webfont::note_source(url, face.is_some());
     face
+}
+
+/// A fingerprint of the `@font-face` rules of `sheets` whose media match
+/// (family and `url()` sources, in order): it changes when a stylesheet
+/// scripts added, or a style text they changed, brings faces or takes
+/// them away.
+pub(crate) fn faces_key(sheets: &[std::sync::Arc<Stylesheet>], env: &MediaEnvironment) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let media = |q: &MediaQueryList| q.matches(env);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for rule in sheets.iter().flat_map(|s| s.font_faces(&media)) {
+        rule.family.hash(&mut h);
+        for src in &rule.sources {
+            if let FontFaceSource::Url { url, .. } = src {
+                url.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
 }
 
 /// Loads every `@font-face` rule that applies, fetching rules in parallel;

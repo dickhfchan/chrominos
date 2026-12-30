@@ -100,7 +100,9 @@ impl Page {
         let until = Instant::now() + FONTS_AT_HAND;
         while let Ok(a) = late.arrivals.recv_timeout(until.saturating_duration_since(Instant::now())) {
             if let Arrival::Fonts(f) = a {
-                self.web_fonts = Arc::new(f);
+                if !self.fonts_reloaded {
+                    self.web_fonts = Arc::new(f);
+                }
                 return;
             }
             late.here.push(a);
@@ -162,10 +164,13 @@ impl Page {
                     self.images.posters.extend(p);
                     relayout = true;
                 }
-                Arrival::Fonts(f) => {
+                // Fonts loaded since for the stylesheets scripts changed
+                // are newer.
+                Arrival::Fonts(f) if !self.fonts_reloaded => {
                     relayout |= !f.is_empty();
                     self.web_fonts = Arc::new(f);
                 }
+                Arrival::Fonts(_) => {}
             }
         }
         if all {

@@ -319,6 +319,11 @@ pub struct Interaction {
     pub focus: Option<NodeId>,
     /// Named by the URL's fragment: `:target`.
     pub target: Option<NodeId>,
+    /// The caret in editable content (`contenteditable`), as the page's
+    /// selection has it while an editing host has the focus: a node and
+    /// an offset in it (UTF-16 code units in a text node, a child index
+    /// in an element).
+    pub caret: Option<(NodeId, usize)>,
 }
 
 /// Mixes `bytes` into the running 64-bit hash `h`, eight bytes at a time,

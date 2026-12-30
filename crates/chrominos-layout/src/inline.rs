@@ -69,6 +69,9 @@ enum PieceKind<'b> {
         run: Arc<ShapedRun>,
         font: Font,
         metrics: FontMetrics,
+        /// The DOM text node and the character offset in its text (as
+        /// transformed) where this piece's text starts.
+        source: Option<(chrominos_dom::NodeId, usize)>,
     },
     Open(&'b LayoutBox),
     Close(&'b LayoutBox),
@@ -129,6 +132,11 @@ struct PieceBuilder<'c, 'b> {
     /// Whether lines wrap somewhere between the last text and here: in
     /// that text's box, or in a box the walk passed through since.
     gap_wraps: bool,
+    /// Where the next text piece's text starts in the DOM: its text node
+    /// and character offset (each text piece moves it past its text).
+    next_src: Option<(chrominos_dom::NodeId, usize)>,
+    /// The text node whose text is being walked.
+    src_node: Option<chrominos_dom::NodeId>,
 }
 
 fn is_collapsible_ws(c: char) -> bool {
@@ -151,7 +159,11 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         let cbw = self.avail.unwrap_or(0.0);
         for child in children {
             match &child.kind {
-                LayoutBoxKind::Text(t) => self.text(t, &child.style),
+                LayoutBoxKind::Text(t) => {
+                    self.src_node = child.node;
+                    self.text(t, &child.style);
+                    self.src_node = None;
+                }
                 LayoutBoxKind::LineBreak => {
                     self.push(Piece {
                         kind: PieceKind::ForcedBreak,
@@ -240,7 +252,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         }
     }
 
-    fn text_piece(&self, text: String, style: &Arc<ComputedStyle>, trailing_space: bool, break_after: bool) -> Piece<'b> {
+    fn text_piece(&mut self, text: String, style: &Arc<ComputedStyle>, trailing_space: bool, break_after: bool) -> Piece<'b> {
         let font = self.ctx.font_for(style);
         let mut run = self.ctx.fonts.shape(&text, font);
         let (ws, ls) = (style.word_spacing, style.letter_spacing);
@@ -286,7 +298,9 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
             0.0
         };
         let trailing = if trailing_space { (trailing + ws + ls).max(0.0) } else { trailing };
-        Piece { width: run.width, kind: PieceKind::Text { text, run, font, metrics }, style: Arc::clone(style), trailing, break_after }
+        let source = self.next_src;
+        self.next_src = source.map(|(n, o)| (n, o + text.chars().count()));
+        Piece { width: run.width, kind: PieceKind::Text { text, run, font, metrics, source }, style: Arc::clone(style), trailing, break_after }
     }
 
     /// The kerning a font applies between `a` and `b` when they are shaped
@@ -314,10 +328,14 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
         let wraps = ws.wraps();
         let mut word = String::new();
         let mut has_word = false;
-        for c in text.chars() {
+        let node = self.src_node;
+        // Where the word being gathered starts in the text.
+        let mut word_start = 0;
+        for (ci, c) in text.chars().enumerate() {
             if c == '\n' && ws.preserves_newlines() {
                 // pre-line: spaces before a newline are removed.
                 if has_word {
+                    self.next_src = node.map(|n| (n, word_start));
                     self.push_segments(std::mem::take(&mut word), style, false, false);
                     has_word = false;
                 }
@@ -325,17 +343,22 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                 self.prev_space = true;
             } else if is_collapsible_ws(c) {
                 if !self.prev_space {
+                    self.next_src = node.map(|n| (n, if has_word { word_start } else { ci }));
                     self.push_segments(std::mem::take(&mut word), style, true, wraps);
                     has_word = false;
                 }
                 self.prev_space = true;
             } else {
+                if !has_word {
+                    word_start = ci;
+                }
                 word.push(c);
                 has_word = true;
                 self.prev_space = false;
             }
         }
         if has_word {
+            self.next_src = node.map(|n| (n, word_start));
             self.push_segments(word, style, false, false);
         }
     }
@@ -419,6 +442,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
                 None => {}
             }
         }
+        let src = self.next_src;
         let p = self.text_piece(word, style, trailing_space, break_after);
         let limit = match (style.overflow_wrap, self.avail) {
             (OverflowWrap::Normal, _) | (OverflowWrap::BreakWord, None) => None,
@@ -452,6 +476,7 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
             }
         }
         let n = pieces.len();
+        self.next_src = src;
         for (i, piece) in pieces.into_iter().enumerate() {
             let last = i + 1 == n;
             let p = self.text_piece(piece, style, last && trailing_space, if last { break_after } else { true });
@@ -461,7 +486,12 @@ impl<'c, 'b> PieceBuilder<'c, 'b> {
 
     fn preformatted(&mut self, text: &str, style: &Arc<ComputedStyle>) {
         let wraps = style.white_space.wraps();
+        let node = self.src_node;
+        let mut line_start = 0;
         for (i, line) in text.split('\n').enumerate() {
+            let at = line_start;
+            line_start += line.chars().count() + 1;
+            self.next_src = node.map(|n| (n, at));
             if i > 0 {
                 self.push(Piece { kind: PieceKind::ForcedBreak, style: Arc::clone(style), width: 0.0, trailing: 0.0, break_after: true });
             }
@@ -703,6 +733,8 @@ pub(crate) fn layout<'b>(
         cb_height,
         enclosing: vec![container.white_space.wraps()],
         gap_wraps: false,
+        next_src: None,
+        src_node: None,
     };
     builder.walk(children);
     let PieceBuilder { pieces, mut atomics, floats, .. } = builder;
@@ -920,7 +952,7 @@ pub(crate) fn layout<'b>(
             .collect();
         for (i, p) in line.iter().enumerate() {
             match &p.kind {
-                PieceKind::Text { text, run, font, metrics } => {
+                PieceKind::Text { text, run, font, metrics, source } => {
                     let is_last = Some(i) == last_text;
                     text_frags.push(Fragment::Text(TextFragment {
                         style: Arc::clone(&p.style),
@@ -930,6 +962,7 @@ pub(crate) fn layout<'b>(
                         run: Arc::clone(run),
                         decoration_width: p.width + if is_last { 0.0 } else { p.trailing },
                         text: text.clone(),
+                        source: *source,
                     }));
                     // The space after the line's last word is dropped
                     // (CSS Text 3 §4.1.2): the inline boxes around it
@@ -1051,6 +1084,8 @@ pub(crate) fn intrinsic(ctx: &LayoutContext<'_>, children: &[LayoutBox], contain
         cb_height: None,
         enclosing: vec![container.white_space.wraps()],
         gap_wraps: false,
+        next_src: None,
+        src_node: None,
     };
     b.walk(children);
     let width_of = |p: &Piece<'_>, min: bool| -> f32 {

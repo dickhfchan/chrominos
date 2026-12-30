@@ -27,6 +27,9 @@ pub(crate) enum Mail {
     Port { channel: u64, end: u8, data: String },
     /// An extension's reply, message or event (JSON, ADR-0060).
     Extension(String),
+    /// To `BroadcastChannel` `id`: a message another channel of its name
+    /// and origin posted (HTML §9.6), sent from `origin`.
+    Broadcast { id: u64, origin: String, data: String },
 }
 
 impl Mail {
@@ -37,6 +40,7 @@ impl Mail {
             Mail::WorkerError(w, e) => format!("error from worker {w}: {e}"),
             Mail::Port { channel, end, .. } => format!("port {channel}:{end}"),
             Mail::Extension(_) => "extension".into(),
+            Mail::Broadcast { id, .. } => format!("broadcast to channel {id}"),
         }
     }
 }
@@ -58,6 +62,9 @@ struct Registry {
     live: HashSet<u64>,
     mailboxes: HashMap<u64, Vec<Mail>>,
     channels: HashMap<u64, Channel>,
+    /// Open `BroadcastChannel`s by id (creation order): their context and
+    /// key (origin and name; an opaque origin is keyed by its context).
+    broadcasts: std::collections::BTreeMap<u64, (u64, String, String)>,
 }
 
 impl Registry {
@@ -136,6 +143,7 @@ pub(crate) fn end_context(ctx: u64) {
         }
         r.live.remove(&ctx);
         r.mailboxes.remove(&ctx);
+        r.broadcasts.retain(|_, (c, ..)| *c != ctx);
     });
     crate::extension_api::forget(ctx);
 }
@@ -213,9 +221,70 @@ pub(crate) fn close(channel: u64) {
     });
 }
 
+/// A new `BroadcastChannel` named `name` in `ctx`, whose origin is
+/// `origin` (serialized; `"null"` for an opaque one).
+pub(crate) fn broadcast_open(ctx: u64, origin: &str, name: &str) -> u64 {
+    with(|r| {
+        let id = r.next();
+        let key = if origin == "null" { format!("null {ctx}") } else { origin.to_owned() };
+        r.broadcasts.insert(id, (ctx, key, name.to_owned()));
+        id
+    })
+}
+
+/// `postMessage` on channel `from`: every other open channel of its origin
+/// and name gets the message, in creation order.
+pub(crate) fn broadcast_post(from: u64, data: &str) {
+    with(|r| {
+        let Some((_, key, name)) = r.broadcasts.get(&from).cloned() else { return };
+        let origin = if key.starts_with("null ") { "null".to_owned() } else { key.clone() };
+        let to: Vec<(u64, u64)> =
+            r.broadcasts.iter().filter(|(id, (_, k, n))| **id != from && *k == key && *n == name).map(|(id, (c, ..))| (*id, *c)).collect();
+        for (id, ctx) in to {
+            r.deliver(ctx, Mail::Broadcast { id, origin: origin.clone(), data: data.to_owned() });
+        }
+    });
+}
+
+/// `close()` on a channel: it gets no more messages.
+pub(crate) fn broadcast_close(id: u64) {
+    with(|r| {
+        r.broadcasts.remove(&id);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcasts_reach_other_channels_of_the_origin_and_name() {
+        let (a, b, c) = (new_context(), new_context(), new_context());
+        let sender = broadcast_open(a, "https://x.test", "n");
+        let same_ctx = broadcast_open(a, "https://x.test", "n");
+        let other_ctx = broadcast_open(b, "https://x.test", "n");
+        broadcast_open(b, "https://x.test", "other name");
+        broadcast_open(c, "https://y.test", "n");
+        let closed = broadcast_open(c, "https://x.test", "n");
+        broadcast_close(closed);
+        broadcast_post(sender, "m");
+        let mail = |id| Mail::Broadcast { id, origin: "https://x.test".into(), data: "m".into() };
+        assert_eq!(take(a), vec![mail(same_ctx)]);
+        assert_eq!(take(b), vec![mail(other_ctx)]);
+        assert!(take(c).is_empty());
+        // Opaque origins are each their own: only the sender's context hears.
+        let (d, e) = (new_context(), new_context());
+        let x = broadcast_open(d, "null", "n");
+        let y = broadcast_open(d, "null", "n");
+        broadcast_open(e, "null", "n");
+        broadcast_post(x, "m");
+        assert_eq!(take(d), vec![Mail::Broadcast { id: y, origin: "null".into(), data: "m".into() }]);
+        assert!(take(e).is_empty());
+        // An ended context's channels are gone.
+        end_context(b);
+        broadcast_post(sender, "m");
+        assert_eq!(take(a), vec![mail(same_ctx)]);
+    }
 
     #[test]
     fn channel_mail_waits_for_an_end_in_transit() {

@@ -35,6 +35,123 @@ impl Selection {
 /// The position in `text` nearest document point `(x, y)`: on the line
 /// under (or nearest to) `y`, at the character boundary nearest `x`.
 fn position_at(text: &[Ch<'_>], x: f32, y: f32) -> Option<usize> {
+    fragment_position_at(text, x, y).map(|(_, start, i)| start + i)
+}
+
+/// The caret position nearest document point `(x, y)` in the text inside
+/// `within` (anywhere when `None`), as Chrome's hit testing for
+/// `caretRangeFromPoint` and a click in editable content places it: a
+/// text node and an offset in UTF-16 code units.
+pub(crate) fn caret_at_point(
+    root: &chrominos_layout::BoxFragment,
+    doc: &chrominos_dom::Document,
+    x: f32,
+    y: f32,
+    within: Option<chrominos_dom::NodeId>,
+) -> Option<(chrominos_dom::NodeId, usize)> {
+    let inside = |n: chrominos_dom::NodeId| {
+        let Some(w) = within else { return true };
+        let mut at = Some(n);
+        while let Some(a) = at {
+            if a == w {
+                return true;
+            }
+            at = doc.node(a).parent();
+        }
+        false
+    };
+    let text: Vec<Ch<'_>> = flatten(root, doc)
+        .into_iter()
+        .filter(|c| c.from.is_some_and(|(t, _)| t.source.is_some_and(|(n, _)| inside(n))))
+        .collect();
+    let (t, _, i) = fragment_position_at(&text, x, y)?;
+    let (node, start) = t.source?;
+    let chrominos_dom::NodeData::Text(data) = &doc.node(node).data else { return None };
+    let chars = start + i;
+    Some((node, data.chars().take(chars).map(char::len_utf16).sum()))
+}
+
+/// Where a caret at `offset` in `node` is drawn, as Chrome draws it in
+/// editable content: `(x, top, bottom, colour)` in document coordinates.
+/// In a text node `offset` counts UTF-16 code units; in an element it is
+/// a child index, and the caret goes beside the text next to it or, in an
+/// element with no text there (an empty paragraph's `<br>`), at the start
+/// of the element's content box.
+pub(crate) fn caret_rect(
+    root: &chrominos_layout::BoxFragment,
+    doc: &chrominos_dom::Document,
+    node: chrominos_dom::NodeId,
+    offset: usize,
+) -> Option<(f32, f32, f32, Color)> {
+    use chrominos_dom::NodeData;
+    let colour = |s: &chrominos_style::ComputedStyle| Color { r: s.color.r, g: s.color.g, b: s.color.b, a: s.color.a };
+    match &doc.node(node).data {
+        NodeData::Text(data) => {
+            // UTF-16 offset to characters.
+            let mut units = 0;
+            let chars = data.chars().take_while(|c| {
+                let before = units;
+                units += c.len_utf16();
+                before < offset
+            });
+            let c = chars.count();
+            let text = flatten(root, doc);
+            let mut best: Option<(&TextFragment, usize)> = None;
+            for ch in &text {
+                let Some((t, 0)) = ch.from else { continue };
+                let Some((n, s)) = t.source else { continue };
+                if n != node || s > c {
+                    continue;
+                }
+                let len = t.text.chars().count();
+                best = Some((t, s));
+                if c < s + len {
+                    break;
+                }
+            }
+            let (t, s) = best?;
+            let i = (c - s).min(t.text.chars().count());
+            let x = t.origin.0 + char_x(t, i);
+            Some((x, t.origin.1 - t.metrics.ascent, t.origin.1 + t.metrics.descent, colour(&t.style)))
+        }
+        NodeData::Element(_) => {
+            let kids: Vec<_> = doc.children(node).collect();
+            if offset > 0
+                && let Some(&k) = kids.get(offset - 1)
+                && let NodeData::Text(t) = &doc.node(k).data
+                && let Some(r) = caret_rect(root, doc, k, t.encode_utf16().count())
+            {
+                return Some(r);
+            }
+            if let Some(&k) = kids.get(offset)
+                && matches!(doc.node(k).data, NodeData::Text(_))
+                && let Some(r) = caret_rect(root, doc, k, 0)
+            {
+                return Some(r);
+            }
+            let b = crate::find_fragment(root, node)?;
+            let s = &b.style;
+            let w = b.border_box.width;
+            let x = b.border_box.x + s.border_width[3] + s.padding[3].resolve(w);
+            let top = b.border_box.y + s.border_width[0] + s.padding[0].resolve(w);
+            let h = match s.line_height {
+                chrominos_style::LineHeight::Px(v) => v,
+                chrominos_style::LineHeight::Number(k) => k * s.font_size,
+                chrominos_style::LineHeight::Normal => s.font_size * 1.2,
+            };
+            // The caret is as tall as the font's ascent and descent, in the
+            // middle of the line.
+            let glyph = s.font_size * 1.15;
+            let top = top + ((h - glyph) / 2.0).max(0.0);
+            Some((x, top, top + glyph.min(h.max(glyph)), colour(s)))
+        }
+        _ => None,
+    }
+}
+
+/// [`position_at`]'s fragment, where it starts in `text`, and the
+/// character boundary in it.
+fn fragment_position_at<'a>(text: &[Ch<'a>], x: f32, y: f32) -> Option<(&'a TextFragment, usize, usize)> {
     // Each fragment, where it starts in `text`.
     let mut frags: Vec<(&TextFragment, usize)> = Vec::new();
     for (i, c) in text.iter().enumerate() {
@@ -70,7 +187,7 @@ fn position_at(text: &[Ch<'_>], x: f32, y: f32) -> Option<usize> {
     let n = t.text.chars().count();
     let rel = x - t.origin.0;
     let i = (0..=n).min_by(|a, b| (char_x(t, *a) - rel).abs().total_cmp(&(char_x(t, *b) - rel).abs())).unwrap_or(0);
-    Some(start + i)
+    Some((t, start, i))
 }
 
 /// Is `c` part of a word (double-click selects a run of these)?

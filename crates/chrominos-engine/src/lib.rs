@@ -221,6 +221,15 @@ pub struct Page {
     stylesheets: Vec<std::sync::Arc<Stylesheet>>,
     /// The document's `@font-face` families.
     web_fonts: Arc<WebFonts>,
+    /// The [`fonts::faces_key`] of the stylesheets `web_fonts` is for.
+    fonts_for: u64,
+    /// The web fonts of stylesheets scripts changed, loading off the
+    /// page's thread: the key of the sheets they are for, and where they
+    /// arrive.
+    font_load: Option<(u64, std::sync::mpsc::Receiver<WebFonts>)>,
+    /// `web_fonts` came from such a load: the first load's fonts, if
+    /// still on their way, are older.
+    fonts_reloaded: bool,
     /// The viewport's scroll position, as the embedder shows the page.
     viewport_scroll: (f32, f32),
     /// What the page shares with its scripts' layout (FR-JS-5).
@@ -261,6 +270,9 @@ pub struct Page {
     extending: bool,
     /// Clicks in the press under way (2 a double click).
     click_count: u8,
+    /// Shift, Control, Alt and Meta, as last held for a key
+    /// ([`Page::set_key_modifiers`]).
+    key_modifiers: [bool; 4],
     /// Parsed stylesheets by source (linked by URL, inline by a hash of
     /// their text), for restyling after scripts change the document.
     sheet_memo: HashMap<SheetKey, Vec<std::sync::Arc<Stylesheet>>>,
@@ -568,6 +580,8 @@ impl Page {
         media: chrominos_media::Media,
     ) -> Self {
         let Subresources { stylesheets, web_fonts, images, parse } = res;
+        #[allow(clippy::cast_precision_loss)]
+        let fonts_for = fonts::faces_key(&stylesheets, &MediaEnvironment { width: viewport.width as f32, height: viewport.height as f32, print: false });
         Self {
             url,
             media,
@@ -596,6 +610,7 @@ impl Page {
             selecting: false,
             extending: false,
             click_count: 1,
+            key_modifiers: [false; 4],
             user_edited: Vec::new(),
             load_navigation: None,
             frames: HashMap::new(),
@@ -620,6 +635,9 @@ impl Page {
             late: None,
             window_load_pending: false,
             script,
+            fonts_for,
+            font_load: None,
+            fonts_reloaded: false,
         }
     }
 
@@ -1146,7 +1164,8 @@ impl Page {
     pub fn title(&self) -> String {
         self.document
             .find_element("title")
-            .map(|t| self.document.text_content(t).split_whitespace().collect::<Vec<_>>().join(" "))
+            // Strip and collapse ASCII whitespace (HTML §3.1.3): U+00A0 stays.
+            .map(|t| self.document.text_content(t).split(|c: char| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
             .unwrap_or_default()
     }
 
@@ -1983,6 +2002,50 @@ impl Page {
     /// `load` event marks the document changed again (FR-JS-3).
     fn refresh_stylesheets(&mut self) {
         self.stylesheets = gather_stylesheets(&self.document, self.url.as_ref(), &mut self.sheet_memo);
+        self.reload_fonts_if_needed();
+    }
+
+    /// Starts loading the web fonts again when the stylesheets' `@font-face`
+    /// rules changed since `web_fonts` was loaded (as Chrome loads a face
+    /// a stylesheet added once text needs it): off this thread, the fonts
+    /// fetched before coming from their cache. [`Page::take_new_fonts`]
+    /// puts them in.
+    fn reload_fonts_if_needed(&mut self) {
+        #[allow(clippy::cast_precision_loss)]
+        let env = MediaEnvironment { width: self.viewport.width as f32, height: self.viewport.height as f32, print: self.printing };
+        let key = fonts::faces_key(&self.stylesheets, &env);
+        if key == self.fonts_for || self.font_load.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        frames::trace(|| format!("web fonts: the stylesheets' @font-face rules changed ({} sheets): loading them again", self.stylesheets.len()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (sheets, doc) = (self.stylesheets.clone(), self.document.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(fonts::load_web_fonts(&sheets, &env, &doc));
+        });
+        self.font_load = Some((key, rx));
+    }
+
+    /// Puts in the web fonts [`Page::reload_fonts_if_needed`] loaded, if they
+    /// have arrived. Returns whether the page changed.
+    pub(crate) fn take_new_fonts(&mut self) -> bool {
+        let Some((key, rx)) = &self.font_load else { return false };
+        match rx.try_recv() {
+            Ok(fonts) => {
+                frames::trace(|| format!("web fonts: loaded again, {} put in", if fonts.is_empty() { "none" } else { "some" }));
+                self.fonts_for = *key;
+                self.font_load = None;
+                self.web_fonts = Arc::new(fonts);
+                self.fonts_reloaded = true;
+                self.update_rendering();
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.font_load = None;
+                false
+            }
+        }
     }
 }
 

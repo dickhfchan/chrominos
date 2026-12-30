@@ -825,6 +825,7 @@ fn marker_fragment(ctx: &LayoutContext<'_>, style: &Arc<ComputedStyle>, marker: 
                 decoration_width: 0.0,
                 run,
                 text: text.clone(),
+                source: None,
             })
         }
     }

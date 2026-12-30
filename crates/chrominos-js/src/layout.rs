@@ -58,6 +58,19 @@ pub trait PageLayout {
     /// The topmost element at document position `(x, y)` that takes
     /// pointer events (`document.elementFromPoint`).
     fn element_at(&self, x: f32, y: f32) -> Option<NodeId>;
+
+    /// The caret position nearest document point `(x, y)` in the text
+    /// inside `within` (the whole document when `None`): a text node and
+    /// an offset in UTF-16 code units. `None` when there is no such text.
+    fn caret_at(&self, _doc: &Document, _x: f32, _y: f32, _within: Option<NodeId>) -> Option<(NodeId, usize)> {
+        None
+    }
+
+    /// Where a caret at `offset` in `node` is drawn: `(x, top, height)` in
+    /// document coordinates.
+    fn caret_rect(&self, _doc: &Document, _node: NodeId, _offset: usize) -> Option<(f32, f32, f32)> {
+        None
+    }
     /// The document's scrollable size (`documentElement.scrollWidth` /
     /// `scrollHeight`).
     fn document_size(&self) -> (f32, f32);

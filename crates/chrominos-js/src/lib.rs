@@ -637,6 +637,11 @@ pub enum UserInput {
     /// focused element, then, uncancelled, the text goes into the
     /// editable content with the focus (`insertFromPaste`).
     Paste(String),
+    /// The user cut with no form field focused (the browser has copied
+    /// the selection): `cut` at the focused element, then, uncancelled,
+    /// the selection of the editable content with the focus goes
+    /// (`deleteByCut`).
+    Cut,
     /// `input` on an edited control (after the edit).
     Input {
         /// The control.
@@ -1562,6 +1567,7 @@ impl Runner {
             ),
             UserInput::Change { target } => ("change", Some(*target), "{}".to_owned()),
             UserInput::Paste(text) => ("paste", None, format!("{{text:{}}}", js_string(text))),
+            UserInput::Cut => ("cut", None, "{}".to_owned()),
             UserInput::Focus { target } => ("focus", Some(*target), "{}".to_owned()),
             UserInput::Fragment { url } => {
                 self.eval_hook(&format!("__fragment({})", js_string(url)));

@@ -139,16 +139,19 @@ impl Page {
                         )
                     });
                     if let Some(action) = r.action {
+                        self.take_pressed_focus(x, y);
                         return action;
                     }
                     if !r.allowed {
+                        // A cancelled click keeps the focus the press gave.
+                        self.take_pressed_focus(x, y);
                         return PageAction::Repaint;
                     }
                     changed = r.changed;
                 }
                 if target != down {
                     // A drag from one element to another: no default action.
-                    return if changed { PageAction::Repaint } else { PageAction::Ignored };
+                    return if self.take_pressed_focus(x, y) || changed { PageAction::Repaint } else { PageAction::Ignored };
                 }
                 self.click_default(target, x, y)
             }

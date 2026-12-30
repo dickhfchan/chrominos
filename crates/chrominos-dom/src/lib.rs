@@ -324,6 +324,9 @@ pub struct Interaction {
     /// an offset in it (UTF-16 code units in a text node, a child index
     /// in an element).
     pub caret: Option<(NodeId, usize)>,
+    /// The other end of that selection when it is not collapsed (then
+    /// highlighted, and no caret drawn).
+    pub caret_anchor: Option<(NodeId, usize)>,
 }
 
 /// Mixes `bytes` into the running 64-bit hash `h`, eight bytes at a time,

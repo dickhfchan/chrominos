@@ -5,7 +5,7 @@
 //! the document updated, the frame navigated).
 
 use crate::{Backend, Job, dom, ws};
-use chrominos_engine::{Page, PageAction};
+use chrominos_engine::{EditKey, Page, PageAction};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -382,6 +382,39 @@ impl Session {
                     };
                     (Ok(json!({})), action)
                 });
+            }
+            // Keys as Chrome's automation sends them, for the focused field
+            // or editor, or the page: the press does what the key does.
+            // `modifiers`: Alt 1, Control 2, Meta 4, Shift 8.
+            "Input.dispatchKeyEvent" => {
+                let str = |k: &str| params[k].as_str().unwrap_or_default().to_owned();
+                let (key, text) = (str("key"), str("text"));
+                let modifiers = params["modifiers"].as_u64().unwrap_or(0);
+                let down = matches!(str("type").as_str(), "keyDown" | "rawKeyDown" | "char");
+                let edit = match key.as_str() {
+                    "Backspace" => Some(EditKey::Backspace),
+                    "Delete" => Some(EditKey::Delete),
+                    "ArrowLeft" => Some(EditKey::Left),
+                    "ArrowRight" => Some(EditKey::Right),
+                    "Home" => Some(EditKey::Home),
+                    "End" => Some(EditKey::End),
+                    "Enter" => Some(EditKey::Enter),
+                    "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown" | "Escape" | "Tab" => Some(EditKey::Key(key)),
+                    k if modifiers & 6 != 0 && !k.is_empty() => Some(EditKey::Key(k.to_owned())),
+                    _ => (!text.is_empty()).then_some(EditKey::Text(text)),
+                };
+                self.on_page_action(id, move |p| {
+                    let Some(e) = edit.filter(|_| down) else { return (Ok(json!({})), PageAction::Ignored) };
+                    let shift = modifiers & 8 != 0;
+                    p.set_key_modifiers(shift, modifiers & 2 != 0, modifiers & 1 != 0, modifiers & 4 != 0);
+                    let action = if shift && p.focused_control().is_some() { p.edit_extending(e) } else { p.edit(e) };
+                    p.set_key_modifiers(false, false, false, false);
+                    (Ok(json!({})), action)
+                });
+            }
+            "Input.insertText" => {
+                let text = params["text"].as_str().unwrap_or_default().to_owned();
+                self.on_page_action(id, move |p| (Ok(json!({})), p.edit(EditKey::Text(text))));
             }
             "Page.enable" => {
                 self.lock().page_events = true;

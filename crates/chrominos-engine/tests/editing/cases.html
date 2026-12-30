@@ -24,6 +24,7 @@ const CASES = [
   ['<div contenteditable><p>a<b>b</b>|c</p></div>', 'Backspace'],
   ['<div contenteditable><h1>ab|</h1></div>', 'Enter'],
   ['<div contenteditable><p>abcd</p><p>ab|cd</p></div>', 'ArrowUp x'],
+  ['<div contenteditable>|</div>', 'a Z'],
 ];
 const i = Number(location.search.slice(1)) || 0;
 const [html, keys] = CASES[i];
@@ -55,7 +56,7 @@ const prevent = host.dataset.prevent;
 for (const t of ['keydown', 'keypress', 'beforeinput', 'input', 'keyup']) host.addEventListener(t, (e) => {
   const desc = (n) => (n === host ? 'host' : n.nodeType === 3 ? '#' + n.data : n.localName);
   const tr = t === 'beforeinput' ? ':[' + e.getTargetRanges().map((r) => desc(r.startContainer) + '@' + r.startOffset + '-' + desc(r.endContainer) + '@' + r.endOffset).join(' ') + ']' : '';
-  log.push(t + tr + (e.inputType ? ':' + e.inputType : '') + (e.data != null && t !== 'keydown' && t !== 'keypress' && t !== 'keyup' ? ':' + JSON.stringify(e.data) : '') + (e.key && t === 'keydown' ? ':' + e.key : ''));
+  log.push(t + tr + (e.inputType ? ':' + e.inputType : '') + (e.data != null && t !== 'keydown' && t !== 'keypress' && t !== 'keyup' ? ':' + JSON.stringify(e.data) : '') + (e.key && t === 'keydown' ? ':' + e.key : '') + (t === 'keypress' ? ':' + e.keyCode + '/' + e.charCode : ''));
   if (prevent === t) e.preventDefault();
   if (t === 'keyup') report();
 });

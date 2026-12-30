@@ -1,8 +1,8 @@
 //! Adapts [`chrominos_dom`] elements to the selector matcher's
 //! [`chrominos_css::Element`] trait.
 
-use chrominos_css::selectors::NamedParts;
-use chrominos_css::{AncestorFilter, Element};
+use chrominos_css::selectors::{NamedParts, NamesBelow};
+use chrominos_css::Element;
 use chrominos_dom::{Document, NodeData, NodeId};
 
 /// A DOM element viewed through the selector-matching interface.
@@ -33,40 +33,45 @@ pub struct SiblingIndices {
     /// The answers of `:has()` arguments (by address), for each element
     /// they were tested on.
     has: std::cell::RefCell<std::collections::HashMap<(usize, NodeId), bool>>,
-    /// What the elements below an element have, for `:has()`.
-    below: std::cell::RefCell<std::collections::HashMap<NodeId, AncestorFilter>>,
+    /// What the elements below an element have, for `:has()`. By node
+    /// index: asked for each `:has()` of each element.
+    below: std::cell::RefCell<Vec<Option<Box<NamesBelow>>>>,
 }
 
 impl SiblingIndices {
-    /// The names on the elements below `id`. Computed for all of its
-    /// subtree at once, so a pass that asks from the top walks it once.
-    fn below(&self, doc: &Document, id: NodeId) -> AncestorFilter {
+    /// Whether the names on the elements below `id` can include `needs`.
+    /// Computed for all of its subtree at once, so a pass that asks from
+    /// the top walks it once.
+    fn may_be_below(&self, doc: &Document, id: NodeId, needs: &NamedParts) -> bool {
+        if let Some(Some(f)) = self.below.borrow().get(id.index()) {
+            return f.may_have_all(needs);
+        }
         let mut map = self.below.borrow_mut();
-        if let Some(f) = map.get(&id) {
-            return *f;
+        if map.len() < doc.len() {
+            map.resize_with(doc.len(), || None);
         }
         // Parents before children, then folded from the end up.
         let mut order = vec![(id, usize::MAX)];
         let mut i = 0;
         while i < order.len() {
-            if !map.contains_key(&order[i].0) {
+            if map[order[i].0.index()].is_none() {
                 order.extend(doc.children(order[i].0).filter(|&c| doc.node(c).as_element().is_some()).map(|c| (c, i)));
             }
             i += 1;
         }
-        let mut found = vec![AncestorFilter::default(); order.len()];
+        let mut found = vec![NamesBelow::default(); order.len()];
         for i in (0..order.len()).rev() {
             let (node, parent) = order[i];
-            let below = *map.entry(node).or_insert(found[i]);
+            let below = **map[node.index()].get_or_insert_with(|| Box::new(found[i]));
             if let (Some(up), Some(el)) = (found.get_mut(parent), doc.node(node).as_element()) {
                 up.merge(&below);
-                up.add(&el.local_name, el.attr("id"), el.attr("class"));
+                up.add(&el.local_name, interaction_state(doc, node));
                 for a in &el.attributes {
-                    up.add_attr(&a.name);
+                    up.add_attr(&a.name, &a.value);
                 }
             }
         }
-        map[&id]
+        map[id.index()].as_ref().is_none_or(|f| f.may_have_all(needs))
     }
 
     fn of(&self, doc: &Document, id: NodeId) -> Option<(u32, u32)> {
@@ -206,7 +211,7 @@ impl Element for DomElement<'_> {
     fn may_contain(&self, needs: &NamedParts, beside: bool) -> bool {
         let Some(indices) = self.indices else { return true };
         let top = if beside { self.doc.node(self.id).parent() } else { Some(self.id) };
-        top.is_none_or(|t| indices.below(self.doc, t).may_have_all(needs))
+        top.is_none_or(|t| indices.may_be_below(self.doc, t, needs))
     }
 
     fn known_has(&self, list: usize) -> Option<bool> {

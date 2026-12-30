@@ -1657,8 +1657,8 @@ impl App {
         let Some(page) = self.browser.active_page() else { return };
         // The browser waits for the page's thread: what it has selected now.
         let Some((text, in_field)) = page.call(|p| p.selected_text().map(|t| (t, p.focused_control().is_some()))).flatten() else { return };
-        if put(text) && cut && in_field {
-            self.to_active_page(|p, _| p.edit(EditKey::Delete));
+        if put(text) && cut {
+            self.to_active_page(move |p, _| if in_field { p.edit(EditKey::Delete) } else { p.cut() });
         }
     }
 
@@ -2006,8 +2006,25 @@ impl App {
                         self.ui.omnibox.select_all = true;
                         None
                     }
-                    "a" => {
-                        self.to_active_page(|p, _| p.select_all());
+                    // In editable content the page has these first (its
+                    // undo, bold…; select all is of the editor alone).
+                    "a" | "b" | "i" | "u" | "z" | "A" | "B" | "I" | "U" | "Z" => {
+                        if event.state.is_pressed() {
+                            let letter = c.to_ascii_lowercase();
+                            let mods = (self.modifiers.shift_key(), self.modifiers.control_key(), self.modifiers.alt_key(), self.modifiers.super_key());
+                            self.to_active_page(move |p, _| {
+                                if p.in_editor() {
+                                    p.set_key_modifiers(mods.0, mods.1, mods.2, mods.3);
+                                    let action = p.edit(EditKey::Key(letter));
+                                    p.set_key_modifiers(false, false, false, false);
+                                    action
+                                } else if letter == "a" {
+                                    p.select_all()
+                                } else {
+                                    PageAction::Ignored
+                                }
+                            });
+                        }
                         None
                     }
                     "c" | "x" => {

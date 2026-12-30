@@ -826,6 +826,14 @@
     const named = { Enter: 13, Tab: 9, Backspace: 8, Escape: 27, ' ': 32, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46, Home: 36, End: 35, Shift: 16, Control: 17, Alt: 18, Meta: 91 };
     if (key in named) return named[key];
     if (key.length === 1) {
+      // A US layout's: shifted digits are their digit's key, and
+      // punctuation has codes of its own, so "." is 190, where 46 is
+      // Delete.
+      const at = ")!@#$%^&*(".indexOf(key);
+      if (at >= 0) return 48 + at;
+      for (const [keys, code] of [[';:', 186], ['=+', 187], [',<', 188], ['-_', 189], ['.>', 190], ['/?', 191], ['`~', 192], ['[{', 219], ['\\|', 220], [']}', 221], ['\'"', 222]]) {
+        if (keys.includes(key)) return code;
+      }
       const c = key.toUpperCase().charCodeAt(0);
       return c < 128 ? c : 229; // 229: input method composition
     }
@@ -925,7 +933,7 @@
     const n = el.localName;
     if (aHas(el, 'disabled') && /^(input|textarea|select|button)$/.test(n)) return false;
     return /^(input|textarea|select|button|iframe)$/.test(n) || (n === 'a' && aHas(el, 'href'))
-      || aHas(el, 'tabindex') || aGet(el, 'contenteditable') === 'true' || aGet(el, 'contenteditable') === '';
+      || aHas(el, 'tabindex') || /^(|true|plaintext-only)$/i.test(aGet(el, 'contenteditable') ?? 'false');
   }
   // Activation behaviour of a script-clicked element: links navigate,
   // submit buttons submit their form.
@@ -6078,13 +6086,6 @@
         c.insertBefore(node, c.childNodes[this.startOffset] || null);
       }
     }
-    deleteContents() {
-      if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
-        const t = this.startContainer;
-        t.data = t.data.slice(0, this.startOffset) + t.data.slice(this.endOffset);
-        this.collapse(true);
-      }
-    }
     // The boxes the range's text is drawn in (CSSOM View §10): for text
     // on one line, from the caret positions at its ends; otherwise the
     // box of the element around it.
@@ -6125,6 +6126,7 @@
     addRange(r) { this.__ranges = [r]; this.__back = false; selChanged(); }
     removeRange() { this.__ranges = []; selChanged(); }
     removeAllRanges() { this.__ranges = []; selChanged(); }
+    deleteFromDocument() { const r = this.__ranges[0]; if (r) { r.deleteContents(); selChanged(); } }
     empty() { this.removeAllRanges(); }
     collapse(n, o) {
       if (!n) { this.removeAllRanges(); return; }
@@ -6690,6 +6692,7 @@
       case 'insertLineBreak': changed = edInsertLineBreak(host); break;
       case 'deleteContentBackward': changed = edDeleteBackward(host); break;
       case 'deleteContentForward': changed = edDeleteForward(host); break;
+      case 'deleteByCut': if (!selection.__ranges[0].collapsed) changed = edDeleteBackward(host); break;
       default: break;
     }
     if (changed && host.isConnected) trustedEvent(InputEvent, 'input', host, Object.assign({}, init, { cancelable: false }));
@@ -6744,6 +6747,18 @@
     edRun(host, 'insertText', text);
     return true;
   }
+  // Cut (the browser copied the selection): `cut` at the focused
+  // element, then, unless cancelled, the selection of a focused editing
+  // host goes (Clipboard API §6.3).
+  function edCut() {
+    const target = active || document.body;
+    if (!target) return false;
+    if (!trustedEvent(ClipboardEvent, 'cut', target, { bubbles: true, cancelable: true, composed: true, clipboardData: new DataTransfer() })) return true;
+    const host = edFocusedHost();
+    if (!host || !selection.__ranges[0] || selection.__ranges[0].collapsed) return false;
+    edRun(host, 'deleteByCut');
+    return true;
+  }
   // Pasted text: `paste` at the focused element first (its clipboardData
   // carries the text), then, if not cancelled, the text goes in.
   function edPaste(text) {
@@ -6773,18 +6788,23 @@
   // The caret the engine draws: where a collapsed selection is in the
   // focused editing host.
   let edShown = null;
+  // The engine draws the caret, or the selection's highlight, of the
+  // focused editing host: its focus and, unless collapsed, its anchor.
   function edReport() {
     if (isWorker) return;
     const r = selection.__ranges[0];
-    let at = null;
-    if (r && r.collapsed && active && r.startContainer.isConnected) {
+    let at = null, from = null;
+    if (r && active && r.startContainer.isConnected && r.endContainer.isConnected) {
       const h = editingHost(r.startContainer);
-      if (h && (h === active || h.contains(active))) at = [r.startContainer, r.startOffset];
+      if (h && (h === active || h.contains(active)) && h.contains(r.endContainer)) {
+        at = [selection.focusNode, selection.focusOffset];
+        if (!r.collapsed) from = [selection.anchorNode, selection.anchorOffset];
+      }
     }
-    const key = at ? `${nid(at[0])}:${at[1]}` : null;
+    const key = at ? `${nid(at[0])}:${at[1]}` + (from ? `<${nid(from[0])}:${from[1]}` : '') : null;
     if (key === edShown) return;
     edShown = key;
-    H('editCaret', at ? nid(at[0]) : null, at ? at[1] : 0);
+    H('editCaret', at ? nid(at[0]) : null, at ? at[1] : 0, from ? nid(from[0]) : null, from ? from[1] : 0);
   }
 
   // ---- window ---------------------------------------------------------------
@@ -6913,28 +6933,116 @@
   const navOffsets = { fetchStart: 1, domainLookupStart: 1, domainLookupEnd: 1, connectStart: 1, secureConnectionStart: 1, connectEnd: 1,
     requestStart: 2, responseStart: 50, responseEnd: 60, domInteractive: 100, domContentLoadedEventStart: 100,
     domContentLoadedEventEnd: 101, domComplete: 200, loadEventStart: 200, loadEventEnd: 201 };
-  const timing = { navigationStart: timeOrigin, unloadEventStart: 0, unloadEventEnd: 0, redirectStart: 0, redirectEnd: 0, domLoading: timeOrigin + 60 };
-  for (const [k, v] of Object.entries(navOffsets)) timing[k] = timeOrigin + v;
-  timing.toJSON = function () { return Object.assign({}, this); };
-  class PerformanceEntry { toJSON() { return Object.assign({}, this); } }
-  const navEntry = Object.assign(Object.create(PerformanceEntry.prototype), navOffsets, {
+  // The interfaces' state, kept out of sight: their attributes are
+  // getters on the prototypes (Performance Timeline §5, Resource Timing
+  // §4, Navigation Timing §7), and `toJSON` gives them all.
+  const perfState = new WeakMap();
+  const perfOf = (o) => {
+    const v = perfState.get(o);
+    if (!v) throw new TypeError('Illegal invocation');
+    return v;
+  };
+  let perfMaking = false;
+  const perfMake = (C, fields) => {
+    perfMaking = true;
+    try { const o = Reflect.construct(PerfBase, [], C); perfState.set(o, fields); return o; } finally { perfMaking = false; }
+  };
+  function perfAttrs(C, names) {
+    for (const n of names) Object.defineProperty(C.prototype, n, { get() { return perfOf(this)[n]; }, enumerable: true, configurable: true });
+  }
+  // The attributes of `C` and the interfaces it inherits from: a mark's
+  // `toJSON` is PerformanceEntry's, without `detail`.
+  function perfJSON(C) {
+    perfOf(this);
+    const out = {};
+    const chain = [];
+    for (let p = C.prototype; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) chain.unshift(p);
+    for (const p of chain) {
+      for (const k of Object.getOwnPropertyNames(p)) {
+        const d = Object.getOwnPropertyDescriptor(p, k);
+        if (d.get && d.enumerable && !(k in out)) { const v = this[k]; out[k] = v && typeof v === 'object' && typeof v.toJSON === 'function' ? v.toJSON() : v; }
+      }
+    }
+    return out;
+  }
+  // Pages construct only marks and measures; the others are made here.
+  function PerfBase() {}
+  const illegal = (C) => new TypeError(`Failed to construct '${C.name}': Illegal constructor`);
+  class PerformanceEntry { constructor() { if (!perfMaking) throw illegal(new.target); } }
+  Object.defineProperty(PerformanceEntry.prototype, 'toJSON', { value: function toJSON() { return perfJSON.call(this, PerformanceEntry); }, writable: true, enumerable: true, configurable: true });
+  PerfBase.prototype = PerformanceEntry.prototype;
+  perfAttrs(PerformanceEntry, ['name', 'entryType', 'startTime', 'duration', 'navigationId']);
+  // The document's navigation (Performance Timeline §5.1): Chrome numbers
+  // them.
+  const navigationId = 1;
+  class PerformanceMark extends PerformanceEntry {
+    constructor(name, opts) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.");
+      perfMaking = true;
+      try { super(); } finally { perfMaking = false; }
+      const start = opts && opts.startTime !== undefined ? Number(opts.startTime) : tick();
+      if (start < 0) throw new TypeError(`Failed to construct 'PerformanceMark': '${String(name)}' cannot have a negative start time.`);
+      perfState.set(this, { name: String(name), entryType: 'mark', startTime: start, duration: 0, navigationId, detail: opts && opts.detail !== undefined ? structuredClone(opts.detail) : null });
+    }
+  }
+  perfAttrs(PerformanceMark, ['detail']);
+  class PerformanceMeasure extends PerformanceEntry { constructor() { super(); } }
+  perfAttrs(PerformanceMeasure, ['detail']);
+  const RESOURCE = ['initiatorType', 'deliveryType', 'nextHopProtocol', 'renderBlockingStatus', 'contentType', 'contentEncoding', 'workerStart', 'workerRouterEvaluationStart',
+    'workerCacheLookupStart', 'workerMatchedSourceType', 'workerFinalSourceType', 'workerMatchedRouterSource', 'workerFinalRouterSource', 'redirectStart', 'redirectEnd', 'fetchStart',
+    'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'firstInterimResponseStart', 'finalResponseHeadersStart',
+    'responseStart', 'responseEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus', 'serverTiming'];
+  class PerformanceResourceTiming extends PerformanceEntry { constructor() { super(); } }
+  perfAttrs(PerformanceResourceTiming, RESOURCE);
+  class PerformanceNavigationTiming extends PerformanceResourceTiming { constructor() { super(); } }
+  perfAttrs(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
+    'loadEventStart', 'loadEventEnd', 'type', 'redirectCount', 'activationStart', 'criticalCHRestart', 'notRestoredReasons', 'confidence']);
+  class PerformanceEventTiming extends PerformanceEntry { constructor() { super(); } }
+  perfAttrs(PerformanceEventTiming, ['processingStart', 'processingEnd', 'cancelable', 'target', 'interactionId']);
+  class PerformancePaintTiming extends PerformanceEntry { constructor() { super(); } }
+  perfAttrs(PerformancePaintTiming, ['paintTime', 'presentationTime']);
+  for (const C of [PerformanceEventTiming, PerformancePaintTiming]) Object.defineProperty(C.prototype, 'toJSON', { value: function toJSON() { return perfJSON.call(this, C); }, writable: true, enumerable: true, configurable: true });
+  for (const C of [PerformanceResourceTiming, PerformanceNavigationTiming]) Object.defineProperty(C.prototype, 'toJSON', { value: function toJSON() { return perfJSON.call(this, C); }, writable: true, enumerable: true, configurable: true });
+  // Navigation Timing Level 1: `performance.timing` and `.navigation`.
+  class PerformanceTiming { constructor() { if (!perfMaking) throw illegal(PerformanceTiming); } }
+  const TIMING = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart',
+    'connectEnd', 'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart',
+    'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
+  perfAttrs(PerformanceTiming, TIMING);
+  Object.defineProperty(PerformanceTiming.prototype, 'toJSON', { value: function toJSON() { return perfJSON.call(this, PerformanceTiming); }, writable: true, enumerable: true, configurable: true });
+  class PerformanceNavigation { constructor() { if (!perfMaking) throw illegal(PerformanceNavigation); } }
+  perfAttrs(PerformanceNavigation, ['type', 'redirectCount']);
+  Object.defineProperty(PerformanceNavigation.prototype, 'toJSON', { value: function toJSON() { return perfJSON.call(this, PerformanceNavigation); }, writable: true, enumerable: true, configurable: true });
+  for (const [k, v] of Object.entries({ TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 })) {
+    for (const o of [PerformanceNavigation, PerformanceNavigation.prototype]) Object.defineProperty(o, k, { value: v, enumerable: true });
+  }
+  for (const C of [PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceEventTiming, PerformancePaintTiming, PerformanceTiming, PerformanceNavigation]) {
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+  }
+  const timingFields = { navigationStart: timeOrigin, unloadEventStart: 0, unloadEventEnd: 0, redirectStart: 0, redirectEnd: 0, domLoading: timeOrigin + 60 };
+  for (const [k, v] of Object.entries(navOffsets)) timingFields[k] = timeOrigin + v;
+  const timing = (() => { perfMaking = true; try { const t = new PerformanceTiming(); perfState.set(t, timingFields); return t; } finally { perfMaking = false; } })();
+  const navigationL1 = (() => { perfMaking = true; try { const t = new PerformanceNavigation(); perfState.set(t, { type: 0, redirectCount: 0 }); return t; } finally { perfMaking = false; } })();
+  const navEntry = perfMake(PerformanceNavigationTiming, Object.assign({}, navOffsets, {
     // The document's URL as it was loaded, whatever `pushState` does later
     // (claude.ai's app parses it).
-    name: href, entryType: 'navigation', startTime: 0, duration: 201, initiatorType: 'navigation', nextHopProtocol: 'h2',
-    workerStart: 0, redirectStart: 0, redirectEnd: 0, redirectCount: 0, unloadEventStart: 0, unloadEventEnd: 0,
-    transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, type: 'navigate', serverTiming: [],
-  });
+    name: href, entryType: 'navigation', startTime: 0, duration: 201, navigationId, initiatorType: 'navigation', deliveryType: '', nextHopProtocol: 'h2',
+    renderBlockingStatus: 'non-blocking', contentType: 'text/html', contentEncoding: '', workerStart: 0, workerRouterEvaluationStart: 0, workerCacheLookupStart: 0,
+    workerMatchedSourceType: '', workerFinalSourceType: '', workerMatchedRouterSource: '', workerFinalRouterSource: '', redirectStart: 0, redirectEnd: 0,
+    firstInterimResponseStart: 0, finalResponseHeadersStart: navOffsets.responseStart, responseStatus: 200, redirectCount: 0, unloadEventStart: 0, unloadEventEnd: 0,
+    transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, type: 'navigate', serverTiming: [], activationStart: 0, criticalCHRestart: 0, notRestoredReasons: null, confidence: null,
+  }));
   const perfEntries = [];
   // PerformanceObserver (below) hears of each new entry.
   let perfNotify = () => {};
   class Performance extends EventTarget {
     get timeOrigin() { return timeOrigin; }
     get timing() { return timing; }
-    get navigation() { return { type: 0, redirectCount: 0, TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2 }; }
+    get navigation() { return navigationL1; }
     get memory() { return { jsHeapSizeLimit: 4294705152, totalJSHeapSize: 10000000, usedJSHeapSize: 8000000 }; }
     now() { const t = tick(); return H('clock') === null ? t : Math.floor(t * 10) / 10; }
     mark(name, opts) {
-      const e = Object.assign(Object.create(PerformanceEntry.prototype), { name: String(name), entryType: 'mark', startTime: opts && opts.startTime !== undefined ? opts.startTime : tick(), duration: 0, detail: opts ? opts.detail : null });
+      const e = new PerformanceMark(name, opts);
       perfEntries.push(e);
       perfNotify(e);
       return e;
@@ -6943,7 +7051,7 @@
       const at = (m, dflt) => { if (typeof m === 'number') return m; const e = perfEntries.filter((x) => x.name === m).pop(); return e ? e.startTime : m in navOffsets ? navOffsets[m] : dflt; };
       const st = typeof start === 'object' && start ? at(start.start, 0) : at(start, 0);
       const en = typeof start === 'object' && start ? at(start.end, tick()) : at(end, tick());
-      const e = Object.assign(Object.create(PerformanceEntry.prototype), { name: String(name), entryType: 'measure', startTime: st, duration: en - st });
+      const e = perfMake(PerformanceMeasure, { name: String(name), entryType: 'measure', startTime: st, duration: en - st, navigationId, detail: typeof start === 'object' && start && start.detail !== undefined ? structuredClone(start.detail) : null });
       perfEntries.push(e);
       perfNotify(e);
       return e;
@@ -11610,7 +11718,7 @@
     WheelEvent, DragEvent, Touch, TouchEvent, ElementInternals, CustomStateSet, ShadowRoot, HTMLSlotElement, DOMImplementation,
     frameElement: null,
     name: H('windowName'),
-    document, location, navigator, console, PromiseRejectionEvent, Performance, PerformanceEntry, Storage, localStorage, sessionStorage, MimeType, Plugin, PluginArray, MimeTypeArray,
+    document, location, navigator, console, PromiseRejectionEvent, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceEventTiming, PerformancePaintTiming, PerformanceTiming, PerformanceNavigation, Storage, localStorage, sessionStorage, MimeType, Plugin, PluginArray, MimeTypeArray,
     Node, Element, HTMLElement, SVGElement, Text, Comment, CharacterData, DocumentFragment, DocumentType, Document,
     HTMLDocument, EventTarget, Event, CustomEvent, DOMTokenList,
     UIEvent, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, FocusEvent, ProgressEvent, Range, Selection, AbstractRange, NodeRange, StaticRange,
@@ -12270,7 +12378,10 @@
         case 'keydown': {
           const ok = fire(KeyboardEvent, 'keydown', {});
           const printable = (init.key.length === 1 || init.key === 'Enter') && !init.metaKey && !init.ctrlKey;
-          const go = printable && ok ? fire(KeyboardEvent, 'keypress', {}) : ok;
+          // keypress names the character typed, not its key: "a" is 97
+          // where its key is 65 (UI Events Key Codes §3.2), and an editor
+          // may insert String.fromCharCode(charCode).
+          const go = printable && ok ? fire(KeyboardEvent, 'keypress', { keyCode: init.key === 'Enter' ? 13 : init.key.charCodeAt(0) }) : ok;
           // In editable content the key's default action is the edit (a
           // form control's is the engine's).
           if (go && edKey(init)) return false;
@@ -12278,6 +12389,8 @@
         }
         case 'paste':
           return !edPaste(String(init.text));
+        case 'cut':
+          return !edCut();
         case 'keyup':
           return fire(KeyboardEvent, 'keyup', {});
         case 'focus':
@@ -13049,6 +13162,40 @@
         }),
         cloneContents: method(function cloneContents() { return rangeChildren(this, 'clone'); }),
         extractContents: method(function extractContents() { const f = rangeChildren(this, 'extract'); this.collapse(true); return f; }),
+        // DOM §5.5 "delete the contents": the nodes wholly in the range go,
+        // partly selected text is cut, and the range collapses where the
+        // removal leaves its start.
+        deleteContents: method(function deleteContents() {
+          const { startContainer: sc, startOffset: so, endContainer: ec, endOffset: eo } = this;
+          if (this.collapsed) return;
+          const cut = (t, from, to) => { const d = cdRead(t); cdWrite(t, d.slice(0, from) + d.slice(to)); };
+          if (sc === ec && (sc.nodeType === 3 || sc.nodeType === 4 || sc.nodeType === 7 || sc.nodeType === 8)) {
+            cut(sc, so, eo);
+            this.setStart(sc, so);
+            this.setEnd(sc, so);
+            return;
+          }
+          let n = sc, o = so;
+          if (!sc.contains(ec)) {
+            let ref = sc;
+            while (ref.parentNode && !ref.parentNode.contains(ec)) ref = ref.parentNode;
+            [n, o] = [ref.parentNode, indexOf(ref) + 1];
+          }
+          const gone = [];
+          const walk = (p) => {
+            for (const c of [...p.childNodes]) {
+              const i = indexOf(c);
+              if (comparePoints(p, i, sc, so) >= 0 && comparePoints(p, i + 1, ec, eo) <= 0) gone.push(c);
+              else if (comparePoints(p, i + 1, sc, so) > 0 && comparePoints(p, i, ec, eo) < 0) walk(c);
+            }
+          };
+          walk(this.commonAncestorContainer);
+          if (sc.nodeType === 3 || sc.nodeType === 8) cut(sc, so, cdRead(sc).length);
+          if (ec.nodeType === 3 || ec.nodeType === 8) cut(ec, 0, eo);
+          for (const c of gone) if (c.parentNode) c.parentNode.removeChild(c);
+          this.setStart(n, o);
+          this.setEnd(n, o);
+        }),
         surroundContents: method(function surroundContents(el) { const f = this.extractContents(); el.appendChild(f); this.insertNode(el); this.selectNode(el); }),
         createContextualFragment: method(function createContextualFragment(html) {
           const t = document.createElement('template');

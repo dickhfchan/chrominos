@@ -3258,6 +3258,44 @@ mod tests {
         assert_eq!(counter_text(7, "decimal-leading-zero"), "07");
     }
 
+    /// What a `:has()` tests for can be ruled out by a Bloom filter of
+    /// what is below an element (its tags, ids, classes, attributes, their
+    /// values and states); one that is there never is.
+    #[test]
+    fn has_finds_what_is_below_by_value_state_and_case() {
+        let html = "<div id=\"v\"><p data-x=\"1\"></p></div><div id=\"nv\"><p data-x=\"2\"></p></div>\
+            <div id=\"h\"><p><b id=\"over\"></b></p></div><div id=\"nh\"><p></p></div>\
+            <div id=\"c\"><i class=\"Big x\"></i></div>\
+            <div id=\"d\"><i id=\"deep\"><u title=\"t\"></u></i></div><div id=\"l\"><i lang=\"en-GB\"></i></div>";
+        let css = "div:has([data-x=\"1\"]) { margin-top: 1px } div:has(:hover) { margin-left: 2px } \
+            div:has(.Big) { padding-top: 4px } div:has(.x.Big) { padding-left: 5px } \
+            div:has(#deep > [title=\"t\"]) { padding-right: 6px } div:has([lang|=\"en\"]) { padding-bottom: 7px } \
+            div:has([data-x=\"1\" i]) { margin-bottom: 8px }";
+        for quirks in [false, true] {
+            let mut doc = chrominos_html_for_tests::parse(&format!("<html><body>{html}</body></html>"));
+            doc.quirks_mode = quirks;
+            doc.interaction.hover = Some(node(&doc, "over"));
+            let sheets = [Arc::new(Stylesheet::parse(css))];
+            let ctx = StyleContext { author_sheets: &sheets, viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false }, scripting: false, undisplayed: false, container_sizes: None, animated_visibility: None };
+            let map = compute_styles(&doc, &ctx);
+            let st = |id: &str| by_id(&doc, &map, id);
+            let px = |l: &LengthPercentageAuto| match l {
+                LengthPercentageAuto::Px(v) => *v,
+                _ => -1.0,
+            };
+            assert_eq!(px(&st("v").margin[0]), 1.0, "an attribute's value below");
+            assert_eq!(px(&st("nv").margin[0]), 0.0, "another value");
+            assert_eq!(px(&st("h").margin[3]), 2.0, ":hover below");
+            assert_eq!(px(&st("nh").margin[3]), 0.0, "nothing hovered below");
+            assert_eq!(st("c").padding[0], LengthPercentage::Px(4.0), "a class in mixed case");
+            assert_eq!(st("c").padding[3], LengthPercentage::Px(5.0), "two classes on one element");
+            assert_eq!(st("d").padding[1], LengthPercentage::Px(6.0), "an id and an attribute further down");
+            assert_eq!(st("l").padding[2], LengthPercentage::Px(7.0), "|= is not tested by its whole value");
+            assert_eq!(px(&st("v").margin[2]), 8.0, "a case-insensitive value");
+            assert_eq!(st("nv").padding, [LengthPercentage::Px(0.0); 4], "quirks {quirks}");
+        }
+    }
+
     #[test]
     fn quotes_nest() {
         let (doc, map) = styled("<q id=\"a\"><q id=\"b\"></q></q><q id=\"c\"></q>", "", false);

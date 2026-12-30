@@ -1685,14 +1685,19 @@ impl Host {
                 let Some(layout) = self.laid_out() else { return HostValue::Null };
                 opt(layout.element_at(x + sx, y + sy))
             }
-            // The caret in editable content moved (or went: null).
+            // The caret in editable content moved (or went: null), and the
+            // other end of its selection (null when collapsed).
             "editCaret" => {
-                let at = self.node(arg(0)).map(|n| {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let o = arg(1).and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as usize;
-                    (n, o)
-                });
+                let point = |n: usize, o: usize| {
+                    self.node(arg(n)).map(|node| {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let off = arg(o).and_then(HostValue::as_number).unwrap_or(0.0).max(0.0) as usize;
+                        (node, off)
+                    })
+                };
+                let (at, from) = (point(0, 1), point(2, 3));
                 self.doc.interaction.caret = at;
+                self.doc.interaction.caret_anchor = from.filter(|_| at.is_some());
                 HostValue::Undefined
             }
             // Where a caret at (node, offset) is drawn: [x, top, height]

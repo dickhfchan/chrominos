@@ -118,6 +118,24 @@ impl Page {
         self.pointer_up(x, y)
     }
 
+    /// The text field the press focused (its `mousedown`'s default
+    /// action, UI Events §3.5; the scripts' side moved the focus) takes
+    /// the keyboard, when the click's own default action does not run:
+    /// cancelled, or a drag off it. Returns whether it did.
+    pub(crate) fn take_pressed_focus(&mut self, x: f32, y: f32) -> bool {
+        let Some(n) = self.document.interaction.focus else { return false };
+        if self.focus.is_some_and(|f| f.node == n) || self.is_disabled(n) {
+            return false;
+        }
+        if !self.control_ancestor(n).is_some_and(|(c, ty)| c == n && matches!(ty, ControlType::Text | ControlType::TextArea)) {
+            return false;
+        }
+        let caret = self.caret_at(n, x, y);
+        self.focus = Some(Focus { node: n, caret });
+        self.repaint();
+        true
+    }
+
     /// A click's default action at `target` (FR-FORM-4): what
     /// [`Page::click`] describes, after the scripts allowed it.
     pub(crate) fn click_default(&mut self, target: Option<NodeId>, x: f32, y: f32) -> PageAction {
@@ -245,6 +263,34 @@ impl Page {
             return action;
         }
         self.script_input(UserInput::KeyUp(dom_key)).action.unwrap_or(action)
+    }
+
+    /// Whether keys go to editable content (`contenteditable`) that has
+    /// the focus: its scripts' editing, not a form control's.
+    #[must_use]
+    pub fn in_editor(&self) -> bool {
+        if self.script.is_none() || self.focused_control().is_some() {
+            return false;
+        }
+        let mut n = self.document.interaction.focus;
+        while let Some(m) = n {
+            if let Some(v) = self.document.node(m).as_element().and_then(|e| e.attr("contenteditable")) {
+                return v.is_empty() || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("plaintext-only");
+            }
+            n = self.document.node(m).parent();
+        }
+        false
+    }
+
+    /// Cut, after the browser copied the selection: in editable content
+    /// with the focus, `cut` and then the selection's removal.
+    pub fn cut(&mut self) -> PageAction {
+        self.settle_scripts();
+        if self.script.is_none() || self.focused_control().is_some() {
+            return PageAction::Ignored;
+        }
+        let r = self.script_input(UserInput::Cut);
+        r.action.unwrap_or(if r.allowed { PageAction::Ignored } else { PageAction::Repaint })
     }
 
     /// Pastes `text`: into the focused form field (replacing its
@@ -758,6 +804,10 @@ impl Page {
     /// page's selection has it: one pixel wide, in the text's colour, moved
     /// with the scroll containers around it.
     fn paint_editing_caret(&mut self) {
+        // A selection is highlighted instead (`selection_marks`).
+        if self.document.interaction.caret_anchor.is_some() {
+            return;
+        }
         let Some((node, offset)) = self.document.interaction.caret else { return };
         let Some(root) = &self.layout.root else { return };
         let Some((x, top, bottom, color)) = crate::selection::caret_rect(root, &self.document, node, offset) else { return };
@@ -1151,6 +1201,8 @@ fn dom_key(key: &EditKey) -> Key {
         EditKey::Home => named("Home"),
         EditKey::End => named("End"),
         EditKey::Enter => Key { text: "\r".to_owned(), ..named("Enter") },
+        // A letter with a modifier (⌘B): its key.
+        EditKey::Key(k) if k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => Key { key: k.clone(), code: format!("Key{}", k.to_ascii_uppercase()), ..Key::default() },
         EditKey::Key(k) => named(k),
     }
 }

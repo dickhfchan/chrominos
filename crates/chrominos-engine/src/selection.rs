@@ -191,6 +191,63 @@ fn fragment_position_at<'a>(text: &[Ch<'a>], x: f32, y: f32) -> Option<(&'a Text
 }
 
 /// Is `c` part of a word (double-click selects a run of these)?
+/// Where DOM boundary point `(node, offset)` falls in the flattened
+/// `text` (an index between its characters): in a text node `offset`
+/// counts UTF-16 units; in an element it is a child index, and the point
+/// is before the first rendered text from that child on, or after the
+/// last before it.
+fn flat_index(text: &[Ch<'_>], doc: &chrominos_dom::Document, node: chrominos_dom::NodeId, offset: usize) -> Option<usize> {
+    use chrominos_dom::NodeData;
+    let of = |c: &Ch<'_>| c.from.and_then(|(t, i)| t.source.map(|(n, s)| (n, s + i)));
+    match &doc.node(node).data {
+        NodeData::Text(data) => {
+            let mut units = 0;
+            let chars = data
+                .chars()
+                .take_while(|c| {
+                    let before = units;
+                    units += c.len_utf16();
+                    before < offset
+                })
+                .count();
+            let mut last = None;
+            for (k, c) in text.iter().enumerate() {
+                if let Some((n, i)) = of(c)
+                    && n == node
+                {
+                    if i >= chars {
+                        return Some(k);
+                    }
+                    last = Some(k + 1);
+                }
+            }
+            last.or_else(|| {
+                // Not rendered (collapsed away): where the next text is.
+                let parent = doc.node(node).parent()?;
+                let i = doc.children(parent).position(|c| c == node)?;
+                flat_index(text, doc, parent, i + 1)
+            })
+        }
+        NodeData::Element(_) => {
+            let kids: Vec<_> = doc.children(node).collect();
+            let texts = |n: chrominos_dom::NodeId| std::iter::once(n).chain(doc.descendants(n)).filter(|&t| matches!(doc.node(t).data, NodeData::Text(_))).collect::<Vec<_>>();
+            let first = |t: chrominos_dom::NodeId| text.iter().position(|c| of(c).is_some_and(|(n, _)| n == t));
+            let after = |t: chrominos_dom::NodeId| text.iter().rposition(|c| of(c).is_some_and(|(n, _)| n == t)).map(|k| k + 1);
+            if let Some(k) = kids[offset.min(kids.len())..].iter().flat_map(|&c| texts(c)).find_map(first) {
+                return Some(k);
+            }
+            if let Some(k) = kids[..offset.min(kids.len())].iter().rev().flat_map(|&c| texts(c).into_iter().rev()).find_map(after) {
+                return Some(k);
+            }
+            // Nothing rendered in it: where the text after it starts.
+            let parent = doc.node(node).parent()?;
+            let i = doc.children(parent).position(|c| c == node)?;
+            flat_index(text, doc, parent, i + 1)
+        }
+        _ => None,
+    }
+}
+
 fn wordy(c: &Ch<'_>) -> bool {
     c.from.is_some() && (c.ch.is_alphanumeric() || c.ch == '_' || c.ch == '\'')
 }
@@ -333,13 +390,23 @@ impl Page {
             let password = self.document.node(node).as_element().is_some_and(|e| e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password")));
             return (!password && !text.is_empty()).then_some(text);
         }
-        let (lo, hi) = self.selection?.range();
+        let root = self.layout.root.as_ref()?;
+        let flat = flatten(root, &self.document);
+        let (lo, hi) = self.editor_range(&flat).or_else(|| self.selection.map(Selection::range))?;
         if lo == hi {
             return None;
         }
-        let root = self.layout.root.as_ref()?;
-        let text = text_of(&flatten(root, &self.document), lo, hi);
+        let text = text_of(&flat, lo, hi);
         (!text.is_empty()).then_some(text)
+    }
+
+    /// The selection in the focused editable content, if it is not
+    /// collapsed, in the flattened text.
+    fn editor_range(&self, text: &[Ch<'_>]) -> Option<(usize, usize)> {
+        let i = self.document.interaction;
+        let ((fnode, foff), (anode, aoff)) = (i.caret?, i.caret_anchor?);
+        let (a, b) = (flat_index(text, &self.document, anode, aoff)?, flat_index(text, &self.document, fnode, foff)?);
+        Some((a.min(b), a.max(b)))
     }
 
     /// Clears the page's selection (a new search, a click elsewhere).
@@ -360,9 +427,12 @@ impl Page {
 
     /// The selection's marks, painted under the text.
     pub(crate) fn selection_marks(&self, marks: &mut TextMarks) {
-        let Some((lo, hi)) = self.selection.map(Selection::range).filter(|(lo, hi)| lo < hi) else { return };
+        if self.document.interaction.caret_anchor.is_none() && self.selection.is_none_or(|s| s.anchor == s.focus) {
+            return;
+        }
         let Some(root) = self.layout.root.as_ref() else { return };
         let text = flatten(root, &self.document);
+        let Some((lo, hi)) = self.editor_range(&text).or_else(|| self.selection.map(Selection::range)).filter(|(lo, hi)| lo < hi) else { return };
         // Each fragment's selected characters, in order.
         let mut parts: Vec<(&TextFragment, usize, usize)> = Vec::new();
         for c in &text[lo.min(text.len())..hi.min(text.len())] {
@@ -431,6 +501,42 @@ mod tests {
         p.pointer_down(5.0, 15.0);
         p.pointer_up(5.0, 15.0);
         assert_eq!(p.selected_text(), None);
+    }
+
+    /// In editable content with the focus, ⌘A selects the editor's
+    /// content, which is highlighted (no caret) and copied; Cut fires
+    /// `cut` and removes it as `deleteByCut`; ⌘B is the page's key.
+    #[test]
+    fn an_editors_selection_is_highlighted_copied_and_cut() {
+        use chrominos_gfx::DisplayItem;
+        let mut p = page(
+            "<!DOCTYPE html><body style='margin:0;font:20px/30px monospace'><p>before</p><div id=e contenteditable><p>one</p><p>two</p></div>\
+             <script>const log = []; e.focus();\
+             for (const t of ['keydown', 'cut', 'beforeinput', 'input']) e.addEventListener(t, (ev) => { log.push(t + (ev.key ? ':' + ev.key + ':' + ev.code + ':' + ev.metaKey : '') + (ev.inputType ? ':' + ev.inputType : '')); document.title = log.join(',') + '|' + e.innerHTML; });</script>",
+        );
+        let carets = |p: &mut Page| p.display_list().items.iter().filter(|i| matches!(i, DisplayItem::FillRect { rect, .. } if rect.w == 1.0)).count();
+        let highlighted = |p: &mut Page| p.display_list().items.iter().any(|i| matches!(i, DisplayItem::FillRect { color, .. } if *color == super::HIGHLIGHT));
+        assert!(p.in_editor(), "the editor has the focus");
+        assert_eq!(carets(&mut p), 1, "a caret");
+        assert_eq!(p.selected_text(), None);
+        let cmd = |p: &mut Page, k: &str| {
+            p.set_key_modifiers(false, false, false, true);
+            p.edit(crate::EditKey::Key(k.to_owned()));
+            p.set_key_modifiers(false, false, false, false);
+        };
+        cmd(&mut p, "a");
+        let t = p.selected_text().unwrap_or_default();
+        assert!(t.starts_with("one") && t.ends_with("two") && !t.contains("before"), "the editor's text alone: {t:?}");
+        assert!(highlighted(&mut p), "highlighted");
+        assert_eq!(carets(&mut p), 0, "no caret while there is a selection");
+        cmd(&mut p, "b");
+        assert!(p.title().starts_with("keydown:a:KeyA:true,keydown:b:KeyB:true|<p>one</p><p>two</p>"), "{}", p.title());
+        p.cut();
+        let title = p.title();
+        assert!(title.contains(",cut,beforeinput:deleteByCut,input:deleteByCut|"), "{title}");
+        assert!(!title.contains("one") && !title.contains("two"), "{title}");
+        assert_eq!(p.selected_text(), None, "nothing left selected");
+        assert!(!highlighted(&mut p));
     }
 
     /// A double click selects the word; a triple click the paragraph.

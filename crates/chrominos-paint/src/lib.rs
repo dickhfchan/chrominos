@@ -684,19 +684,25 @@ impl Painter<'_> {
             // `object-fit` (CSS Images 3 §5.5): the image keeps its shape
             // inside the box (`contain`), over it (`cover`), or its own
             // size (`none`; `scale-down` is the smaller of that and
-            // `contain`), centred (`object-position`'s initial value) and
+            // `contain`), placed by `object-position` (§5.6: a percentage
+            // of the room left over, as a background position is) and
             // clipped to the box.
             #[allow(clippy::cast_precision_loss)]
             let (iw, ih) = (bitmap.width() as f32, bitmap.height() as f32);
-            let fitted = (f.style.object_fit != 0 && iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0).then(|| {
+            let (px_, py_) = (&f.style.object_position.0, &f.style.object_position.1);
+            let at = |l: &chrominos_style::LengthPercentage, room: f32| l.resolve(room);
+            let centred = |l: &chrominos_style::LengthPercentage| matches!(l, chrominos_style::LengthPercentage::Percent(p) if (*p - 50.0).abs() < f32::EPSILON);
+            let placed = !(centred(px_) && centred(py_));
+            let fitted = ((f.style.object_fit != 0 || placed) && iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0).then(|| {
                 let (contain, cover) = ((w / iw).min(h / ih), (w / iw).max(h / ih));
-                let k = match f.style.object_fit {
-                    1 => contain,
-                    2 => cover,
-                    3 => 1.0,
-                    _ => contain.min(1.0),
+                let (dw, dh) = match f.style.object_fit {
+                    0 => (w, h),
+                    1 => (iw * contain, ih * contain),
+                    2 => (iw * cover, ih * cover),
+                    3 => (iw, ih),
+                    _ => (iw * contain.min(1.0), ih * contain.min(1.0)),
                 };
-                RectF::new(x0 + (w - iw * k) / 2.0, y0 + (h - ih * k) / 2.0, iw * k, ih * k)
+                RectF::new(x0 + at(px_, w - dw), y0 + at(py_, h - dh), dw, dh)
             });
             match fitted {
                 Some(rect) => {

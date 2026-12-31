@@ -86,6 +86,7 @@ pub enum PropertyId {
     OverflowAnchor,
     /// `object-fit` (CSS Images 3 §5.5).
     ObjectFit,
+    ObjectPosition,
     /// `box-shadow` (CSS Backgrounds 3 §6.1).
     BoxShadow,
     FontFamily,
@@ -1071,6 +1072,8 @@ pub enum PropertyValue {
     /// `object-fit`: 0 `fill`, 1 `contain`, 2 `cover`, 3 `none`,
     /// 4 `scale-down`.
     ObjectFit(u8),
+    /// `object-position`: one `<position>`.
+    ObjectPosition(crate::background::BgPosition),
     /// `box-shadow`: the shadows, the first on top; empty for `none`.
     BoxShadow(Vec<Shadow>),
     Float(Float),
@@ -1477,6 +1480,7 @@ fn longhand_id(name: &str) -> Option<PropertyId> {
         "box-sizing" => P::BoxSizing,
         "overflow-anchor" => P::OverflowAnchor,
         "object-fit" => P::ObjectFit,
+        "object-position" => P::ObjectPosition,
         "box-shadow" | "-webkit-box-shadow" => P::BoxShadow,
         "font-family" => P::FontFamily,
         "font-size" => P::FontSize,
@@ -2427,6 +2431,7 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::BorderWidth(_) => V::Length(border_width(p)?),
         P::BorderStyle(_) => V::BorderStyle(border_style(p)?),
         P::BoxShadow => V::BoxShadow(if p.keyword("none") { Vec::new() } else { comma_list(p, shadow)? }),
+        P::ObjectPosition => V::ObjectPosition(crate::background::object_position(p)?),
         P::ObjectFit => V::ObjectFit(match p.ident()?.as_str() {
             "fill" => 0,
             "contain" => 1,

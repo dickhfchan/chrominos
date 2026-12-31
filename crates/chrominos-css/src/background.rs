@@ -160,6 +160,11 @@ pub fn positions(p: &mut Parser<'_>) -> Option<Vec<BgPosition>> {
     comma_list(p, bg_position)
 }
 
+/// One `<position>` (`object-position`, CSS Images 3 §5.6).
+pub fn object_position(p: &mut Parser<'_>) -> Option<BgPosition> {
+    bg_position_counted(p, false)
+}
+
 /// `background-repeat`: a comma-separated list.
 pub fn repeats(p: &mut Parser<'_>) -> Option<Vec<BgRepeat>> {
     comma_list(p, repeat)
@@ -197,6 +202,13 @@ fn repeat(p: &mut Parser<'_>) -> Option<BgRepeat> {
 
 /// `<bg-position>` (CSS Backgrounds 3 §3.6): one to four values.
 fn bg_position(p: &mut Parser<'_>) -> Option<BgPosition> {
+    bg_position_counted(p, true)
+}
+
+/// `<bg-position>`, or with `three: false` `<position>` (CSS Values 4
+/// §9.1), which has no three-value form: `left 25% bottom` is invalid
+/// for `object-position`, as in Chrome.
+fn bg_position_counted(p: &mut Parser<'_>, three: bool) -> Option<BgPosition> {
     #[derive(Clone)]
     enum V {
         Kw(&'static str),
@@ -235,6 +247,9 @@ fn bg_position(p: &mut Parser<'_>) -> Option<BgPosition> {
         V::Kw(k) => kw(k),
         V::Lp(l) => BgEdge { from_end: false, offset: l.clone() },
     };
+    if !three && vals.len() == 3 {
+        return None;
+    }
     match vals.as_slice() {
         [] => None,
         [a] if vertical(a) => Some((BgEdge::percent(50.0), edge(a))),

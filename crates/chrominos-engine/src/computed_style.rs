@@ -277,6 +277,7 @@ impl Resolver<'_> {
         put("box-sizing", kebab(s.box_sizing));
         put("overflow-anchor", if s.overflow_anchor_none { "none" } else { "auto" }.to_owned());
         put("object-fit", ["fill", "contain", "cover", "none", "scale-down"][usize::from(s.object_fit.min(4))].to_owned());
+        put("object-position", format!("{} {}", lp(&s.object_position.0), lp(&s.object_position.1)));
         put(
             "box-shadow",
             if s.box_shadow.is_empty() {

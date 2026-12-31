@@ -2643,6 +2643,7 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
         (P::OverflowAnchor, V::OverflowAnchor(none)) => style.overflow_anchor_none = *none,
         (P::ObjectFit, V::ObjectFit(fit)) => style.object_fit = *fit,
+        (P::ObjectPosition, V::ObjectPosition(p)) => style.object_position = ctx.bg_position(p, fs),
         (P::BoxShadow, V::BoxShadow(list)) => {
             style.box_shadow = list
                 .iter()
@@ -2960,6 +2961,7 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
         P::BoxSizing => style.box_sizing = from.box_sizing,
         P::OverflowAnchor => style.overflow_anchor_none = from.overflow_anchor_none,
         P::ObjectFit => style.object_fit = from.object_fit,
+        P::ObjectPosition => style.object_position = from.object_position.clone(),
         P::BoxShadow => style.box_shadow = Arc::clone(&from.box_shadow),
         P::FontFamily => style.font_family = Arc::clone(&from.font_family),
         P::FontSize => {

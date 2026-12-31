@@ -430,6 +430,9 @@ pub struct ComputedStyle {
     /// `object-fit` (CSS Images 3 §5.5): 0 `fill`, 1 `contain`, 2 `cover`,
     /// 3 `none`, 4 `scale-down`.
     pub object_fit: u8,
+    /// `object-position` (CSS Images 3 §5.6): where the replaced content
+    /// sits in its box, `(x, y)`; `50% 50%` initially.
+    pub object_position: (LengthPercentage, LengthPercentage),
     /// `box-shadow` (CSS Backgrounds 3 §6.1), the first on top.
     pub box_shadow: Arc<[BoxShadow]>,
     /// The element's own `text-decoration-line` (not inherited).
@@ -886,6 +889,7 @@ impl ComputedStyle {
             box_sizing: BoxSizing::ContentBox,
             overflow_anchor_none: false,
             object_fit: 0,
+            object_position: (LengthPercentage::Percent(50.0), LengthPercentage::Percent(50.0)),
             box_shadow: Arc::from([]),
             text_decoration_line: TextDecorationLine::NONE,
             float: Float::None,

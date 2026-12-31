@@ -173,6 +173,7 @@ pub(crate) fn width_limits(ctx: &LayoutContext<'_>, b: &LayoutBox, avail: f32) -
             SizeKeyword::MinContent => min,
             SizeKeyword::MaxContent => max,
             SizeKeyword::FitContent => min.max((avail - bp - margins).max(0.0)).min(max),
+            SizeKeyword::Stretch => (avail - bp - margins).max(0.0),
         };
         LengthPercentageAuto::Px(match s.box_sizing {
             BoxSizing::ContentBox => w,
@@ -199,6 +200,7 @@ pub(crate) fn keyword_width(ctx: &LayoutContext<'_>, b: &LayoutBox, avail: f32) 
         SizeKeyword::MinContent => min,
         SizeKeyword::MaxContent => max,
         SizeKeyword::FitContent => min.max((avail - bp - margins).max(0.0)).min(max),
+        SizeKeyword::Stretch => (avail - bp - margins).max(0.0),
     };
     let (min_w, max_w) = width_limits(ctx, b, avail);
     if let Some(m) = to_content_size(s, max_w.resolve(avail), bp) {
@@ -208,6 +210,18 @@ pub(crate) fn keyword_width(ctx: &LayoutContext<'_>, b: &LayoutBox, avail: f32) 
         w = w.max(m);
     }
     Some(w)
+}
+
+/// The content height `stretch` (`-webkit-fill-available`) gives in the
+/// block axis (CSS Sizing 4 §6.1): the containing block's height less the
+/// box's margins, border and padding, when that height is definite;
+/// otherwise `None`, and the property behaves as its initial value.
+fn stretch_height(s: &ComputedStyle, k: Option<chrominos_css::properties::SizeKeyword>, cb: ContainingBlock, bp_v: f32) -> Option<f32> {
+    if k != Some(chrominos_css::properties::SizeKeyword::Stretch) {
+        return None;
+    }
+    let margins = s.margin[0].resolve(cb.width).unwrap_or(0.0) + s.margin[2].resolve(cb.width).unwrap_or(0.0);
+    cb.height.map(|h| (h - margins - bp_v).max(0.0))
 }
 
 /// CSS 2 §10.3.3 (+ §10.4 min/max) for block-level, non-replaced boxes.
@@ -402,9 +416,12 @@ pub(crate) fn layout_block_fresh<'b>(
         .height_override
         .or(replaced.map(|r| r.1))
         .or_else(|| if input.natural_height { None } else { to_content_size(s, s.height.resolve_opt(cb.height), bp_v) })
+        .or_else(|| if input.natural_height { None } else { stretch_height(s, s.size_keywords.height, cb, bp_v) })
         .or_else(|| control::intrinsic_height(ctx, b));
-    let min_h = to_content_size(s, s.min_height.resolve_opt(cb.height), bp_v).unwrap_or(0.0);
-    let max_h = to_content_size(s, s.max_height.resolve_opt(cb.height), bp_v);
+    let min_h = stretch_height(s, s.size_keywords.min_height, cb, bp_v)
+        .or_else(|| to_content_size(s, s.min_height.resolve_opt(cb.height), bp_v))
+        .unwrap_or(0.0);
+    let max_h = stretch_height(s, s.size_keywords.max_height, cb, bp_v).or_else(|| to_content_size(s, s.max_height.resolve_opt(cb.height), bp_v));
     // `aspect-ratio` gives an auto height from the width (CSS Sizing 4
     // §5.1), of the box `box-sizing` names. The content may still make
     // the box taller unless it is a scroll container (§5.3, the
@@ -753,10 +770,11 @@ pub(crate) fn layout_block_fresh<'b>(
     // in the block axis each is the height of the content (CSS Sizing 3
     // §3.1, §5.1), so the box is no taller (no shorter) than its content.
     let content_height = float_bottom.filter(|_| auto_height).map_or(natural_h, |fb| natural_h.max(fb - content_y));
-    if s.size_keywords.max_height.is_some() {
+    let content_keyword = |k: Option<chrominos_css::properties::SizeKeyword>| k.is_some_and(|k| k != chrominos_css::properties::SizeKeyword::Stretch);
+    if content_keyword(s.size_keywords.max_height) {
         content_h = content_h.min(content_height);
     }
-    if s.size_keywords.min_height.is_some() {
+    if content_keyword(s.size_keywords.min_height) {
         content_h = content_h.max(content_height);
     }
     content_h = content_h.max(min_h).max(0.0);

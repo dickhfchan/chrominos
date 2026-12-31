@@ -41,6 +41,10 @@ pub enum SizeKeyword {
     /// Shrink-to-fit: `max-content`, but no wider than the space there
     /// is and no narrower than `min-content`.
     FitContent,
+    /// `stretch` (`-webkit-fill-available`; CSS Sizing 4 §6.1): the
+    /// containing block's size less the box's margins, border and
+    /// padding; in the block axis only when that size is definite.
+    Stretch,
 }
 
 /// A longhand property.
@@ -2633,6 +2637,7 @@ fn size_keyword(p: &mut Parser<'_>) -> Option<SizeKeyword> {
         "min-content" | "-webkit-min-content" => Some(SizeKeyword::MinContent),
         "max-content" | "-webkit-max-content" => Some(SizeKeyword::MaxContent),
         "fit-content" | "-webkit-fit-content" => Some(SizeKeyword::FitContent),
+        "stretch" | "-webkit-fill-available" => Some(SizeKeyword::Stretch),
         _ => None,
     })
 }

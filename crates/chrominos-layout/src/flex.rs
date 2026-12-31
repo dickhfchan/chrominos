@@ -182,6 +182,13 @@ fn layout_item<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, cb: ContainingBloc
     out
 }
 
+/// `b` laid out at `width` with the height of its content, whatever its
+/// own `height` says.
+fn natural_item<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, cb: ContainingBlock, width: f32) -> BlockOutput<'b> {
+    let input = BlockInput { cb, bfc_root: true, width_override: Some(width), natural_height: true, ..BlockInput::default() };
+    block::layout_block(ctx, b, input, &mut ExclusionSpace::default())
+}
+
 /// Content height of an item's border box minus border/padding.
 fn content_height(out: &BlockOutput<'_>, bp: f32) -> f32 {
     (out.fragment.border_box.height - bp).max(0.0)
@@ -235,7 +242,18 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
             };
             let (min_w, max_w) = block::width_limits(ctx, c, w);
             let (main_prop, min_prop, max_prop) = if row { (s.width, min_w, max_w) } else { (s.height, s.min_height, s.max_height) };
-            let specified_main = main_prop.resolve_opt(main_avail).map(|v| to_content(s, v, bp_main));
+            // `stretch` in the main axis (CSS Sizing 4 §6.1): the
+            // container's inner size less the item's margins, border and
+            // padding, as its flex base size; then it flexes as any other.
+            let main_keyword = if row { s.width_keyword } else { s.size_keywords.height };
+            let stretch_main = (main_keyword == Some(chrominos_css::properties::SizeKeyword::Stretch) && c.replaced.is_none())
+                .then(|| {
+                    let (ms, me) = item.margins_main(row);
+                    main_avail.map(|m| (m - ms.unwrap_or(0.0) - me.unwrap_or(0.0) - bp_main).max(0.0))
+                })
+                .flatten();
+            let specified_size = main_prop.resolve_opt(main_avail).map(|v| to_content(s, v, bp_main));
+            let specified_main = specified_size.or(stretch_main);
             let basis = match s.flex_basis {
                 LengthPercentageAuto::Auto => None,
                 l => l.resolve_opt(main_avail).map(|v| to_content(s, v, bp_main)),
@@ -274,8 +292,18 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
                 let min_w = min_w.resolve(w).map_or(0.0, |v| to_content(s, v, bp_h));
                 let width = max_w.map_or(width, |m| width.min(m)).max(min_w);
                 item.cross_hint = Some(width);
-                let out = layout_item(ctx, c, cb, width, specified_main);
-                content_height(&out, bp_v)
+                // The content's height, which a stretched item's
+                // automatic minimum comes from (§4.5).
+                if specified_main.is_some() {
+                    // The base size is the specified (or stretched) height;
+                    // what is measured here is the content, which the
+                    // automatic minimum comes from (§4.5): without the
+                    // item's own height, so an empty `height: 20px` item
+                    // may shrink to 0, as in Chrome.
+                    content_height(&natural_item(ctx, c, cb, width), bp_v)
+                } else {
+                    content_height(&layout_item(ctx, c, cb, width, None), bp_v)
+                }
             };
             item.base = basis.unwrap_or(content_main);
             item.max_main = max_prop.resolve_opt(main_avail).map_or(f32::INFINITY, |v| to_content(s, v, bp_main));

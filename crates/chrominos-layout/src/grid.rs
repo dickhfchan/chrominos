@@ -776,7 +776,9 @@ fn item_width(ctx: &LayoutContext<'_>, b: &LayoutBox, cs: &ComputedStyle, area_w
         to_content(s, v, bp)
     } else if let Some(n) = b.replaced {
         replaced::used_size(s, n, Some(area_w), area_h).0
-    } else if stretches(justify_of(s, cs), b, true, m) {
+    } else if stretches(justify_of(s, cs), b, true, m) || s.width_keyword == Some(chrominos_css::properties::SizeKeyword::Stretch) {
+        // `width: stretch` fills the area whatever the alignment (CSS
+        // Sizing 4 §6.1).
         avail
     } else {
         // Fit-content (shrink-to-fit) width.
@@ -1008,7 +1010,8 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Grid
             match measured[k].take() {
                 // The measuring layout used the same width and no area
                 // height: reuse it unless percentages need the height.
-                Some(o) if s.height.is_auto() && (o.fragment.border_box.width - (w + bp_h)).abs() < 0.01 => o,
+                // `height: stretch` needs the area's height.
+                Some(o) if s.height.is_auto() && s.size_keywords.height.is_none() && (o.fragment.border_box.width - (w + bp_h)).abs() < 0.01 => o,
                 _ => layout_item(ctx, it, area_w, Some(area_h), w, None),
             }
         };

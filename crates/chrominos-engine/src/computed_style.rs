@@ -363,6 +363,7 @@ impl Resolver<'_> {
                     chrominos_css::properties::SizeKeyword::MinContent => "min-content",
                     chrominos_css::properties::SizeKeyword::MaxContent => "max-content",
                     chrominos_css::properties::SizeKeyword::FitContent => "fit-content",
+                    chrominos_css::properties::SizeKeyword::Stretch => "stretch",
                 }
                 .to_owned()
             })

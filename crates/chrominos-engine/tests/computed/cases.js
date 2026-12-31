@@ -167,4 +167,25 @@ const CASES = [
     `(() => { const e = document.createElement('img'); e.style.objectPosition = ${JSON.stringify(v)}; e.style.fontSize = '10px'; document.body.append(e); const r = getComputedStyle(e).objectPosition; e.remove(); return r; })()`),
   // color() (CSS Color 4 §10.1): which forms Chrome accepts.
   ...['color(srgb 1 0 0)', 'color(srgb 100% 0% 0%)', 'color(srgb-linear 0.5 0.2 0)', 'color(display-p3 1 0 0)', 'color(display-p3 1 0 0 / 0.5)', 'color(display-p3 1 0 0 / 50%)', 'color(a98-rgb 0 1 0)', 'color(prophoto-rgb 0.3 0.4 0.5)', 'color(rec2020 0.1 0.9 0.3)', 'color(xyz 0.2 0.3 0.4)', 'color(xyz-d50 0.2 0.3 0.4)', 'color(xyz-d65 0.2 0.3 0.4)', 'color(display-p3 none 0.5 none)', 'color(display-p3 1.5 -0.2 0)', 'color(display-p3 1 0)', 'color(display-p3 1 0 0 0)', 'color(lab 50 20 20)', 'color(oklch 0.5 0.1 20)', 'color(foo 1 0 0)', 'color(display-p3, 1, 0, 0)', 'color(display-p3 1deg 0 0)', 'color(1 0 0)', 'color(display-p3 1 0 0 /)', 'color-mix(in display-p3, red, blue)', 'color-mix(in rec2020, red 30%, blue)', 'color-mix(in a98-rgb, red, blue)', 'color-mix(in prophoto-rgb, red, blue)'].map((v) => `CSS.supports('color', ${JSON.stringify(v)})`),
+  // stretch / -webkit-fill-available (CSS Sizing 4 §6.1): a 300×200 holder
+  // with 10px padding; the box has 5px margins, 2px borders, 3px padding.
+  ...[
+    'width: stretch', 'width: -webkit-fill-available', 'display: inline-block; width: stretch', 'display: inline-block; width: -webkit-fill-available',
+    'float: left; width: -webkit-fill-available', 'position: absolute; width: -webkit-fill-available', 'position: absolute; left: 20px; width: stretch',
+    'display: inline-block; width: stretch; box-sizing: border-box', 'height: stretch', 'height: -webkit-fill-available', 'height: stretch; box-sizing: border-box',
+    'display: inline-block; height: -webkit-fill-available', 'position: absolute; height: stretch', 'min-height: stretch', 'max-height: -webkit-fill-available; height: 500px',
+    'display: inline-block; min-width: -webkit-fill-available', 'display: inline-block; max-width: stretch; width: 900px', 'width: -moz-available', 'width: fill',
+  ].map((css) => `(() => { const h = document.createElement('div'); h.style.cssText = 'position: relative; width: 300px; height: 200px; padding: 10px; font-size: 0'; h.innerHTML = '<div id=st style="margin: 5px; border: 2px solid; padding: 3px; ${css}"><span style="display:inline-block;width:40px;height:10px"></span></div>'; document.body.append(h); const e = h.firstChild; const cs = getComputedStyle(e); const r = [e.offsetWidth, e.offsetHeight, cs.width, cs.height, cs.minWidth, cs.maxWidth, cs.minHeight, cs.maxHeight].join('|'); h.remove(); return r; })()`),
+  ...['stretch', '-webkit-fill-available'].map((v) =>
+    `(() => { const h = document.createElement('div'); h.style.cssText = 'width: 300px; font-size: 0'; h.innerHTML = '<div style="height: 50px"><div style="height: ${v}; background: red"></div></div><div style="height: auto"><div style="height: ${v}"><span style="display:inline-block;width:5px;height:7px"></span></div></div>'; document.body.append(h); const r = [...h.querySelectorAll('div div')].map((e) => e.offsetHeight).join(','); h.remove(); return r; })()`),
+  // stretch on flex and grid items.
+  ...[
+    ['display: flex', 'width: -webkit-fill-available'], ['display: flex', 'height: -webkit-fill-available'], ['display: flex; flex-direction: column', 'width: stretch'],
+    ['display: flex; flex-direction: column', 'height: stretch'], ['display: flex; align-items: flex-start', 'height: stretch'], ['display: grid; grid-template-columns: 100px 1fr', 'width: stretch'],
+    ['display: grid; justify-items: start', 'width: -webkit-fill-available'], ['display: grid; align-items: start; height: 120px', 'height: stretch'],
+  ].map(([holder, css]) => `(() => { const h = document.createElement('div'); h.style.cssText = 'width: 300px; height: 200px; font-size: 0; ${holder}'; h.innerHTML = '<div style="margin: 5px; border: 2px solid; padding: 3px; ${css}"><span style="display:inline-block;width:40px;height:10px"></span></div><div style="width: 20px; height: 20px"></div>'; document.body.append(h); const r = [...h.children].map((e) => e.offsetWidth + 'x' + e.offsetHeight).join(','); h.remove(); return r; })()`),
+  // Column flex items with fixed heights shrink to their content, not to
+  // their height (CSS Flexbox 1 §4.5).
+  ...['height: 150px', 'height: 150px; padding: 4px', 'height: 150px; min-height: 120px', 'height: 150px; overflow: hidden'].map((css) =>
+    `(() => { const h = document.createElement('div'); h.style.cssText = 'display: flex; flex-direction: column; width: 100px; height: 200px; font-size: 0'; h.innerHTML = '<div style="${css}"><span style="display:inline-block;width:5px;height:30px"></span></div><div style="height: 100px"></div>'; document.body.append(h); const r = [...h.children].map((e) => e.offsetHeight).join(','); h.remove(); return r; })()`),
 ];

@@ -224,11 +224,33 @@ pub(crate) fn layout_absolute<'b>(ctx: &LayoutContext<'_>, c: &OofCandidate<'b>,
             chrominos_css::properties::BoxSizing::BorderBox => ((hc + bp_v) * r - bp_h).max(0.0),
         })
     };
+    // `stretch` (CSS Sizing 4 §6.1): what is left of the containing block
+    // between the insets (the static position for an `auto` start).
+    let stretch = |start: Option<f32>, static_start: f32, end: Option<f32>, ms: Option<f32>, me: Option<f32>, bp: f32, cb: f32| {
+        (cb - start.unwrap_or(static_start) - end.unwrap_or(0.0) - ms.unwrap_or(0.0) - me.unwrap_or(0.0) - bp).max(0.0)
+    };
+    let is_stretch = |k: Option<chrominos_css::properties::SizeKeyword>| k == Some(chrominos_css::properties::SizeKeyword::Stretch);
+    let stretch_w = (is_stretch(s.width_keyword) && replaced.is_none()).then(|| {
+        let w = stretch(
+            s.inset[3].resolve(cbw),
+            c.static_pos.0 - cb.x,
+            s.inset[1].resolve(cbw),
+            s.margin[3].resolve(cbw),
+            s.margin[1].resolve(cbw),
+            bp_h,
+            cbw,
+        );
+        clamp_w(w)
+    });
+    let stretch_h = (is_stretch(s.size_keywords.height) && replaced.is_none()).then(|| {
+        stretch(s.inset[0].resolve(cbh), c.static_pos.1 - cb.y, s.inset[2].resolve(cbh), s.margin[0].resolve(cbw), s.margin[2].resolve(cbw), bp_v, cbh)
+    });
     let h_axis = Axis {
         start: s.inset[3].resolve(cbw),
         size: replaced
             .map(|r| r.0)
             .or_else(|| content_size(s, s.width.resolve(cbw), bp_h))
+            .or(stretch_w)
             .or_else(|| block::keyword_width(ctx, b, cbw))
             .or_else(ratio_width),
         end: s.inset[1].resolve(cbw),
@@ -254,7 +276,7 @@ pub(crate) fn layout_absolute<'b>(ctx: &LayoutContext<'_>, c: &OofCandidate<'b>,
 
     let v_axis = Axis {
         start: s.inset[0].resolve(cbh),
-        size: replaced.map(|r| r.1).or_else(|| content_size(s, s.height.resolve(cbh), bp_v)),
+        size: replaced.map(|r| r.1).or_else(|| content_size(s, s.height.resolve(cbh), bp_v)).or(stretch_h),
         end: s.inset[2].resolve(cbh),
         margin_start: s.margin[0].resolve(cbw),
         margin_end: s.margin[2].resolve(cbw),

@@ -280,6 +280,7 @@ pub fn parse_color(p: &mut Parser<'_>) -> Option<Color> {
                     Some(Color::Rgba(to_rgba(space.to_srgb(c), alpha)))
                 }
                 "color-mix" => color_mix(args).map(Color::Rgba),
+                "color" => color_fn(args).map(Color::Rgba),
                 _ => None,
             }
         }
@@ -371,6 +372,10 @@ enum ColorSpace {
     Oklch,
     XyzD65,
     XyzD50,
+    DisplayP3,
+    A98Rgb,
+    ProphotoRgb,
+    Rec2020,
 }
 
 impl ColorSpace {
@@ -384,6 +389,10 @@ impl ColorSpace {
             "oklch" => Self::Oklch,
             "xyz" | "xyz-d65" => Self::XyzD65,
             "xyz-d50" => Self::XyzD50,
+            "display-p3" => Self::DisplayP3,
+            "a98-rgb" => Self::A98Rgb,
+            "prophoto-rgb" => Self::ProphotoRgb,
+            "rec2020" => Self::Rec2020,
             _ => return None,
         })
     }
@@ -404,6 +413,10 @@ impl ColorSpace {
             Self::Oklch => oklab_to_lin(polar_to_rect(c)),
             Self::XyzD65 => xyz_d65_to_lin(c),
             Self::XyzD50 => xyz_d65_to_lin(d50_to_d65(c)),
+            Self::DisplayP3 => xyz_d65_to_lin(mat(P3_TO_XYZ, c.map(linear))),
+            Self::A98Rgb => xyz_d65_to_lin(mat(A98_TO_XYZ, c.map(|v| v.signum() * v.abs().powf(563.0 / 256.0)))),
+            Self::ProphotoRgb => xyz_d65_to_lin(d50_to_d65(mat(PROPHOTO_TO_XYZ_D50, c.map(prophoto_linear)))),
+            Self::Rec2020 => xyz_d65_to_lin(mat(REC2020_TO_XYZ, c.map(rec2020_linear))),
         };
         lin.map(gamma)
     }
@@ -420,8 +433,69 @@ impl ColorSpace {
             Self::Oklch => rect_to_polar(lin_to_oklab(lin)),
             Self::XyzD65 => lin_to_xyz_d65(lin),
             Self::XyzD50 => d65_to_d50(lin_to_xyz_d65(lin)),
+            Self::DisplayP3 => mat(XYZ_TO_P3, lin_to_xyz_d65(lin)).map(gamma),
+            Self::A98Rgb => mat(XYZ_TO_A98, lin_to_xyz_d65(lin)).map(|v| v.signum() * v.abs().powf(256.0 / 563.0)),
+            Self::ProphotoRgb => mat(XYZ_D50_TO_PROPHOTO, d65_to_d50(lin_to_xyz_d65(lin))).map(prophoto_gamma),
+            Self::Rec2020 => mat(XYZ_TO_REC2020, lin_to_xyz_d65(lin)).map(rec2020_gamma),
         }
     }
+}
+
+// The predefined RGB spaces of CSS Color 4 §10 (its sample code's
+// matrices): linear light to CIE XYZ and back; D65 but for ProPhoto (D50).
+const P3_TO_XYZ: [[f64; 3]; 3] = [
+    [608_311.0 / 1_250_200.0, 189_793.0 / 714_400.0, 198_249.0 / 1_000_160.0],
+    [35_783.0 / 156_275.0, 247_089.0 / 357_200.0, 198_249.0 / 2_500_400.0],
+    [0.0, 32_229.0 / 714_400.0, 5_220_557.0 / 5_000_800.0],
+];
+const XYZ_TO_P3: [[f64; 3]; 3] = [
+    [446_124.0 / 178_915.0, -333_277.0 / 357_830.0, -72_051.0 / 178_915.0],
+    [-14_852.0 / 17_905.0, 63_121.0 / 35_810.0, 423.0 / 17_905.0],
+    [11_844.0 / 330_415.0, -50_337.0 / 660_830.0, 316_169.0 / 330_415.0],
+];
+const A98_TO_XYZ: [[f64; 3]; 3] = [
+    [573_536.0 / 994_567.0, 263_643.0 / 1_420_810.0, 187_206.0 / 994_567.0],
+    [591_459.0 / 1_989_134.0, 6_239_551.0 / 9_945_670.0, 374_412.0 / 4_972_835.0],
+    [53_769.0 / 1_989_134.0, 351_524.0 / 4_972_835.0, 4_929_758.0 / 4_972_835.0],
+];
+const XYZ_TO_A98: [[f64; 3]; 3] = [
+    [1_829_569.0 / 896_150.0, -506_331.0 / 2_688_450.0, -308_931.0 / 896_150.0],
+    [-851_781.0 / 878_810.0, 1_648_619.0 / 878_810.0, 36_519.0 / 878_810.0],
+    [16_779.0 / 1_248_040.0, -147_721.0 / 1_248_040.0, 1_266_979.0 / 1_248_040.0],
+];
+const PROPHOTO_TO_XYZ_D50: [[f64; 3]; 3] = [
+    [0.797_766_644_900_642_3, 0.135_181_297_400_533_08, 0.031_347_734_128_392_2],
+    [0.288_074_828_819_401_3, 0.711_835_234_241_873, 0.000_089_936_938_725_64],
+    [0.0, 0.0, 0.825_104_602_510_460_2],
+];
+const XYZ_D50_TO_PROPHOTO: [[f64; 3]; 3] = [
+    [1.345_786_881_647_158_3, -0.255_572_087_379_794_64, -0.051_101_864_975_545_26],
+    [-0.544_630_705_124_901_9, 1.508_247_742_845_146_8, 0.020_527_447_436_421_39],
+    [0.0, 0.0, 1.211_967_545_638_945_2],
+];
+const REC2020_TO_XYZ: [[f64; 3]; 3] = [
+    [63_426_534.0 / 99_577_255.0, 20_160_776.0 / 139_408_157.0, 47_086_771.0 / 278_816_314.0],
+    [26_158_966.0 / 99_577_255.0, 472_592_308.0 / 697_040_785.0, 8_267_143.0 / 139_408_157.0],
+    [0.0, 19_567_812.0 / 697_040_785.0, 295_819_943.0 / 278_816_314.0],
+];
+const XYZ_TO_REC2020: [[f64; 3]; 3] = [
+    [30_757_411.0 / 17_917_100.0, -6_372_589.0 / 17_917_100.0, -4_539_589.0 / 17_917_100.0],
+    [-19_765_991.0 / 29_648_200.0, 47_925_759.0 / 29_648_200.0, 467_509.0 / 29_648_200.0],
+    [792_561.0 / 44_930_125.0, -1_921_689.0 / 44_930_125.0, 42_328_811.0 / 44_930_125.0],
+];
+fn prophoto_linear(c: f64) -> f64 {
+    if c.abs() <= 16.0 / 512.0 { c / 16.0 } else { c.signum() * c.abs().powf(1.8) }
+}
+fn prophoto_gamma(c: f64) -> f64 {
+    if c.abs() >= 1.0 / 512.0 { c.signum() * c.abs().powf(1.0 / 1.8) } else { 16.0 * c }
+}
+const REC2020_A: f64 = 1.099_296_826_809_44;
+const REC2020_B: f64 = 0.018_053_968_510_807;
+fn rec2020_linear(c: f64) -> f64 {
+    if c.abs() < REC2020_B * 4.5 { c / 4.5 } else { c.signum() * ((c.abs() + REC2020_A - 1.0) / REC2020_A).powf(1.0 / 0.45) }
+}
+fn rec2020_gamma(c: f64) -> f64 {
+    if c.abs() > REC2020_B { c.signum() * (REC2020_A * c.abs().powf(0.45) - (REC2020_A - 1.0)) } else { 4.5 * c }
 }
 
 fn mat(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -552,7 +626,8 @@ fn space_args(args: &[Token], space: ColorSpace) -> Option<([f64; 3], f64)> {
         ColorSpace::Lch => [100.0, 150.0, 1.0],
         ColorSpace::Oklab => [1.0, 0.4, 0.4],
         ColorSpace::Oklch => [1.0, 0.4, 1.0],
-        _ => return None,
+        // `color()`'s spaces: 100% is 1 (CSS Color 4 §10.1).
+        _ => [1.0, 1.0, 1.0],
     };
     let mut c = [0.0; 3];
     for (i, t) in comps.iter().enumerate() {
@@ -573,9 +648,11 @@ fn space_args(args: &[Token], space: ColorSpace) -> Option<([f64; 3], f64)> {
             _ => return None,
         };
     }
+    // `color()`'s components are not clamped: out of the range they
+    // are out of gamut, and clipped only when drawn.
     if matches!(space, ColorSpace::Lab | ColorSpace::Lch) {
         c[0] = c[0].clamp(0.0, 100.0);
-    } else {
+    } else if matches!(space, ColorSpace::Oklab | ColorSpace::Oklch) {
         c[0] = c[0].clamp(0.0, 1.0);
     }
     if let Some(h) = space.hue() {
@@ -590,6 +667,21 @@ fn space_args(args: &[Token], space: ColorSpace) -> Option<([f64; 3], f64)> {
         _ => return None,
     };
     Some((c, alpha.clamp(0.0, 1.0)))
+}
+
+/// `color(<space> <c> <c> <c> [/ <alpha>]?)` (CSS Color 4 §10.1): the
+/// predefined RGB spaces and XYZ, numbers, percentages or `none`;
+/// converted to sRGB and clipped to its gamut when drawn.
+fn color_fn(args: &[Token]) -> Option<Rgba> {
+    let mut rest = args.iter().skip_while(|t| matches!(t, Token::Whitespace));
+    let Some(Token::Ident(name)) = rest.next() else { return None };
+    let space = ColorSpace::from_name(name)?;
+    if matches!(space, ColorSpace::Lab | ColorSpace::Lch | ColorSpace::Oklab | ColorSpace::Oklch) {
+        return None;
+    }
+    let comps: Vec<Token> = rest.cloned().collect();
+    let (c, alpha) = space_args(&comps, space)?;
+    Some(to_rgba(space.to_srgb(c), alpha))
 }
 
 /// `color-mix(in <space> [<hue> hue]?, <color> <pct>?, <color> <pct>?)`

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>color()</title>
+<style>
+  body { margin: 10px; background: #fff; }
+  div { display: inline-block; width: 60px; height: 40px; margin: 4px; vertical-align: top; }
+</style>
+</head>
+<body>
+<!-- color() in its predefined spaces (CSS Color 4 §10.1), in and out of sRGB's gamut. -->
+<div style="background: color(srgb 0.2 0.6 0.8)"></div>
+<div style="background: color(srgb 40% 10% 70%)"></div>
+<div style="background: color(srgb-linear 0.5 0.2 0.05)"></div>
+<div style="background: color(display-p3 0.3 0.5 0.7)"></div>
+<div style="background: color(display-p3 0.9 0.4 0.2)"></div>
+<div style="background: color(a98-rgb 0.4 0.6 0.3)"></div>
+<div style="background: color(prophoto-rgb 0.4 0.4 0.5)"></div>
+<div style="background: color(rec2020 0.5 0.4 0.6)"></div>
+<div style="background: color(xyz 0.2 0.3 0.4)"></div>
+<div style="background: color(xyz-d50 0.3 0.25 0.2)"></div>
+<div style="background: color(display-p3 0.2 0.7 0.4 / 0.5)"></div>
+<div style="background: color(display-p3 none 0.5 0.5)"></div>
+<div style="background: color-mix(in display-p3, color(display-p3 0.8 0.2 0.2), color(display-p3 0.2 0.2 0.8))"></div>
+<div style="background: color-mix(in rec2020, #e07020 30%, #2060c0)"></div>
+<div style="background: red; background: color(display-p3 0.25 0.55 0.35)"></div>
+</body>
+</html>

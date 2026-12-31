@@ -84,7 +84,7 @@ pub(crate) fn mask_layers(f: &BoxFragment, images: &CssImages) -> Option<Vec<Mas
                 }
             }
             Some(ComputedImage::Url(u)) => {
-                let Some(image) = images.get(u) else { continue };
+                let Some(image) = images.get(crate::mask_key(u).as_str()) else { continue };
                 let (size, pos, repeat) = m.layer(i);
                 let tile = tile_rect(size, pos, area, (image.width, image.height));
                 out.push(MaskLayer { area, source: MaskSource::Image { tile, repeat, bitmap: std::sync::Arc::clone(&image.bitmap) } });

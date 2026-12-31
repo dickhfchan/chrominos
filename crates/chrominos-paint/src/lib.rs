@@ -68,6 +68,14 @@ pub struct CssImage {
 /// Decoded CSS images by URL, as written in the computed style.
 pub type CssImages = HashMap<Arc<str>, CssImage>;
 
+/// The key of `url`'s image as a mask in [`CssImages`]: a mask image is
+/// fetched with a CORS check (CSS Masking 1 §7.1, `mode: cors`), so it is
+/// kept apart from the same URL used as a background, which has none.
+#[must_use]
+pub fn mask_key(url: &str) -> String {
+    format!("mask\u{0}{url}")
+}
+
 fn color(c: Rgba) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a)
 }

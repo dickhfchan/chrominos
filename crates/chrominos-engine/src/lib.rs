@@ -2383,6 +2383,51 @@ fn load_css_image(url: &Url) -> Option<chrominos_paint::CssImage> {
     Some(chrominos_paint::CssImage { bitmap, width, height })
 }
 
+/// Fetches and decodes a mask image as CSS Masking 1 §7.1 has it: with
+/// a CORS check (`mode: cors`, cookies only to the page's own origin). A
+/// cross-origin image (any other file to a `file:` page, whose origin is
+/// opaque) must be allowed by `Access-Control-Allow-Origin`; one that is
+/// not is not drawn, as in Chrome, so the box shows nothing.
+fn load_mask_image(url: &Url, page: Option<&Url>) -> Option<chrominos_paint::CssImage> {
+    let same = url.scheme() == "data" || page.is_some_and(|p| p.origin().is_tuple() && p.origin() == url.origin());
+    if same {
+        return load_css_image(url);
+    }
+    let origin = page.map_or_else(|| "null".to_owned(), |p| p.origin().ascii_serialization());
+    let blocked = |why: &str| {
+        eprintln!(
+            "[js] console.error: Access to image at '{}://{}{}' from origin '{origin}' has been blocked by CORS policy: {why}",
+            url.scheme(),
+            url.host_str().unwrap_or(""),
+            url.path()
+        );
+        None
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return blocked("Cross origin requests are only supported for protocol schemes: http, data, https.");
+    }
+    let req = chrominos_net::Request {
+        method: "GET".to_owned(),
+        url: url.clone(),
+        headers: vec![("Origin".to_owned(), origin.clone())],
+        body: None,
+        credentials: false,
+    };
+    let resp = chrominos_net::request(&req).ok()?;
+    match resp.header("access-control-allow-origin").map(str::trim) {
+        Some(o) if o == "*" || o == origin => {}
+        Some(_) => return blocked("The 'Access-Control-Allow-Origin' header has a value that is not equal to the supplied origin."),
+        None => return blocked("No 'Access-Control-Allow-Origin' header is present on the requested resource."),
+    }
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let mime_type = resp.header("content-type").map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).unwrap_or_default();
+    let res = chrominos_net::Resource { url: resp.url, mime_type, body: resp.body, status: resp.status, charset: None };
+    let (bitmap, (width, height)) = decode_image(&res)?;
+    Some(chrominos_paint::CssImage { bitmap, width, height })
+}
+
 /// A decoded image with its natural size.
 type Decoded = (Arc<Bitmap>, (f32, f32));
 
@@ -2408,10 +2453,16 @@ impl Images {
     /// `wait`, returns once they are decoded; otherwise they arrive through
     /// [`Images::take_css`].
     fn request_css(&mut self, root: Option<&BoxFragment>, base: Option<&Url>, wait: bool) {
-        fn walk(f: &BoxFragment, out: &mut Vec<Arc<str>>) {
-            for img in f.style.background_image.iter().chain(f.style.mask.image.iter()).flatten() {
+        // (key, url, as a mask)
+        fn walk(f: &BoxFragment, out: &mut Vec<(Arc<str>, Arc<str>, bool)>) {
+            for img in f.style.background_image.iter().flatten() {
                 if let chrominos_style::ComputedImage::Url(u) = img {
-                    out.push(Arc::clone(u));
+                    out.push((Arc::clone(u), Arc::clone(u), false));
+                }
+            }
+            for img in f.style.mask.image.iter().flatten() {
+                if let chrominos_style::ComputedImage::Url(u) = img {
+                    out.push((Arc::from(chrominos_paint::mask_key(u)), Arc::clone(u), true));
                 }
             }
             for c in &f.children {
@@ -2424,20 +2475,21 @@ impl Images {
         if let Some(r) = root {
             walk(r, &mut wanted);
         }
-        wanted.retain(|u| self.css_requested.insert(Arc::clone(u)));
+        wanted.retain(|(k, _, _)| self.css_requested.insert(Arc::clone(k)));
         if wanted.is_empty() {
             return;
         }
         let handles: Vec<_> = wanted
             .into_iter()
-            .map(|key| {
+            .map(|(key, src, mask)| {
                 let url = match base {
-                    Some(b) => b.join(&key).ok(),
-                    None => Url::parse(&key).ok(),
+                    Some(b) => b.join(&src).ok(),
+                    None => Url::parse(&src).ok(),
                 };
                 let inbox = Arc::clone(&self.css_inbox);
+                let page = base.cloned();
                 std::thread::spawn(move || {
-                    let img = url.as_ref().and_then(load_css_image);
+                    let img = url.as_ref().and_then(|u| if mask { load_mask_image(u, page.as_ref()) } else { load_css_image(u) });
                     inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, img));
                 })
             })

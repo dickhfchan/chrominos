@@ -198,4 +198,16 @@ const CASES = [
   ...[':nth-of-type(2)', ':nth-of-type(2n+1)', ':nth-last-of-type(1)', ':nth-last-of-type(odd)', ':only-of-type', ':nth-child(2 of .x)', ':nth-child(odd of .x)', ':nth-last-child(1 of .x)', ':nth-child(2 of .x, .y)', ':not(:nth-of-type(1))', ':is(:nth-child(1 of .y), :only-of-type)'].map((sel) => `(() => { const h = document.createElement('div'); h.innerHTML = '<i></i><b class=x></b><i class=x></i><b class=y></b><i class=x></i><u></u>'; document.body.append(h); const r = [...h.children].map((e, i) => e.matches(${JSON.stringify(sel)}) ? i : '').join(''); h.remove(); return r; })()`),
   // Where background-clip's text is accepted.
   ...[['background-clip', 'text'], ['-webkit-background-clip', 'text'], ['background-clip', 'text, border-box'], ['background-clip', 'padding-box, text'], ['background-origin', 'text'], ['background', 'red text'], ['background', 'linear-gradient(red, blue) text'], ['background', 'url(a.png) padding-box text'], ['-webkit-background-clip', 'content-box']].map(([p, v]) => `CSS.supports(${JSON.stringify(p)}, ${JSON.stringify(v)})`),
+  // Misnested formatting elements (HTML §13.2.6.4.7, the adoption agency
+  // and reconstruction): the tree as innerHTML and as a parsed document.
+  ...['<b><i>x</b>y</i>z', '<p><b>x<p>y', '<a>1<p>2</a>3', '<b>1<div>2</b>3</div>4', '<a href=x>1<a>2', '<b><b><b><b>x</b></b></b></b>', '<b>1<table><tbody><tr><td>2</b>3</td></tr></tbody></table>4', '<i>1<b>2<div>3</i>4</b>5</div>6', '<div><b>x</div>y', '<nobr>a<nobr>b', '<font color=red><p>x</font>y', '<b id=1><p>x</b><p>y', '<em>a<strong>b<p>c</em>d</strong>e', '<u><div><div><div><div><div>x</u>y', '<a><div><a>x</a></div></a>', '<b>1<span>2</b>3</span>4', '<b><p>a</b>b<b>c</p>d', '<s><s><s><s><p>x</p>'].flatMap((src) => [
+    `(() => { const d = document.createElement('div'); d.innerHTML = ${JSON.stringify(src)}; return d.innerHTML; })()`,
+    `new DOMParser().parseFromString(${JSON.stringify(src)}, 'text/html').body.innerHTML`,
+  ]),
+  // Foster parenting (HTML §13.2.6.1, "in table" and "in table text"):
+  // content that is not table content goes before the table.
+  ...['<table>x<tr><td>y</td></tr></table>', '<table><div>a</div><tr><td>b</table>', '<table><tr>hello<td>c</td></tr></table>', '<table> <tr> <td>1</td> </tr> </table>', '<p>a<table>b<b>c</b>d<tr><td>e</table>', '<table><b><tr><td>x</td></tr></b></table>', '<table><form><tr><td>f</td></tr></form></table>', '<table><input type=hidden><input type=text><tr><td>i</table>', '<table><tbody>t<tr>u<td>v</td></tr></tbody></table>', '<b>1<table>2<tr><td>3</b>4</table>5', '<table><span>s</span>z<td>w</table>', '<div><table>x</table></div>', '<table><style>q{}</style><script>0</script><tr><td>k</table>', '<table><a href=x>link<tr><td>c</td></tr></a></table>'].flatMap((src) => [
+    `(() => { const d = document.createElement('div'); d.innerHTML = ${JSON.stringify(src)}; return d.innerHTML; })()`,
+    `new DOMParser().parseFromString(${JSON.stringify(src)}, 'text/html').body.innerHTML`,
+  ]),
 ];

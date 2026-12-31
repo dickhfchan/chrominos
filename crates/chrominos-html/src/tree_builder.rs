@@ -15,9 +15,18 @@
 //! * `</p>` with no open `<p>` creates an empty paragraph; `</br>` acts as `<br>`;
 //! * end tags with no matching open element are ignored.
 //!
+//! * mis-nested formatting elements: the list of active formatting elements
+//!   with its markers, their reconstruction before text and most start
+//!   tags, and the adoption agency algorithm (§13.2.6.4.7) for their end
+//!   tags and a nested `<a>` or `<nobr>`.
+//!
+//! * foster parenting (§13.2.6.1): text and elements that are not table
+//!   content, arriving in a table, row group or row, go before the table
+//!   (whitespace stays); a `<form>` there is inserted and closed; table
+//!   structure after a fostered element clears back to the table context.
+//!
 //! Not yet implemented (tracked in `docs/requirements/SRS.md`, FR-HTML-*):
-//! the adoption agency algorithm for mis-nested formatting elements, foster
-//! parenting inside tables, `<template>`, MathML and `document.write`.
+//! `<caption>`/`<colgroup>` modes, `<select>` in tables, and MathML.
 //!
 //! SVG foreign content (§13.2.6.5) is a subset: inside `<svg>`, tag and
 //! attribute names get the spec's case adjustments (`viewBox`,
@@ -110,6 +119,117 @@ pub struct TreeBuilder {
     scripting: bool,
     /// Fragment parsing: no declarative shadow roots.
     fragment: bool,
+    /// The list of active formatting elements (HTML §13.2.4.3).
+    formatting: Vec<Formatting>,
+}
+
+/// An entry in the list of active formatting elements.
+#[derive(Clone, Debug)]
+enum Formatting {
+    /// A scope marker, pushed with the element that opened it (a cell,
+    /// `<caption>`, `<template>`, `<applet>`, `<object>`, `<marquee>`):
+    /// it lasts while that element is open.
+    Marker(NodeId),
+    /// A formatting element and the token it was made from.
+    Element { node: NodeId, name: String, attrs: Vec<Attribute> },
+}
+
+/// Where foster parenting applies: the current node is one of these.
+const TABLE_ISH: &[&str] = &["table", "tbody", "thead", "tfoot", "tr"];
+
+/// What a table, row group or row takes as its own content ("in table"
+/// and its row modes; `<input type=hidden>` too).
+const TABLE_CONTENT: &[&str] =
+    &["caption", "colgroup", "col", "tbody", "thead", "tfoot", "tr", "td", "th", "style", "script", "template", "form", "link", "meta"];
+
+/// HTML §13.2.6.4.7: the formatting elements.
+const FORMATTING: &[&str] = &["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"];
+
+/// Start tags in body that do not reconstruct the active formatting
+/// elements first (HTML §13.2.6.4.7; the others, text included, do).
+fn reconstructs_before(name: &str) -> bool {
+    !(CLOSES_P.contains(&name)
+        || HEADINGS.contains(&name)
+        || HEAD_ELEMENTS.contains(&name)
+        || matches!(
+            name,
+            "li" | "dd"
+                | "dt"
+                | "table"
+                | "hr"
+                | "textarea"
+                | "form"
+                | "plaintext"
+                | "caption"
+                | "col"
+                | "colgroup"
+                | "tbody"
+                | "thead"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+                | "frameset"
+                | "iframe"
+                | "noembed"
+                | "html"
+                | "head"
+                | "body"
+        ))
+}
+
+/// Whether two attribute lists are the same names and values, in any order.
+fn same_attrs(a: &[Attribute], b: &[Attribute]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| y.name == x.name && y.value == x.value))
+}
+
+/// HTML §13.2.4.2: the "special" category the adoption agency stops at.
+fn is_special_category(name: &str) -> bool {
+    is_special(name)
+        || matches!(
+            name,
+            "applet"
+                | "area"
+                | "base"
+                | "basefont"
+                | "bgsound"
+                | "br"
+                | "caption"
+                | "col"
+                | "colgroup"
+                | "embed"
+                | "frame"
+                | "frameset"
+                | "head"
+                | "hgroup"
+                | "iframe"
+                | "img"
+                | "input"
+                | "keygen"
+                | "link"
+                | "listing"
+                | "marquee"
+                | "meta"
+                | "noembed"
+                | "noframes"
+                | "noscript"
+                | "object"
+                | "param"
+                | "plaintext"
+                | "script"
+                | "search"
+                | "select"
+                | "source"
+                | "style"
+                | "template"
+                | "textarea"
+                | "tfoot"
+                | "title"
+                | "track"
+                | "wbr"
+                | "xmp"
+                | "foreignObject"
+        )
 }
 
 impl Default for TreeBuilder {
@@ -139,6 +259,7 @@ impl TreeBuilder {
             saw_doctype: false,
             scripting: false,
             fragment: false,
+            formatting: Vec::new(),
         }
     }
 
@@ -325,13 +446,61 @@ impl TreeBuilder {
     }
 
     fn insert_element(&mut self, parent: NodeId, name: &str, attrs: Vec<Attribute>, push: bool) -> NodeId {
+        let hidden_input = name == "input" && attrs.iter().any(|a| a.name == "type" && a.value.eq_ignore_ascii_case("hidden"));
         let el = self.doc.create_element(name, attrs);
         let parent = self.place(parent);
-        self.doc.append_child(parent, el);
+        if TABLE_ISH.contains(&self.local_name(parent)) && !TABLE_CONTENT.contains(&name) && !hidden_input {
+            self.foster(el);
+        } else {
+            self.doc.append_child(parent, el);
+        }
         if push && !VOID_ELEMENTS.contains(&name) {
             self.open.push(el);
         }
         el
+    }
+
+    /// HTML §13.2.6.1 foster parenting: a node that is not table content,
+    /// arriving where the current node is a table, row group or row, goes
+    /// just before the innermost open `<table>` (into the element above it
+    /// when the table has no parent).
+    fn foster(&mut self, node: NodeId) {
+        let Some(ti) = self.open.iter().rposition(|&n| self.local_name(n) == "table") else {
+            let cur = self.current();
+            self.doc.append_child(cur, node);
+            return;
+        };
+        let table = self.open[ti];
+        match self.doc.node(table).parent() {
+            Some(p) => self.doc.insert_before(p, node, Some(table)),
+            None => {
+                let above = self.open[ti.saturating_sub(1)];
+                self.doc.append_child(above, node);
+            }
+        }
+    }
+
+    /// Foster-parented text: merged into a text node just before the table.
+    fn foster_text(&mut self, text: &str) {
+        let Some(ti) = self.open.iter().rposition(|&n| self.local_name(n) == "table") else {
+            let cur = self.current();
+            self.doc.append_text(cur, text);
+            return;
+        };
+        let table = self.open[ti];
+        let Some(p) = self.doc.node(table).parent() else {
+            let above = self.open[ti.saturating_sub(1)];
+            self.doc.append_text(above, text);
+            return;
+        };
+        if let Some(prev) = self.doc.prev_sibling(table)
+            && let NodeData::Text(existing) = self.doc.data_mut(prev)
+        {
+            existing.push_str(text);
+            return;
+        }
+        let t = self.doc.create_text(text);
+        self.doc.insert_before(p, t, Some(table));
     }
 
     /// Index in the open-element stack of `name` if it is "in scope".
@@ -470,6 +639,23 @@ impl TreeBuilder {
             self.doc.append_text(cur, trimmed);
             return;
         }
+        if TABLE_ISH.contains(&self.local_name(self.current())) {
+            // "In table text": whitespace stays in the table; any other
+            // text is foster-parented, after the formatting elements are
+            // reconstructed (fostered too).
+            if text.chars().all(is_html_whitespace) {
+                let cur = self.current();
+                self.doc.append_text(cur, text);
+                return;
+            }
+            self.reconstruct();
+            if TABLE_ISH.contains(&self.local_name(self.current())) {
+                self.foster_text(text);
+                return;
+            }
+        } else {
+            self.reconstruct();
+        }
         let cur = self.current();
         let cur = self.place(cur);
         self.doc.append_text(cur, text);
@@ -543,8 +729,20 @@ impl TreeBuilder {
             self.ensure_body();
         }
 
-        // Implied end tags.
-        if CLOSES_P.contains(&name) {
+        // "In table" for table structure arriving where a misplaced element
+        // is open: clear the stack back to the table context, so the row
+        // goes into the table, not into the fostered element.
+        if matches!(name, "caption" | "colgroup" | "col" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th")
+            && let Some(ti) = self.open.iter().rposition(|&n| self.local_name(n) == "table")
+            && !self.open[ti + 1..].iter().any(|&n| matches!(self.local_name(n), "td" | "th" | "caption" | "template"))
+            && let Some(ci) = (ti..self.open.len()).rev().find(|&i| TABLE_ISH.contains(&self.local_name(self.open[i])))
+        {
+            self.open.truncate(ci + 1);
+        }
+
+        // Implied end tags. A `<table>` leaves the `<p>` open in a quirks
+        // document (a fragment takes its document's mode: standards).
+        if CLOSES_P.contains(&name) && !(name == "table" && !self.fragment && !self.saw_doctype) {
             self.close_p_if_in_button_scope();
         }
         match name {
@@ -579,9 +777,23 @@ impl TreeBuilder {
                 }
             }
             "a" => {
-                // Nested <a> is not allowed: close the outer one.
-                if let Some(i) = self.in_scope("a", &[]) {
-                    self.pop_to(i);
+                // An `<a>` while one is active: the adoption agency closes
+                // it, then it leaves the list and the stack (§13.2.6.4.7).
+                if let Some(i) = self.formatting_index("a") {
+                    let Formatting::Element { node: outer, .. } = self.formatting[i].clone() else { unreachable!() };
+                    self.adoption_agency("a");
+                    if let Some(p) = self.formatting_position(outer) {
+                        self.formatting.remove(p);
+                    }
+                    if let Some(p) = self.open.iter().position(|&n| n == outer) {
+                        self.open.remove(p);
+                    }
+                }
+            }
+            "nobr" => {
+                self.reconstruct();
+                if self.in_scope("nobr", &[]).is_some() {
+                    self.adoption_agency("nobr");
                 }
             }
             _ => {}
@@ -598,8 +810,184 @@ impl TreeBuilder {
             self.insert_element(group, "tr", Vec::new(), true);
         }
 
+        // "In table": a `<form>` goes into the table, closed at once.
+        if name == "form" && TABLE_ISH.contains(&self.local_name(self.current())) {
+            let parent = self.current();
+            self.insert_element(parent, name, attrs, false);
+            return;
+        }
+        if self.phase == Phase::InBody && reconstructs_before(name) && !TABLE_ISH.contains(&self.local_name(self.current())) {
+            self.reconstruct();
+        }
         let parent = self.current();
-        self.insert_element(parent, name, attrs, true);
+        let formatting = FORMATTING.contains(&name).then(|| attrs.clone());
+        let el = self.insert_element(parent, name, attrs, true);
+        if let Some(attrs) = formatting {
+            self.push_formatting(el, name, &attrs);
+        } else if matches!(name, "applet" | "object" | "marquee" | "td" | "th" | "caption" | "template") {
+            self.formatting.push(Formatting::Marker(el));
+        }
+    }
+
+    /// Drops the markers whose element has closed, with the entries after
+    /// them ("clear the list up to the last marker" when a cell, caption,
+    /// template, applet, object or marquee is popped).
+    fn prune_markers(&mut self) {
+        while let Some(i) = self.formatting.iter().rposition(|f| matches!(f, Formatting::Marker(n) if !self.open.contains(n))) {
+            self.formatting.truncate(i);
+        }
+    }
+
+    /// The entries after the last marker.
+    fn since_marker(&self) -> usize {
+        self.formatting.iter().rposition(|f| matches!(f, Formatting::Marker(_))).map_or(0, |i| i + 1)
+    }
+
+    /// HTML §13.2.4.3 "reconstruct the active formatting elements": the
+    /// formatting elements closed early (`<b>` cut by `</div>`) are opened
+    /// again, copies of them, at the current node.
+    fn reconstruct(&mut self) {
+        self.prune_markers();
+        let Some(last) = self.formatting.last() else { return };
+        let open = |f: &Formatting| match f {
+            Formatting::Marker(_) => true,
+            Formatting::Element { node, .. } => self.open.contains(node),
+        };
+        if open(last) {
+            return;
+        }
+        let mut start = self.formatting.len() - 1;
+        while start > 0 && !open(&self.formatting[start - 1]) {
+            start -= 1;
+        }
+        for i in start..self.formatting.len() {
+            let Formatting::Element { name, attrs, .. } = self.formatting[i].clone() else { continue };
+            let parent = self.current();
+            let el = self.insert_element(parent, &name, attrs.clone(), true);
+            self.formatting[i] = Formatting::Element { node: el, name, attrs };
+        }
+    }
+
+    /// Adds a formatting element to the list, keeping at most three equal
+    /// ones after the last marker (the "Noah's Ark" clause).
+    fn push_formatting(&mut self, node: NodeId, name: &str, attrs: &[Attribute]) {
+        let from = self.since_marker();
+        let same: Vec<usize> = (from..self.formatting.len())
+            .filter(|&i| matches!(&self.formatting[i], Formatting::Element { name: n, attrs: a, .. } if n == name && same_attrs(a, attrs)))
+            .collect();
+        if same.len() >= 3 {
+            self.formatting.remove(same[0]);
+        }
+        self.formatting.push(Formatting::Element { node, name: name.to_owned(), attrs: attrs.to_vec() });
+    }
+
+    /// The index in the list of the last `name` after the last marker.
+    fn formatting_index(&self, name: &str) -> Option<usize> {
+        let from = self.since_marker();
+        (from..self.formatting.len()).rev().find(|&i| matches!(&self.formatting[i], Formatting::Element { name: n, .. } if n == name))
+    }
+
+    fn formatting_position(&self, node: NodeId) -> Option<usize> {
+        self.formatting.iter().position(|f| matches!(f, Formatting::Element { node: n, .. } if *n == node))
+    }
+
+    /// HTML §13.2.6.4.7 "adoption agency algorithm" for an end tag (or an
+    /// `<a>`/`<nobr>` start tag) named `subject`. Returns `false` when the
+    /// end tag is to be handled as any other end tag.
+    fn adoption_agency(&mut self, subject: &str) -> bool {
+        self.prune_markers();
+        let cur = self.current();
+        if self.local_name(cur) == subject && self.formatting_position(cur).is_none() {
+            self.open.pop();
+            return true;
+        }
+        for _ in 0..8 {
+            let Some(fi) = self.formatting_index(subject) else { return false };
+            let Formatting::Element { node: fe, name: fe_name, attrs: fe_attrs } = self.formatting[fi].clone() else { return false };
+            let Some(fe_stack) = self.open.iter().position(|&n| n == fe) else {
+                self.formatting.remove(fi);
+                return true;
+            };
+            if self.in_scope_node(fe_stack).is_none() {
+                return true;
+            }
+            let furthest = (fe_stack + 1..self.open.len()).find(|&i| is_special_category(self.local_name(self.open[i])));
+            let Some(fb_stack) = furthest else {
+                self.open.truncate(fe_stack);
+                self.formatting.remove(fi);
+                return true;
+            };
+            let furthest_block = self.open[fb_stack];
+            let common_ancestor = self.open[fe_stack - 1];
+            let mut bookmark = fi;
+            let mut node_index = fb_stack;
+            let mut last_node = furthest_block;
+            let mut counter = 0;
+            loop {
+                counter += 1;
+                node_index -= 1;
+                let node = self.open[node_index];
+                if node == fe {
+                    break;
+                }
+                let mut in_list = self.formatting_position(node);
+                if counter > 3
+                    && let Some(p) = in_list
+                {
+                    self.formatting.remove(p);
+                    if p < bookmark {
+                        bookmark -= 1;
+                    }
+                    in_list = None;
+                }
+                let Some(p) = in_list else {
+                    self.open.remove(node_index);
+                    continue;
+                };
+                let Formatting::Element { name, attrs, .. } = self.formatting[p].clone() else { continue };
+                let copy = self.doc.create_element(&name, attrs.clone());
+                self.formatting[p] = Formatting::Element { node: copy, name, attrs };
+                self.open[node_index] = copy;
+                if last_node == furthest_block {
+                    bookmark = p + 1;
+                }
+                self.doc.detach(last_node);
+                self.doc.append_child(copy, last_node);
+                last_node = copy;
+            }
+            self.doc.detach(last_node);
+            let place = self.place(common_ancestor);
+            if TABLE_ISH.contains(&self.local_name(place)) {
+                self.foster(last_node);
+            } else {
+                self.doc.append_child(place, last_node);
+            }
+            let copy = self.doc.create_element(&fe_name, fe_attrs.clone());
+            for c in self.doc.children(furthest_block).collect::<Vec<_>>() {
+                self.doc.append_child(copy, c);
+            }
+            self.doc.append_child(furthest_block, copy);
+            let fi = self.formatting_position(fe).unwrap_or(fi);
+            self.formatting.remove(fi);
+            let bookmark = if bookmark > fi { bookmark - 1 } else { bookmark };
+            self.formatting.insert(bookmark.min(self.formatting.len()), Formatting::Element { node: copy, name: fe_name, attrs: fe_attrs });
+            if let Some(i) = self.open.iter().position(|&n| n == fe) {
+                self.open.remove(i);
+            }
+            let fb = self.open.iter().position(|&n| n == furthest_block).map_or(self.open.len(), |i| i + 1);
+            self.open.insert(fb, copy);
+        }
+        true
+    }
+
+    /// Whether the open element at stack index `i` is in scope.
+    fn in_scope_node(&self, i: usize) -> Option<usize> {
+        for j in (i + 1..self.open.len()).rev() {
+            if SCOPE_BOUNDARIES.contains(&self.local_name(self.open[j])) {
+                return None;
+            }
+        }
+        Some(i)
     }
 
     /// Closes the nearest open element among `names`, unless one of
@@ -661,6 +1049,9 @@ impl TreeBuilder {
                     self.phase = Phase::AfterHead;
                 }
             }
+            return;
+        }
+        if FORMATTING.contains(&name) && self.adoption_agency(name) {
             return;
         }
         let target = if HEADINGS.contains(&name) {

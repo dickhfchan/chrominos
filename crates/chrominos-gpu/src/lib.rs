@@ -1411,7 +1411,7 @@ impl Recorder<'_> {
                 }
                 DisplayItem::PushMask(layers) => {
                     // The mask's pixels as the CPU path makes them.
-                    let mask = Canvas::mask_pixels(layers, ex, ey, k, self.width, self.height);
+                    let mask = Canvas::mask_pixels(layers, ex, ey, k, self.width, self.height, self.fonts);
                     open.push(Open { group: Group::Mask(mask), clips: clips.clone() });
                     let limit = self.canvas_rect();
                     self.targets.push(Target { cmds: Vec::new(), drawn: None, limit });

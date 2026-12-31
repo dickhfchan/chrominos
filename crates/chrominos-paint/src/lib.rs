@@ -877,6 +877,16 @@ impl Painter<'_> {
         if !economy {
             self.paint_box_shadows(f, rounded, false);
         }
+        // `background-clip: text` (CSS Backgrounds 4 §2.4): the background
+        // shows only through the box's text, drawn opaque as a mask.
+        let text_clip = !skip_bg && !economy && s.background_clip.contains(&BgBox::Text);
+        if text_clip {
+            let items = self.text_mask_items(f);
+            let bb = f.border_box;
+            let area = RectF::new(bb.x, bb.y, bb.width, bb.height);
+            let layer = chrominos_gfx::MaskLayer { area, source: chrominos_gfx::MaskSource::Text(Arc::from(items)) };
+            self.dl.push(DisplayItem::PushMask(Arc::from([layer])));
+        }
         if !skip_bg && !s.background_color.is_transparent() {
             // The colour is clipped like the bottom layer (§3.7).
             let clip = s.background_clip.get(s.background_image.len().max(1) - 1).or(s.background_clip.last()).copied().unwrap_or(BgBox::BorderBox);
@@ -891,6 +901,9 @@ impl Painter<'_> {
         }
         if !skip_bg && !economy {
             background::paint_layers(&mut self.dl, f, rounded, self.css_images);
+        }
+        if text_clip {
+            self.dl.push(DisplayItem::PopMask);
         }
         if !economy {
             self.paint_box_shadows(f, rounded, true);
@@ -1221,6 +1234,30 @@ impl Painter<'_> {
             }),
             MarkerShape::Square => self.dl.push(DisplayItem::FillRect { rect: RectF::new(r.x, r.y, r.width, r.height), color: c }),
         }
+    }
+
+    /// The glyphs of `f`'s text, its descendants' included, in opaque
+    /// black: the mask `background-clip: text` shows the background through.
+    fn text_mask_items(&mut self, f: &BoxFragment) -> Vec<DisplayItem> {
+        fn walk(p: &mut Painter<'_>, f: &BoxFragment) {
+            for c in &f.children {
+                match c {
+                    Fragment::Text(t) => p.paint_text(t),
+                    Fragment::Box(b) => walk(p, b),
+                    Fragment::Marker(_) => {}
+                }
+            }
+        }
+        let saved = std::mem::take(&mut self.dl.items);
+        walk(self, f);
+        let drawn = std::mem::replace(&mut self.dl.items, saved);
+        drawn
+            .into_iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyphs { glyphs, size, .. } => Some(DisplayItem::Glyphs { glyphs, size, color: Color::BLACK }),
+                _ => None,
+            })
+            .collect()
     }
 
     fn paint_text(&mut self, t: &TextFragment) {

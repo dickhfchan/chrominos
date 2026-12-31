@@ -2506,7 +2506,8 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
         P::BackgroundSize | P::MaskSize => V::BackgroundSizes(crate::background::sizes(p)?),
         P::BackgroundPosition | P::MaskPosition => V::BackgroundPositions(crate::background::positions(p)?),
         P::BackgroundRepeat | P::MaskRepeat => V::BackgroundRepeats(crate::background::repeats(p)?),
-        P::BackgroundClip | P::BackgroundOrigin => V::BackgroundBoxes(crate::background::boxes(p)?),
+        P::BackgroundClip => V::BackgroundBoxes(crate::background::clip_boxes(p)?),
+        P::BackgroundOrigin => V::BackgroundBoxes(crate::background::boxes(p)?),
         P::PointerEvents => V::PointerEvents(match p.ident()?.as_str() {
             "none" => PointerEvents::None,
             "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible" | "painted" | "fill" | "stroke" | "all"

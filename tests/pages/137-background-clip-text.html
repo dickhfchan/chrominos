@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>background-clip: text</title>
+<style>
+  @font-face { font-family: T; src: url(assets/fonts/csstest-weights-400.ttf); }
+  body { margin: 10px; background: #fff; font: 40px/50px T, sans-serif; }
+  .g { background: linear-gradient(90deg, #c00, #00c); -webkit-background-clip: text; color: transparent; }
+  .s { background: linear-gradient(#080, #fc0); background-clip: text; -webkit-text-fill-color: transparent; color: transparent; display: inline-block; padding: 0 10px; }
+  .c { background-color: #e60; background-clip: text; color: transparent; }
+  .r { background: repeating-linear-gradient(45deg, #000 0 6px, #0aa 6px 12px); -webkit-background-clip: text; color: transparent; }
+  .h { color: #333; }
+</style>
+</head>
+<body>
+<!-- The background shows only through the text (CSS Backgrounds 4 §2.4). -->
+<div class="g">Gradient words</div>
+<div><span class="s">Inline block</span> <span class="h">plain</span></div>
+<div class="c">Solid <span>nested</span> text</div>
+<div class="r">Stripes</div>
+</body>
+</html>

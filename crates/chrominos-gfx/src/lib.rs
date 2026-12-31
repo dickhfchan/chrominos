@@ -721,6 +721,9 @@ pub enum MaskSource {
     },
     /// A gradient filling the area.
     Gradient(Gradient),
+    /// The coverage of text: the items (text runs, opaque) drawn in place;
+    /// `background-clip: text` (CSS Backgrounds 4 §2.4).
+    Text(std::sync::Arc<[DisplayItem]>),
 }
 
 /// Fills `area` of `target` (device px) with `bitmap` tiled from `tile`;
@@ -2031,7 +2034,7 @@ impl Canvas {
     /// `(dx, dy)`) into a pixmap covering their device bounds within the
     /// canvas.
     fn render_mask(&self, layers: &[MaskLayer], dx: f32, dy: f32) -> Option<(tiny_skia::Pixmap, usize, usize)> {
-        Self::mask_pixels(layers, dx, dy, self.scale, self.pixmap.width(), self.pixmap.height())
+        Self::mask_pixels(layers, dx, dy, self.scale, self.pixmap.width(), self.pixmap.height(), FontContext::global())
     }
 
     /// The mask `layers` make (document coordinates drawn at offset
@@ -2045,6 +2048,7 @@ impl Canvas {
         k: f32,
         width: u32,
         height: u32,
+        fonts: &FontContext,
     ) -> Option<(tiny_skia::Pixmap, usize, usize)> {
         let off = |r: &RectF| RectF::new((r.x + dx) * k, (r.y + dy) * k, r.w * k, r.h * k);
         let mut bounds: Option<RectF> = None;
@@ -2068,6 +2072,25 @@ impl Canvas {
             match &l.source {
                 MaskSource::Image { tile, repeat, bitmap } => {
                     fill_tiles(&mut pixmap.as_mut(), area, shift(off(tile)), *repeat, bitmap, None)
+                }
+                MaskSource::Text(items) => {
+                    // Drawn on a canvas over the mask's pixels, clipped to
+                    // the area, then added to the mask.
+                    let Ok(mut c) = Canvas::new(pixmap.width(), pixmap.height()) else { continue };
+                    c.set_scale(k);
+                    let mut list = DisplayList { items: Vec::with_capacity(items.len() + 2) };
+                    list.items.push(DisplayItem::PushClip(l.area));
+                    list.items.extend(items.iter().cloned());
+                    list.items.push(DisplayItem::PopClip);
+                    c.draw_display_list(&list, fonts, dx - b.x / k, dy - b.y / k);
+                    pixmap.draw_pixmap(
+                        0,
+                        0,
+                        c.pixmap.as_ref(),
+                        &tiny_skia::PixmapPaint::default(),
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
                 }
                 MaskSource::Gradient(g) => {
                     if let (Some(shader), Some(r)) =

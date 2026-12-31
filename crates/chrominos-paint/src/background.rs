@@ -22,7 +22,8 @@ pub(crate) fn box_shape(f: &BoxFragment, which: BgBox, outer: Option<RRect>) -> 
     let bb = f.border_box;
     let border = std::array::from_fn::<f32, 4, _>(|i| s.border_width[i].round());
     let inset: [f32; 4] = match which {
-        BgBox::BorderBox => [0.0; 4],
+        // Text clips within the border box, by a text mask around it.
+        BgBox::BorderBox | BgBox::Text => [0.0; 4],
         BgBox::PaddingBox => border,
         BgBox::ContentBox => std::array::from_fn(|i| border[i] + s.padding[i].resolve(bb.width)),
     };

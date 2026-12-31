@@ -191,7 +191,12 @@ fn declaration(t: &[Token]) -> bool {
 
 /// `selector(<complex-selector>)`: one selector the engine parses.
 fn selector(t: &[Token]) -> bool {
-    !t.is_empty() && parse_selector_list(t).is_some_and(|l| l.len() == 1)
+    // A custom `::-webkit-` pseudo-element parses but is not supported.
+    let known = t.windows(3).all(|w| match w {
+        [Token::Colon, Token::Colon, Token::Ident(n) | Token::Function(n)] => crate::selectors::known_pseudo_element(n),
+        _ => true,
+    });
+    known && !t.is_empty() && parse_selector_list(t).is_some_and(|l| l.len() == 1)
 }
 
 /// `font-format(<font-format>)`: the formats `@font-face` loads here.

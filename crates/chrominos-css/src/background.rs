@@ -90,6 +90,9 @@ pub enum BgBox {
     BorderBox,
     PaddingBox,
     ContentBox,
+    /// `background-clip: text` (CSS Backgrounds 4 §2.4): only where the
+    /// box's text is.
+    Text,
 }
 
 /// `background-size` (CSS Backgrounds 3 §3.9).
@@ -310,6 +313,11 @@ pub fn boxes(p: &mut Parser<'_>) -> Option<Vec<BgBox>> {
     comma_list(p, bg_box)
 }
 
+/// `background-clip`: the boxes or `text`.
+pub fn clip_boxes(p: &mut Parser<'_>) -> Option<Vec<BgBox>> {
+    comma_list(p, |p| p.try_parse(bg_box).or_else(|| p.keyword("text").then_some(BgBox::Text)))
+}
+
 /// The `background` shorthand: its layers and the final layer's colour.
 pub fn shorthand(p: &mut Parser<'_>) -> Option<(Vec<Layer>, Option<Color>)> {
     layers(p, false)
@@ -327,6 +335,9 @@ fn layers(p: &mut Parser<'_>, mask: bool) -> Option<(Vec<Layer>, Option<Color>)>
     let mut color = None;
     loop {
         let (mut img, mut boxes_seen, mut pos, mut sz, mut rep) = (None, Vec::new(), None, None, None);
+        // `text` in `background` is the layer's clip (CSS Backgrounds 4
+        // §2.4); the origin is still the box given, if any.
+        let mut text_clip = false;
         while let Some(t) = p.peek() {
             if matches!(t, Token::Comma) {
                 break;
@@ -350,6 +361,8 @@ fn layers(p: &mut Parser<'_>, mask: bool) -> Option<(Vec<Layer>, Option<Color>)>
                 rep = Some(r);
             } else if let Some(b) = p.try_parse(bg_box) {
                 boxes_seen.push(b);
+            } else if !mask && !text_clip && p.keyword("text") {
+                text_clip = true;
             } else if p.try_parse(|p| matches!(p.ident()?.as_str(), "scroll" | "fixed" | "local").then_some(())).is_some() {
                 // `background-attachment`: not supported.
             } else if mask
@@ -374,7 +387,7 @@ fn layers(p: &mut Parser<'_>, mask: bool) -> Option<(Vec<Layer>, Option<Color>)>
         // One box sets both; two are origin then clip (§3.10).
         let default_origin = if mask { BgBox::BorderBox } else { BgBox::PaddingBox };
         let origin = boxes_seen.first().copied().unwrap_or(default_origin);
-        let clip = boxes_seen.get(1).or(boxes_seen.first()).copied().unwrap_or(BgBox::BorderBox);
+        let clip = if text_clip { BgBox::Text } else { boxes_seen.get(1).or(boxes_seen.first()).copied().unwrap_or(BgBox::BorderBox) };
         layers.push(Layer {
             image: img.unwrap_or(BgImage::None),
             origin,

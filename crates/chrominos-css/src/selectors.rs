@@ -218,9 +218,20 @@ pub enum PseudoClass {
     LastOfType,
     /// `:only-child`
     OnlyChild,
+    /// `:nth-of-type(an+b)`
+    NthOfType(i32, i32),
+    /// `:nth-last-of-type(an+b)`
+    NthLastOfType(i32, i32),
+    /// `:only-of-type`
+    OnlyOfType,
+    /// `:nth-child(an+b of S)` (Selectors 4 §14.4.1): counted among the
+    /// siblings `S` matches, which the element must match too.
+    NthChildOf(i32, i32, Vec<Selector>),
+    /// `:nth-last-child(an+b of S)`
+    NthLastChildOf(i32, i32, Vec<Selector>),
     /// `:not(list)`
     Not(Vec<Selector>),
-    /// `:is(list)` / `:matches()` / `:-webkit-any()`
+    /// `:is(list)` / `:-webkit-any()`
     Is(Vec<Selector>),
     /// `:where(list)` — like `:is` but zero specificity.
     Where(Vec<Selector>),
@@ -310,6 +321,105 @@ pub enum PseudoElement {
     Slotted,
     /// Anything else (`::placeholder`, `::selection`, …).
     Other,
+}
+
+/// The pseudo-elements Chrome knows besides those with their own variant
+/// (as `@supports selector()` answers in Chrome 159).
+const KNOWN_PSEUDO_ELEMENTS: &[&str] = &[
+    "selection",
+    "first-line",
+    "first-letter",
+    "backdrop",
+    "file-selector-button",
+    "cue",
+    "grammar-error",
+    "spelling-error",
+    "target-text",
+    "search-text",
+    "column",
+    "scroll-marker",
+    "scroll-marker-group",
+    "details-content",
+    "picker-icon",
+    "checkmark",
+    "view-transition",
+    "-webkit-scrollbar",
+    "-webkit-scrollbar-button",
+    "-webkit-scrollbar-corner",
+    "-webkit-scrollbar-thumb",
+    "-webkit-scrollbar-track",
+    "-webkit-scrollbar-track-piece",
+    "-webkit-resizer",
+    "-webkit-file-upload-button",
+    "-webkit-search-cancel-button",
+    "-webkit-search-decoration",
+    "-webkit-search-results-button",
+    "-webkit-search-results-decoration",
+    "-webkit-inner-spin-button",
+    "-webkit-outer-spin-button",
+    "-webkit-calendar-picker-indicator",
+    "-webkit-clear-button",
+    "-webkit-color-swatch",
+    "-webkit-color-swatch-wrapper",
+    "-webkit-datetime-edit",
+    "-webkit-datetime-edit-fields-wrapper",
+    "-webkit-datetime-edit-text",
+    "-webkit-datetime-edit-year-field",
+    "-webkit-datetime-edit-month-field",
+    "-webkit-datetime-edit-day-field",
+    "-webkit-datetime-edit-hour-field",
+    "-webkit-datetime-edit-minute-field",
+    "-webkit-datetime-edit-second-field",
+    "-webkit-datetime-edit-millisecond-field",
+    "-webkit-datetime-edit-ampm-field",
+    "-webkit-datetime-edit-week-field",
+    "-webkit-meter-bar",
+    "-webkit-meter-optimum-value",
+    "-webkit-meter-suboptimum-value",
+    "-webkit-meter-even-less-good-value",
+    "-webkit-meter-inner-element",
+    "-webkit-progress-bar",
+    "-webkit-progress-value",
+    "-webkit-progress-inner-element",
+    "-webkit-slider-runnable-track",
+    "-webkit-slider-thumb",
+    "-webkit-slider-container",
+    "-webkit-textfield-decoration-container",
+    "-webkit-media-controls",
+    "-webkit-media-controls-panel",
+    "-webkit-media-controls-play-button",
+    "-webkit-media-controls-timeline",
+    "-webkit-media-controls-current-time-display",
+    "-webkit-media-controls-time-remaining-display",
+    "-webkit-media-controls-mute-button",
+    "-webkit-media-controls-volume-slider",
+    "-webkit-media-controls-fullscreen-button",
+    "-webkit-media-controls-enclosure",
+    "-webkit-media-controls-overlay-play-button",
+    "-webkit-media-text-track-container",
+    "-webkit-media-text-track-display",
+    "-webkit-media-slider-container",
+    "-webkit-media-slider-thumb",
+    "-webkit-full-page-media",
+    "-webkit-credentials-auto-fill-button",
+    "-webkit-caps-lock-indicator",
+    "-webkit-contacts-auto-fill-button",
+    "-webkit-input-speech-button",
+];
+
+/// The functional pseudo-elements Chrome knows besides `::slotted()`.
+const KNOWN_PSEUDO_FUNCTIONS: &[&str] =
+    &["part", "highlight", "cue", "picker", "scroll-button", "view-transition-group", "view-transition-image-pair", "view-transition-old", "view-transition-new"];
+
+/// Whether `::name` is a pseudo-element Chrome knows, which `@supports
+/// selector()` requires (a custom `::-webkit-` one parses in a stylesheet
+/// but is not supported).
+#[must_use]
+pub fn known_pseudo_element(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "before" | "after" | "marker" | "placeholder" | "-webkit-input-placeholder" | "slotted")
+        || KNOWN_PSEUDO_ELEMENTS.contains(&n.as_str())
+        || KNOWN_PSEUDO_FUNCTIONS.contains(&n.as_str())
 }
 
 /// A complex selector, e.g. `ul > li.item a`.
@@ -677,7 +787,12 @@ impl ContextFeatures {
                 | PseudoClass::NthLastChild(..)
                 | PseudoClass::OnlyChild
                 | PseudoClass::FirstOfType
-                | PseudoClass::LastOfType,
+                | PseudoClass::LastOfType
+                | PseudoClass::NthOfType(..)
+                | PseudoClass::NthLastOfType(..)
+                | PseudoClass::OnlyOfType
+                | PseudoClass::NthChildOf(..)
+                | PseudoClass::NthLastChildOf(..),
             ) => true,
             SimpleSelector::PseudoClass(PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list)) => {
                 list.iter().filter_map(|s| s.parts.first()).any(|(_, inner)| Self::reads_place(inner))
@@ -760,8 +875,14 @@ impl ContextFeatures {
         let mut attrs = |names: &[&str]| self.attrs.extend(names.iter().map(|n| (*n).to_owned()));
         match p {
             PseudoClass::NthChild(0, 1) | PseudoClass::NthLastChild(0, 1) | PseudoClass::OnlyChild => {}
-            PseudoClass::NthChild(..) | PseudoClass::FirstOfType => self.nth_forward = true,
-            PseudoClass::NthLastChild(..) | PseudoClass::LastOfType => self.nth_backward = true,
+            PseudoClass::NthChild(..) | PseudoClass::FirstOfType | PseudoClass::NthOfType(..) | PseudoClass::NthChildOf(..) => self.nth_forward = true,
+            PseudoClass::NthLastChild(..) | PseudoClass::LastOfType | PseudoClass::NthLastOfType(..) | PseudoClass::NthLastChildOf(..) => {
+                self.nth_backward = true;
+            }
+            PseudoClass::OnlyOfType => {
+                self.nth_forward = true;
+                self.nth_backward = true;
+            }
             // A disabled `<fieldset>` disables the controls inside it.
             PseudoClass::Disabled | PseudoClass::Enabled => attrs(&["disabled"]),
             PseudoClass::State(bit) => self.dynamic |= bit,
@@ -982,6 +1103,7 @@ fn simple_specificity(s: &SimpleSelector) -> Specificity {
             PseudoClass::Has(l) => max_of(l),
             PseudoClass::Where(_) | PseudoClass::HasAnchor => Specificity(0, 0, 0),
             PseudoClass::Host(Some(l)) | PseudoClass::HostContext(l) => Specificity(0, 1, 0) + max_of(l),
+            PseudoClass::NthChildOf(_, _, l) | PseudoClass::NthLastChildOf(_, _, l) => Specificity(0, 1, 0) + max_of(l),
             _ => Specificity(0, 1, 0),
         },
     }
@@ -1178,6 +1300,47 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E, anchor: Option<E>) -> boo
                     cur = s.next_sibling_element();
                 }
                 true
+            }
+            PseudoClass::NthOfType(a, b) | PseudoClass::NthLastOfType(a, b) => {
+                let forward = matches!(pc, PseudoClass::NthOfType(..));
+                let step = |e: &E| if forward { e.prev_sibling_element() } else { e.next_sibling_element() };
+                let mut index = 1;
+                let mut cur = step(&el);
+                while let Some(s) = cur {
+                    if s.local_name() == el.local_name() {
+                        index += 1;
+                    }
+                    cur = step(&s);
+                }
+                el.parent_element().is_some() && nth_matches(*a, *b, index)
+            }
+            PseudoClass::OnlyOfType => {
+                let same = |mut cur: Option<E>, forward: bool| {
+                    while let Some(s) = cur {
+                        if s.local_name() == el.local_name() {
+                            return true;
+                        }
+                        cur = if forward { s.next_sibling_element() } else { s.prev_sibling_element() };
+                    }
+                    false
+                };
+                !same(el.prev_sibling_element(), false) && !same(el.next_sibling_element(), true)
+            }
+            PseudoClass::NthChildOf(a, b, list) | PseudoClass::NthLastChildOf(a, b, list) => {
+                if !list.iter().any(|s| s.matches_from(el, anchor)) {
+                    return false;
+                }
+                let forward = matches!(pc, PseudoClass::NthChildOf(..));
+                let step = |e: &E| if forward { e.prev_sibling_element() } else { e.next_sibling_element() };
+                let mut index = 1;
+                let mut cur = step(&el);
+                while let Some(s) = cur {
+                    if list.iter().any(|sel| sel.matches_from(s, anchor)) {
+                        index += 1;
+                    }
+                    cur = step(&s);
+                }
+                el.parent_element().is_some() && nth_matches(*a, *b, index)
             }
             PseudoClass::Not(list) => !list.iter().any(|s| s.matches_from(el, anchor)),
             PseudoClass::Is(list) | PseudoClass::Where(list) => list.iter().any(|s| s.matches_from(el, anchor)),
@@ -1413,7 +1576,43 @@ impl<'a> SelParser<'a> {
                     self.pos += 1;
                     if matches!(self.peek(), Some(Token::Colon)) {
                         self.pos += 1;
+                        let name = match self.peek() {
+                            Some(Token::Ident(n)) => n.to_ascii_lowercase(),
+                            _ => String::new(),
+                        };
                         let pe = self.pseudo_element_name()?;
+                        // Scrollbar parts and `::selection` take the
+                        // pseudo-classes of their states after them, as in
+                        // Blink (`::-webkit-scrollbar-thumb:horizontal`).
+                        let allowed: &[&str] = if name.starts_with("-webkit-scrollbar") || name == "-webkit-resizer" {
+                            &[
+                                "horizontal",
+                                "vertical",
+                                "decrement",
+                                "increment",
+                                "start",
+                                "end",
+                                "double-button",
+                                "single-button",
+                                "no-button",
+                                "corner-present",
+                                "window-inactive",
+                                "hover",
+                                "active",
+                                "enabled",
+                                "disabled",
+                            ]
+                        } else if name == "selection" {
+                            &["window-inactive"]
+                        } else {
+                            &[]
+                        };
+                        while let (Some(Token::Colon), Some(Token::Ident(n))) = (self.peek(), self.t.get(self.pos + 1)) {
+                            if !allowed.iter().any(|a| n.eq_ignore_ascii_case(a)) {
+                                return None;
+                            }
+                            self.pos += 2;
+                        }
                         return Some((out, Some(pe)));
                     }
                     match self.pseudo_class()? {
@@ -1430,12 +1629,21 @@ impl<'a> SelParser<'a> {
         match self.peek()? {
             Token::Ident(n) => {
                 self.pos += 1;
-                Some(match n.to_ascii_lowercase().as_str() {
+                let n = n.to_ascii_lowercase();
+                Some(match n.as_str() {
                     "before" => PseudoElement::Before,
                     "after" => PseudoElement::After,
                     "marker" => PseudoElement::Marker,
                     "placeholder" | "-webkit-input-placeholder" => PseudoElement::Placeholder,
-                    _ => PseudoElement::Other,
+                    _ if KNOWN_PSEUDO_ELEMENTS.contains(&n.as_str()) => PseudoElement::Other,
+                    // Blink keeps any other `::-webkit-` name as a custom
+                    // pseudo-element that matches nothing (`@supports`
+                    // still says no: [`known_pseudo_element`]); every other
+                    // unknown name makes the selector invalid, so
+                    // `::-moz-placeholder, ::placeholder { … }` is dropped
+                    // whole, as in Chrome.
+                    _ if n.starts_with("-webkit-") => PseudoElement::Other,
+                    _ => return None,
                 })
             }
             Token::Function(f) => {
@@ -1446,7 +1654,7 @@ impl<'a> SelParser<'a> {
                     self.slotted = Some(parse_selector_list(args)?);
                     return Some(PseudoElement::Slotted);
                 }
-                Some(PseudoElement::Other)
+                KNOWN_PSEUDO_FUNCTIONS.contains(&f.to_ascii_lowercase().as_str()).then_some(PseudoElement::Other)
             }
             _ => None,
         }
@@ -1466,6 +1674,7 @@ impl<'a> SelParser<'a> {
                     "only-child" => PseudoClass::OnlyChild,
                     "first-of-type" => PseudoClass::FirstOfType,
                     "last-of-type" => PseudoClass::LastOfType,
+                    "only-of-type" => PseudoClass::OnlyOfType,
                     "before" => return Some(Err(PseudoElement::Before)),
                     "after" => return Some(Err(PseudoElement::After)),
                     "first-line" | "first-letter" => return Some(Err(PseudoElement::Other)),
@@ -1494,7 +1703,32 @@ impl<'a> SelParser<'a> {
                     | "playing"
                     | "paused"
                     | "picture-in-picture"
-                    | "-webkit-full-screen" => PseudoClass::Never,
+                    | "-webkit-full-screen"
+                    // Media states, WebVTT cue times, scrollbar parts and
+                    // the rest Chrome knows but that match nothing here.
+                    | "seeking"
+                    | "buffering"
+                    | "stalled"
+                    | "muted"
+                    | "volume-locked"
+                    | "current"
+                    | "past"
+                    | "future"
+                    | "window-inactive"
+                    | "horizontal"
+                    | "vertical"
+                    | "decrement"
+                    | "increment"
+                    | "start"
+                    | "end"
+                    | "double-button"
+                    | "single-button"
+                    | "no-button"
+                    | "corner-present"
+                    | "-webkit-drag"
+                    | "xr-overlay"
+                    | "active-view-transition"
+                    | "target-current" => PseudoClass::Never,
                     "in-range" => PseudoClass::Is(Vec::new()).negate(),
                     "scope" => PseudoClass::Scope,
                     "read-write" | "optional" | "valid" => {
@@ -1511,20 +1745,37 @@ impl<'a> SelParser<'a> {
                 let args = self.function_args();
                 let pc = match f.as_str() {
                     "not" => PseudoClass::Not(parse_selector_list(args)?),
-                    "is" | "matches" | "-webkit-any" => PseudoClass::Is(parse_forgiving_list(args)),
+                    "is" | "-webkit-any" => PseudoClass::Is(parse_forgiving_list(args)),
                     "where" => PseudoClass::Where(parse_forgiving_list(args)),
-                    "nth-child" => {
-                        let (a, b) = parse_an_plus_b(args)?;
-                        PseudoClass::NthChild(a, b)
+                    "nth-child" | "nth-last-child" => {
+                        let last = f.as_str() == "nth-last-child";
+                        // `an+b of S` (Selectors 4 §14.4.1).
+                        let of = args.iter().position(|t| matches!(t, Token::Ident(i) if i.eq_ignore_ascii_case("of")));
+                        let (ab, list) = match of {
+                            Some(i) => (&args[..i], Some(parse_selector_list(&args[i + 1..])?)),
+                            None => (args, None),
+                        };
+                        let (a, b) = parse_an_plus_b(ab)?;
+                        match (list, last) {
+                            (None, false) => PseudoClass::NthChild(a, b),
+                            (None, true) => PseudoClass::NthLastChild(a, b),
+                            (Some(l), false) => PseudoClass::NthChildOf(a, b, l),
+                            (Some(l), true) => PseudoClass::NthLastChildOf(a, b, l),
+                        }
                     }
-                    "nth-last-child" => {
+                    "nth-of-type" => {
                         let (a, b) = parse_an_plus_b(args)?;
-                        PseudoClass::NthLastChild(a, b)
+                        PseudoClass::NthOfType(a, b)
                     }
+                    "nth-last-of-type" => {
+                        let (a, b) = parse_an_plus_b(args)?;
+                        PseudoClass::NthLastOfType(a, b)
+                    }
+                    "state" | "active-view-transition-type" => PseudoClass::Never,
                     "host" => PseudoClass::Host(Some(parse_selector_list(args)?)),
                     "host-context" => PseudoClass::HostContext(parse_selector_list(args)?),
                     "has" => PseudoClass::Has(Arc::new(parse_relative_list(args)?)),
-                    "lang" | "dir" | "nth-of-type" | "nth-last-of-type" => PseudoClass::Never,
+                    "lang" | "dir" => PseudoClass::Never,
                     _ => return None,
                 };
                 Some(Ok(pc))

@@ -136,4 +136,20 @@ const CASES = [
   ].map((t) => `(() => { const e = document.createElement('div'); e.style.cssText = 'width: 200px; height: 100px; font-size: 10px'; e.style.transform = ${JSON.stringify(t)}; document.body.append(e); const r = getComputedStyle(e).transform; e.remove(); return r; })()`),
   "(() => { const e = document.createElement('div'); e.style.cssText = 'position: absolute; left: 100px; top: 100px; width: 200px; height: 100px; transform: translate(16px) translateZ(0)'; document.body.append(e); const r = e.getBoundingClientRect(); e.remove(); return [r.x, r.y, r.width, r.height].join(','); })()",
   "(() => { const e = document.createElement('div'); e.style.cssText = 'position: absolute; left: 100px; top: 100px; width: 200px; height: 100px; transform: rotateY(180deg)'; document.body.append(e); const r = e.getBoundingClientRect(); e.remove(); return [r.x, r.y, r.width, r.height].join(','); })()",
+  // Intrinsic keywords on height and the min/max limits (CSS Sizing 3
+  // §3.1): content of three 40×10 inline blocks (min-content 40px,
+  // max-content 120px) in a 300px-wide holder.
+  ...[
+    'width: 50px; min-width: max-content', 'width: 50px; min-width: min-content', 'min-width: fit-content; width: 10px',
+    'max-width: min-content', 'max-width: max-content', 'max-width: fit-content', 'width: 250px; max-width: max-content',
+    'width: 50px; min-width: max-content; box-sizing: border-box; padding: 0 5px', 'max-width: min-content; box-sizing: border-box; padding: 0 5px; border: 2px solid',
+    'height: 100px; height: fit-content', 'height: max-content', 'height: min-content', 'height: 5px; min-height: min-content', 'height: 5px; min-height: max-content',
+    'height: 500px; max-height: max-content', 'height: 500px; max-height: fit-content', 'max-height: min-content',
+    'position: absolute; max-width: min-content', 'position: absolute; min-width: max-content; width: 1px', 'float: left; max-width: min-content',
+    'display: inline-block; max-width: min-content', 'display: inline-block; min-width: max-content; width: 1px',
+  ].map((css) => `(() => { const h = document.createElement('div'); h.style.cssText = 'position: relative; width: 300px; font-size: 0'; h.innerHTML = '<div id=kw style="${css}"><span style="display:inline-block;width:40px;height:10px"></span><span style="display:inline-block;width:40px;height:10px"></span><span style="display:inline-block;width:40px;height:10px"></span></div>'; document.body.append(h); const e = h.firstChild; const r = [e.offsetWidth, e.offsetHeight, getComputedStyle(e).minWidth, getComputedStyle(e).maxWidth, getComputedStyle(e).minHeight, getComputedStyle(e).maxHeight].join('|'); h.remove(); return r; })()`),
+  ...['min-width: min-content', 'min-width: max-content', 'max-width: min-content', 'flex: 0 0 10px; min-width: max-content', 'flex: 1 1 500px; max-width: fit-content'].map((css) =>
+    `(() => { const h = document.createElement('div'); h.style.cssText = 'display: flex; width: 300px; font-size: 0'; h.innerHTML = '<div style="${css}"><span style="display:inline-block;width:40px;height:10px"></span><span style="display:inline-block;width:40px;height:10px"></span><span style="display:inline-block;width:40px;height:10px"></span></div><div style="flex: 1 1 0; height: 10px"></div>'; document.body.append(h); const r = [...h.children].map((e) => e.offsetWidth + 'x' + e.offsetHeight).join(','); h.remove(); return r; })()`),
+  ...['max-width: min-content', 'min-width: max-content; width: 10px'].map((css) =>
+    `(() => { const h = document.createElement('div'); h.style.cssText = 'display: grid; grid-template-columns: 200px; width: 300px; font-size: 0'; h.innerHTML = '<div style="justify-self: start; ${css}"><span style="display:inline-block;width:40px;height:10px"></span><span style="display:inline-block;width:40px;height:10px"></span><span style="display:inline-block;width:40px;height:10px"></span></div>'; document.body.append(h); const r = h.firstChild.offsetWidth + 'x' + h.firstChild.offsetHeight; h.remove(); return r; })()`),
 ];

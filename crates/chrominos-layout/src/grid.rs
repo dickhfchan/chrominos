@@ -783,10 +783,11 @@ fn item_width(ctx: &LayoutContext<'_>, b: &LayoutBox, cs: &ComputedStyle, area_w
         let (min, max) = block::content_sizes(ctx, b);
         max.min(avail).max(min)
     };
-    if let Some(m) = s.max_width.resolve(area_w) {
+    let (min_w, max_w) = block::width_limits(ctx, b, area_w);
+    if let Some(m) = max_w.resolve(area_w) {
         w = w.min(to_content(s, m, bp));
     }
-    if let Some(m) = s.min_width.resolve(area_w) {
+    if let Some(m) = min_w.resolve(area_w) {
         w = w.max(to_content(s, m, bp));
     }
     w
@@ -919,8 +920,9 @@ fn prepare<'b>(
             let s = &it.style;
             let (bp, m) = h_extras(s, 0.0);
             let outer = bp + m[0].unwrap_or(0.0) + m[1].unwrap_or(0.0);
-            let minimum = match s.min_width.resolve(0.0) {
-                Some(v) if !s.min_width.is_auto() => to_content(s, v, bp) + outer,
+            let min_w = block::width_limits(ctx, it, 0.0).0;
+            let minimum = match min_w.resolve(0.0) {
+                Some(v) if !min_w.is_auto() => to_content(s, v, bp) + outer,
                 // Scroll containers have no content-based minimum (§6.6).
                 _ if s.is_scroll_container() => outer,
                 _ => min_c,

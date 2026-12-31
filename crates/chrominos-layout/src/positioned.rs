@@ -206,9 +206,10 @@ pub(crate) fn layout_absolute<'b>(ctx: &LayoutContext<'_>, c: &OofCandidate<'b>,
     let bp_h = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(cbw) + s.padding[3].resolve(cbw);
     let bp_v = s.border_width[0] + s.border_width[2] + s.padding[0].resolve(cbw) + s.padding[2].resolve(cbw);
 
+    let (min_w, max_w) = block::width_limits(ctx, b, cbw);
     let clamp_w = |w: f32| {
-        let max = content_size(s, s.max_width.resolve(cbw), bp_h);
-        let min = content_size(s, s.min_width.resolve(cbw), bp_h).unwrap_or(0.0);
+        let max = content_size(s, max_w.resolve(cbw), bp_h);
+        let min = content_size(s, min_w.resolve(cbw), bp_h).unwrap_or(0.0);
         max.map_or(w, |m| w.min(m)).max(min)
     };
     // Replaced boxes: both sizes come from §10.3.8 / §10.6.5.

@@ -233,8 +233,8 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
                 outer_cross: 0.0,
                 ascent: 0.0,
             };
-            let (main_prop, min_prop, max_prop) =
-                if row { (s.width, s.min_width, s.max_width) } else { (s.height, s.min_height, s.max_height) };
+            let (min_w, max_w) = block::width_limits(ctx, c, w);
+            let (main_prop, min_prop, max_prop) = if row { (s.width, min_w, max_w) } else { (s.height, s.min_height, s.max_height) };
             let specified_main = main_prop.resolve_opt(main_avail).map(|v| to_content(s, v, bp_main));
             let basis = match s.flex_basis {
                 LengthPercentageAuto::Auto => None,
@@ -270,8 +270,8 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
                         min.max(avail).min(max)
                     }
                 };
-                let max_w = s.max_width.resolve(w).map(|v| to_content(s, v, bp_h));
-                let min_w = s.min_width.resolve(w).map_or(0.0, |v| to_content(s, v, bp_h));
+                let max_w = max_w.resolve(w).map(|v| to_content(s, v, bp_h));
+                let min_w = min_w.resolve(w).map_or(0.0, |v| to_content(s, v, bp_h));
                 let width = max_w.map_or(width, |m| width.min(m)).max(min_w);
                 item.cross_hint = Some(width);
                 let out = layout_item(ctx, c, cb, width, specified_main);
@@ -460,7 +460,7 @@ pub(crate) fn layout<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, input: &Flex
                 && if row { it.b.style.height.is_auto() } else { it.b.style.width.is_auto() };
             if stretch {
                 let s = &it.b.style;
-                let (min_c, max_c) = if row { (s.min_height, s.max_height) } else { (s.min_width, s.max_width) };
+                let (min_c, max_c) = if row { (s.min_height, s.max_height) } else { block::width_limits(ctx, it.b, input.width) };
                 let basis = if row { input.height } else { Some(input.width) };
                 let mut size = (lc - cms.unwrap_or(0.0) - cme.unwrap_or(0.0) - it.bp_cross).max(0.0);
                 if let Some(m) = max_c.resolve_opt(basis) {

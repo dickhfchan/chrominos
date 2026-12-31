@@ -2598,11 +2598,48 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
             style.width = LengthPercentageAuto::Auto;
             style.width_keyword = Some(*k);
         }
-        (P::Height, V::LengthPercentageAuto(l)) => style.height = ctx.non_negative_lpa(l, fs),
-        (P::MinWidth, V::LengthPercentageAuto(l)) => style.min_width = ctx.non_negative_lpa(l, fs),
-        (P::MinHeight, V::LengthPercentageAuto(l)) => style.min_height = ctx.non_negative_lpa(l, fs),
-        (P::MaxWidth, V::LengthPercentageAuto(l)) => style.max_width = ctx.non_negative_lpa(l, fs),
-        (P::MaxHeight, V::LengthPercentageAuto(l)) => style.max_height = ctx.non_negative_lpa(l, fs),
+        (P::Height, V::LengthPercentageAuto(l)) => {
+            style.height = ctx.non_negative_lpa(l, fs);
+            style.size_keywords.height = None;
+        }
+        (P::MinWidth, V::LengthPercentageAuto(l)) => {
+            style.min_width = ctx.non_negative_lpa(l, fs);
+            style.size_keywords.min_width = None;
+        }
+        (P::MinHeight, V::LengthPercentageAuto(l)) => {
+            style.min_height = ctx.non_negative_lpa(l, fs);
+            style.size_keywords.min_height = None;
+        }
+        // An intrinsic keyword: the length is `auto` (`none`), and layout
+        // takes the size from the content.
+        (P::Height, V::SizeKeyword(k)) => {
+            style.height = LengthPercentageAuto::Auto;
+            style.size_keywords.height = Some(*k);
+        }
+        (P::MinWidth, V::SizeKeyword(k)) => {
+            style.min_width = LengthPercentageAuto::Auto;
+            style.size_keywords.min_width = Some(*k);
+        }
+        (P::MaxWidth, V::SizeKeyword(k)) => {
+            style.max_width = LengthPercentageAuto::Auto;
+            style.size_keywords.max_width = Some(*k);
+        }
+        (P::MinHeight, V::SizeKeyword(k)) => {
+            style.min_height = LengthPercentageAuto::Auto;
+            style.size_keywords.min_height = Some(*k);
+        }
+        (P::MaxHeight, V::SizeKeyword(k)) => {
+            style.max_height = LengthPercentageAuto::Auto;
+            style.size_keywords.max_height = Some(*k);
+        }
+        (P::MaxWidth, V::LengthPercentageAuto(l)) => {
+            style.max_width = ctx.non_negative_lpa(l, fs);
+            style.size_keywords.max_width = None;
+        }
+        (P::MaxHeight, V::LengthPercentageAuto(l)) => {
+            style.max_height = ctx.non_negative_lpa(l, fs);
+            style.size_keywords.max_height = None;
+        }
         (P::BoxSizing, V::BoxSizing(b)) => style.box_sizing = *b,
         (P::OverflowAnchor, V::OverflowAnchor(none)) => style.overflow_anchor_none = *none,
         (P::ObjectFit, V::ObjectFit(fit)) => style.object_fit = *fit,
@@ -2900,11 +2937,26 @@ fn copy_property(style: &mut ComputedStyle, id: PropertyId, from: &ComputedStyle
             style.width = from.width;
             style.width_keyword = from.width_keyword;
         }
-        P::Height => style.height = from.height,
-        P::MinWidth => style.min_width = from.min_width,
-        P::MinHeight => style.min_height = from.min_height,
-        P::MaxWidth => style.max_width = from.max_width,
-        P::MaxHeight => style.max_height = from.max_height,
+        P::Height => {
+            style.height = from.height;
+            style.size_keywords.height = from.size_keywords.height;
+        }
+        P::MinWidth => {
+            style.min_width = from.min_width;
+            style.size_keywords.min_width = from.size_keywords.min_width;
+        }
+        P::MinHeight => {
+            style.min_height = from.min_height;
+            style.size_keywords.min_height = from.size_keywords.min_height;
+        }
+        P::MaxWidth => {
+            style.max_width = from.max_width;
+            style.size_keywords.max_width = from.size_keywords.max_width;
+        }
+        P::MaxHeight => {
+            style.max_height = from.max_height;
+            style.size_keywords.max_height = from.size_keywords.max_height;
+        }
         P::BoxSizing => style.box_sizing = from.box_sizing,
         P::OverflowAnchor => style.overflow_anchor_none = from.overflow_anchor_none,
         P::ObjectFit => style.object_fit = from.object_fit,

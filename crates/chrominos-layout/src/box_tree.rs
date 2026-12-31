@@ -350,6 +350,7 @@ fn alt_text_box(alt: &str, style: &Arc<ComputedStyle>, node: NodeId) -> LayoutBo
     container.width = chrominos_style::LengthPercentageAuto::Auto;
     container.height = chrominos_style::LengthPercentageAuto::Auto;
     container.width_keyword = None;
+    container.size_keywords = chrominos_style::SizeKeywords::default();
     container.aspect_ratio = None;
     if container.display == Display::Inline {
         container.display = Display::InlineBlock;

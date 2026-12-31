@@ -353,20 +353,26 @@ impl Resolver<'_> {
         put("margin-left", margins[3].clone());
         put("margin-right", margins[1].clone());
         put("margin-top", margins[0].clone());
-        put(
-            "max-height",
-            match s.max_height {
-                LengthPercentageAuto::Auto => "none".to_owned(),
-                ref v => lpa(v),
-            },
-        );
-        put(
-            "max-width",
-            match s.max_width {
-                LengthPercentageAuto::Auto => "none".to_owned(),
-                ref v => lpa(v),
-            },
-        );
+        // An intrinsic keyword is the computed value itself (CSS Sizing 3
+        // §3.1; Chrome gives it for the limits, a used size for `width`
+        // and `height`).
+        let keyword = |k: Option<chrominos_css::properties::SizeKeyword>| {
+            k.map(|k| {
+                match k {
+                    chrominos_css::properties::SizeKeyword::MinContent => "min-content",
+                    chrominos_css::properties::SizeKeyword::MaxContent => "max-content",
+                    chrominos_css::properties::SizeKeyword::FitContent => "fit-content",
+                }
+                .to_owned()
+            })
+        };
+        let k = s.size_keywords;
+        let max = |v: &LengthPercentageAuto| match v {
+            LengthPercentageAuto::Auto => "none".to_owned(),
+            v => lpa(v),
+        };
+        put("max-height", keyword(k.max_height).unwrap_or_else(|| max(&s.max_height)));
+        put("max-width", keyword(k.max_width).unwrap_or_else(|| max(&s.max_width)));
         // `auto` resolves to 0 except on flex (and grid) items (CSS Sizing 3
         // §5.2, Blink's ComputedStyleUtils::MinWidthOrMinHeightAuto).
         let in_flex = self
@@ -376,8 +382,8 @@ impl Resolver<'_> {
             .and_then(|p| self.styles.computed(p))
             .is_some_and(|p| matches!(p.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
         let min = |v: &LengthPercentageAuto| if v.is_auto() && !in_flex { "0px".to_owned() } else { lpa(v) };
-        put("min-height", min(&s.min_height));
-        put("min-width", min(&s.min_width));
+        put("min-height", keyword(k.min_height).unwrap_or_else(|| min(&s.min_height)));
+        put("min-width", keyword(k.min_width).unwrap_or_else(|| min(&s.min_width)));
         put("opacity", num(s.opacity));
         let secs = |v: &[f32]| v.iter().map(|t| format!("{}s", num(*t))).collect::<Vec<_>>().join(", ");
         put("transition-delay", secs(&s.transition_delay));

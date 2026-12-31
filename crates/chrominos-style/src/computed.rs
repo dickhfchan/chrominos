@@ -537,6 +537,9 @@ pub struct ComputedStyle {
     /// `width: min-content | max-content | fit-content`; `width` is then
     /// `auto` and layout takes the width from the content.
     pub width_keyword: Option<chrominos_css::properties::SizeKeyword>,
+    /// The same keywords for `height`, `min-width`, `max-width`,
+    /// `min-height` and `max-height`; the length is then `auto` (`none`).
+    pub size_keywords: SizeKeywords,
     /// Whether `column-width` and `column-count` are set: either makes
     /// the box a multi-column container, which is a block formatting
     /// context root (CSS Multi-column 1 §2). Its content is laid out in
@@ -625,6 +628,18 @@ pub struct ComputedStyle {
     /// top-right, bottom-right, bottom-left. Percentages refer to the
     /// border box's width / height.
     pub border_radius: [(LengthPercentage, LengthPercentage); 4],
+}
+
+/// Intrinsic sizing keywords (CSS Sizing 3 §3.1) on the sizes other than
+/// `width`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct SizeKeywords {
+    pub height: Option<chrominos_css::properties::SizeKeyword>,
+    pub min_width: Option<chrominos_css::properties::SizeKeyword>,
+    pub max_width: Option<chrominos_css::properties::SizeKeyword>,
+    pub min_height: Option<chrominos_css::properties::SizeKeyword>,
+    pub max_height: Option<chrominos_css::properties::SizeKeyword>,
 }
 
 /// A computed transform function (lengths absolute, percentages of the
@@ -921,6 +936,7 @@ impl ComputedStyle {
             clip: None,
             clip_path: None,
             width_keyword: None,
+            size_keywords: SizeKeywords::default(),
             aspect_ratio: None,
             multicol: (false, false),
             column_width: None,

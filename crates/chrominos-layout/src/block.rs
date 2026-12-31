@@ -154,6 +154,34 @@ fn to_content_size(style: &ComputedStyle, specified: Option<f32>, border_padding
     })
 }
 
+/// `b`'s `min-width` and `max-width`, an intrinsic keyword (CSS Sizing 3
+/// §3.1) made the width it stands for: the content's min-content,
+/// max-content or fit-content width in `box-sizing` terms. `avail` is the
+/// containing block's width.
+pub(crate) fn width_limits(ctx: &LayoutContext<'_>, b: &LayoutBox, avail: f32) -> (LengthPercentageAuto, LengthPercentageAuto) {
+    use chrominos_css::properties::SizeKeyword;
+    let s = &b.style;
+    let k = s.size_keywords;
+    if (k.min_width.is_none() && k.max_width.is_none()) || b.replaced.is_some() {
+        return (s.min_width, s.max_width);
+    }
+    let bp = s.border_width[1] + s.border_width[3] + s.padding[1].resolve(avail) + s.padding[3].resolve(avail);
+    let margins = s.margin[1].resolve(avail).unwrap_or(0.0) + s.margin[3].resolve(avail).unwrap_or(0.0);
+    let size = |k: SizeKeyword| {
+        let (min, max) = content_sizes(ctx, b);
+        let w = match k {
+            SizeKeyword::MinContent => min,
+            SizeKeyword::MaxContent => max,
+            SizeKeyword::FitContent => min.max((avail - bp - margins).max(0.0)).min(max),
+        };
+        LengthPercentageAuto::Px(match s.box_sizing {
+            BoxSizing::ContentBox => w,
+            BoxSizing::BorderBox => w + bp,
+        })
+    };
+    (k.min_width.map_or(s.min_width, size), k.max_width.map_or(s.max_width, size))
+}
+
 /// The content width `width: min-content | max-content | fit-content`
 /// gives `b` (CSS Sizing 3 §3.1), within its `min-width` and `max-width`;
 /// `None` without such a keyword. `avail` is the containing block's width.
@@ -172,17 +200,23 @@ pub(crate) fn keyword_width(ctx: &LayoutContext<'_>, b: &LayoutBox, avail: f32) 
         SizeKeyword::MaxContent => max,
         SizeKeyword::FitContent => min.max((avail - bp - margins).max(0.0)).min(max),
     };
-    if let Some(m) = to_content_size(s, s.max_width.resolve(avail), bp) {
+    let (min_w, max_w) = width_limits(ctx, b, avail);
+    if let Some(m) = to_content_size(s, max_w.resolve(avail), bp) {
         w = w.min(m);
     }
-    if let Some(m) = to_content_size(s, s.min_width.resolve(avail), bp) {
+    if let Some(m) = to_content_size(s, min_w.resolve(avail), bp) {
         w = w.max(m);
     }
     Some(w)
 }
 
 /// CSS 2 §10.3.3 (+ §10.4 min/max) for block-level, non-replaced boxes.
-fn resolve_horizontal(style: &ComputedStyle, cb_width: f32, width_override: Option<f32>) -> Horizontal {
+fn resolve_horizontal(
+    style: &ComputedStyle,
+    cb_width: f32,
+    width_override: Option<f32>,
+    (min_width, max_width): (LengthPercentageAuto, LengthPercentageAuto),
+) -> Horizontal {
     let border_left = style.border_width[3];
     let border_right = style.border_width[1];
     let padding_left = style.padding[3].resolve(cb_width);
@@ -192,8 +226,8 @@ fn resolve_horizontal(style: &ComputedStyle, cb_width: f32, width_override: Opti
     let mr = style.margin[1].resolve(cb_width);
 
     let clamp = |w: f32| {
-        let max = to_content_size(style, style.max_width.resolve(cb_width), bp);
-        let min = to_content_size(style, style.min_width.resolve(cb_width), bp).unwrap_or(0.0);
+        let max = to_content_size(style, max_width.resolve(cb_width), bp);
+        let min = to_content_size(style, min_width.resolve(cb_width), bp).unwrap_or(0.0);
         let w = max.map_or(w, |m| w.min(m));
         w.max(min)
     };
@@ -333,21 +367,22 @@ pub(crate) fn layout_block_fresh<'b>(
         // solved around it (`width: fit-content; margin: auto` centres).
         .or_else(|| if input.width_override.is_none() && b.control.is_none() { keyword_width(ctx, b, cb.width) } else { None });
     let replaced = b.replaced.map(|n| replaced::used_size(s, n, Some(cb.width), cb.height));
+    let limits = width_limits(ctx, b, cb.width);
     let h = match (input.width_override, replaced) {
         // Block-level replaced: the used width, then §10.3.4 margins.
         (None, Some((w, _))) => {
-            let h = resolve_horizontal(s, cb.width, Some(w));
+            let h = resolve_horizontal(s, cb.width, Some(w), limits);
             let bp = h.border_left + h.border_right + h.padding_left + h.padding_right;
             solve_margins(s, cb.width, w, bp, h.border_left, h.border_right, h.padding_left, h.padding_right)
         }
         (None, None) if let Some(w) = table_width => {
-            let h = resolve_horizontal(s, cb.width, Some(w));
+            let h = resolve_horizontal(s, cb.width, Some(w), limits);
             let bp = h.border_left + h.border_right + h.padding_left + h.padding_right;
             solve_margins(s, cb.width, w, bp, h.border_left, h.border_right, h.padding_left, h.padding_right)
         }
         // Block-level form controls do not stretch: they shrink to fit.
-        (None, None) if b.control.is_some() => resolve_horizontal(s, cb.width, control::auto_width(ctx, b, cb.width)),
-        _ => resolve_horizontal(s, cb.width, input.width_override),
+        (None, None) if b.control.is_some() => resolve_horizontal(s, cb.width, control::auto_width(ctx, b, cb.width), limits),
+        _ => resolve_horizontal(s, cb.width, input.width_override, limits),
     };
     let mut h = h;
     if let Some(align) = input.align
@@ -708,6 +743,16 @@ pub(crate) fn layout_block_fresh<'b>(
     if let Some(max) = max_h {
         content_h = content_h.min(max);
     }
+    // `max-height` / `min-height: min-content | max-content | fit-content`:
+    // in the block axis each is the height of the content (CSS Sizing 3
+    // §3.1, §5.1), so the box is no taller (no shorter) than its content.
+    let content_height = float_bottom.filter(|_| auto_height).map_or(natural_h, |fb| natural_h.max(fb - content_y));
+    if s.size_keywords.max_height.is_some() {
+        content_h = content_h.min(content_height);
+    }
+    if s.size_keywords.min_height.is_some() {
+        content_h = content_h.max(content_height);
+    }
     content_h = content_h.max(min_h).max(0.0);
     // Text fields, buttons and selects centre their content vertically.
     if b.control.as_ref().is_some_and(|c| c.centers_content()) && content_h > natural_h {
@@ -849,10 +894,11 @@ pub(crate) fn layout_atomic<'b>(ctx: &LayoutContext<'_>, b: &'b LayoutBox, avail
         let fit = (avail - bp - margins).max(0.0);
         // Shrink-to-fit, then `max-width` and `min-width` (CSS 2 §10.4).
         let mut w = min.max(fit).min(max);
-        if let Some(m) = to_content_size(s, s.max_width.resolve(avail), bp) {
+        let (min_w, max_w) = width_limits(ctx, b, avail);
+        if let Some(m) = to_content_size(s, max_w.resolve(avail), bp) {
             w = w.min(m);
         }
-        if let Some(m) = to_content_size(s, s.min_width.resolve(avail), bp) {
+        if let Some(m) = to_content_size(s, min_w.resolve(avail), bp) {
             w = w.max(m);
         }
         Some(w)
@@ -1028,12 +1074,13 @@ fn contribution_uncompressed(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f3
         }
         _ => content_sizes(ctx, b),
     };
-    if let LengthPercentageAuto::Px(m) = s.max_width {
+    let (min_w, max_w) = width_limits(ctx, b, 0.0);
+    if let LengthPercentageAuto::Px(m) = max_w {
         let m = to_content_size(s, Some(m), bp).unwrap_or(m);
         min = min.min(m);
         max = max.min(m);
     }
-    if let LengthPercentageAuto::Px(m) = s.min_width {
+    if let LengthPercentageAuto::Px(m) = min_w {
         let m = to_content_size(s, Some(m), bp).unwrap_or(m);
         min = min.max(m);
         max = max.max(m);

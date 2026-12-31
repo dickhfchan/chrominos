@@ -30,7 +30,8 @@ impl Side {
     pub const ALL: [Side; 4] = [Side::Top, Side::Right, Side::Bottom, Side::Left];
 }
 
-/// An intrinsic sizing keyword of `width` (CSS Sizing 3 §3.1).
+/// An intrinsic sizing keyword of `width`, `height` and their `min-` and
+/// `max-` limits (CSS Sizing 3 §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SizeKeyword {
     /// The narrowest the content can be without overflowing.
@@ -2402,18 +2403,8 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             }
         }
         P::Width | P::Height | P::MinWidth | P::MinHeight => {
-            if id == P::Width {
-                let mut ahead = p.clone();
-                let keyword = match ahead.ident().as_deref() {
-                    Some("min-content" | "-webkit-min-content") => Some(SizeKeyword::MinContent),
-                    Some("max-content" | "-webkit-max-content") => Some(SizeKeyword::MaxContent),
-                    Some("fit-content" | "-webkit-fit-content") => Some(SizeKeyword::FitContent),
-                    _ => None,
-                };
-                if let Some(k) = keyword {
-                    *p = ahead;
-                    return Some(V::SizeKeyword(k));
-                }
+            if let Some(k) = size_keyword(p) {
+                return Some(V::SizeKeyword(k));
             }
             let v = parse_length_percentage_auto(p)?;
             if let LengthPercentageAuto::LengthPercentage(lp) = &v
@@ -2424,7 +2415,9 @@ fn parse_longhand(id: PropertyId, p: &mut Parser<'_>) -> Option<PropertyValue> {
             V::LengthPercentageAuto(v)
         }
         P::MaxWidth | P::MaxHeight => {
-            if p.keyword("none") {
+            if let Some(k) = size_keyword(p) {
+                V::SizeKeyword(k)
+            } else if p.keyword("none") {
                 V::LengthPercentageAuto(LengthPercentageAuto::Auto)
             } else {
                 V::LengthPercentageAuto(LengthPercentageAuto::LengthPercentage(non_negative_lp(p)?))
@@ -2624,6 +2617,17 @@ fn number(p: &mut Parser<'_>) -> Option<f32> {
     p.try_parse(|p| match p.next()? {
         Token::Number { value, .. } => Some(*value),
         Token::Percentage(v) => Some(v / 100.0),
+        _ => None,
+    })
+}
+
+/// `min-content`, `max-content` or `fit-content` (also `-webkit-`), when
+/// that is the next token.
+fn size_keyword(p: &mut Parser<'_>) -> Option<SizeKeyword> {
+    p.try_parse(|p| match p.ident()?.as_str() {
+        "min-content" | "-webkit-min-content" => Some(SizeKeyword::MinContent),
+        "max-content" | "-webkit-max-content" => Some(SizeKeyword::MaxContent),
+        "fit-content" | "-webkit-fit-content" => Some(SizeKeyword::FitContent),
         _ => None,
     })
 }

@@ -35,8 +35,20 @@ impl Raw {
     }
 }
 
-/// How long one response may send nothing before its request fails.
+/// How long an HTTP/1 response's body may send nothing before its request
+/// fails: nothing is queued ahead of it on its connection, so silence
+/// that long is a dead one. An HTTP/2 or HTTP/3 body has no such limit:
+/// it may wait behind the connection's other streams for minutes on a
+/// slow link (Facebook's 250 scripts at 100 KB/s timed out after 45 s,
+/// where Chrome, which has no per-response read timeout, waits), and a
+/// dead connection is found by its keep-alive ping.
+#[cfg(not(test))]
 const RESPONSE_STALL: Duration = Duration::from_secs(45);
+#[cfg(test)]
+const RESPONSE_STALL: Duration = Duration::from_millis(600);
+
+/// How long a request may wait for its response's headers.
+const HEADERS_WAIT: Duration = Duration::from_secs(300);
 
 /// The largest body kept.
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -82,8 +94,6 @@ fn builder() -> reqwest::ClientBuilder {
         // the ping mean what it should.
         reqwest::Client::builder()
             .connect_timeout(crate::STALL_TIMEOUT)
-            .read_timeout(RESPONSE_STALL)
-            .timeout(Duration::from_secs(300))
             .http2_keep_alive_interval(crate::STALL_TIMEOUT)
             .http2_keep_alive_timeout(crate::STALL_TIMEOUT)
             // Chrome's flow-control windows (6 MB a stream, 15 MB a
@@ -218,8 +228,12 @@ impl Open {
     /// from the network runtime's own threads.
     pub(crate) fn chunk(&mut self) -> Result<Option<Vec<u8>>, NetError> {
         match &mut self.body {
-            Body::Direct(resp) => runtime()
-                .block_on(async move { resp.chunk().await.map(|c| c.map(|b| b.to_vec())).map_err(|e| describe(&e)) }),
+            Body::Direct(resp) => runtime().block_on(async move {
+                match tokio::time::timeout(RESPONSE_STALL, resp.chunk()).await {
+                    Ok(c) => c.map(|c| c.map(|b| b.to_vec())).map_err(|e| describe(&e)),
+                    Err(_) => Err(NetError::Http("error reading a body from connection: operation timed out".to_owned())),
+                }
+            }),
             Body::Drained(drain, _) => {
                 let mut state = drain.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
@@ -283,7 +297,10 @@ fn open_on(
         request = request.body(b.to_vec());
     }
     runtime().block_on(async move {
-        let resp = request.send().await.map_err(|e| describe(&e))?;
+        let resp = match tokio::time::timeout(HEADERS_WAIT, request.send()).await {
+            Ok(r) => r.map_err(|e| describe(&e))?,
+            Err(_) => return Err(NetError::Http("error sending request: operation timed out".to_owned())),
+        };
         let status = resp.status().as_u16();
         if net_log() {
             // The path only: queries can carry session tokens.
@@ -373,8 +390,17 @@ mod tests {
                                 .header("content-length", body.len())
                                 .body(())
                                 .unwrap();
+                            let pause = path.starts_with("/pause");
                             if let Ok(mut send) = respond.send_response(resp, false) {
-                                let _ = send.send_data(body, true);
+                                if pause {
+                                    // Half the body, then silence for longer than
+                                    // a response may stall on HTTP/1.
+                                    let _ = send.send_data(body.slice(..1), false);
+                                    tokio::time::sleep(RESPONSE_STALL * 3).await;
+                                    let _ = send.send_data(body.slice(1..), true);
+                                } else {
+                                    let _ = send.send_data(body, true);
+                                }
                             }
                         }
                     });
@@ -382,6 +408,38 @@ mod tests {
             });
         });
         (rx.recv().unwrap(), conns)
+    }
+
+    /// An HTTP/2 body may go quiet for longer than an HTTP/1 one: it can be
+    /// waiting behind its connection's other streams (Chrome sets no
+    /// per-response read timeout), and a dead connection is found by the
+    /// keep-alive ping instead. An HTTP/1 body that goes quiet fails.
+    #[test]
+    fn quiet_h2_bodies_are_waited_for_and_quiet_h1_bodies_fail() {
+        let (port, _) = h2_server();
+        let client: &'static reqwest::Client =
+            Box::leak(Box::new(builder().http2_prior_knowledge().build().unwrap()));
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/pause")).unwrap();
+        let raw = open_on(client, "GET", &url, &[], None).unwrap().read_all().unwrap();
+        assert_eq!(raw.body, b"ok", "the quiet HTTP/2 body arrives whole");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\no");
+            std::thread::sleep(RESPONSE_STALL * 3);
+            let _ = sock.write_all(b"k");
+        });
+        let client: &'static reqwest::Client = Box::leak(Box::new(builder().http1_only().build().unwrap()));
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let open = open_on(client, "GET", &url, &[], None).unwrap();
+        assert_eq!(open.protocol, "http/1.1");
+        let err = open.read_all().err().expect("the quiet HTTP/1 body fails");
+        assert!(matches!(&err, NetError::Http(m) if m.contains("timed out")), "{err:?}");
     }
 
     /// Large HTTP/2 responses nobody reads do not hold up another request

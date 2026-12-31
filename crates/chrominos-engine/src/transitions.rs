@@ -1,8 +1,10 @@
 //! CSS transitions as events (FR-CSS-TRANSITION-1, CSS Transitions 1 §3):
 //! each style and layout for the page's scripts is a style change event,
 //! and an element whose computed value of a transitioned property differs
-//! from the one before starts a transition. Values are not interpolated:
-//! the new one shows at once, and the events arrive when a browser's would.
+//! from the one before starts a transition, and the events arrive when a
+//! browser's would. The rendering side draws `transform`, `opacity` and
+//! `visibility` as they run (`Animations::transition`); other properties
+//! show their new value at once.
 
 use chrominos_css::properties::Easing;
 use chrominos_css::{CssRule, PropertyId, Stylesheet};
@@ -156,7 +158,7 @@ pub(crate) fn easing_text(e: Easing) -> String {
 
 /// Whether the `transition-property` entry `name` (a longhand, a shorthand
 /// or `all`) includes the longhand `property`.
-fn covers(name: &str, property: &str) -> bool {
+pub(crate) fn covers(name: &str, property: &str) -> bool {
     let sided = |prefix: &str, suffix: &str| property.starts_with(prefix) && property.ends_with(suffix);
     match name {
         "all" => true,

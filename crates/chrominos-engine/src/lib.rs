@@ -725,7 +725,7 @@ impl Page {
         };
         let (styles, layout, timings) = style_and_layout(&self.document, &ctx, &lctx, &mut self.container_sizes, &mut self.style_cache);
         let before = std::mem::replace(&mut self.layout, layout);
-        self.styles = styles;
+        let old_styles = std::mem::replace(&mut self.styles, styles);
         // What the user is looking at, to hold in place (scroll anchoring,
         // FR-LAYOUT-22).
         let anchor = before.root.as_ref().and_then(|r| {
@@ -786,6 +786,7 @@ impl Page {
         // Animations follow the new styles, and draw where they are now.
         let now = Instant::now();
         self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h, print: self.printing }, now);
+        self.animations.transition(&old_styles, &self.styles, before.root.as_ref(), self.layout.root.as_ref(), now);
         self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
         self.repaint();
         // `CHROMINOS_LAYOUT_LOG=1`: slow renders, by step (TESTING.md).
@@ -3891,6 +3892,85 @@ mod tests {
             p.poll_scripts();
         }
         assert!(!vis(&p, "w"), "hidden again after its end");
+    }
+
+    #[test]
+    fn css_transitions_of_opacity_transform_and_visibility_run() {
+        use chrominos_css::properties::Visibility;
+        use std::time::{Duration, Instant};
+        let mut p = Page::from_html(
+            "<!doctype html><style>#s { width: 50px; height: 20px; background: red; opacity: 1; transition: opacity .4s linear, transform .4s linear, visibility .4s }\
+             #s.off { opacity: 0; transform: translateX(100px); visibility: hidden }</style><div id=s></div>",
+            None,
+            Viewport::new(800, 600),
+        );
+        let node = {
+            let d = p.document();
+            d.descendants(d.root()).find(|&n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some("s"))).unwrap()
+        };
+        let drawn = |p: &Page| {
+            let f = find_fragment(p.layout.root.as_ref().unwrap(), node).unwrap();
+            let x = chrominos_paint::transform_matrix(f)[4];
+            (f.style.opacity, x, f.style.visibility == Visibility::Visible)
+        };
+        let set_class = |p: &mut Page, c: &str| {
+            if let chrominos_dom::NodeData::Element(e) = p.document.data_mut(node) {
+                e.set_attr("class", c);
+            }
+            p.update_rendering();
+        };
+        assert_eq!(drawn(&p), (1.0, 0.0, true));
+        assert!(p.script_wake().is_none(), "nothing runs before a change");
+
+        // The change starts all three from where they were.
+        set_class(&mut p, "off");
+        let (o, x, v) = drawn(&p);
+        assert!(o > 0.95 && x < 5.0 && v, "it starts from the old values: {o} {x} {v}");
+        assert!(p.script_wake().is_some(), "and asks for frames");
+        std::thread::sleep(Duration::from_millis(200));
+        p.poll_scripts();
+        let (o, x, v) = drawn(&p);
+        assert!((0.2..0.8).contains(&o) && (20.0..80.0).contains(&x), "half-way: {o} {x}");
+        assert!(v, "hiding waits for the end of a visibility transition");
+
+        // Changed back half-way: from where it is, not from either end.
+        set_class(&mut p, "");
+        let (o2, x2, _) = drawn(&p);
+        assert!((o2 - o).abs() < 0.15 && (x2 - x).abs() < 15.0, "retargeted from the current value: {o2} {x2}");
+        let end = Instant::now() + Duration::from_secs(3);
+        while p.script_wake().is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            p.poll_scripts();
+        }
+        assert!(p.script_wake().is_none(), "it ends");
+        assert_eq!(drawn(&p), (1.0, 0.0, true), "at the new values");
+
+        // To the end: hidden once it is over.
+        set_class(&mut p, "off");
+        let end = Instant::now() + Duration::from_secs(3);
+        while p.script_wake().is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            p.poll_scripts();
+        }
+        let (o, x, v) = drawn(&p);
+        assert!(o == 0.0 && (x - 100.0).abs() < 0.01 && !v, "ended at the new values: {o} {x} {v}");
+
+        // Without a transition the value changes at once.
+        let mut q = Page::from_html(
+            "<!doctype html><style>#s { width: 50px; height: 20px; opacity: 1 } #s.off { opacity: 0 }</style><div id=s></div>",
+            None,
+            Viewport::new(800, 600),
+        );
+        let n = {
+            let d = q.document();
+            d.descendants(d.root()).find(|&n| d.node(n).as_element().is_some_and(|e| e.attr("id") == Some("s"))).unwrap()
+        };
+        if let chrominos_dom::NodeData::Element(e) = q.document.data_mut(n) {
+            e.set_attr("class", "off");
+        }
+        q.update_rendering();
+        assert_eq!(find_fragment(q.layout.root.as_ref().unwrap(), n).unwrap().style.opacity, 0.0);
+        assert!(q.script_wake().is_none());
     }
 
     /// Polls `p` until `done(p)` or 10 s pass (frames load on threads).

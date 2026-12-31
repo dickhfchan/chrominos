@@ -14,7 +14,9 @@
 //! which pages delay content with. That one is inherited and changes at
 //! most a few times in a run, so it is an input of the style pass
 //! ([`Animations::visibility`]) and the page is styled again when it
-//! changes. Other properties keep their static values. Their events are the scripts' side
+//! changes. Other properties keep their static values. CSS transitions of
+//! the same three properties run here too, as two-keyframe runs under the
+//! animations ([`Animations::transition`]). Their events are the scripts' side
 //! (`transitions::animation_changes`). Not yet: animated `transform` and
 //! `opacity` in `getComputedStyle`.
 
@@ -77,6 +79,10 @@ struct Values {
 #[derive(Default)]
 pub(crate) struct Animations {
     running: HashMap<NodeId, Vec<Running>>,
+    /// Running CSS transitions of `transform`, `opacity` and `visibility`
+    /// (CSS Transitions 1 §3), each a two-keyframe run named by its
+    /// property; under the animations, which override them (§4.1).
+    transitions: HashMap<NodeId, Vec<Running>>,
     /// Elements whose fragments carry animated values.
     applied: HashSet<NodeId>,
     /// When they were last sampled.
@@ -172,7 +178,7 @@ impl Animations {
     /// the style pass.
     pub(crate) fn visibility(&self, now: Instant) -> HashMap<NodeId, Visibility> {
         let mut out = HashMap::new();
-        for (&node, list) in &self.running {
+        for (&node, list) in self.transitions.iter().chain(&self.running) {
             for r in list {
                 if let (Some(track), Some(p)) = (&r.visibility, progress(r, now)) {
                     out.insert(node, sample(track, p, interpolate_visibility));
@@ -186,7 +192,7 @@ impl Animations {
     /// last sample while one is under way, or when a delay ends.
     pub(crate) fn next_wake(&self, now: Instant) -> Option<Instant> {
         let mut wake: Option<Instant> = None;
-        for r in self.running.values().flatten() {
+        for r in self.transitions.values().flatten().chain(self.running.values().flatten()) {
             if r.paused_at.is_some() {
                 continue;
             }
@@ -206,7 +212,7 @@ impl Animations {
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
         // Values to take back off elements no longer animated.
-        if self.running.is_empty() && !self.applied.is_empty() {
+        if self.running.is_empty() && self.transitions.is_empty() && !self.applied.is_empty() {
             wake = Some(now);
         }
         wake
@@ -218,9 +224,13 @@ impl Animations {
     pub(crate) fn apply(&mut self, root: Option<&mut BoxFragment>, styles: &StyleMap, now: Instant) -> bool {
         self.sampled = Some(now);
         let mut values: HashMap<NodeId, Values> = HashMap::new();
-        for (&node, list) in &self.running {
+        // Transitions first: an animation of the same property overrides
+        // its transition (CSS Transitions 1 §4.1).
+        let both = self.transitions.keys().chain(self.running.keys()).copied().collect::<HashSet<_>>();
+        for node in both {
             let mut v = Values::default();
             // Later animations in the list override earlier ones (§4.2).
+            let list = self.transitions.get(&node).into_iter().flatten().chain(self.running.get(&node).into_iter().flatten());
             for r in list {
                 let Some(p) = progress(r, now) else { continue };
                 if let Some(t) = &r.transform {
@@ -242,6 +252,159 @@ impl Animations {
         }
         self.applied = values.into_iter().filter(|(_, v)| v.transform.is_some() || v.opacity.is_some()).map(|(n, _)| n).collect();
         changed
+    }
+}
+
+impl Animations {
+    /// Starts, retargets and ends CSS transitions of `transform`,
+    /// `opacity` and `visibility` after a style pass (CSS Transitions 1
+    /// §3): an element rendered before and now whose after-change style
+    /// transitions a property whose value changed runs from the value it
+    /// had (where a running transition of it is now, if one is) to the
+    /// new one, over its duration after its delay, eased. A transition
+    /// whose element no longer asks for one, or is no longer rendered,
+    /// ends; one whose end value is still the property's goes on.
+    pub(crate) fn transition(&mut self, old: &StyleMap, new: &StyleMap, before: Option<&BoxFragment>, now_root: Option<&BoxFragment>, now: Instant) {
+        let mut wanted = Vec::new();
+        if let Some(root) = now_root {
+            collect_transitioned(root, &mut wanted);
+        }
+        if wanted.is_empty() {
+            self.transitions.clear();
+            return;
+        }
+        let mut rendered_before = HashSet::new();
+        if let Some(root) = before {
+            collect_nodes(root, &mut rendered_before);
+        }
+        let mut next: HashMap<NodeId, Vec<Running>> = HashMap::new();
+        for node in wanted {
+            let (Some(s), Some(o)) = (new.get(node), old.get(node)) else { continue };
+            if !rendered_before.contains(&node) {
+                continue;
+            }
+            let mut kept = self.transitions.remove(&node).unwrap_or_default();
+            let mut list = Vec::new();
+            for property in ["transform", "opacity", "visibility"] {
+                let running = kept.iter().position(|r| r.name == property).map(|i| kept.remove(i)).filter(|r| !finished(r, now));
+                let Some(i) = s.transition_property.iter().rposition(|n| crate::transitions::covers(n.strip_prefix("-webkit-").unwrap_or(n), property)) else {
+                    continue;
+                };
+                let pick = |v: &[f32]| v.get(i % v.len().max(1)).copied().unwrap_or(0.0);
+                let (duration, delay) = (pick(&s.transition_duration).max(0.0), pick(&s.transition_delay));
+                if duration + delay <= 0.0 {
+                    continue;
+                }
+                let easing = s.transition_timing_function.get(i % s.transition_timing_function.len().max(1)).copied().unwrap_or(Easing::EASE);
+                let run = |from_to: Tracks| Running {
+                    name: property.to_owned(),
+                    start: now,
+                    paused_at: None,
+                    duration,
+                    delay,
+                    iterations: 1.0,
+                    direction: Direction::Normal,
+                    // The start value shows through the delay (§3).
+                    backwards: true,
+                    forwards: false,
+                    transform: from_to.0,
+                    opacity: from_to.1,
+                    visibility: from_to.2,
+                };
+                let at = |r: &Running| progress(r, now).unwrap_or(1.0);
+                match property {
+                    "transform" => {
+                        let to = Arc::clone(&s.transform);
+                        let from = match &running {
+                            Some(r) => match &r.transform {
+                                Some(t) if t.last().is_some_and(|l| l.2 == to) => {
+                                    list.push(running.unwrap());
+                                    continue;
+                                }
+                                Some(t) => sample(t, at(r), interpolate_transform),
+                                None => Arc::clone(&o.transform),
+                            },
+                            None if o.transform == to => continue,
+                            None => Arc::clone(&o.transform),
+                        };
+                        list.push(run((Some(two(easing, from, to)), None, None)));
+                    }
+                    "opacity" => {
+                        let to = s.opacity;
+                        let from = match &running {
+                            Some(r) => match &r.opacity {
+                                Some(t) if t.last().is_some_and(|l| l.2 == to) => {
+                                    list.push(running.unwrap());
+                                    continue;
+                                }
+                                Some(t) => sample(t, at(r), |a, b, k| a + (b - a) * k),
+                                None => o.opacity,
+                            },
+                            None if o.opacity == to => continue,
+                            None => o.opacity,
+                        };
+                        list.push(run((None, Some(two(easing, from, to)), None)));
+                    }
+                    _ => {
+                        let to = s.own_visibility;
+                        let from = match &running {
+                            Some(r) => match &r.visibility {
+                                Some(t) if t.last().is_some_and(|l| l.2 == to) => {
+                                    list.push(running.unwrap());
+                                    continue;
+                                }
+                                Some(t) => sample(t, at(r), interpolate_visibility),
+                                None => o.own_visibility,
+                            },
+                            None if o.own_visibility == to => continue,
+                            None => o.own_visibility,
+                        };
+                        list.push(run((None, None, Some(two(easing, from, to)))));
+                    }
+                }
+            }
+            if !list.is_empty() {
+                next.insert(node, list);
+            }
+        }
+        self.transitions = next;
+    }
+}
+
+/// A transition's keyframes: `a` to `b`, eased.
+fn two<T>(easing: Easing, a: T, b: T) -> Track<T> {
+    vec![(0.0, easing, a), (1.0, easing, b)]
+}
+
+/// Whether a transition has run its course.
+fn finished(r: &Running, now: Instant) -> bool {
+    now.saturating_duration_since(r.start) >= secs(r.delay + r.duration)
+}
+
+/// Rendered elements whose style transitions something.
+fn collect_transitioned(f: &BoxFragment, out: &mut Vec<NodeId>) {
+    if let Some(node) = f.node
+        && crate::transitions::wanted(&f.style)
+        && !out.contains(&node)
+    {
+        out.push(node);
+    }
+    for c in &f.children {
+        if let Fragment::Box(b) = c {
+            collect_transitioned(b, out);
+        }
+    }
+}
+
+/// The elements a layout rendered.
+fn collect_nodes(f: &BoxFragment, out: &mut HashSet<NodeId>) {
+    if let Some(node) = f.node {
+        out.insert(node);
+    }
+    for c in &f.children {
+        if let Fragment::Box(b) = c {
+            collect_nodes(b, out);
+        }
     }
 }
 

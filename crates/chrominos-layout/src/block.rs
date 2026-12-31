@@ -732,6 +732,12 @@ pub(crate) fn layout_block_fresh<'b>(
         }
         None => (natural_h, float_bottom),
     };
+    // `container-type: size` applies size containment (CSS Conditional 5
+    // §6.1, Containment 2 §3.2): the box's height is that of an empty box;
+    // its content is laid out and overflows.
+    let size_contained = s.container_type == chrominos_css::properties::ContainerType::Size && b.replaced.is_none() && !is_table;
+    let natural_h = if size_contained { 0.0 } else { natural_h };
+    let float_bottom = float_bottom.filter(|_| !size_contained);
     let mut content_h = table_height.or(specified_h).unwrap_or(natural_h);
     if ratio_grows {
         content_h = content_h.max(natural_h);
@@ -985,6 +991,14 @@ pub(crate) fn content_sizes(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32
 }
 
 fn content_sizes_uncached(ctx: &LayoutContext<'_>, b: &LayoutBox) -> (f32, f32) {
+    // A query container (`container-type: inline-size` or `size`) has the
+    // inline size containment of its type: its min- and max-content
+    // widths are those of an empty box (CSS Conditional 5 §6.1,
+    // Containment 2 §3.2-3.3), so a shrink-to-fit one is as narrow as its
+    // padding and border.
+    if b.style.container_type != chrominos_css::properties::ContainerType::Normal && b.replaced.is_none() && b.control.is_none() {
+        return (0.0, 0.0);
+    }
     if b.style.is_flex_container() {
         return flex::intrinsic(ctx, b);
     }

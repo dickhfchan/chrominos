@@ -7590,7 +7590,17 @@
   const consoleTypes = { log: 'log', info: 'info', warn: 'warning', error: 'error', debug: 'debug', trace: 'trace', dir: 'dir', dirxml: 'dirxml', table: 'table' };
   for (const [level, type] of Object.entries(consoleTypes)) {
     console[level] = (...args) => {
-      H('log', level === 'dir' || level === 'dirxml' || level === 'table' ? 'log' : level, args.map(fmt).join(' '), true);
+      let text = args.map(fmt).join(' ');
+      // An error or warning names where an Error among its arguments was
+      // made (as Chrome's console shows its stack) and the page that
+      // logged it, so a frame's report can be told from its parent's.
+      if (level === 'error' || level === 'warn') {
+        const e = args.find((a) => a instanceof Error && typeof a.stack === 'string');
+        const frames = e ? e.stack.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('at ')) : [];
+        if (frames.length) text += ` (${H('fullStacks') ? frames.join(' | ') : frames[0]})`;
+        try { if (location.host) text += ` [on ${location.host}${location.pathname}]`; } catch (x) { /* no location */ }
+      }
+      H('log', level === 'dir' || level === 'dirxml' || level === 'table' ? 'log' : level, text, true);
       devtools.console(type, args);
     };
   }

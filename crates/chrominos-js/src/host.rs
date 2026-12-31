@@ -1476,6 +1476,53 @@ impl Host {
             // an `@supports` rule gets.
             "cssSupportsDecl" => HostValue::Bool(chrominos_css::supports::declaration_supported(&s(0), &s(1))),
             "cssSupportsText" => HostValue::Bool(chrominos_css::supports::text_holds(&s(0))),
+            // Inline style declarations (CSSOM §6.6, chrominos_css::cssom):
+            // a declaration's longhands, serialized, or null when invalid.
+            "cssExpand" => {
+                let name = s(0);
+                let name = if name.starts_with("--") { name } else { chrominos_css::cssom::unalias(&name.to_ascii_lowercase()).to_owned() };
+                match chrominos_css::cssom::expand(&name, &s(1)) {
+                    Some(v) => HostValue::Array(v.into_iter().flat_map(|(n, v)| [HostValue::String(n), HostValue::String(v)]).collect()),
+                    None => HostValue::Null,
+                }
+            }
+            // The longhands a name stands for (itself for a longhand).
+            "cssNames" => {
+                let name = s(0);
+                let name = if name.starts_with("--") { name } else { chrominos_css::cssom::unalias(&name.to_ascii_lowercase()).to_owned() };
+                let names = chrominos_css::cssom::longhands(&name).unwrap_or_else(|| vec![name]);
+                HostValue::Array(names.into_iter().map(HostValue::String).collect())
+            }
+            // [name, value, important, …] → cssText, or one property's value
+            // or priority (a shorthand's from its longhands).
+            "cssBlockText" | "cssGet" | "cssPriority" => {
+                let flat = match args.get(usize::from(op != "cssBlockText")) {
+                    Some(HostValue::Array(a)) => a.clone(),
+                    _ => Vec::new(),
+                };
+                let decls: Vec<chrominos_css::cssom::Decl> = flat
+                    .chunks(3)
+                    .map(|c| chrominos_css::cssom::Decl {
+                        name: c[0].as_str().into_owned(),
+                        value: c.get(1).map(|v| v.as_str().into_owned()).unwrap_or_default(),
+                        important: matches!(c.get(2), Some(HostValue::Bool(true))),
+                    })
+                    .collect();
+                if op == "cssBlockText" {
+                    HostValue::String(chrominos_css::cssom::serialize_block(&decls))
+                } else {
+                    let prop = s(0);
+                    let prop = if prop.starts_with("--") { prop } else { chrominos_css::cssom::unalias(&prop.to_ascii_lowercase()).to_owned() };
+                    if let Some(d) = decls.iter().find(|d| d.name == prop) {
+                        if op == "cssGet" { HostValue::String(d.value.clone()) } else { HostValue::Bool(d.important) }
+                    } else if op == "cssGet" {
+                        HostValue::String(chrominos_css::cssom::shorthand_value(&prop, &decls))
+                    } else {
+                        let lh = chrominos_css::cssom::longhands(&prop).unwrap_or_default();
+                        HostValue::Bool(!lh.is_empty() && lh.iter().all(|l| decls.iter().any(|d| &d.name == l && d.important)))
+                    }
+                }
+            }
             "resolve" => {
                 let href = s(0);
                 let base = self.doc_base();

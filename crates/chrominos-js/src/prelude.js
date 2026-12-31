@@ -1558,30 +1558,73 @@
     }
     return cssPropertyNames.has(p);
   }
-  function parseStyle(el) {
+  // An element's inline declarations (CSSOM §6.6): longhand name →
+  // {v, imp}, in order, parsed from its `style` attribute by the CSS
+  // parser (chrominos_css::cssom: invalid values dropped, shorthands kept
+  // as their longhands, values as Chrome serializes them). Parsed once
+  // per attribute text.
+  const declCache = new WeakMap();
+  function decls(el) {
+    const text = aGet(el, 'style') || '';
+    const c = declCache.get(el);
+    if (c && c.text === text) return c.m;
     const m = new Map();
-    for (const d of splitDecls(aGet(el, 'style') || '')) {
+    // The !important declarations go after the others, as Chrome's
+    // parser keeps them, and win over them.
+    const later = [];
+    for (const d of splitDecls(text)) {
       const i = d.indexOf(':');
-      if (i > 0) m.set(propName(d.slice(0, i).trim()), cssNumbers(d.slice(i + 1).trim()));
+      if (i <= 0) continue;
+      let v = d.slice(i + 1).trim();
+      const imp = IMPORTANT.test(v);
+      if (imp) { later.push([propName(d.slice(0, i).trim()), v.replace(IMPORTANT, '')]); continue; }
+      declare(m, propName(d.slice(0, i).trim()), v, false, true);
     }
+    for (const [k, v] of later) declare(m, k, v, true, true);
+    declCache.set(el, { text, m });
     return m;
   }
-  // Numbers as CSSOM serializes them (§6.7.2): the shortest form, with a
-  // digit before the point and no `+` (`.55` is `0.55`, `1.50px` is
-  // `1.5px`); not in strings or unquoted URLs.
-  function cssNumbers(v) {
-    if (!/\.\d|\+\d/.test(v)) return v;
-    return v.replace(/("(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|url\([^)]*\))|(?<![\w#.%-])([+-]?)(\d*\.\d+|\d+)(?![\d.]*e[+-]?\d)/gi, (all, skip, sign, n) => {
-      if (skip) return skip;
-      if (!n.includes('.') && sign !== '+') return all;
-      const t = String(parseFloat(n));
-      return t.includes('e') ? all : (sign === '-' ? '-' : '') + t;
-    });
+  // Adds `name: v` to `m`; false when the name or the value is not one
+  // Chrome takes. A parsed block keeps a property's last place; a set
+  // one keeps its first (CSSOM §6.6.1 "set a CSS declaration").
+  function declare(m, name, v, imp, parsing) {
+    if (!name.startsWith('--') && !isCssPropertyName(name)) return false;
+    const r = H('cssExpand', name, v);
+    if (!r) return false;
+    for (let k = 0; k < r.length; k += 2) {
+      if (parsing) m.delete(r[k]);
+      m.set(r[k], { v: r[k + 1], imp });
+    }
+    return true;
   }
-  const styleText = (m) => [...m].map(([k, v]) => `${k}: ${v};`).join(' ');
+  const flatDecls = (m) => { const a = []; for (const [k, d] of m) a.push(k, d.v, d.imp); return a; };
+  const declsText = (m) => H('cssBlockText', flatDecls(m));
+  // A property's value (a shorthand's from its longhands) and priority.
+  function declValue(el, k) {
+    const m = decls(el);
+    const d = m.get(k);
+    if (d) return d.v;
+    return m.size ? H('cssGet', k, flatDecls(m)) : '';
+  }
+  function declPriority(el, k) {
+    const m = decls(el);
+    const d = m.get(k);
+    if (d) return d.imp ? 'important' : '';
+    return m.size && H('cssPriority', k, flatDecls(m)) ? 'important' : '';
+  }
+  // The inline declarations as the old name → text map (for readers that
+  // only want a value).
+  function parseStyle(el) {
+    const out = new Map();
+    for (const [k, d] of decls(el)) out.set(k, d.v + (d.imp ? ' !important' : ''));
+    return out;
+  }
   // Emptied, the attribute stays (`style=""`), as in Chrome.
   function writeStyle(el, m) {
-    if (m.size || aGet(el, 'style') !== null) aSet(el, 'style', styleText(m));
+    if (!m.size && aGet(el, 'style') === null) return;
+    const text = declsText(m);
+    aSet(el, 'style', text);
+    declCache.set(el, { text, m });
   }
   // A property's name as declarations key it: custom properties keep
   // their case (CSS Variables §2: `--fooBar` and `--foobar` are two
@@ -1607,15 +1650,25 @@
     return parts;
   }
   const IMPORTANT = /\s*!\s*important$/i;
-  const withoutPriority = (v) => (v === undefined ? '' : v.replace(IMPORTANT, ''));
   // Sets or (with an empty value) removes one declaration of `el`'s.
   function setStyle(el, k, v, important) {
     // `undefined` is the text "undefined": no standard property takes it.
     if (v === undefined && !k.startsWith('--')) return;
-    const m = parseStyle(el);
     v = v === null ? '' : String(v);
-    if (v === '') { if (!m.delete(k)) return; } else m.set(k, cssNumbers(v.trim()) + (important ? ' !important' : ''));
-    writeStyle(el, m);
+    if (v.trim() === '') { removeDecl(el, k); return; }
+    const m = new Map(decls(el));
+    if (declare(m, k, v, important, false)) writeStyle(el, m);
+  }
+  // Removes a property (a shorthand's longhands); its old value.
+  function removeDecl(el, k) {
+    const m = decls(el);
+    const old = m.has(k) ? m.get(k).v : '';
+    const names = k.startsWith('--') ? [k] : H('cssNames', k);
+    if (!names.some((n) => m.has(n))) return old;
+    const next = new Map(m);
+    for (const n of names) next.delete(n);
+    writeStyle(el, next);
+    return old;
   }
   // One declaration object per element (`el.style === el.style`, and
   // script's own properties on it stay).
@@ -1635,32 +1688,26 @@
             prio = prio === undefined || prio === null ? '' : String(prio).toLowerCase();
             if (prio === '' || prio === 'important') setStyle(el, propName(k), v, prio !== '');
           };
-          case 'getPropertyValue': return (k) => withoutPriority(parseStyle(el).get(propName(k)));
-          case 'getPropertyPriority': return (k) => (IMPORTANT.test(parseStyle(el).get(propName(k)) || '') ? 'important' : '');
-          case 'removeProperty': return (k) => {
-            k = propName(k);
-            const v = withoutPriority(parseStyle(el).get(k));
-            setStyle(el, k, '');
-            return v;
-          };
-          case 'cssText': return styleText(parseStyle(el));
-          case 'length': return parseStyle(el).size;
-          case 'item': return (i) => [...parseStyle(el).keys()][i] || '';
+          case 'getPropertyValue': return (k) => declValue(el, propName(k));
+          case 'getPropertyPriority': return (k) => declPriority(el, propName(k));
+          case 'removeProperty': return (k) => removeDecl(el, propName(k));
+          case 'cssText': { const m = decls(el); return m.size ? declsText(m) : ''; }
+          case 'length': return decls(el).size;
+          case 'item': return (i) => [...decls(el).keys()][i] || '';
           case 'parentRule': return null;
           default:
-            if (isCssPropertyName(p)) return withoutPriority(parseStyle(el).get(kebab(p)));
-            return /^\d+$/.test(p) ? [...parseStyle(el).keys()][+p] : t[p];
+            if (isCssPropertyName(p)) return declValue(el, kebab(p));
+            return /^\d+$/.test(p) ? [...decls(el).keys()][+p] : t[p];
         }
       },
-      has(t, p) { return typeof p === 'string' && (isCssPropertyName(p) || (/^\d+$/.test(p) && +p < parseStyle(el).size)) || p in t; },
+      has(t, p) { return typeof p === 'string' && (isCssPropertyName(p) || (/^\d+$/.test(p) && +p < decls(el).size)) || p in t; },
       set(t, p, v) {
         if (typeof p !== 'string') return Reflect.set(t, p, v);
-        if (p === 'cssText') { v = String(v);
-          aSet(el, 'style', v);
-          // A property given twice stays so: which value holds is the
-          // cascade's to say (`-webkit-line-clamp: 4; -webkit-line-clamp: -1`).
-          const m = parseStyle(el);
-          if (splitDecls(v).filter((d) => d.indexOf(':') > 0).length === m.size) aSet(el, 'style', styleText(m));
+        if (p === 'cssText') {
+          // Parsed as a block: what is invalid is dropped (CSSOM §6.6).
+          aSet(el, 'style', String(v));
+          const m = decls(el);
+          writeStyle(el, m);
           return true;
         }
         if (!isCssPropertyName(p)) return Reflect.set(t, p, v);

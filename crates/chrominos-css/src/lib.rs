@@ -24,6 +24,7 @@ pub mod background;
 pub mod calc;
 mod color_names;
 pub mod container;
+pub mod cssom;
 pub mod grid;
 pub use color_names::lookup as named_color;
 pub mod custom;

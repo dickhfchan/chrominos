@@ -301,6 +301,8 @@ pub struct StyleCache {
     root_font_size: f32,
     /// The custom element names defined at the last pass.
     defined: std::collections::HashSet<String>,
+    /// The `:has()` prints of the last pass, by node index.
+    has_prints: Vec<Option<HasPrint>>,
     /// Elements the last pass took from the cache.
     pub reused: usize,
     /// Elements the last pass matched and computed.
@@ -397,6 +399,31 @@ struct CacheEntry {
     rendered: bool,
     placeholder: Option<Arc<ComputedStyle>>,
     generated: [Option<Generated>; 2],
+    /// What the element and its pseudo-elements matched, for a pass in
+    /// which only its parent's style changed.
+    matched: Option<Arc<MatchedDecls>>,
+}
+
+/// The winning declarations of an element (and of its pseudo-elements),
+/// kept from the pass that matched them: while nothing a selector reads
+/// changed, a new parent style only needs them computed again (Blink's
+/// `MatchedPropertiesCache`). An inherited change at the root (claude.ai
+/// sets custom properties on `<html>`) re-matched every element against
+/// 29 000 rules: 300 ms a keystroke.
+#[derive(Default)]
+struct MatchedDecls {
+    winners: Vec<(PropertyId, DeclaredValue)>,
+    author: Vec<(PropertyId, bool)>,
+    placeholder: Option<Vec<(PropertyId, DeclaredValue)>>,
+    pseudo: [Option<Vec<(PropertyId, DeclaredValue)>>; 2],
+}
+
+fn owned(winners: &PropMap<&DeclaredValue>) -> Vec<(PropertyId, DeclaredValue)> {
+    winners.iter().map(|(&id, &v)| (id, v.clone())).collect()
+}
+
+fn borrowed(kept: &[(PropertyId, DeclaredValue)]) -> PropMap<&DeclaredValue> {
+    kept.iter().map(|(id, v)| (*id, v)).collect()
 }
 
 /// Properties that are not inherited and that no element's style reads
@@ -437,6 +464,17 @@ fn is_empty_element(doc: &Document, node: NodeId) -> bool {
 /// The fingerprint of everything an element's own match and style read
 /// on the element.
 fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: Option<&chrominos_css::ContextFeatures>, indices: &crate::SiblingIndices) -> u64 {
+    own_print_with(doc, node, el, f, indices, None)
+}
+
+fn own_print_with(
+    doc: &Document,
+    node: NodeId,
+    el: &chrominos_dom::ElementData,
+    f: Option<&chrominos_css::ContextFeatures>,
+    indices: &crate::SiblingIndices,
+    memo: Option<(&HasPass, bool)>,
+) -> u64 {
     let mut h = fnv(FNV_SEED, el.local_name.as_bytes());
     for a in &el.attributes {
         h = fnv(fnv(h, a.name.as_bytes()), a.value.as_bytes());
@@ -445,34 +483,122 @@ fn own_print(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: O
     // attribute is already in the print).
     let dirty = doc.option_state(node).map_or(0, |(selected, dirty)| 1 + u8::from(selected) + 2 * u8::from(dirty));
     h = fnv(h, &[u8::from(is_empty_element(doc, node)), crate::dom_adapter::interaction_state(doc, node), dirty]);
-    f.map_or(h, |f| print_has(h, doc, node, el, f, indices, false))
+    f.map_or(h, |f| print_has(h, doc, node, el, f, indices, false, memo))
 }
 
 /// Adds to `h` what the `:has()`s that can be tested on the element give:
 /// their answers depend on its descendants and later siblings.
 fn print_has(
-    mut h: u64,
+    h: u64,
     doc: &Document,
     node: NodeId,
     el: &chrominos_dom::ElementData,
     f: &chrominos_css::ContextFeatures,
     indices: &crate::SiblingIndices,
     for_others: bool,
+    memo: Option<(&HasPass, bool)>,
 ) -> u64 {
-    if !f.has.is_empty() {
+    if f.has.is_empty() {
+        return h;
+    }
+    let fresh = || {
+        let mut d = 0u64;
         let names = el.attributes.iter().map(|a| a.name.as_str());
         // Only those that hold, in no order: a sheet added with others
         // disturbs nothing.
         f.has.holding(DomElement::new(doc, node).indexed(indices), names, for_others, |name| {
-            h = h.wrapping_add(fnv(FNV_SEED, &name.to_le_bytes()));
+            d = d.wrapping_add(fnv(FNV_SEED, &name.to_le_bytes()));
         });
+        d
+    };
+    h.wrapping_add(memo.map_or_else(fresh, |(m, clean)| m.print(doc, node, for_others, clean, fresh)))
+}
+
+/// What the `:has()`s tested on an element gave in a pass, and the
+/// fingerprint of what they could read: its siblings' subtrees (its own
+/// among them), which cover the descendants and later siblings an
+/// argument reaches and the earlier siblings a selector's other
+/// compounds can. With the ancestors unchanged (the pass's `clean`), the
+/// same fingerprint gives the same answers: testing each of a large
+/// sheet's `:has()`s on every element in every pass cost claude.ai
+/// hundreds of milliseconds a keystroke (Blink tests them again only
+/// where its invalidation sets say).
+#[derive(Clone, Copy)]
+struct HasPrint {
+    pass: u64,
+    key: u64,
+    prints: [Option<u64>; 2],
+}
+
+/// One pass's [`HasPrint`]s, with the last pass's.
+struct HasPass {
+    /// By node index: the fold of the element children's subtree prints.
+    kids: Vec<u64>,
+    memo: std::cell::RefCell<Vec<Option<HasPrint>>>,
+    pass: u64,
+}
+
+impl HasPass {
+    fn new(doc: &Document, memo: Vec<Option<HasPrint>>, pass: u64) -> Self {
+        let mut kids = vec![FNV_SEED; doc.len()];
+        let mut sub = vec![0u64; doc.len()];
+        let order = doc.shadow_including_descendants(doc.root());
+        for &n in order.iter().rev() {
+            let Some(el) = doc.node(n).as_element() else { continue };
+            let mut k = FNV_SEED;
+            for c in doc.children(n) {
+                if doc.node(c).as_element().is_some() {
+                    k = fnv(k, &sub[c.index()].to_le_bytes());
+                }
+            }
+            kids[n.index()] = k;
+            sub[n.index()] = fnv(own_print(doc, n, el, None, &crate::SiblingIndices::default()), &k.to_le_bytes());
+        }
+        Self { kids, memo: std::cell::RefCell::new(memo), pass }
     }
-    h
+
+    fn key(&self, doc: &Document, node: NodeId) -> u64 {
+        let around = doc.node(node).parent().map_or(FNV_SEED, |p| self.kids[p.index()]);
+        fnv(fnv(around, &node.index().to_le_bytes()), &self.kids[node.index()].to_le_bytes())
+    }
+
+    fn print(&self, doc: &Document, node: NodeId, for_others: bool, clean: bool, fresh: impl FnOnce() -> u64) -> u64 {
+        let key = self.key(doc, node);
+        let k = usize::from(for_others);
+        let mut memo = self.memo.borrow_mut();
+        if memo.len() < doc.len() {
+            memo.resize(doc.len(), None);
+        }
+        let slot = &mut memo[node.index()];
+        let mut entry = match *slot {
+            Some(e) if e.key == key && (e.pass == self.pass || (clean && e.pass + 1 == self.pass)) => HasPrint { pass: self.pass, ..e },
+            _ => HasPrint { pass: self.pass, key, prints: [None, None] },
+        };
+        let v = match entry.prints[k] {
+            Some(v) => v,
+            None => {
+                drop(memo);
+                let v = fresh();
+                memo = self.memo.borrow_mut();
+                v
+            }
+        };
+        entry.prints[k] = Some(v);
+        memo[node.index()] = Some(entry);
+        v
+    }
 }
 
 /// The fingerprint of what selectors matching *other* elements read on
 /// this one (see [`chrominos_css::ContextFeatures`]).
-fn print_for_others(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: &chrominos_css::ContextFeatures, indices: &crate::SiblingIndices) -> u64 {
+fn print_for_others(
+    doc: &Document,
+    node: NodeId,
+    el: &chrominos_dom::ElementData,
+    f: &chrominos_css::ContextFeatures,
+    indices: &crate::SiblingIndices,
+    memo: Option<(&HasPass, bool)>,
+) -> u64 {
     let mut h = fnv(FNV_SEED, el.local_name.as_bytes());
     for a in &el.attributes {
         let name = a.name.as_str();
@@ -503,20 +629,27 @@ fn print_for_others(doc: &Document, node: NodeId, el: &chrominos_dom::ElementDat
             h = fnv(h, &[crate::dom_adapter::interaction_state(doc, node) & mask]);
         }
     }
-    print_has(h, doc, node, el, f, indices, true)
+    print_has(h, doc, node, el, f, indices, true, memo)
 }
 
 /// For each of `kids` (the children of `parent`, in order) that is an
 /// element: its [`print_for_others`] and the fingerprint of its place,
 /// which covers the siblings a selector can reach from it.
-fn places(doc: &Document, parent: NodeId, kids: &[NodeId], f: &chrominos_css::ContextFeatures, indices: &crate::SiblingIndices) -> Vec<(u64, u64)> {
+fn places(
+    doc: &Document,
+    parent: NodeId,
+    kids: &[NodeId],
+    f: &chrominos_css::ContextFeatures,
+    indices: &crate::SiblingIndices,
+    memo: Option<(&HasPass, bool)>,
+) -> Vec<(u64, u64)> {
     let mut out = vec![(0, 0); kids.len()];
     let elements: Vec<usize> = (0..kids.len()).filter(|&i| doc.node(kids[i]).as_element().is_some()).collect();
     let base = fnv(FNV_SEED, &parent.index().to_le_bytes());
     let mut before = base;
     for (at, &i) in elements.iter().enumerate() {
         let kid = kids[i];
-        let shown = doc.node(kid).as_element().map_or(0, |el| print_for_others(doc, kid, el, f, indices));
+        let shown = doc.node(kid).as_element().map_or(0, |el| print_for_others(doc, kid, el, f, indices, memo));
         let mut place = fnv(base, &[u8::from(at == 0), u8::from(at + 1 == elements.len())]);
         if f.siblings || f.nth_forward {
             place = fnv(place, &before.to_le_bytes());
@@ -704,6 +837,9 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         shown_to_others: u64,
         place: u64,
         clean: bool,
+        /// As `clean`, but a change of the root's font size does not
+        /// count: what elements match does not depend on it.
+        match_clean: bool,
         /// The print of the query containers above ([`with_container`]).
         containers: u64,
         /// The parent's style of the last pass, when it changed only in
@@ -712,9 +848,11 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     }
     // The document does not change during the pass.
     let indices = crate::SiblingIndices::default();
+    let has_pass = cache.as_deref_mut().filter(|c| !c.features.has.is_empty()).map(|c| HasPass::new(doc, std::mem::take(&mut c.has_prints), last_pass + 1));
+    let has_pass = has_pass.as_ref();
     let mut filters: HashMap<NodeId, chrominos_css::AncestorFilter> = HashMap::new();
     let root_item = {
-        let at = cache.as_deref().map(|c| places(doc, doc.root(), &[root], &c.features, &indices)[0]).unwrap_or_default();
+        let at = cache.as_deref().map(|c| places(doc, doc.root(), &[root], &c.features, &indices, has_pass.map(|m| (m, true)))[0]).unwrap_or_default();
         Item {
             node: root,
             parent: None,
@@ -724,17 +862,18 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             shown_to_others: at.0,
             place: at.1,
             clean: true,
+            match_clean: true,
             containers: FNV_SEED,
             parent_was: None,
         }
     };
     let mut stack: Vec<Item> = vec![root_item];
-    while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, containers, parent_was }) = stack.pop() {
+    while let Some(Item { node, parent: parent_style, undisplayed, tree, slot, shown_to_others, place, clean, match_clean, containers, parent_was }) = stack.pop() {
         let Some(el) = doc.node(node).as_element() else { continue };
         // What the last pass kept for this element, and whether it holds.
         let animated = ctx.animated_visibility.and_then(|a| a.get(&node)).copied();
         let own = if cache.is_some() {
-            let own = own_print(doc, node, el, features.as_ref(), &indices);
+            let own = own_print_with(doc, node, el, features.as_ref(), &indices, has_pass.map(|m| (m, match_clean)));
             animated.map_or(own, |v| fnv(own, format!("{v:?}").as_bytes()))
         } else {
             0
@@ -759,23 +898,19 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                         || (!f.place_attrs.is_empty() && el.attributes.iter().any(|a| f.place_attrs.contains(a.name.as_str()))))
             })
         };
-        let same_context = !all_stale
-            && kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.under == child_of)
-            && (same_place || !place_read());
-        let kids_clean = clean && same_context;
-        let reusable = kids_clean
+        let same_context =
+            kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.under == child_of) && (same_place || !place_read());
+        let kids_clean = clean && !all_stale && same_context;
+        let kids_match_clean = match_clean && same_context;
+        // Whether the element matches what it matched in the last pass:
+        // nothing a selector reads on it, its ancestors or its siblings
+        // changed. Its style is then reused if its parent's is too, and
+        // else computed again from what it matched.
+        let same_matches = kids_match_clean
+            // `@container` conditions in `rem` follow the root's font size.
+            && !(all_stale && any_container_rule)
             && same_place
-            && kept.as_ref().is_some_and(|e| {
-                e.own == own
-                    && e.containers == containers
-                    && e.own_size == own_size
-                    && e.undisplayed == undisplayed
-                    && match (&e.parent, &parent_style) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (!e.reads_paint && parent_was.as_ref().is_some_and(|w| Arc::ptr_eq(a, w))),
-                        _ => false,
-                    }
-            })
+            && kept.as_ref().is_some_and(|e| e.own == own && e.containers == containers && e.own_size == own_size && e.undisplayed == undisplayed)
             && !toggled.contains(el.local_name.as_str())
             // Styles are reused only where every dependency is
             // fingerprinted: in a document with shadow trees, for the
@@ -788,12 +923,19 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 let dom_el = DomElement::new(doc, node).indexed(&indices);
                 !changed_candidates.iter().any(|&i| changed_rules[i as usize].1.selectors.iter().any(|s| s.matches(dom_el)))
             });
+        let reusable = same_matches
+            && kids_clean
+            && kept.as_ref().is_some_and(|e| match (&e.parent, &parent_style) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (!e.reads_paint && parent_was.as_ref().is_some_and(|w| Arc::ptr_eq(a, w))),
+                _ => false,
+            });
         let features = features.as_ref();
         // The flat-tree children, with their tree and slot.
         let own_shadow = if shadows { doc.shadow_root(node) } else { None };
         let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool, was: Option<&Arc<ComputedStyle>>| {
             let push = |stack: &mut Vec<Item>, kids: Vec<NodeId>, tree: NodeId, slot: Option<NodeId>| {
-                let at = features.map(|f| places(doc, node, &kids, f, &indices));
+                let at = features.map(|f| places(doc, node, &kids, f, &indices, has_pass.map(|m| (m, kids_match_clean))));
                 let containers = if any_container_rule { with_container(containers, node, style, ctx) } else { containers };
                 for (i, child) in kids.into_iter().enumerate().rev() {
                     let (shown_to_others, place) = at.as_ref().map_or((0, 0), |v| v[i]);
@@ -806,6 +948,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                         shown_to_others,
                         place,
                         clean: kids_clean,
+                        match_clean: kids_match_clean,
                         containers,
                         parent_was: was.cloned(),
                     });
@@ -854,7 +997,8 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         }
         // The same style as before keeps its allocation, so the children
         // still see the parent they were computed under.
-        let old_style = kept.map(|e| e.style);
+        let (old_style, old_matched) = kept.map_or((None, None), |e| (Some(e.style), e.matched));
+        let again = old_matched.filter(|_| same_matches);
         let share = |style: ComputedStyle| match &old_style {
             Some(old) if **old == style => Arc::clone(old),
             _ => Arc::new(style),
@@ -911,12 +1055,19 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             matched
         };
 
-        let mut matched = collect(None, &mut candidates, &|r| containers_hold(r, doc, node, false, &map, ctx, root_font_size));
+        let hints: Vec<Declaration>;
+        let inline: Vec<Declaration>;
+        let mut matched: Vec<Matched<'_>>;
+        let mut decls = MatchedDecls::default();
+        let (winners, author) = if let Some(m) = &again {
+            (borrowed(&m.winners), m.author.iter().copied().collect::<PropMap<bool>>())
+        } else {
+        matched = collect(None, &mut candidates, &|r| containers_hold(r, doc, node, false, &map, ctx, root_font_size));
         let mut order = scopes.iter().map(|s| s.index.total).max().unwrap_or(0);
         // Presentational hints (`<img width=…>`): author origin, below every
         // author rule (HTML §15.3.1, Blink's
         // `CollectStyleForPresentationAttribute`).
-        let hints = presentational_hints(doc, node, el);
+        hints = presentational_hints(doc, node, el);
         for decl in &hints {
             matched.push(Matched {
                 decl,
@@ -929,7 +1080,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             });
         }
         // The style attribute: author origin, beats any selector.
-        let inline: Vec<Declaration> = el.attr("style").map(chrominos_css::parse_declaration_list).unwrap_or_default();
+        inline = el.attr("style").map(chrominos_css::parse_declaration_list).unwrap_or_default();
         for decl in &inline {
             matched.push(Matched {
                 decl,
@@ -950,6 +1101,10 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             winners.insert(m.decl.property, &m.decl.value);
             author.insert(m.decl.property, m.origin == Origin::Author);
         }
+        decls.winners = owned(&winners);
+        decls.author = author.iter().map(|(&id, &a)| (id, a)).collect();
+        (winners, author)
+        };
 
         let is_root = parent_style.is_none();
         let parent = parent_style.as_deref();
@@ -1004,6 +1159,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                     rendered: false,
                     placeholder: None,
                     generated: [None, None],
+                    matched: Some(again.unwrap_or_else(|| Arc::new(decls))),
                 }));
                 c.computed += 1;
             }
@@ -1028,15 +1184,21 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             rendered: true,
             placeholder: None,
             generated: [None, None],
+            matched: None,
         };
         map.styles[node.index()] = Some(Arc::clone(&style));
         if matches!(el.local_name.as_str(), "input" | "textarea") && el.attr("placeholder").is_some_and(|p| !p.is_empty()) {
-            let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| {
-                containers_hold(r, doc, node, true, &map, ctx, root_font_size)
-            });
-            matched.sort_by_key(Matched::key);
-            let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
-            let ph = compute(&winners, Some(&style), root_font_size, &env);
+            let ph = if let Some(m) = again.as_ref().and_then(|m| m.placeholder.as_ref()) {
+                compute(&borrowed(m), Some(&style), root_font_size, &env)
+            } else {
+                let mut matched = collect(Some(PseudoElement::Placeholder), &mut candidates, &|r| {
+                    containers_hold(r, doc, node, true, &map, ctx, root_font_size)
+                });
+                matched.sort_by_key(Matched::key);
+                let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
+                decls.placeholder = Some(owned(&winners));
+                compute(&winners, Some(&style), root_font_size, &env)
+            };
             let ph = Arc::new(ph);
             entry.placeholder = Some(Arc::clone(&ph));
             map.placeholders.insert(node, ph);
@@ -1048,14 +1210,20 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             "img" | "input" | "textarea" | "select" | "br" | "hr" | "video" | "audio" | "iframe" | "canvas" | "object" | "embed"
         ) {
             for (after, pseudo) in [(false, PseudoElement::Before), (true, PseudoElement::After)] {
-                let mut matched =
-                    collect(Some(pseudo), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
-                if matched.is_empty() {
-                    continue;
-                }
-                matched.sort_by_key(Matched::key);
-                let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
-                let ps = compute(&winners, Some(&style), root_font_size, &env);
+                let ps = if let Some(m) = &again {
+                    let Some(kept) = &m.pseudo[usize::from(after)] else { continue };
+                    compute(&borrowed(kept), Some(&style), root_font_size, &env)
+                } else {
+                    let mut matched =
+                        collect(Some(pseudo), &mut candidates, &|r| containers_hold(r, doc, node, true, &map, ctx, root_font_size));
+                    if matched.is_empty() {
+                        continue;
+                    }
+                    matched.sort_by_key(Matched::key);
+                    let winners: PropMap<&DeclaredValue> = matched.iter().map(|m| (m.decl.property, &m.decl.value)).collect();
+                    decls.pseudo[usize::from(after)] = Some(owned(&winners));
+                    compute(&winners, Some(&style), root_font_size, &env)
+                };
                 let Some(text) = generated_text(&ps.content, el, None) else { continue };
                 if ps.display == Display::None {
                     continue;
@@ -1067,12 +1235,16 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         }
         children(&mut stack, &mut host_tree, &style, false, was.as_ref());
         if let Some(c) = cache.as_deref_mut() {
+            entry.matched = Some(again.unwrap_or_else(|| Arc::new(decls)));
             c.entries[node.index()] = Some(Box::new(entry));
             c.computed += 1;
         }
     }
     if let Some(c) = cache {
         c.pass = last_pass + 1;
+        if let Some(m) = has_pass {
+            c.has_prints = m.memo.take();
+        }
         // Elements this pass did not reach can never reuse their entries,
         // which hold their styles: removed elements' would stay forever.
         if c.pass.is_multiple_of(StyleCache::SWEEP) {
@@ -1929,21 +2101,22 @@ fn compute(
 /// or a `var()` with nothing to substitute makes the property
 /// guaranteed-invalid, i.e. absent.
 fn resolve_custom_properties(style: &mut ComputedStyle, winners: &PropMap<&DeclaredValue>, parent: &ComputedStyle) {
-    let declared: HashMap<u32, &DeclaredValue> = winners
-        .iter()
-        .filter_map(|(id, v)| match id {
-            PropertyId::Custom(n) => Some((*n, *v)),
-            _ => None,
-        })
-        .collect();
+    let mut declared: IdMap<&DeclaredValue> = IdMap::default();
+    for (id, v) in winners {
+        if let PropertyId::Custom(n) = id {
+            declared.insert(*n, *v);
+        }
+    }
     if declared.is_empty() {
         return; // share the parent's map
     }
+    let declared_len = declared.len();
     let mut r = CustomResolver {
         declared,
         parent,
-        map: (*style.custom_properties).clone(),
-        state: HashMap::new(),
+        inherited: &style.custom_properties,
+        map: IdMap::with_capacity_and_hasher(declared_len, Default::default()),
+        state: IdMap::with_capacity_and_hasher(declared_len, Default::default()),
         stack: Vec::new(),
         cyclic: std::collections::HashSet::new(),
     };
@@ -1951,16 +2124,40 @@ fn resolve_custom_properties(style: &mut ComputedStyle, winners: &PropMap<&Decla
     for id in ids {
         r.resolve(id);
     }
-    style.custom_properties = crate::computed::CustomProperties::new(r.map);
+    // Declared values that are what the element inherits anyway (utility
+    // classes reset `--tw-*` on most elements): the parent's map serves,
+    // and a copy of its hundreds of values is made only for a change.
+    let same = |id: &u32, v: &Option<CustomValue>| match (v, r.inherited.get(id)) {
+        (Some(v), Some(w)) => Arc::ptr_eq(v, w) || **v == **w,
+        (None, None) => true,
+        _ => false,
+    };
+    if r.map.iter().all(|(id, v)| same(id, v)) {
+        return;
+    }
+    let mut map = (**r.inherited).clone();
+    for (id, v) in r.map {
+        match v {
+            Some(v) => map.insert(id, v),
+            None => map.remove(&id),
+        };
+    }
+    style.custom_properties = crate::computed::CustomProperties::new(map);
 }
 
 /// Resolution state of one element's custom properties.
+/// A map by custom property id.
+type IdMap<V> = HashMap<u32, V, std::hash::BuildHasherDefault<crate::computed::IdHasher>>;
+
 struct CustomResolver<'a> {
-    declared: HashMap<u32, &'a DeclaredValue>,
+    declared: IdMap<&'a DeclaredValue>,
     parent: &'a ComputedStyle,
-    map: HashMap<u32, CustomValue>,
+    /// The map the element inherits.
+    inherited: &'a crate::computed::CustomProperties,
+    /// The declared properties resolved so far (`None`: guaranteed-invalid).
+    map: IdMap<Option<CustomValue>>,
     /// `false` while resolving (a cycle if reached again), `true` when done.
-    state: HashMap<u32, bool>,
+    state: IdMap<bool>,
     /// Properties being resolved, outermost first.
     stack: Vec<u32>,
     /// Members of a reference cycle: invalid even where the reference has
@@ -1971,10 +2168,10 @@ struct CustomResolver<'a> {
 impl CustomResolver<'_> {
     fn resolve(&mut self, id: u32) -> Option<CustomValue> {
         let Some(decl) = self.declared.get(&id).copied() else {
-            return self.map.get(&id).cloned(); // inherited
+            return self.inherited.get(&id).cloned();
         };
         match self.state.get(&id) {
-            Some(true) => return self.map.get(&id).cloned(),
+            Some(true) => return self.map.get(&id).cloned().flatten(),
             Some(false) => {
                 // A reference cycle: every property on it is invalid.
                 let start = self.stack.iter().position(|&s| s == id).unwrap_or(0);
@@ -1996,10 +2193,7 @@ impl CustomResolver<'_> {
         let value = value.filter(|_| !self.cyclic.contains(&id));
         self.stack.pop();
         self.state.insert(id, true);
-        match &value {
-            Some(v) => self.map.insert(id, Arc::clone(v)),
-            None => self.map.remove(&id),
-        };
+        self.map.insert(id, value.clone());
         value
     }
 }
@@ -2613,6 +2807,11 @@ fn apply(style: &mut ComputedStyle, id: PropertyId, v: &PropertyValue, ctx: &Ctx
                     F::Scale(x, y) => TransformOp::Scale(*x, *y),
                     F::Rotate(a) => TransformOp::Rotate(*a),
                     F::Skew(x, y) => TransformOp::Skew(*x, *y),
+                    F::Translate3d(x, y, z) => TransformOp::Translate3d(ctx.lp(x, fs), ctx.lp(y, fs), ctx.lp(z, fs).resolve(0.0)),
+                    F::Scale3d(x, y, z) => TransformOp::Scale3d(*x, *y, *z),
+                    F::Rotate3d(x, y, z, a) => TransformOp::Rotate3d(*x, *y, *z, *a),
+                    F::Perspective(d) => TransformOp::Perspective(d.as_ref().map_or(f32::INFINITY, |d| ctx.lp(d, fs).resolve(0.0))),
+                    F::Matrix3d(m) => TransformOp::Matrix3d(*m),
                 })
                 .collect();
         }

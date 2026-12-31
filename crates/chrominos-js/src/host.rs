@@ -1472,6 +1472,10 @@ impl Host {
                 let env = chrominos_css::MediaEnvironment { width: self.viewport.0 as f32, height: self.viewport.1 as f32, print: false };
                 HostValue::Bool(chrominos_css::MediaQueryList::parse(&tokens).matches(&env))
             }
+            // `CSS.supports()` (CSS Conditional 3 §8.1): the same answer
+            // an `@supports` rule gets.
+            "cssSupportsDecl" => HostValue::Bool(chrominos_css::supports::declaration_supported(&s(0), &s(1))),
+            "cssSupportsText" => HostValue::Bool(chrominos_css::supports::text_holds(&s(0))),
             "resolve" => {
                 let href = s(0);
                 let base = self.doc_base();

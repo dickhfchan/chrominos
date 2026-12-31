@@ -11,7 +11,7 @@ use chrominos_dom::{Document, NodeId};
 use chrominos_layout::{BoxFragment, Rect};
 use chrominos_style::{
     ComputedStyle, ContentAlignment, FlexWrap, ItemAlignment, LengthPercentage, LengthPercentageAuto, LineHeight, Position, StyleMap,
-    TransformOp, VerticalAlign,
+    VerticalAlign,
 };
 
 /// What resolving needs: the document, its styles and its layout.
@@ -34,7 +34,8 @@ pub(crate) fn num(v: f32) -> String {
         return format!("{}", v.round() as i64);
     }
     let digits = 6 - (v.abs().log10().floor() as i32 + 1);
-    let s = format!("{:.*}", digits.clamp(0, 6) as usize, v);
+    // Six significant digits, as Chrome writes numbers.
+    let s = format!("{:.*}", digits.clamp(0, 12) as usize, v);
     let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s };
     if s == "-0" { "0".to_owned() } else { s }
 }
@@ -444,33 +445,20 @@ impl Resolver<'_> {
     }
 }
 
-/// `transform`: `none`, or the composed `matrix(a, b, c, d, e, f)` with
-/// percentages of the border box.
+/// `transform`: `none`, or the composed matrix with percentages of the
+/// border box: `matrix(a, b, c, d, e, f)` when it is 2-D, else
+/// `matrix3d()` with its 16 values (CSS Transforms 2 §16, as Chrome
+/// serializes the resolved value).
 fn transform(s: &ComputedStyle, frag: Option<&BoxFragment>) -> String {
     if s.transform.is_empty() {
         return "none".to_owned();
     }
     let (w, h) = frag.map_or((0.0, 0.0), |f| (f.border_box.width, f.border_box.height));
-    let mul = |a: [f32; 6], b: [f32; 6]| {
-        [
-            a[0] * b[0] + a[2] * b[1],
-            a[1] * b[0] + a[3] * b[1],
-            a[0] * b[2] + a[2] * b[3],
-            a[1] * b[2] + a[3] * b[3],
-            a[0] * b[4] + a[2] * b[5] + a[4],
-            a[1] * b[4] + a[3] * b[5] + a[5],
-        ]
-    };
-    let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for op in s.transform.iter() {
-        let t = match op {
-            TransformOp::Matrix(x) => *x,
-            TransformOp::Translate(x, y) => [1.0, 0.0, 0.0, 1.0, x.resolve(w), y.resolve(h)],
-            TransformOp::Scale(x, y) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
-            TransformOp::Rotate(a) => [a.cos(), a.sin(), -a.sin(), a.cos(), 0.0, 0.0],
-            TransformOp::Skew(x, y) => [1.0, y.tan(), x.tan(), 1.0, 0.0, 0.0],
-        };
-        m = mul(m, t);
+    let m = chrominos_style::transform_matrix4(&s.transform, w, h);
+    let list = |v: &[f32]| v.iter().map(|v| num(*v)).collect::<Vec<_>>().join(", ");
+    if chrominos_style::mat4_is_2d(&m) {
+        format!("matrix({})", list(&[m[0], m[1], m[4], m[5], m[12], m[13]]))
+    } else {
+        format!("matrix3d({})", list(&m))
     }
-    format!("matrix({})", m.iter().map(|v| num(*v)).collect::<Vec<_>>().join(", "))
 }

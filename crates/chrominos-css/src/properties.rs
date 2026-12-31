@@ -1153,12 +1153,13 @@ pub enum PropertyValue {
     Pair(LengthPercentage, LengthPercentage),
 }
 
-/// One 2-D transform function (CSS Transforms 1 §12). Angles are radians.
+/// One transform function (CSS Transforms 1 §12, Transforms 2 §12).
+/// Angles are radians.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformFunction {
     /// `matrix(a, b, c, d, e, f)`.
     Matrix([f32; 6]),
-    /// `translate()`, `translateX()`, `translateY()` (`translate3d`'s z is ignored).
+    /// `translate()`, `translateX()`, `translateY()`.
     Translate(LengthPercentage, LengthPercentage),
     /// `scale()`, `scaleX()`, `scaleY()`.
     Scale(f32, f32),
@@ -1166,6 +1167,17 @@ pub enum TransformFunction {
     Rotate(f32),
     /// `skew()`, `skewX()`, `skewY()`.
     Skew(f32, f32),
+    /// `translate3d()`, `translateZ()`: x, y and a z that is a length.
+    Translate3d(LengthPercentage, LengthPercentage, LengthPercentage),
+    /// `scale3d()`, `scaleZ()`.
+    Scale3d(f32, f32, f32),
+    /// `rotate3d(x, y, z, a)`, `rotateX()`, `rotateY()`: about the axis
+    /// (x, y, z).
+    Rotate3d(f32, f32, f32, f32),
+    /// `perspective(<length> | none)`: `None` for `none`.
+    Perspective(Option<LengthPercentage>),
+    /// `matrix3d()`: the 16 values in their written (column) order.
+    Matrix3d([f32; 16]),
 }
 
 /// A value or one of the CSS-wide keywords.
@@ -1225,6 +1237,18 @@ pub fn parse_declaration(name: &str, value: &[Token], important: bool) -> Vec<De
         return vec![decl(property, wide.unwrap_or_else(|| DeclaredValue::Custom(std::sync::Arc::from(value))))];
     }
     let name = physical_name(&name.to_ascii_lowercase());
+    let substituted;
+    let value = if crate::custom::contains_env(value) {
+        match crate::custom::substitute_env(value) {
+            Some(v) => {
+                substituted = v;
+                substituted.as_slice()
+            }
+            None => return Vec::new(),
+        }
+    } else {
+        value
+    };
     if crate::custom::contains_var(value) {
         let property: std::sync::Arc<str> = std::sync::Arc::from(name.as_str());
         let tokens: crate::custom::CustomValue = std::sync::Arc::from(value);
@@ -2617,47 +2641,104 @@ fn comma_args<T>(args: &[Token], mut item: impl FnMut(&mut Parser<'_>) -> Option
     Some(out)
 }
 
-/// `<transform-list>` (2-D functions; 3-D translate/scale/rotateZ forms
-/// are reduced to 2-D).
+/// `<transform-list>` (CSS Transforms 1 §12, Transforms 2 §12): each
+/// function with exactly the arguments it takes, so a list with one bad
+/// function is invalid as a whole.
 fn transform_list(p: &mut Parser<'_>) -> Option<Vec<TransformFunction>> {
     use TransformFunction as F;
     let zero = LengthPercentage::Length(Length::Px(0.0));
+    let length = |p: &mut Parser<'_>| crate::values::parse_length(p).map(LengthPercentage::Length);
+    let plain = |p: &mut Parser<'_>| {
+        p.try_parse(|p| match p.next()? {
+            Token::Number { value, .. } => Some(*value),
+            _ => None,
+        })
+    };
     let mut out = Vec::new();
     while !p.is_exhausted() {
         let Token::Function(name) = p.next()? else { return None };
         let args = p.function_args();
         let f = match name.to_ascii_lowercase().as_str() {
-            "matrix" => {
-                let v = comma_args(args, number)?;
-                F::Matrix(v.try_into().ok()?)
-            }
-            "translate" | "translate3d" => {
-                let v = comma_args(args, parse_length_percentage)?;
-                if v.len() > 3 {
+            "matrix" => F::Matrix(comma_args(args, plain)?.try_into().ok()?),
+            "matrix3d" => F::Matrix3d(comma_args(args, plain)?.try_into().ok()?),
+            "translate" => match comma_args(args, parse_length_percentage)?.as_slice() {
+                [x] => F::Translate(x.clone(), zero.clone()),
+                [x, y] => F::Translate(x.clone(), y.clone()),
+                _ => return None,
+            },
+            "translate3d" => {
+                let mut q = Parser::new(args);
+                let x = parse_length_percentage(&mut q)?;
+                let _ = q.next().filter(|t| **t == Token::Comma)?;
+                let y = parse_length_percentage(&mut q)?;
+                let _ = q.next().filter(|t| **t == Token::Comma)?;
+                let z = length(&mut q)?;
+                if !q.is_exhausted() {
                     return None;
                 }
-                F::Translate(v[0].clone(), v.get(1).cloned().unwrap_or_else(|| zero.clone()))
+                F::Translate3d(x, y, z)
             }
-            "translatex" => F::Translate(comma_args(args, parse_length_percentage)?.first()?.clone(), zero.clone()),
-            "translatey" => F::Translate(zero.clone(), comma_args(args, parse_length_percentage)?.first()?.clone()),
-            "scale" | "scale3d" => {
-                let v = comma_args(args, number)?;
-                F::Scale(v[0], v.get(1).copied().unwrap_or(v[0]))
+            "translatex" => F::Translate(one(args, parse_length_percentage)?, zero.clone()),
+            "translatey" => F::Translate(zero.clone(), one(args, parse_length_percentage)?),
+            "translatez" => F::Translate3d(zero.clone(), zero.clone(), one(args, length)?),
+            "scale" => match comma_args(args, number)?.as_slice() {
+                [x] => F::Scale(*x, *x),
+                [x, y] => F::Scale(*x, *y),
+                _ => return None,
+            },
+            "scale3d" => match comma_args(args, number)?.as_slice() {
+                [x, y, z] => F::Scale3d(*x, *y, *z),
+                _ => return None,
+            },
+            "scalex" => F::Scale(one(args, number)?, 1.0),
+            "scaley" => F::Scale(1.0, one(args, number)?),
+            "scalez" => F::Scale3d(1.0, 1.0, one(args, number)?),
+            "rotate" | "rotatez" => F::Rotate(one(args, angle)?),
+            "rotatex" => F::Rotate3d(1.0, 0.0, 0.0, one(args, angle)?),
+            "rotatey" => F::Rotate3d(0.0, 1.0, 0.0, one(args, angle)?),
+            "rotate3d" => {
+                let mut q = Parser::new(args);
+                let mut v = [0.0; 3];
+                for c in &mut v {
+                    *c = plain(&mut q)?;
+                    let _ = q.next().filter(|t| **t == Token::Comma)?;
+                }
+                let a = angle(&mut q)?;
+                if !q.is_exhausted() {
+                    return None;
+                }
+                F::Rotate3d(v[0], v[1], v[2], a)
             }
-            "scalex" => F::Scale(*comma_args(args, number)?.first()?, 1.0),
-            "scaley" => F::Scale(1.0, *comma_args(args, number)?.first()?),
-            "rotate" | "rotatez" => F::Rotate(*comma_args(args, angle)?.first()?),
-            "skew" => {
-                let v = comma_args(args, angle)?;
-                F::Skew(v[0], v.get(1).copied().unwrap_or(0.0))
+            "perspective" => {
+                let mut q = Parser::new(args);
+                if q.keyword("none") && q.is_exhausted() {
+                    F::Perspective(None)
+                } else {
+                    let d = one(args, length)?;
+                    if matches!(d, LengthPercentage::Length(Length::Px(v)) if v < 0.0) {
+                        return None;
+                    }
+                    F::Perspective(Some(d))
+                }
             }
-            "skewx" => F::Skew(*comma_args(args, angle)?.first()?, 0.0),
-            "skewy" => F::Skew(0.0, *comma_args(args, angle)?.first()?),
+            "skew" => match comma_args(args, angle)?.as_slice() {
+                [x] => F::Skew(*x, 0.0),
+                [x, y] => F::Skew(*x, *y),
+                _ => return None,
+            },
+            "skewx" => F::Skew(one(args, angle)?, 0.0),
+            "skewy" => F::Skew(0.0, one(args, angle)?),
             _ => return None,
         };
         out.push(f);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// The one argument of a function, parsed by `item`.
+fn one<T>(args: &[Token], item: impl FnMut(&mut Parser<'_>) -> Option<T>) -> Option<T> {
+    let mut v = comma_args(args, item)?;
+    (v.len() == 1).then(|| v.remove(0))
 }
 
 /// `transform-origin: <x> <y>?` with keywords (the z component is ignored).

@@ -45,6 +45,13 @@ fn line_clamp_and_webkit_box_match_chrome() {
     check("clamp", include_str!("clamp/cases.js"), include_str!("clamp/expected.json"));
 }
 
+/// A caret's rectangle in scrolled, sticky and fixed editable text
+/// (FR-JS-5): where the text is drawn, not where layout first put it.
+#[test]
+fn caret_rectangles_match_chrome() {
+    check("caret", include_str!("caret/cases.js"), include_str!("caret/expected.json"));
+}
+
 /// Web Animations' object and timing model (FR-JS-39).
 #[test]
 fn web_animations_match_chrome() {

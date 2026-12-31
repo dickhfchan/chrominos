@@ -78,6 +78,26 @@ pub enum PageAction {
     },
     /// `window.print()`: show the print preview (ADR-0049).
     Print,
+    /// A link with `target=_blank`, or naming no frame: open `url` in a
+    /// new tab (HTML §7.3.1.7, as Chrome does).
+    OpenTab(Url),
+    /// From inside a frame, a navigation for the page above it
+    /// (`target=_parent`) or for the tab (`_top`): each embedding page
+    /// unwraps it on the way up.
+    Leave {
+        /// The navigation.
+        action: Box<PageAction>,
+        /// For the tab rather than the frame's parent.
+        top: bool,
+    },
+}
+
+impl PageAction {
+    /// Whether the action leaves or loads a page (a navigation, a
+    /// submission, a download, a new tab): it wins over repaints.
+    pub(crate) fn navigates(&self) -> bool {
+        matches!(self, Self::Navigate(_) | Self::Post { .. } | Self::Download { .. } | Self::OpenTab(_) | Self::Leave { .. })
+    }
 }
 
 /// The focused text control and its caret (a character index).
@@ -112,7 +132,7 @@ impl Page {
     pub fn click(&mut self, x: f32, y: f32) -> PageAction {
         self.settle_scripts();
         let down = self.pointer_down(x, y);
-        if let PageAction::Navigate(_) | PageAction::Post { .. } | PageAction::Download { .. } = down {
+        if down.navigates() {
             return down;
         }
         self.pointer_up(x, y)
@@ -147,10 +167,10 @@ impl Page {
             self.interact(|i| i.focus = to);
         }
         let Some((node, ty)) = control.filter(|&(n, _)| !self.is_disabled(n)) else {
-            if let Some((url, download)) = self.link_target_at(x, y) {
+            if let Some((url, download, target)) = self.link_target_at(x, y) {
                 return match download {
                     Some(name) => PageAction::Download { url, name },
-                    None => PageAction::Navigate(url),
+                    None => self.navigate_to_target(PageAction::Navigate(url), target.as_deref(), true),
                 };
             }
             if had_focus {
@@ -259,7 +279,7 @@ impl Page {
             return action;
         }
         let action = if r.allowed { self.edit_default(key) } else { PageAction::Repaint };
-        if let PageAction::Navigate(_) | PageAction::Post { .. } = action {
+        if action.navigates() {
             return action;
         }
         self.script_input(UserInput::KeyUp(dom_key)).action.unwrap_or(action)
@@ -662,7 +682,7 @@ impl Page {
     pub(crate) fn settle_scripts(&mut self) {
         if let Some(action) = self.take_task(true)
             && !matches!(action, PageAction::Ignored)
-            && !matches!(self.deferred_action, Some(PageAction::Navigate(_) | PageAction::Post { .. }))
+            && !self.deferred_action.as_ref().is_some_and(PageAction::navigates)
         {
             self.deferred_action = Some(action);
         }
@@ -823,16 +843,14 @@ impl Page {
         let Some((node, offset)) = self.document.interaction.caret else { return };
         let Some(root) = &self.layout.root else { return };
         let Some((x, top, bottom, color)) = crate::selection::caret_rect(root, &self.document, node, offset) else { return };
-        let (mut sx, mut sy) = (0.0, 0.0);
-        let mut at = self.document.node(node).parent();
-        while let Some(a) = at {
-            if let Some(&(x, y)) = self.scroll_offsets.get(&a) {
-                sx += x;
-                sy += y;
-            }
-            at = self.document.node(a).parent();
-        }
-        let rect = RectF::new((x - sx).floor(), top - sy, 1.0, bottom - top);
+        // Where its text is drawn: moved by the scroll containers and the
+        // sticky boxes around it (a sticky composer stuck to the bottom of
+        // a scrolled chat was drawn with its caret below the window).
+        #[allow(clippy::cast_precision_loss)]
+        let view = RectF::new(self.viewport_scroll.0, self.viewport_scroll.1, self.viewport.width as f32, self.viewport.height as f32);
+        let ((dx, dy), fixed) = crate::selection::drawn_shift(root, &self.document, node, view, &self.scroll_offsets);
+        let (dx, dy) = if fixed { (dx + self.viewport_scroll.0, dy + self.viewport_scroll.1) } else { (dx, dy) };
+        let rect = RectF::new((x + dx).floor(), top + dy, 1.0, bottom - top);
         std::sync::Arc::make_mut(&mut self.display_list).push(DisplayItem::FillRect { rect, color });
     }
 
@@ -1024,17 +1042,66 @@ impl Page {
             return None;
         }
         let entries = self.entry_list(form, submitter);
-        if method == "post" && url.scheme() != "file" {
+        let action = if method == "post" && url.scheme() != "file" {
             let body = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .finish();
-            return Some(PageAction::Post { url, body });
+            PageAction::Post { url, body }
+        } else {
+            url.query_pairs_mut().clear().extend_pairs(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            if entries.is_empty() {
+                url.set_query(Some(""));
+            }
+            PageAction::Navigate(url)
+        };
+        // The submitter's `formtarget`, else the form's `target`, else
+        // `<base target>` (HTML §4.10.21.3 step 21). Google's account
+        // menu posts into its `<iframe name>`. A new tab is not opened
+        // for a form here: `_blank` and other names stay in this page.
+        let target = submitter
+            .and_then(|s| self.element(s).attr("formtarget"))
+            .or_else(|| self.element(form).attr("target"))
+            .map(str::to_owned)
+            .or_else(|| self.base_target());
+        Some(self.navigate_to_target(action, target.as_deref(), false))
+    }
+
+    /// `<base target>`, if the document has one.
+    pub(crate) fn base_target(&self) -> Option<String> {
+        let doc = &self.document;
+        doc.descendants(doc.root())
+            .filter_map(|n| doc.node(n).as_element())
+            .find(|e| e.local_name == "base" && e.attr("target").is_some())
+            .and_then(|e| e.attr("target"))
+            .map(str::to_owned)
+    }
+
+    /// Where a link's or form's navigation goes by its target (HTML
+    /// §7.3.1.7, "the rules for choosing a navigable"): this page for
+    /// none or `_self`; the page above for `_parent` and the tab for
+    /// `_top` from inside a frame; one of this document's `<iframe name>`s;
+    /// else (`_blank`, another name) a new tab when `new_tab`, otherwise
+    /// this page.
+    pub(crate) fn navigate_to_target(&mut self, action: PageAction, target: Option<&str>, new_tab: bool) -> PageAction {
+        let target = target.map(str::trim).unwrap_or("");
+        let lower = target.to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "_self" => action,
+            "_parent" | "_top" if self.frame_depth == 0 => action,
+            "_parent" | "_top" => PageAction::Leave { action: Box::new(action), top: lower == "_top" },
+            _ => {
+                let doc = &self.document;
+                let frame = (!target.starts_with('_')).then(|| {
+                    doc.descendants(doc.root())
+                        .find(|&n| doc.node(n).as_element().is_some_and(|e| e.local_name == "iframe" && e.attr("name") == Some(target)))
+                });
+                match (frame.flatten(), action) {
+                    (Some(f), action) => self.load_in_frame(f, action, true),
+                    (None, PageAction::Navigate(url)) if new_tab => PageAction::OpenTab(url),
+                    (None, action) => action,
+                }
+            }
         }
-        url.query_pairs_mut().clear().extend_pairs(entries.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        if entries.is_empty() {
-            url.set_query(Some(""));
-        }
-        Some(PageAction::Navigate(url))
     }
 
     /// The form data set: `(name, value)` of every successful control in

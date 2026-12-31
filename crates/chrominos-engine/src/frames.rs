@@ -34,6 +34,9 @@ const MAX_DEPTH: usize = 3;
 pub(crate) struct Frame {
     /// The URL loaded (or being loaded).
     url: Url,
+    /// The `src` the frame was loaded for; `None` when a navigation (a
+    /// form targeting the frame by name) loaded an `<iframe>` without one.
+    src: Option<Url>,
     pub(crate) state: FrameState,
     /// The frame's slot among the page's frames (1 to 511; 0: none
     /// free), which tags its document's node ids while the page's
@@ -75,18 +78,25 @@ impl Page {
         }
         let root = self.layout.root.as_ref();
         let doc = &self.document;
-        let mut wanted: HashMap<NodeId, (Url, Viewport)> = HashMap::new();
+        // Every connected `<iframe>`: its loadable `src`, if any, and size.
+        let mut wanted: HashMap<NodeId, (Option<Url>, Viewport)> = HashMap::new();
         for n in doc.descendants(doc.root()) {
             let Some(el) = doc.node(n).as_element().filter(|e| e.local_name == "iframe") else { continue };
-            let Some(src) = el.attr("src").map(str::trim).filter(|s| !s.is_empty()) else {
-                trace(|| format!("iframe name={:?} has no src: not loaded", el.attr("name").unwrap_or("")));
-                continue;
-            };
-            let Some(url) = resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), src)
-                .filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file"))
-            else {
-                trace(|| format!("iframe src {:?} not loadable", src.chars().take(120).collect::<String>()));
-                continue;
+            let url = match el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                None => {
+                    if !self.frames.contains_key(&n) {
+                        trace(|| format!("iframe name={:?} has no src: not loaded", el.attr("name").unwrap_or("")));
+                    }
+                    None
+                }
+                Some(src) => {
+                    let url = resolve(crate::doc_base(&self.document, self.url.as_ref()).as_ref(), src)
+                        .filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "file"));
+                    if url.is_none() && !self.frames.contains_key(&n) {
+                        trace(|| format!("iframe src {:?} not loadable", src.chars().take(120).collect::<String>()));
+                    }
+                    url
+                }
             };
             // An `<iframe>` that is not rendered (`display: none`, or in a
             // hidden subtree) still loads, as in Chrome: at its `width` and
@@ -105,40 +115,48 @@ impl Page {
             };
             wanted.insert(n, (url, size));
         }
-        self.frames.retain(|n, f| wanted.get(n).is_some_and(|(u, _)| *u == f.url));
+        // A frame stays while its `<iframe>` is connected and its `src` is
+        // the one it was loaded for (navigations inside it keep it).
+        self.frames.retain(|n, f| wanted.get(n).is_some_and(|(u, _)| *u == f.src));
         for (n, (url, size)) in wanted {
             match self.frames.get_mut(&n) {
                 Some(Frame { state: FrameState::Ready(page), .. }) if page.viewport() != size => page.set_viewport(size),
                 Some(_) => {}
                 None => {
+                    let Some(url) = url else { continue };
                     trace(|| format!("loading frame {}", url.as_str().chars().take(160).collect::<String>()));
                     let depth = self.frame_depth + 1;
                     let nav = frame_nav(self.url.as_ref(), true);
                     let name = self.frame_name(n);
                     let parent = self.url.clone();
                     let slot = self.free_slot();
-                    self.frames.insert(
-                        n,
-                        Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)), slot, lent: false },
-                    );
+                    let state = FrameState::Loading(spawn_load(url.clone(), None, size, depth, nav, name, parent));
+                    self.frames.insert(n, Frame { url: url.clone(), src: Some(url), state, slot, lent: false });
                 }
             }
         }
     }
 
-    /// Loads `url` into the frame of `<iframe>` `node` (navigation inside
-    /// the frame).
-    fn navigate_frame(&mut self, node: NodeId, url: Url) {
-        let (size, initiator) = match self.frames.get(&node).map(|f| &f.state) {
+    /// Loads `url` into the frame of `<iframe>` `node`, POSTing `body`
+    /// when given. `from_parent`: this page started it (a form targeting
+    /// the frame), so the request comes from this page's document (its
+    /// `Origin`, `Referer`, `Sec-Fetch-Site`); otherwise the frame's own
+    /// document navigated.
+    pub(crate) fn navigate_frame(&mut self, node: NodeId, url: Url, body: Option<String>, from_parent: bool) {
+        let (size, framed) = match self.frames.get(&node).map(|f| &f.state) {
             Some(FrameState::Ready(p)) => (p.viewport(), p.url().cloned()),
             _ => (Viewport::new(300, 150), None),
         };
+        let initiator = if from_parent { self.url.clone() } else { framed };
         let depth = self.frame_depth + 1;
-        let nav = frame_nav(initiator.as_ref(), false);
+        let nav = frame_nav(initiator.as_ref(), from_parent);
         let name = self.frame_name(node);
         let parent = self.url.clone();
         let slot = self.frames.get(&node).map_or_else(|| self.free_slot(), |f| f.slot);
-        self.frames.insert(node, Frame { url: url.clone(), state: FrameState::Loading(spawn_load(url, size, depth, nav, name, parent)), slot, lent: false });
+        let src = self.frames.get(&node).and_then(|f| f.src.clone());
+        trace(|| format!("loading frame {} ({})", url.as_str().chars().take(160).collect::<String>(), if body.is_some() { "POST" } else { "GET" }));
+        let state = FrameState::Loading(spawn_load(url.clone(), body, size, depth, nav, name, parent));
+        self.frames.insert(node, Frame { url, src, state, slot, lent: false });
     }
 
     /// The lowest slot no frame of the page has (0 when all are taken).
@@ -232,6 +250,7 @@ impl Page {
         let mut changed = false;
         let mut navigations = Vec::new();
         let mut loaded = Vec::new();
+        let mut leaving = Vec::new();
         for (&node, frame) in &mut self.frames {
             if let FrameState::Loading(h) = &frame.state
                 && h.is_finished()
@@ -258,6 +277,7 @@ impl Page {
                 match page.poll_scripts() {
                     PageAction::Repaint => changed = true,
                     PageAction::Navigate(u) => navigations.push((node, u)),
+                    a @ (PageAction::Leave { .. } | PageAction::OpenTab(_)) => leaving.push((node, a)),
                     // A frame's `print()` prints the frame in Chrome; not here.
                     PageAction::Post { .. } | PageAction::Download { .. } | PageAction::Print | PageAction::Ignored => {}
                 }
@@ -272,7 +292,16 @@ impl Page {
             let _ = self.script_input(chrominos_js::UserInput::FrameLoaded { target: node });
         }
         for (node, url) in navigations {
-            self.navigate_frame(node, url);
+            self.navigate_frame(node, url, None, false);
+            changed = true;
+        }
+        // A frame's navigation for this page or the tab, or a new tab:
+        // handed to the embedder like this page's own.
+        for (node, action) in leaving {
+            let action = self.frame_action(node, action);
+            if !matches!(action, PageAction::Repaint | PageAction::Ignored) {
+                self.deferred_action = Some(action);
+            }
             changed = true;
         }
         if self.route_messages() {
@@ -365,16 +394,26 @@ impl Page {
     /// What the parent does with a frame's action: navigations stay in
     /// the frame.
     pub(crate) fn frame_action(&mut self, node: NodeId, action: PageAction) -> PageAction {
+        self.load_in_frame(node, action, false)
+    }
+
+    /// Loads a navigation `action` into frame `node`. `from_parent`: the
+    /// action is this page's (a form targeting the frame), not the
+    /// frame's own.
+    pub(crate) fn load_in_frame(&mut self, node: NodeId, action: PageAction, from_parent: bool) -> PageAction {
         match action {
             PageAction::Navigate(u) => {
-                self.navigate_frame(node, u);
+                self.navigate_frame(node, u, None, from_parent);
                 PageAction::Repaint
             }
-            PageAction::Post { url, .. } => {
-                // POST into a frame is loaded as GET of the action for now.
-                self.navigate_frame(node, url);
+            PageAction::Post { url, body } => {
+                self.navigate_frame(node, url, Some(body), from_parent);
                 PageAction::Repaint
             }
+            // The frame's `_top` is the tab's: up until the top page.
+            PageAction::Leave { action, top: true } if self.frame_depth > 0 => PageAction::Leave { action, top: true },
+            // `_parent`, or `_top` reaching the top page: this page's own.
+            PageAction::Leave { action, .. } => *action,
             other => other,
         }
     }
@@ -608,6 +647,7 @@ fn frame_nav(initiator: Option<&Url>, scripted: bool) -> crate::NavigationContex
 /// parent's members the frame's scripts may reach.
 fn spawn_load(
     url: Url,
+    body: Option<String>,
     size: Viewport,
     depth: usize,
     nav: crate::NavigationContext,
@@ -619,7 +659,7 @@ fn spawn_load(
         .spawn(move || {
             crate::script::FRAMED.with(|f| *f.borrow_mut() = Some(name));
             crate::script::FRAME_PARENT.with(|f| *f.borrow_mut() = parent.map(|u| u.origin().ascii_serialization()));
-            let mut page = Page::load_navigation(&url, None, &nav, size, |_| {}).ok()?;
+            let mut page = Page::load_navigation(&url, body.as_deref(), &nav, size, |_| {}).ok()?;
             page.frame_depth = depth;
             page.sync_frames();
             Some(page)

@@ -3213,10 +3213,16 @@
     if (!skip && !formValidates(form)) return;
     const e = new Event('submit', { bubbles: true, cancelable: true });
     e.submitter = submitter || null;
-    if (form.dispatchEvent(e)) H('submitForm', nid(form), submitter ? nid(submitter) : null);
+    if (form.dispatchEvent(e)) {
+      noteFormTarget(form, submitter);
+      H('submitForm', nid(form), submitter ? nid(submitter) : null);
+    }
   }
   Object.assign(g.HTMLFormElement.prototype, {
-    submit() { H('submitForm', nid(this), null); },
+    submit() {
+      noteFormTarget(this, null);
+      H('submitForm', nid(this), null);
+    },
     requestSubmit(submitter) { submitSteps(this, submitter); },
     // HTML §4.10.21.3 reset: selects go back to their `selected` options.
     // (Inputs keep their values: they are their attributes here.)
@@ -5767,7 +5773,12 @@
   // streamed body (YouTube's video, sent at the pace it plays) is usable
   // from its first bytes. Aborting the signal, or cancelling the stream,
   // stops the download.
-  function netBodyStream(id, signal) {
+  // Where a failed request went, for the log: host and path, without
+  // the query (which can hold tokens).
+  function netWhere(url) {
+    try { const u = new URL(url); return ` (${u.host}${u.pathname})`; } catch (e) { return ''; }
+  }
+  function netBodyStream(id, signal, where = '') {
     let finished = false;
     let ctrl = null;
     const stop = () => { finished = true; if (signal) signal.removeEventListener('abort', onAbort); };
@@ -5786,7 +5797,7 @@
             const r = H('netRead', id);
             if (r[0].length) c.enqueue(bytesOfBin(r[0]));
             if (r[1] === 1) { stop(); c.close(); resolve(); return; }
-            if (r[1] === 2) { stop(); if (r[2]) H('log', 'error', r[2]); c.error(new TypeError('network error')); resolve(); return; }
+            if (r[1] === 2) { stop(); if (r[2]) H('log', 'error', r[2] + where); c.error(new TypeError('network error')); resolve(); return; }
             if (r[0].length) { resolve(); return; }
             addTimer(poll, NET_POLL_MS, [], false);
           };
@@ -5811,7 +5822,7 @@
       const onAbort = () => { if (!done) { done = true; H('netAbort', id); reject(signal.reason); } };
       signal.addEventListener('abort', onAbort);
       const fail = (msg) => {
-        if (msg) H('log', 'error', msg);
+        if (msg) H('log', 'error', msg + netWhere(req.url));
         reject(new TypeError('Failed to fetch'));
       };
       // The promise resolves at the response's headers, as in Chrome; the
@@ -5840,7 +5851,7 @@
           resolve(new Response(r[4], init));
           return;
         }
-        resolve(new Response(netBodyStream(id, signal), init));
+        resolve(new Response(netBodyStream(id, signal, netWhere(req.url)), init));
       });
     });
   }
@@ -5918,7 +5929,7 @@
         const r = H('netTake', id);
         this.__id = null;
         if (!r || r[0] === 0) {
-          if (r && r[1]) H('log', 'error', r[1]);
+          if (r && r[1]) H('log', 'error', r[1] + netWhere(this.__req.url));
           this.__finish(null, 'error');
           return;
         }
@@ -5938,7 +5949,7 @@
       const h = H('netHead', id);
       if (!h || h[0] === 0) {
         this.__id = null;
-        if (h && h[1]) H('log', 'error', h[1]);
+        if (h && h[1]) H('log', 'error', h[1] + netWhere(this.__req.url));
         this.__finish(null, 'error');
         return;
       }
@@ -5964,7 +5975,7 @@
         }
         if (r[1] === 2) {
           this.__id = null;
-          if (r[2]) H('log', 'error', r[2]);
+          if (r[2]) H('log', 'error', r[2] + netWhere(this.__req.url));
           this.__finish(null, 'error');
           return;
         }
@@ -8113,7 +8124,41 @@
   let platformGlobals = [];
   let nativeToString = null; // set when the prelude ends
   const blankWindows = new WeakMap();
-  const blankFrame = (el) => !aHas(el, 'srcdoc') && /^(about:blank)?$/i.test((aGet(el, 'src') || '').trim());
+  // Blank frames a navigation has since loaded a page into (a form that
+  // targets them by name).
+  const navigatedFrames = new WeakSet();
+  const blankFrame = (el) => !navigatedFrames.has(el) && !aHas(el, 'srcdoc') && /^(about:blank)?$/i.test((aGet(el, 'src') || '').trim());
+  // A frame's window stays the same object when it navigates (HTML §7.2.3:
+  // one WindowProxy per browsing context): a window handed out while the
+  // frame was blank now posts to the page loaded in it and is the
+  // `source` of that page's messages. Google's account menu keeps its
+  // frame's `contentWindow` from before it posts a form into the frame.
+  function carriedWindow(el) {
+    const w = blankWindows.get(el);
+    if (!w || blankFrame(el)) return null;
+    if (!w.__carried) {
+      const remote = remoteWindow('frame', nid(el));
+      for (const [k, v] of [['postMessage', (...a) => remote.postMessage(...a)], ['__carried', true]]) {
+        Object.defineProperty(w, k, { value: v, writable: true, configurable: true, enumerable: k !== '__carried' });
+      }
+    }
+    return w;
+  }
+  // The window for messages from frame `id`'s page.
+  function frameSource(id) {
+    const el = wrap(id);
+    return (el && el.isConnected && carriedWindow(el)) || remoteWindow('frame', id);
+  }
+  // A form submission's target frame (the submitter's `formtarget`, the
+  // form's `target`, `<base target>`), as the embedder resolves it: an
+  // `<iframe name>` in this document.
+  function noteFormTarget(form, submitter) {
+    const base = document.querySelector('base[target]');
+    const name = ((submitter && aGet(submitter, 'formtarget')) ?? aGet(form, 'target') ?? (base && aGet(base, 'target')) ?? '').trim();
+    if (!name || name.startsWith('_')) return;
+    const el = [...document.getElementsByTagName('iframe')].find((f) => aGet(f, 'name') === name);
+    if (el) navigatedFrames.add(el);
+  }
   function blankWindow(el) {
     let w = blankWindows.get(el);
     if (w) return w;
@@ -8159,7 +8204,7 @@
       blankWindows.delete(el); // a frame put back in gets a new window
       return null;
     }
-    return (blankFrame(el) && blankWindow(el)) || remoteWindow('frame', nid(el));
+    return (blankFrame(el) && blankWindow(el)) || carriedWindow(el) || remoteWindow('frame', nid(el));
   }
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentWindow', { get() { return frameWindow(this); }, configurable: true });
   Object.defineProperty(g.HTMLIFrameElement.prototype, 'contentDocument', {
@@ -11851,7 +11896,11 @@
     MediaQueryList, MediaQueryListEvent,
     Animation, AnimationEffect, AnimationPlaybackEvent, AnimationTimeline, CSSAnimation, CSSTransition, DocumentTimeline, KeyframeEffect,
     CSS: {
-      supports: () => true,
+      supports: { supports(conditionText) {
+        const n = arguments.length;
+        if (n === 0) throw new TypeError("Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present.");
+        return n === 1 ? !!H('cssSupportsText', String(conditionText)) : !!H('cssSupportsDecl', String(conditionText), String(arguments[1]));
+      } }.supports,
       escape: (s) => String(s).replace(/([^\w-])/g, '\\$1').replace(/^(\d)/, '\\3$1 '),
     },
   };
@@ -12507,7 +12556,7 @@
       let m;
       try { m = decodeMessage(json); } catch (e) { return; }
       if (workerClosed) return;
-      const source = kind === 'owner' ? null : kind === 'parent' ? parentWindow : remoteWindow(kind, id);
+      const source = kind === 'owner' ? null : kind === 'parent' ? parentWindow : kind === 'frame' ? frameSource(id) : remoteWindow(kind, id);
       ET.dispatchEvent.call(g, new MessageEvent('message', { data: m.data, origin, source, ports: m.ports }));
     },
     // From a worker this context started.

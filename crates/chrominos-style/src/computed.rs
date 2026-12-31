@@ -639,6 +639,132 @@ pub enum TransformOp {
     Rotate(f32),
     /// Radians.
     Skew(f32, f32),
+    /// x, y and a z in px.
+    Translate3d(LengthPercentage, LengthPercentage, f32),
+    Scale3d(f32, f32, f32),
+    /// About the axis (x, y, z), radians.
+    Rotate3d(f32, f32, f32, f32),
+    /// The distance in px; infinite for `none`.
+    Perspective(f32),
+    /// Column-major, as `matrix3d()` writes it.
+    Matrix3d([f32; 16]),
+}
+
+/// A 4×4 transform matrix, column-major as `matrix3d()` lists it: entry
+/// `c * 4 + r` is row `r` of column `c`, so a 2-D `matrix(a, b, c, d, e,
+/// f)` is `[a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]`.
+pub type Matrix4 = [f32; 16];
+
+/// The identity [`Matrix4`].
+pub const IDENTITY4: Matrix4 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+/// `a · b`: `b` applied first.
+#[must_use]
+pub fn mat4_mul(a: &Matrix4, b: &Matrix4) -> Matrix4 {
+    std::array::from_fn(|i| {
+        let (c, r) = (i / 4, i % 4);
+        (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum()
+    })
+}
+
+/// Whether a [`Matrix4`] is a 2-D affine matrix (CSS Transforms 2 §5.1:
+/// what `matrix()` can write).
+#[must_use]
+pub fn mat4_is_2d(m: &Matrix4) -> bool {
+    [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&i| m[i] == 0.0) && m[10] == 1.0 && m[15] == 1.0
+}
+
+impl TransformOp {
+    /// The function's matrix for a reference box of `w` × `h` px (CSS
+    /// Transforms 2 §12: the mathematical descriptions).
+    #[must_use]
+    pub fn matrix(&self, w: f32, h: f32) -> Matrix4 {
+        let affine = |a: f32, b: f32, c: f32, d: f32, e: f32, f: f32| [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0];
+        // Exact at multiples of 90°, as Chrome's are, so `rotateY(180deg)`
+        // has no stray 1e-8 terms.
+        let sin_cos = |a: f32| {
+            let quarter = a / std::f32::consts::FRAC_PI_2;
+            if (quarter - quarter.round()).abs() < 1e-6 {
+                match (quarter.round() as i64).rem_euclid(4) {
+                    0 => (0.0, 1.0),
+                    1 => (1.0, 0.0),
+                    2 => (0.0, -1.0),
+                    _ => (-1.0, 0.0),
+                }
+            } else {
+                a.sin_cos()
+            }
+        };
+        match *self {
+            Self::Matrix([a, b, c, d, e, f]) => affine(a, b, c, d, e, f),
+            Self::Translate(x, y) => affine(1.0, 0.0, 0.0, 1.0, x.resolve(w), y.resolve(h)),
+            Self::Scale(x, y) => affine(x, 0.0, 0.0, y, 0.0, 0.0),
+            Self::Rotate(a) => {
+                let (sin, cos) = sin_cos(a);
+                affine(cos, sin, -sin, cos, 0.0, 0.0)
+            }
+            Self::Skew(x, y) => affine(1.0, y.tan(), x.tan(), 1.0, 0.0, 0.0),
+            Self::Translate3d(x, y, z) => {
+                let mut m = IDENTITY4;
+                m[12] = x.resolve(w);
+                m[13] = y.resolve(h);
+                m[14] = z;
+                m
+            }
+            Self::Scale3d(x, y, z) => {
+                let mut m = IDENTITY4;
+                m[0] = x;
+                m[5] = y;
+                m[10] = z;
+                m
+            }
+            Self::Rotate3d(x, y, z, a) => {
+                let len = (x * x + y * y + z * z).sqrt();
+                if len == 0.0 || !len.is_finite() {
+                    return IDENTITY4;
+                }
+                let (x, y, z) = (x / len, y / len, z / len);
+                // sin(a/2)·cos(a/2) and sin²(a/2), from a's own sine and cosine.
+                let (sin, cos) = sin_cos(a);
+                let sc = sin / 2.0;
+                let sq = (1.0 - cos) / 2.0;
+                [
+                    1.0 - 2.0 * (y * y + z * z) * sq,
+                    2.0 * (x * y * sq + z * sc),
+                    2.0 * (x * z * sq - y * sc),
+                    0.0,
+                    2.0 * (x * y * sq - z * sc),
+                    1.0 - 2.0 * (x * x + z * z) * sq,
+                    2.0 * (y * z * sq + x * sc),
+                    0.0,
+                    2.0 * (x * z * sq + y * sc),
+                    2.0 * (y * z * sq - x * sc),
+                    1.0 - 2.0 * (x * x + y * y) * sq,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                ]
+            }
+            Self::Perspective(d) => {
+                let mut m = IDENTITY4;
+                if d.is_finite() {
+                    // A distance under 1px is 1px (Transforms 2 §12).
+                    m[11] = -1.0 / d.max(1.0);
+                }
+                m
+            }
+            Self::Matrix3d(m) => m,
+        }
+    }
+}
+
+/// The matrix of a transform list, first function outermost (CSS
+/// Transforms 1 §6), percentages of a `w` × `h` reference box.
+#[must_use]
+pub fn transform_matrix4(ops: &[TransformOp], w: f32, h: f32) -> Matrix4 {
+    ops.iter().fold(IDENTITY4, |m, op| mat4_mul(&m, &op.matrix(w, h)))
 }
 
 /// An element's custom properties: its parent's map itself when it
@@ -647,18 +773,41 @@ pub enum TransformOp {
 /// value by value the same way (a restyled element's unchanged values are
 /// still its parent's).
 #[derive(Clone, Debug, Default)]
-pub struct CustomProperties(Arc<HashMap<u32, chrominos_css::custom::CustomValue>>);
+pub struct CustomProperties(Arc<CustomMap>);
+
+/// Custom property values by interned id.
+pub type CustomMap = HashMap<u32, chrominos_css::custom::CustomValue, std::hash::BuildHasherDefault<IdHasher>>;
+
+/// Custom property ids are small interned integers: one multiply mixes
+/// them well enough. SipHash cost more than the lookups it served when
+/// an element copies the hundreds of properties a site sets on the root.
+#[derive(Default)]
+pub struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ u64::from(v)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
 
 impl CustomProperties {
     /// A map of an element that declares custom properties.
     #[must_use]
-    pub fn new(map: HashMap<u32, chrominos_css::custom::CustomValue>) -> Self {
+    pub fn new(map: CustomMap) -> Self {
         Self(Arc::new(map))
     }
 }
 
 impl std::ops::Deref for CustomProperties {
-    type Target = HashMap<u32, chrominos_css::custom::CustomValue>;
+    type Target = CustomMap;
     fn deref(&self) -> &Self::Target {
         &self.0
     }

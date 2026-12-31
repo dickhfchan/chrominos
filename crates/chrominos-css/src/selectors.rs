@@ -731,16 +731,20 @@ impl ContextFeatures {
         if !own && !nested && Self::reads_place(simple) {
             self.place_read(simple, true);
         }
+        // An id, class or attribute tested on the styled element itself
+        // (the subject, or the subject of a selector in one of its lists,
+        // as in `[style]:not([style*=x])`) is in its own print; only
+        // other elements' are context.
         for s in simple {
             match s {
                 SimpleSelector::Universal | SimpleSelector::Type(_) => {}
-                SimpleSelector::Id(id) if !subject => {
+                SimpleSelector::Id(id) if !own => {
                     self.ids.insert(id.clone());
                 }
-                SimpleSelector::Class(c) if !subject => {
+                SimpleSelector::Class(c) if !own => {
                     self.classes.insert(c.clone());
                 }
-                SimpleSelector::Attribute { name, .. } if !subject => {
+                SimpleSelector::Attribute { name, .. } if !own => {
                     self.attrs.insert(name.to_ascii_lowercase());
                 }
                 SimpleSelector::Id(_) | SimpleSelector::Class(_) | SimpleSelector::Attribute { .. } => {}

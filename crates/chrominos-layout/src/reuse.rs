@@ -159,19 +159,33 @@ impl LayoutCache {
         c.pass += 1;
         c.depth = 0;
         (c.reused, c.laid_out) = (0, 0);
-        // Prints follow the DOM tree; boxes follow the flat tree.
-        c.active = !doc.has_shadow_trees();
-        if !c.active {
-            return;
-        }
+        c.active = true;
         let ptr = |s: Option<&Arc<ComputedStyle>>| s.map_or(0, |s| Arc::as_ptr(s) as usize).to_le_bytes();
-        let order: Vec<NodeId> = doc.descendants(doc.root()).collect();
+        // Prints follow the tree boxes are built from: the flat tree
+        // (CSS Scoping 1 §2.2) when there are shadow trees, so that a
+        // host's print covers its shadow tree and a slot's its assigned
+        // nodes. Each node with the parent its print goes into.
+        let order: Vec<(NodeId, Option<NodeId>)> = if doc.has_shadow_trees() {
+            let mut seen = vec![false; doc.len()];
+            let mut out = Vec::with_capacity(doc.len());
+            let mut stack = vec![(doc.root(), None)];
+            while let Some((n, parent)) = stack.pop() {
+                if std::mem::replace(&mut seen[n.index()], true) {
+                    continue;
+                }
+                out.push((n, parent));
+                stack.extend(doc.flat_children(n).into_iter().rev().map(|k| (k, Some(n))));
+            }
+            out
+        } else {
+            doc.descendants(doc.root()).map(|n| (n, doc.node(n).parent())).collect()
+        };
         let mut acc: Vec<(u64, u32)> = vec![(SEED, 1); doc.len()];
         c.prints.clear();
         c.prints.resize(doc.len(), (0, 0));
-        // Backwards through the tree order: every node after all of its
+        // Backwards through that order: every node after all of its
         // descendants.
-        for &n in order.iter().rev() {
+        for &(n, parent) in order.iter().rev() {
             let (mut h, size) = acc[n.index()];
             h = fnv(h, &n.index().to_le_bytes());
             match &doc.node(n).data {
@@ -194,7 +208,7 @@ impl LayoutCache {
                 _ => {}
             }
             c.prints[n.index()] = (h, size);
-            if let Some(p) = doc.node(n).parent() {
+            if let Some(p) = parent {
                 let a = &mut acc[p.index()];
                 *a = (fnv(a.0, &h.to_le_bytes()), a.1.saturating_add(size));
             }

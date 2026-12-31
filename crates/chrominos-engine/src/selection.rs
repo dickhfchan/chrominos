@@ -71,6 +71,66 @@ pub(crate) fn caret_at_point(
     Some((node, data.chars().take(chars).map(char::len_utf16).sum()))
 }
 
+
+/// How far from where layout put them the boxes around `node` are drawn
+/// (those of the nearest element at or above it that has a box), and
+/// whether they are in a `position: fixed` subtree, whose shift is then
+/// from the viewport's origin: the scroll offsets of the scroll
+/// containers around them and the sticky boxes they are in, as element
+/// boxes are placed for script and painting. `view` is the viewport in
+/// document coordinates.
+pub(crate) fn drawn_shift(
+    root: &chrominos_layout::BoxFragment,
+    doc: &chrominos_dom::Document,
+    node: chrominos_dom::NodeId,
+    view: chrominos_gfx::RectF,
+    offsets: &std::collections::HashMap<chrominos_dom::NodeId, (f32, f32)>,
+) -> ((f32, f32), bool) {
+    use chrominos_layout::{BoxFragment, Fragment};
+    use chrominos_style::Position;
+    // Ancestors, nearest first.
+    let mut above = Vec::new();
+    let mut at = Some(node);
+    while let Some(a) = at {
+        above.push(a);
+        at = doc.node(a).parent();
+    }
+    struct Walk<'a> {
+        above: &'a [chrominos_dom::NodeId],
+        offsets: &'a std::collections::HashMap<chrominos_dom::NodeId, (f32, f32)>,
+        best: Option<(usize, (f32, f32), bool)>,
+    }
+    fn walk<'f>(w: &mut Walk<'_>, f: &'f BoxFragment, shift: (f32, f32), fixed: bool, view: chrominos_gfx::RectF, scroller: Option<(&'f BoxFragment, (f32, f32))>) {
+        let (shift, fixed, scroller) = if f.style.position == Position::Fixed { ((0.0, 0.0), true, None) } else { (shift, fixed, scroller) };
+        if let Some(n) = f.node
+            && let Some(rank) = w.above.iter().position(|&a| a == n)
+            && w.best.is_none_or(|b| rank < b.0)
+        {
+            w.best = Some((rank, shift, fixed));
+            if rank == 0 {
+                return;
+            }
+        }
+        let own = f.node.and_then(|n| w.offsets.get(&n)).copied().unwrap_or((0.0, 0.0));
+        let inner = if f.style.clips_overflow() { (shift.0 - own.0, shift.1 - own.1) } else { shift };
+        let scroller = if f.style.is_scroll_container() { Some((f, own)) } else { scroller };
+        for c in &f.children {
+            if let Fragment::Box(b) = c {
+                let at = if b.style.position == Position::Sticky {
+                    let (dx, dy) = chrominos_paint::sticky_offset(b, f, scroller, view);
+                    (inner.0 + dx, inner.1 + dy)
+                } else {
+                    inner
+                };
+                walk(w, b, at, fixed, view, scroller);
+            }
+        }
+    }
+    let mut w = Walk { above: &above, offsets, best: None };
+    walk(&mut w, root, (0.0, 0.0), false, view, None);
+    w.best.map_or(((0.0, 0.0), false), |(_, s, f)| (s, f))
+}
+
 /// Where a caret at `offset` in `node` is drawn, as Chrome draws it in
 /// editable content: `(x, top, bottom, colour)` in document coordinates.
 /// In a text node `offset` counts UTF-16 code units; in an element it is

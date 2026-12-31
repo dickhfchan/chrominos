@@ -241,9 +241,13 @@ impl<'a> RuleParser<'a> {
                                 RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
                             Some(CssRule::Media { query: MediaQueryList::parse(prelude), rules: inner.rule_list(false) })
                         }
+                        // `@supports` (CSS Conditional 3 §6): the rules
+                        // apply only when the condition holds, decided
+                        // once here since it depends on nothing else.
                         "supports" => {
-                            // Optimistically assume support; we parse
-                            // unsupported values out anyway.
+                            if !crate::supports::condition_holds(prelude) {
+                                return None;
+                            }
                             let mut inner =
                                 RuleParser { t: body, pos: 0, layer: self.layer.clone(), containers: Arc::clone(&self.containers) };
                             Some(CssRule::Media { query: MediaQueryList::all(), rules: inner.rule_list(false) })

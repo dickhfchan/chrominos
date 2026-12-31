@@ -50,7 +50,7 @@ use chrominos_dom::NodeId;
 use chrominos_gfx::{Bitmap, Color, DisplayItem, DisplayList, PositionedGlyph, RRect, RectF, StickyConstraint};
 use chrominos_layout::{BoxFragment, BoxKind, Fragment, LayoutResult, MarkerFragment, MarkerShape, TextFragment};
 use chrominos_style::BgBox;
-use chrominos_style::{Position, TransformOp};
+use chrominos_style::Position;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -315,34 +315,47 @@ fn table_grid_box(f: &BoxFragment) -> Option<chrominos_layout::Rect> {
 /// The affine matrix `[a, b, c, d, e, f]` of a box's `transform` in
 /// document coordinates, around its `transform-origin` (CSS Transforms 1
 /// §6: `T(origin) · F1 · … · Fn · T(−origin)`).
+///
+/// 3-D functions are composed in 4×4 and the result flattened onto the
+/// page (Transforms 2 §6: a box without `transform-style: preserve-3d`
+/// draws into its parent's plane): z is dropped, and a perspective
+/// divide is taken as the affine map that sends the border box's top-left,
+/// top-right and bottom-left corners where the full matrix sends them.
 #[must_use]
 pub fn transform_matrix(f: &BoxFragment) -> [f32; 6] {
+    use chrominos_style::{IDENTITY4, mat4_mul, transform_matrix4};
     let s = &f.style;
     let bb = f.border_box;
     let (w, h) = (bb.width, bb.height);
-    let mul = |a: [f32; 6], b: [f32; 6]| {
-        [
-            a[0] * b[0] + a[2] * b[1],
-            a[1] * b[0] + a[3] * b[1],
-            a[0] * b[2] + a[2] * b[3],
-            a[1] * b[2] + a[3] * b[3],
-            a[0] * b[4] + a[2] * b[5] + a[4],
-            a[1] * b[4] + a[3] * b[5] + a[5],
-        ]
-    };
     let (ox, oy) = (bb.x + s.transform_origin.0.resolve(w), bb.y + s.transform_origin.1.resolve(h));
-    let mut m = [1.0, 0.0, 0.0, 1.0, ox, oy];
-    for op in s.transform.iter() {
-        let f = match *op {
-            TransformOp::Matrix(m) => m,
-            TransformOp::Translate(x, y) => [1.0, 0.0, 0.0, 1.0, x.resolve(w), y.resolve(h)],
-            TransformOp::Scale(x, y) => [x, 0.0, 0.0, y, 0.0, 0.0],
-            TransformOp::Rotate(a) => [a.cos(), a.sin(), -a.sin(), a.cos(), 0.0, 0.0],
-            TransformOp::Skew(x, y) => [1.0, y.tan(), x.tan(), 1.0, 0.0, 0.0],
-        };
-        m = mul(m, f);
+    let shift = |x: f32, y: f32| {
+        let mut m = IDENTITY4;
+        m[12] = x;
+        m[13] = y;
+        m
+    };
+    let m = mat4_mul(&mat4_mul(&shift(ox, oy), &transform_matrix4(&s.transform, w, h)), &shift(-ox, -oy));
+    flatten(&m, bb.x, bb.y, w, h)
+}
+
+/// An affine approximation of `m` around the box at (`x`, `y`), `w` × `h`:
+/// exact when `m` has no perspective.
+fn flatten(m: &chrominos_style::Matrix4, x: f32, y: f32, w: f32, h: f32) -> [f32; 6] {
+    if m[3] == 0.0 && m[7] == 0.0 && m[15] == 1.0 {
+        return [m[0], m[1], m[4], m[5], m[12], m[13]];
     }
-    mul(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy])
+    let project = |px: f32, py: f32| {
+        let pw = m[3] * px + m[7] * py + m[15];
+        let pw = if pw.abs() < 1e-6 { 1e-6_f32.copysign(pw) } else { pw };
+        ((m[0] * px + m[4] * py + m[12]) / pw, (m[1] * px + m[5] * py + m[13]) / pw)
+    };
+    let (w, h) = (w.max(1.0), h.max(1.0));
+    let p0 = project(x, y);
+    let px = project(x + w, y);
+    let py = project(x, y + h);
+    let (a, b) = ((px.0 - p0.0) / w, (px.1 - p0.1) / w);
+    let (c, d) = ((py.0 - p0.0) / h, (py.1 - p0.1) / h);
+    [a, b, c, d, p0.0 - a * x - c * y, p0.1 - b * x - d * y]
 }
 
 /// The content box of a fragment (percentage padding approximated as 0;

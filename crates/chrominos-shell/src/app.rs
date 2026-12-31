@@ -1047,7 +1047,7 @@ impl App {
         // Web pages cannot open the browser's own pages, as Chrome refuses
         // them chrome:// ("Not allowed to load local resource").
         let target = match &action {
-            PageAction::Navigate(url) | PageAction::Post { url, .. } => Some(url.scheme() == "chrominos"),
+            PageAction::Navigate(url) | PageAction::Post { url, .. } | PageAction::OpenTab(url) => Some(url.scheme() == "chrominos"),
             _ => None,
         };
         if target == Some(true) && self.browser.active_tab().url().is_none_or(|u| u.scheme() != "chrominos") {
@@ -1070,6 +1070,9 @@ impl App {
                 self.print();
                 return true;
             }
+            PageAction::OpenTab(url) => self.browser.new_tab(url),
+            // Unwrapped by the top page; should one arrive, it is the tab's.
+            PageAction::Leave { action, .. } => return self.page_action(*action),
             PageAction::Ignored | PageAction::Repaint => return false,
         };
         self.start(req);

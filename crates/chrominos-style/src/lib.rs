@@ -35,6 +35,7 @@ pub use cascade::{
 pub use computed::{
     Appearance, BgBox, BgSize, CalcExpr, ComputedGradient, ComputedImage, ComputedStyle, ContentAlignment, FlexDirection, FlexWrap,
     GradientShape, GridTrackList, GridTrackSize, ImageLayers, ItemAlignment, LengthPercentage, LengthPercentageAuto, LineHeight,
-    LinearDirection, Overflow, OverflowWrap, Position, RadialExtent, TransformOp, VerticalAlign,
+    LinearDirection, Matrix4, Overflow, OverflowWrap, Position, RadialExtent, TransformOp, VerticalAlign, IDENTITY4, mat4_is_2d, mat4_mul,
+    transform_matrix4,
 };
 pub use dom_adapter::{DomElement, SiblingIndices};

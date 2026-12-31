@@ -438,6 +438,19 @@ fn interpolate_transform(a: Arc<[TransformOp]>, b: Arc<[TransformOp]>, k: f32) -
         TransformOp::Scale(..) => TransformOp::Scale(1.0, 1.0),
         TransformOp::Rotate(_) => TransformOp::Rotate(0.0),
         TransformOp::Skew(..) => TransformOp::Skew(0.0, 0.0),
+        TransformOp::Translate3d(..) => TransformOp::Translate3d(LengthPercentage::Px(0.0), LengthPercentage::Px(0.0), 0.0),
+        TransformOp::Scale3d(..) => TransformOp::Scale3d(1.0, 1.0, 1.0),
+        TransformOp::Rotate3d(x, y, z, _) => TransformOp::Rotate3d(*x, *y, *z, 0.0),
+        TransformOp::Perspective(_) => TransformOp::Perspective(f32::INFINITY),
+        TransformOp::Matrix3d(_) => TransformOp::Matrix3d(chrominos_style::IDENTITY4),
+    };
+    // A 2-D function and its 3-D form interpolate as the 3-D one
+    // (Transforms 2 §16: the common primitive).
+    let lift = |op: &TransformOp| match *op {
+        TransformOp::Translate(x, y) => TransformOp::Translate3d(x, y, 0.0),
+        TransformOp::Scale(x, y) => TransformOp::Scale3d(x, y, 1.0),
+        TransformOp::Rotate(a) => TransformOp::Rotate3d(0.0, 0.0, 1.0, a),
+        other => other,
     };
     let (mut a, mut b) = (a.to_vec(), b.to_vec());
     if a.len() < b.len() {
@@ -450,8 +463,42 @@ fn interpolate_transform(a: Arc<[TransformOp]>, b: Arc<[TransformOp]>, k: f32) -
         .then(|| {
             a.iter()
                 .zip(&b)
-                .map(|pair| match pair {
+                .map(|(p, q)| {
+                    let three = |o: &TransformOp| matches!(o, TransformOp::Translate3d(..) | TransformOp::Scale3d(..) | TransformOp::Rotate3d(..));
+                    if three(p) != three(q) { (lift(p), lift(q)) } else { (*p, *q) }
+                })
+                .map(|pair| match (&pair.0, &pair.1) {
                     (TransformOp::Rotate(x), TransformOp::Rotate(y)) => Some(TransformOp::Rotate(l(*x, *y))),
+                    (TransformOp::Translate3d(x1, y1, z1), TransformOp::Translate3d(x2, y2, z2)) => {
+                        Some(TransformOp::Translate3d(lerp_lp(x1, x2, k)?, lerp_lp(y1, y2, k)?, l(*z1, *z2)))
+                    }
+                    (TransformOp::Scale3d(x1, y1, z1), TransformOp::Scale3d(x2, y2, z2)) => {
+                        Some(TransformOp::Scale3d(l(*x1, *x2), l(*y1, *y2), l(*z1, *z2)))
+                    }
+                    // About one axis: the angle; otherwise the nearer one.
+                    (TransformOp::Rotate3d(x1, y1, z1, a1), TransformOp::Rotate3d(x2, y2, z2, a2)) => {
+                        let unit = |x: f32, y: f32, z: f32| {
+                            let n = (x * x + y * y + z * z).sqrt();
+                            (n > 0.0).then(|| (x / n, y / n, z / n))
+                        };
+                        let (u, v) = (unit(*x1, *y1, *z1), unit(*x2, *y2, *z2));
+                        let same = match (u, v) {
+                            (Some(u), Some(v)) => (u.0 - v.0).abs() < 1e-4 && (u.1 - v.1).abs() < 1e-4 && (u.2 - v.2).abs() < 1e-4,
+                            _ => true,
+                        };
+                        same.then(|| {
+                            let (x, y, z) = u.or(v).unwrap_or((0.0, 0.0, 1.0));
+                            TransformOp::Rotate3d(x, y, z, l(*a1, *a2))
+                        })
+                    }
+                    // Perspective interpolates as its −1/d entry.
+                    (TransformOp::Perspective(d1), TransformOp::Perspective(d2)) => {
+                        let inv = l(1.0 / d1.max(1.0), 1.0 / d2.max(1.0));
+                        Some(TransformOp::Perspective(if inv <= 0.0 { f32::INFINITY } else { 1.0 / inv }))
+                    }
+                    (TransformOp::Matrix3d(m1), TransformOp::Matrix3d(m2)) => {
+                        Some(TransformOp::Matrix3d(std::array::from_fn(|i| l(m1[i], m2[i]))))
+                    }
                     (TransformOp::Scale(x1, y1), TransformOp::Scale(x2, y2)) => Some(TransformOp::Scale(l(*x1, *x2), l(*y1, *y2))),
                     (TransformOp::Skew(x1, y1), TransformOp::Skew(x2, y2)) => Some(TransformOp::Skew(l(*x1, *x2), l(*y1, *y2))),
                     (TransformOp::Translate(x1, y1), TransformOp::Translate(x2, y2)) => {

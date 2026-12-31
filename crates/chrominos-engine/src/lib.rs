@@ -120,6 +120,12 @@ pub struct Timings {
     pub paint: Duration,
 }
 
+/// `CHROMINOS_LAYOUT_LOG=1`: report slow renders.
+fn render_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CHROMINOS_LAYOUT_LOG").is_some_and(|v| v != "0"))
+}
+
 /// What pagination needs of a layout ([`PrintLayout`]).
 #[derive(Default)]
 struct PrintSpans {
@@ -693,6 +699,7 @@ impl Page {
     }
 
     fn update_rendering_once(&mut self) {
+        let started = Instant::now();
         // Videos: players for new sources, and their boxes' sizes.
         self.sync_media();
         self.styled_focus = self.document.interaction.focus;
@@ -781,6 +788,20 @@ impl Page {
         self.animations.sync(&self.document, &self.styles, self.layout.root.as_ref(), &self.stylesheets, &MediaEnvironment { width: w, height: h, print: self.printing }, now);
         self.animations.apply(self.layout.root.as_mut(), &self.styles, now);
         self.repaint();
+        // `CHROMINOS_LAYOUT_LOG=1`: slow renders, by step (TESTING.md).
+        let took = started.elapsed();
+        if took.as_millis() >= 8 && render_log() {
+            let t = &self.timings;
+            eprintln!(
+                "[render] {} ms: style {} ms, layout {} ms, paint {} ms, other {} ms; {} nodes",
+                took.as_millis(),
+                t.style.as_millis(),
+                t.layout.as_millis(),
+                t.paint.as_millis(),
+                took.saturating_sub(t.style + t.layout + t.paint).as_millis(),
+                self.document.len()
+            );
+        }
     }
 
     /// Advances the CSS animations to now, if a frame of theirs is due.
@@ -833,6 +854,9 @@ impl Page {
         }
         self.paint_devtools_highlight();
         self.timings.paint = t.elapsed();
+        if self.timings.paint.as_millis() >= 8 && render_log() {
+            eprintln!("[repaint] {} ms; {} display items", self.timings.paint.as_millis(), self.display_list.items.len());
+        }
     }
 
     /// Scrolls the innermost scroll container under document position
@@ -1293,14 +1317,15 @@ impl Page {
     /// against the document URL.
     #[must_use]
     pub fn link_at(&self, x: f32, y: f32) -> Option<Url> {
-        self.link_target_at(x, y).map(|(u, _)| u)
+        self.link_target_at(x, y).map(|(u, ..)| u)
     }
 
     /// The link at `(x, y)` and, when it is to be downloaded (a `download`
     /// attribute on a link to the document's own origin, a `data:` or a
     /// `blob:` URL, as Chrome allows; HTML §4.6.5), the name the attribute
-    /// gives it (`None` when empty).
-    pub(crate) fn link_target_at(&self, x: f32, y: f32) -> Option<(Url, Option<Option<String>>)> {
+    /// gives it (`None` when empty), and its target (`target`, else
+    /// `<base target>`).
+    pub(crate) fn link_target_at(&self, x: f32, y: f32) -> Option<(Url, Option<Option<String>>, Option<String>)> {
         let root = self.layout.root.as_ref()?;
         let mut node: Option<NodeId> = hit_test(root, x, y, self.viewport_scroll, self.view_size(), &self.scroll_offsets);
         while let Some(n) = node {
@@ -1310,7 +1335,8 @@ impl Page {
             {
                 let url = resolve(doc_base(&self.document, self.url.as_ref()).as_ref(), href)?;
                 let download = el.attr("download").filter(|_| download_allowed(self.url.as_ref(), &url)).map(|n| Some(n.trim().to_owned()).filter(|n| !n.is_empty()));
-                return Some((url, download));
+                let target = el.attr("target").map(str::to_owned).or_else(|| self.base_target());
+                return Some((url, download, target));
             }
             node = self.document.node(n).parent();
         }
@@ -2712,6 +2738,19 @@ mod tests {
     /// layout a pass from nothing gives, whatever changed in between.
     #[test]
     fn layouts_with_reuse_match_layouts_from_nothing() {
+        reuse_matches_fresh(false);
+    }
+
+    /// NFR-PERF-16 in a document with shadow trees: its subtrees are kept
+    /// too (by the flat tree), and the layout is the one from nothing.
+    /// claude.ai has shadow trees, and every layout its scripts forced was
+    /// made from nothing.
+    #[test]
+    fn layouts_with_shadow_trees_are_kept_and_match_layouts_from_nothing() {
+        reuse_matches_fresh(true);
+    }
+
+    fn reuse_matches_fresh(shadow: bool) {
         use chrominos_dom::NodeData;
         let mut html = String::from(
             "<!doctype html><style>
@@ -2734,6 +2773,32 @@ mod tests {
             ));
         }
         let mut page = page(&html);
+        if shadow {
+            // Every third section of the body hosts a shadow tree whose
+            // slots show the section's children, one of them by name.
+            let doc = &mut page.document;
+            let body = doc.body().unwrap();
+            let hosts: Vec<NodeId> = doc.children(body).filter(|&n| doc.node(n).as_element().is_some()).step_by(3).collect();
+            for (k, host) in hosts.into_iter().enumerate() {
+                if let Some(first) = doc.children(host).find(|&n| doc.node(n).as_element().is_some())
+                    && let NodeData::Element(e) = doc.data_mut(first)
+                {
+                    e.set_attr("slot", "top");
+                }
+                let root = doc.attach_shadow(host, "open");
+                let wrap = doc.create_element("div", vec![chrominos_dom::Attribute::new("class", "pad")]);
+                doc.append_child(root, wrap);
+                doc.append_text(wrap, &format!("shadow {k} "));
+                let top = doc.create_element("slot", vec![chrominos_dom::Attribute::new("name", "top")]);
+                doc.append_child(wrap, top);
+                let rest = doc.create_element("slot", Vec::new());
+                doc.append_child(wrap, rest);
+                let tail = doc.create_element("p", Vec::new());
+                doc.append_text(tail, "the end of the shadow tree");
+                doc.append_child(root, tail);
+            }
+            page.update_rendering();
+        }
         let classes = [
             "w", "n", "pad", "m", "neg", "fl", "fr", "cl", "rel", "abs", "fix", "flex", "grow", "ib", "hid", "ov", "big", "cols", "tall",
             "grid", "ctr", "q",
@@ -2747,7 +2812,11 @@ mod tests {
         for step in 0..260 {
             let doc = &mut page.document;
             let body = doc.body().unwrap();
-            let elements: Vec<NodeId> = doc.descendants(body).filter(|&n| n != body && doc.node(n).as_element().is_some()).collect();
+            let elements: Vec<NodeId> = doc
+                .shadow_including_descendants(body)
+                .into_iter()
+                .filter(|&n| n != body && doc.node(n).as_element().is_some_and(|e| e.local_name != chrominos_dom::SHADOW_ROOT && e.local_name != "slot"))
+                .collect();
             let n = elements[rnd(elements.len())];
             let what = rnd(10);
             match what {
@@ -3873,6 +3942,41 @@ mod tests {
     }
 
     #[test]
+    fn links_go_where_their_target_says() {
+        // HTML §7.3.1.7: in a frame, `_top` and `_parent` load the page
+        // above (here the tab), `_blank` a new tab; a page's link naming
+        // its frame loads there. Google's account menu signs out through a
+        // `_top` link, which loaded Gmail inside the menu's frame.
+        let enc =
+            |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
+        let inner = enc(
+            "<body style='margin:0'><a style='display:block;height:30px' target=_top href='https://x.test/top'>t</a>\
+             <a style='display:block;height:30px' target=_parent href='https://x.test/parent'>p</a>\
+             <a style='display:block;height:30px' target=_blank href='https://x.test/blank'>b</a>\
+             <script>parent.postMessage(location.protocol, '*')</script>",
+        );
+        let named = enc("<script>parent.postMessage('named ' + location.protocol, '*')</script>");
+        let html = format!(
+            "<!doctype html><body style='margin:0'><iframe name=f frameborder=0 width=200 height=100 src=\"{inner}\"></iframe>\
+             <a id=n style='display:block;height:30px' target=f href=\"{named}\">n</a>\
+             <a id=b style='display:block;height:30px' target=_blank href='https://x.test/new'>b</a>\
+             <script>addEventListener('message', (e) => {{ document.title = e.data; }});</script>"
+        );
+        let mut p = Page::from_html(&html, Some(Url::parse("https://parent.test/").unwrap()), Viewport::new(400, 300));
+        poll_until(&mut p, |p| p.title() == "data:");
+        let url = |s: &str| Url::parse(s).unwrap();
+        assert_eq!(p.click(50.0, 15.0), PageAction::Navigate(url("https://x.test/top")), "_top: the tab");
+        assert_eq!(p.click(50.0, 45.0), PageAction::Navigate(url("https://x.test/parent")), "_parent: here the tab too");
+        assert_eq!(p.click(50.0, 75.0), PageAction::OpenTab(url("https://x.test/blank")), "_blank in the frame: a new tab");
+        let (_, top, ..) = rect(&p, "b");
+        assert_eq!(p.click(50.0, top + 15.0), PageAction::OpenTab(url("https://x.test/new")), "_blank on the page: a new tab");
+        let (_, top, ..) = rect(&p, "n");
+        assert!(!p.click(50.0, top + 15.0).navigates(), "a link naming the frame does not leave the page");
+        poll_until(&mut p, |p| p.title().starts_with("named"));
+        assert_eq!(p.title(), "named data:", "and loads in the frame");
+    }
+
+    #[test]
     fn sibling_frames_find_each_other_by_name() {
         let enc =
             |h: &str| format!("data:text/html,{}", h.replace('%', "%25").replace('#', "%23").replace('\'', "%27").replace(' ', "%20"));
@@ -4768,6 +4872,35 @@ mod tests {
     }
 
     // FR-FORM-4
+    #[test]
+    fn the_caret_in_a_stuck_editor_is_drawn_with_its_text() {
+        // A chat's composer: stuck to the bottom of a scrolled container,
+        // so drawn well above where layout put it.
+        let mut p = page(
+            "<!doctype html><body style='margin:0;font:16px/20px sans-serif'>\
+             <div id=sc style='height:300px;overflow:auto;width:400px'><div style='height:2000px'></div>\
+             <div style='position:sticky;bottom:0;background:#fff'><div contenteditable style='color:rgb(255,0,0)'><p id=edp>hi</p></div></div></div>\
+             <script>document.getElementById('sc').scrollTop = 600;\
+             const t = document.getElementById('edp'); t.parentNode.focus(); getSelection().collapse(t.firstChild, 2);\
+             const b = t.getBoundingClientRect(); document.title = [b.x, b.y, b.height].join(',');</script>",
+        );
+        let v: Vec<f32> = p.title().split(',').map(|n| n.parse().unwrap()).collect();
+        let (y, h) = (v[1], v[2]);
+        assert!(y > 0.0 && y + h <= 300.0, "the paragraph is drawn stuck in the container: {y}");
+        let carets: Vec<chrominos_gfx::RectF> = p
+            .display_list()
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                chrominos_gfx::DisplayItem::FillRect { rect, color } if rect.w == 1.0 && color.r == 255 && color.g == 0 => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carets.len(), 1, "one caret: {carets:?}");
+        let c = carets[0];
+        assert!(c.y >= y && c.y + c.h <= y + h + 0.5, "the caret {c:?} is drawn on its line ({y}, {h})");
+    }
+
     #[test]
     fn checkboxes_radios_caret_and_blur() {
         let mut p = page(

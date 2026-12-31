@@ -499,7 +499,14 @@ impl PageLayout for Laid {
     }
 
     fn caret_rect(&self, doc: &chrominos_dom::Document, node: NodeId, offset: usize) -> Option<(f32, f32, f32)> {
-        crate::selection::caret_rect(self.result.root.as_ref()?, doc, node, offset).map(|(x, top, bottom, _)| (x, top, bottom - top))
+        let root = self.result.root.as_ref()?;
+        let (x, top, bottom, _) = crate::selection::caret_rect(root, doc, node, offset)?;
+        // Where its text is drawn, as element boxes are placed (`index`).
+        let (vx, vy) = self.viewport_scroll;
+        let view = chrominos_gfx::RectF::new(vx, vy, self.viewport.0, self.viewport.1);
+        let ((dx, dy), fixed) = crate::selection::drawn_shift(root, doc, node, view, &self.scroll_offsets);
+        let (dx, dy) = if fixed { (dx + vx, dy + vy) } else { (dx, dy) };
+        Some((x + dx, top + dy, bottom - top))
     }
 
     fn document_size(&self) -> (f32, f32) {

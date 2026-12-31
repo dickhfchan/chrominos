@@ -61,6 +61,55 @@ pub fn contains_var(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::Function(f) if f == "var"))
 }
 
+/// Whether `tokens` use `env()`.
+#[must_use]
+pub fn contains_env(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("env")))
+}
+
+/// Replaces every `env(name [, fallback])` (CSS Environment Variables 1
+/// §3) with its value on this desktop browser: the safe-area and
+/// on-screen keyboard insets are `0px`; another name takes its fallback.
+/// `None`: a name without a value or fallback, which makes the
+/// declaration invalid.
+#[must_use]
+pub fn substitute_env(tokens: &[Token]) -> Option<Vec<Token>> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        i += 1;
+        if !matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("env")) {
+            out.push(t.clone());
+            continue;
+        }
+        let start = i;
+        let mut depth = 1;
+        while i < tokens.len() && depth > 0 {
+            match &tokens[i] {
+                Token::Function(_) | Token::LeftParen => depth += 1,
+                Token::RightParen => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let args = &tokens[start..i.saturating_sub(1).max(start)];
+        let mut parts = args.splitn(2, |t| *t == Token::Comma);
+        let name = parts.next().unwrap_or_default();
+        let name = match name.iter().filter(|t| **t != Token::Whitespace).collect::<Vec<_>>().as_slice() {
+            [Token::Ident(n)] => n.clone(),
+            _ => return None,
+        };
+        let zero = name.starts_with("safe-area-inset-") || name.starts_with("safe-area-max-inset-") || name.starts_with("keyboard-inset-");
+        if zero {
+            out.push(Token::Dimension { value: 0.0, unit: "px".to_owned() });
+        } else {
+            out.extend(substitute_env(parts.next()?)?);
+        }
+    }
+    Some(out)
+}
+
 /// Replaces every `var(--name [, fallback])` in `tokens`, looking each name
 /// up with `lookup`. A missing reference uses its fallback (itself
 /// substituted); without one the whole value is invalid and `None` is

@@ -18,6 +18,13 @@ symphonia-core.workspace = true
 symphonia-codec-aac.workspace = true
 cpal.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+cc.workspace = true
+pkg-config.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation.workspace = true
 objc2-core-media.workspace = true

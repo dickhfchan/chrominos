@@ -566,16 +566,32 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
         };
         if decoder.as_ref().is_none_or(|(c, _)| !Arc::ptr_eq(c, &sample.config)) {
             let Config::Video { codec, width, height } = &*sample.config else { continue };
-            if std::env::var_os("CHROMINOS_VIDEO_LOG").is_some() {
-                let name = if matches!(codec, VideoCodec::Av1 { .. }) { "AV1" } else { "H.264" };
-                eprintln!("[media] {name} decoder for {width}x{height}");
+            // Another size from here on: the pictures the old decoder
+            // still holds come before it.
+            #[cfg(not(target_os = "macos"))]
+            if let Some((_, mut old)) = decoder.take() {
+                let held = old.flush();
+                let mut s = lock(state);
+                if s.seek_gen == generation {
+                    for p in held {
+                        s.frames.insert(p.pts, Arc::new(crate::Frame::new(p.buffer)));
+                        s.decoded += 1;
+                    }
+                }
             }
             let made = match codec {
                 VideoCodec::H264 { sps, pps, nal_length_size } => crate::h264::Decoder::new(sps, pps, *nal_length_size, 1_000_000),
                 VideoCodec::Av1 { av1c } => crate::h264::Decoder::av1(av1c, *width, *height, 1_000_000),
             };
             match made {
-                Ok(d) => decoder = Some((Arc::clone(&sample.config), d)),
+                Ok(d) => {
+                    if std::env::var_os("CHROMINOS_VIDEO_LOG").is_some() {
+                        let name = if matches!(codec, VideoCodec::Av1 { .. }) { "AV1" } else { "H.264" };
+                        let on = if d.on_gpu() { "GPU" } else { "CPU" };
+                        eprintln!("[media] {name} decoder for {width}x{height} on the {on}");
+                    }
+                    decoder = Some((Arc::clone(&sample.config), d));
+                }
                 Err(e) => {
                     lock(state).error = Some(e);
                     cvar.notify_all();
@@ -583,14 +599,14 @@ pub(crate) fn video_loop(shared: &Shared, store: &Arc<Mutex<Store>>) {
                 }
             }
         }
-        let picture = decoder
+        let pictures = decoder
             .as_mut()
-            .and_then(|(_, d)| d.decode(&sample.data, sample.dts, sample.pts, sample.dur, sample.pts + sample.dur > now).ok().flatten());
+            .and_then(|(_, d)| d.decode(&sample.data, sample.dts, sample.pts, sample.dur, sample.pts + sample.dur > now).ok());
         let mut s = lock(state);
         if s.seek_gen != generation {
             continue;
         }
-        if let Some(p) = picture {
+        for p in pictures.into_iter().flatten() {
             s.frames.insert(p.pts, Arc::new(crate::Frame::new(p.buffer)));
             s.decoded += 1;
         }

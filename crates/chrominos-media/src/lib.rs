@@ -2,7 +2,8 @@
 //!
 //! Media playback for `<video>` and `<audio>` (SRS FR-MEDIA-2, -3): MP4
 //! files with H.264 video, decoded by the platform decoder (VideoToolbox
-//! on macOS, ADR-0021; elsewhere OpenH264, in software) and shown at the
+//! on macOS, ADR-0021; elsewhere the GPU through VA-API on
+//! Linux, ADR-0082, or OpenH264, in software) and shown at the
 //! playback clock's time, and AAC
 //! sound, decoded in Rust and played through the default output device
 //! in step with that clock.
@@ -16,16 +17,24 @@
 
 mod audio;
 mod demux;
+#[cfg(target_os = "linux")]
+mod dmabuf;
+#[cfg(not(target_os = "macos"))]
+mod h264;
 mod mse;
 mod output;
 #[cfg(not(target_os = "macos"))]
 mod soft264;
 mod source;
+#[cfg(vaapi)]
+mod gpu_process;
+#[cfg(vaapi)]
+mod vaapi;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 
-#[cfg(not(target_os = "macos"))]
-use soft264 as h264;
+#[cfg(target_os = "linux")]
+pub use dmabuf::{DmaBuf, Plane};
 #[cfg(target_os = "macos")]
 use videotoolbox as h264;
 
@@ -37,6 +46,42 @@ pub fn av1_supported() -> bool {
     return videotoolbox::av1_supported();
     #[cfg(not(target_os = "macos"))]
     false
+}
+
+/// Decodes videos opened from here on with the GPU of this render node
+/// (`/dev/dri/renderD…`), where it takes them, for a window that shows
+/// [`Frame::dmabuf`]. Without this call, in a build without libavcodec or
+/// with `CHROMINOS_HWVIDEO=0` the CPU decodes.
+#[cfg(target_os = "linux")]
+pub fn use_gpu(node: &std::path::Path) {
+    #[cfg(vaapi)]
+    if std::env::var("CHROMINOS_HWVIDEO").is_ok_and(|v| v == "0") {
+        gpu_process::stop();
+    } else {
+        gpu_process::use_node(node);
+    }
+    #[cfg(not(vaapi))]
+    let _ = node;
+}
+
+/// The argument a program that calls [`use_gpu`] is started again with, to
+/// decode: its `main` then calls [`decoder_process`].
+#[cfg(target_os = "linux")]
+pub const DECODER_ARGUMENT: &str = "--video-decoder";
+
+/// Decodes for the process that started this one, until it ends.
+#[cfg(target_os = "linux")]
+pub fn decoder_process() {
+    #[cfg(vaapi)]
+    gpu_process::serve();
+}
+
+/// Decodes videos opened from here on with the CPU: the window cannot
+/// show what the GPU decodes.
+#[cfg(target_os = "linux")]
+pub fn stop_gpu() {
+    #[cfg(vaapi)]
+    gpu_process::stop();
 }
 
 use chrominos_gfx::Bitmap;
@@ -56,6 +101,9 @@ const AHEAD: usize = 6;
 pub struct Frame {
     #[cfg(target_os = "macos")]
     buffer: videotoolbox::PixelBuffer,
+    /// On Linux, a picture the GPU decoded, in its memory (ADR-0082).
+    #[cfg(vaapi)]
+    gpu: Option<gpu_process::GpuPicture>,
     bitmap: std::sync::OnceLock<Option<Arc<Bitmap>>>,
 }
 
@@ -65,11 +113,19 @@ impl Frame {
         Self { buffer, bitmap: std::sync::OnceLock::new() }
     }
 
-    /// A picture decoded in software: already a bitmap (opaque, so its
+    /// A picture decoded in software is already a bitmap (opaque, so its
     /// premultiplied form is itself).
     #[cfg(not(target_os = "macos"))]
-    fn new(p: soft264::Rgba) -> Self {
-        Self { bitmap: std::sync::OnceLock::from(Bitmap::from_premultiplied(p.width, p.height, p.data).ok().map(Arc::new)) }
+    fn new(buffer: h264::Buffer) -> Self {
+        match buffer {
+            h264::Buffer::Rgba(p) => Self {
+                #[cfg(vaapi)]
+                gpu: None,
+                bitmap: std::sync::OnceLock::from(Bitmap::from_premultiplied(p.width, p.height, p.data).ok().map(Arc::new)),
+            },
+            #[cfg(vaapi)]
+            h264::Buffer::Gpu(picture) => Self { gpu: Some(picture), bitmap: std::sync::OnceLock::new() },
+        }
     }
 
     /// The picture as an RGBA bitmap, made on first use.
@@ -82,6 +138,10 @@ impl Frame {
                     let (w, h, rgba) = self.buffer.to_rgba()?;
                     Bitmap::from_premultiplied(w, h, rgba).ok().map(Arc::new)
                 }
+                #[cfg(vaapi)]
+                if let Some(p) = &self.gpu {
+                    return Bitmap::from_premultiplied(p.size.0, p.size.1, p.to_rgba()?).ok().map(Arc::new);
+                }
                 #[cfg(not(target_os = "macos"))]
                 None
             })
@@ -93,8 +153,35 @@ impl Frame {
     pub fn size(&self) -> (u32, u32) {
         #[cfg(target_os = "macos")]
         return self.buffer.size();
+        #[cfg(vaapi)]
+        if let Some(p) = &self.gpu {
+            return p.size;
+        }
         #[cfg(not(target_os = "macos"))]
         self.bitmap().map_or((0, 0), |b| (b.width(), b.height()))
+    }
+
+    /// Which GPU memory holds the picture, where the GPU decoded it. The
+    /// same value is the same memory for as long as the process runs. The
+    /// frame must be kept alive while it is shown: the decoder reuses the
+    /// memory of frames nothing holds.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn memory(&self) -> Option<(u64, u32)> {
+        #[cfg(vaapi)]
+        return self.gpu.as_ref().map(|p| p.memory);
+        #[cfg(not(vaapi))]
+        None
+    }
+
+    /// That memory, to hand to the compositor.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn dmabuf(&self) -> Option<&DmaBuf> {
+        #[cfg(vaapi)]
+        return self.gpu.as_ref().map(|p| &p.dmabuf);
+        #[cfg(not(vaapi))]
+        None
     }
 
     /// The IOSurface holding the picture, for a layer to show. The frame
@@ -623,9 +710,9 @@ fn decode_loop(url: &Url, shared: &Arc<(Mutex<State>, Condvar)>, audible: bool, 
             // sample before a seek's target) is dropped at once: decode it
             // for its references only.
             let show = micros(track.seconds(sample.pts + sample.duration)) > now;
-            let picture = data.and_then(|d| decoder.decode(&d, sample.dts, sample.pts, sample.duration, show).ok().flatten());
+            let decoded = data.and_then(|d| decoder.decode(&d, sample.dts, sample.pts, sample.duration, show).ok());
             #[cfg_attr(target_os = "macos", allow(unused_mut))]
-            let mut pictures: Vec<_> = picture.into_iter().collect();
+            let mut pictures: Vec<_> = decoded.into_iter().flatten().collect();
             // The last sample: the pictures still held for reordering.
             #[cfg(not(target_os = "macos"))]
             if next >= track.samples.len() {

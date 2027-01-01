@@ -10,18 +10,20 @@
 
 use chrominos_engine::VideoFrame;
 use memmap2::MmapMut;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop, event_created_child};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -35,6 +37,13 @@ const PAGE_POOL: usize = 3;
 /// Buffers per video. With all of them held a frame is skipped: the
 /// compositor shows fewer frames than the video has.
 const VIDEO_POOL: usize = 4;
+
+/// GPU pictures the compositor may hold of one video before frames are
+/// skipped: the decoder needs the others.
+const GPU_HELD: usize = 4;
+
+/// The DRM format of what the GPU decodes: 8-bit 4:2:0 in two planes.
+const NV12: u32 = u32::from_le_bytes(*b"NV12");
 
 /// Rows copied on one thread; larger copies are split.
 const ROWS_PER_THREAD: usize = 256;
@@ -59,7 +68,42 @@ pub struct Video {
 struct State {
     /// Takes RGBA rows as they are (`xbgr8888`).
     rgbx: bool,
+    /// The device the compositor draws with (a `dev_t`).
+    device: Option<u64>,
+    /// The formats and modifiers it may take, of which the tranches name
+    /// those it does.
+    table: Vec<(u32, u64)>,
+    /// The layouts of NV12 it takes.
+    nv12: HashSet<u64>,
 }
+
+/// The render node of the GPU with this device number.
+fn render_node(device: u64) -> Option<PathBuf> {
+    let (major, minor) = (rustix::fs::major(device), rustix::fs::minor(device));
+    let nodes = std::fs::read_dir(format!("/sys/dev/char/{major}:{minor}/device/drm")).ok()?;
+    let name = nodes.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().starts_with("renderD"))?;
+    Some(PathBuf::from("/dev/dri").join(name))
+}
+
+/// A picture in the GPU's memory, shared with the compositor.
+struct GpuBuffer {
+    /// Which memory ([`VideoFrame::memory`]).
+    memory: (u64, u32),
+    buffer: wl_buffer::WlBuffer,
+    busy: Arc<AtomicBool>,
+    /// The picture, while the compositor reads it: the decoder writes
+    /// into the memory of pictures nothing holds.
+    held: Option<Arc<VideoFrame>>,
+}
+
+impl Drop for GpuBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+    }
+}
+
+/// Whether the compositor made a buffer: `None` until it answers.
+type Answer = Arc<Mutex<Option<bool>>>;
 
 /// A buffer of 32-bit pixels shared with the compositor.
 struct Shm {
@@ -161,6 +205,8 @@ struct VideoLayer {
     sub: wl_subsurface::WlSubsurface,
     viewport: wp_viewport::WpViewport,
     buffers: Vec<Shm>,
+    /// Those of pictures decoded on the GPU.
+    gpu: Vec<GpuBuffer>,
     size: (u32, u32),
     time: Option<i64>,
     place: Option<Place>,
@@ -183,6 +229,7 @@ struct Globals {
     compositor: wl_compositor::WlCompositor,
     subcompositor: wl_subcompositor::WlSubcompositor,
     viewporter: wp_viewporter::WpViewporter,
+    dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
 }
 
 /// A window's surface and what is shown in it.
@@ -191,6 +238,8 @@ pub struct Presenter {
     /// Videos gone from the page, shown until its frame without them is.
     retired: Vec<VideoLayer>,
     pages: Vec<Page>,
+    /// The sizes and modifiers of GPU pictures the compositor took.
+    taken: HashSet<((u32, u32), u64)>,
     size: (u32, u32),
     /// The page buffer on screen.
     shown: Option<usize>,
@@ -228,13 +277,25 @@ impl Presenter {
             compositor: globals.bind(&qh, 4..=4, ()).ok()?,
             subcompositor: globals.bind(&qh, 1..=1, ()).ok()?,
             viewporter: globals.bind(&qh, 1..=1, ()).ok()?,
+            // Version 4 tells which GPU to decode on.
+            dmabuf: globals.bind(&qh, 4..=4, ()).ok(),
         };
+        let feedback = globals.dmabuf.as_ref().map(|d| d.get_default_feedback(&qh, ()));
         let mut state = State::default();
         queue.roundtrip(&mut state).ok()?; // the pixel formats
+        if let Some(f) = feedback {
+            f.destroy();
+        }
+        if !state.nv12.is_empty()
+            && let Some(node) = state.device.and_then(render_node)
+        {
+            chrominos_engine::use_gpu_video(&node);
+        }
         Some(Self {
             videos: HashMap::new(),
             retired: Vec::new(),
             pages: Vec::new(),
+            taken: HashSet::new(),
             size: (0, 0),
             shown: None,
             root,
@@ -351,8 +412,11 @@ impl Presenter {
                 none.destroy();
                 let viewport = g.viewporter.get_viewport(&surface, qh, ());
                 // A subsurface starts out in step with its parent.
-                VideoLayer { surface, sub, viewport, buffers: Vec::new(), size, time: None, place: None, sync: true }
+                VideoLayer { surface, sub, viewport, buffers: Vec::new(), gpu: Vec::new(), size, time: None, place: None, sync: true }
             });
+            for b in layer.gpu.iter_mut().filter(|b| !b.busy.load(Ordering::Relaxed)) {
+                b.held = None;
+            }
             let moved = layer.place != Some(at);
             if !moved && layer.time == Some(v.time) {
                 continue;
@@ -361,7 +425,15 @@ impl Presenter {
                 layer.buffers.clear();
                 layer.size = size;
             }
-            if layer.time != Some(v.time)
+            let on_gpu = layer.time != Some(v.time)
+                && v.picture.memory().is_some()
+                && show_gpu(g, qh, &mut self.queue, &mut self.state, &mut self.taken, layer, v);
+            if on_gpu {
+                if *LOG {
+                    let what = if layer.time == Some(v.time) { "" } else { " skipped: buffers all held" };
+                    eprintln!("[video] id={} size={size:?} t={} at={at:?} gpu{what}", v.id, v.time);
+                }
+            } else if layer.time != Some(v.time)
                 && let Some(picture) = v.picture.bitmap()
             {
                 let free = layer.buffers.iter().position(Shm::free).or_else(|| {
@@ -385,7 +457,10 @@ impl Presenter {
                 }
             }
             if moved {
-                if !layer.sync {
+                // Another size of picture in the same place needs nothing of
+                // the page: waiting for its next frame, which may be long in
+                // coming, would stop the video.
+                if layer.place.is_none_or(|p| p.dest != at.dest) && !layer.sync {
                     layer.sub.set_sync();
                     layer.sync = true;
                 }
@@ -399,6 +474,76 @@ impl Presenter {
         }
         let _ = self.conn.flush();
     }
+}
+
+/// Gives `layer` the GPU's memory of the picture to show. Returns false
+/// where the compositor does not take it: the caller shows a copy. With
+/// too many pictures held it shows none, and `layer.time` stays.
+fn show_gpu(
+    g: &Globals,
+    qh: &QueueHandle<State>,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    taken: &mut HashSet<((u32, u32), u64)>,
+    layer: &mut VideoLayer,
+    v: &Video,
+) -> bool {
+    let (Some(memory), Some(dmabuf)) = (v.picture.memory(), &g.dmabuf) else { return false };
+    // Another decoder's pictures (after a seek): theirs are not used again.
+    layer.gpu.retain(|b| b.memory.0 == memory.0);
+    if layer.gpu.iter().filter(|b| b.held.is_some()).count() >= GPU_HELD {
+        return true;
+    }
+    let i = if let Some(i) = layer.gpu.iter().position(|b| b.memory == memory) {
+        i
+    } else {
+        let size = v.picture.size();
+        let made = v.picture.dmabuf().filter(|d| state.nv12.contains(&d.modifier)).and_then(|d| {
+            let params = || {
+                let p = dmabuf.create_params(qh, Answer::default());
+                for (i, plane) in (0..).zip(&d.planes) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    p.add(plane.fd.as_fd(), i, plane.offset, plane.stride, (d.modifier >> 32) as u32, d.modifier as u32);
+                }
+                p
+            };
+            let (w, h) = (i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?);
+            let flags = zwp_linux_buffer_params_v1::Flags::empty();
+            // A buffer the compositor cannot use may end the connection if
+            // it is made without asking: ask, for the first of a kind.
+            if !taken.contains(&(size, d.modifier)) {
+                let p = params();
+                p.create(w, h, NV12, flags);
+                queue.roundtrip(state).ok()?;
+                let yes = p.data::<Answer>().and_then(|a| *a.lock().ok()?);
+                p.destroy();
+                if yes != Some(true) {
+                    return None;
+                }
+                taken.insert((size, d.modifier));
+            }
+            let p = params();
+            let busy = Arc::new(AtomicBool::new(false));
+            let buffer = p.create_immed(w, h, NV12, flags, qh, Arc::clone(&busy));
+            p.destroy();
+            Some(GpuBuffer { memory, buffer, busy, held: None })
+        });
+        let Some(made) = made else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("[media] the compositor does not take the GPU's pictures: decoding video on the CPU"));
+            chrominos_engine::stop_gpu_video();
+            return false;
+        };
+        layer.gpu.push(made);
+        layer.gpu.len() - 1
+    };
+    let b = &mut layer.gpu[i];
+    b.busy.store(true, Ordering::Relaxed);
+    b.held = Some(Arc::clone(&v.picture));
+    layer.surface.attach(Some(&b.buffer), 0, 0);
+    layer.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+    layer.time = Some(v.time);
+    true
 }
 
 /// Copies `rect` of the RGBA `pixels` to the same place in `out`, both
@@ -471,6 +616,72 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for State {
     }
 }
 
+impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_linux_dmabuf_feedback_v1::Event;
+        match event {
+            Event::MainDevice { device } => state.device = device.try_into().ok().map(u64::from_ne_bytes),
+            Event::FormatTable { fd, size } => {
+                // SAFETY: the protocol has the compositor leave the file as
+                // it is; it is read at once.
+                let map = unsafe { memmap2::MmapOptions::new().len(size as usize).map_copy_read_only(&fd) };
+                state.table = map.map(|m| format_table(&m)).unwrap_or_default();
+            }
+            Event::TrancheFormats { indices } => {
+                let named = indices.as_chunks::<2>().0.iter().filter_map(|i| state.table.get(usize::from(u16::from_ne_bytes(*i))));
+                state.nv12.extend(named.filter(|(format, _)| *format == NV12).map(|(_, modifier)| *modifier));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The feedback's table: entries of a format, four unused bytes and a
+/// modifier.
+fn format_table(bytes: &[u8]) -> Vec<(u32, u64)> {
+    let entry = |e: &[u8; 16]| {
+        let [a, b, c, d, _, _, _, _, m @ ..] = *e;
+        (u32::from_ne_bytes([a, b, c, d]), u64::from_ne_bytes(m))
+    };
+    bytes.as_chunks::<16>().0.iter().map(entry).collect()
+}
+
+impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, Answer> for State {
+    fn event(
+        _: &mut Self,
+        _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        answer: &Answer,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let made = match event {
+            // Only to ask: the one shown is made once the answer is yes.
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                buffer.destroy();
+                true
+            }
+            _ => false,
+        };
+        if let Ok(mut a) = answer.lock() {
+            *a = Some(made);
+        }
+    }
+
+    event_created_child!(State, zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, Arc::new(AtomicBool::new(false))),
+    ]);
+}
+
+// Its own format events are from before version 4.
+delegate_noop!(State: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
 delegate_noop!(State: wl_compositor::WlCompositor);
 delegate_noop!(State: wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: wl_subsurface::WlSubsurface);
@@ -518,6 +729,17 @@ mod tests {
         let low = place([0.0, 1200.0, 400.0, 200.0], [0.0, 0.0, 1800.0, 2000.0], WINDOW, (800, 400), 1.0).unwrap();
         assert_eq!(low, Place { dest: [0, 1200, 400, 90], source: [0.0, 0.0, 800.0, 180.0] });
         assert_eq!(place([0.0, -300.0, 400.0, 200.0], [0.0, 0.0, 1800.0, 2000.0], WINDOW, (800, 400), 1.0), None);
+    }
+
+    #[test]
+    fn the_format_table_is_read() {
+        let mut bytes = Vec::new();
+        for (format, modifier) in [(NV12, 0_u64), (1, 0x0200_0000_0000_4200)] {
+            bytes.extend_from_slice(&format.to_ne_bytes());
+            bytes.extend_from_slice(&[9; 4]);
+            bytes.extend_from_slice(&modifier.to_ne_bytes());
+        }
+        assert_eq!(format_table(&bytes), [(0x3231_564e, 0), (1, 0x0200_0000_0000_4200)]);
     }
 
     #[test]

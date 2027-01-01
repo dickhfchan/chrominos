@@ -43,6 +43,8 @@ pub use chrominos_js::{extension_api, extensions};
 /// A decoded video frame (ADR-0034).
 pub use chrominos_media::Frame as VideoFrame;
 pub use chrominos_media::Media as Players;
+#[cfg(target_os = "linux")]
+pub use chrominos_media::{DECODER_ARGUMENT, DmaBuf, decoder_process, stop_gpu as stop_gpu_video, use_gpu as use_gpu_video};
 pub use chrominos_net::{NavigationContext, fixup_url};
 pub use forms::{EditKey, PageAction};
 pub use script::set_interactive_loads;

@@ -23,7 +23,8 @@ interface of the macOS presenter:
 * A new frame of a video that stays where it is commits only its own
   surface. One that is new or moved is committed in synchronised mode and
   shows with the page's next frame, so the hole and the video move
-  together. A video that is gone is removed after the page's next frame.
+  together. Another size of picture in the same place does not wait for the
+  page, which may not draw for seconds. A video that is gone is removed after the page's next frame.
 * Subsurfaces sit at whole surface coordinates, which at a fractional
   scale are not whole pixels. The rectangle is rounded outwards, under the
   page's edge of the hole, and the viewport's source is moved by as much.

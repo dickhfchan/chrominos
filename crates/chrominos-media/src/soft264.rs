@@ -37,21 +37,10 @@ pub(crate) struct Decoder {
 impl Decoder {
     /// A decoder for the stream with these parameter sets and this length
     /// prefix size (from the MP4's `avcC`).
-    pub fn new(sps: &[u8], pps: &[u8], nal_length_size: usize, _timescale: u32) -> Result<Self, String> {
-        let mut headers = Vec::new();
-        for nal in [sps, pps] {
-            headers.extend_from_slice(&[0, 0, 0, 1]);
-            headers.extend_from_slice(nal);
-        }
-        let mut d = Self { h264: open()?, nal_length_size, headers, pending: BinaryHeap::new() };
+    pub fn new(sps: &[u8], pps: &[u8], nal_length_size: usize) -> Result<Self, String> {
+        let mut d = Self { h264: open()?, nal_length_size, headers: headers(sps, pps), pending: BinaryHeap::new() };
         d.reset()?;
         Ok(d)
-    }
-
-    /// AV1 has no software decoder here ([`crate::av1_supported`] is
-    /// false, so sites do not offer it).
-    pub fn av1(_av1c: &[u8], _width: u32, _height: u32, _timescale: u32) -> Result<Self, String> {
-        Err("no AV1 decoder on this platform".into())
     }
 
     /// Forgets the pictures in flight (a seek starts again at a sync
@@ -66,8 +55,8 @@ impl Decoder {
     /// Decodes one sample (length-prefixed NAL units) shown at `pts`.
     /// Returns the picture it completes, if any (pictures come out in
     /// presentation order, a few samples late where there are B-frames).
-    pub fn decode(&mut self, data: &[u8], _dts: i64, pts: i64, _duration: i64, _show: bool) -> Result<Option<Picture>, String> {
-        let annex_b = to_annex_b(data, self.nal_length_size).ok_or("damaged H.264 sample")?;
+    pub fn decode(&mut self, data: &[u8], pts: i64) -> Result<Option<Picture>, String> {
+        let (annex_b, _) = to_annex_b(data, self.nal_length_size).ok_or("damaged H.264 sample")?;
         self.pending.push(Reverse(pts));
         let yuv = self.h264.decode(&annex_b).map_err(|e| format!("H.264: {e}"))?;
         Ok(yuv.map(|y| rgba(&y)).and_then(|buffer| Some(Picture { pts: self.pending.pop()?.0, buffer })))
@@ -93,18 +82,27 @@ fn open() -> Result<H264, String> {
     H264::with_api_config(OpenH264API::from_source(), config).map_err(|e| format!("no H.264 decoder: {e}"))
 }
 
-/// Replaces each NAL unit's length prefix with a start code.
-fn to_annex_b(data: &[u8], nal_length_size: usize) -> Option<Vec<u8>> {
+/// The parameter sets in Annex B form.
+pub(crate) fn headers(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    [sps, pps].into_iter().flat_map(|nal| [&[0, 0, 0, 1], nal].concat()).collect()
+}
+
+/// Replaces each NAL unit's length prefix with a start code. Also returns
+/// whether decoding can start here (an IDR picture).
+pub(crate) fn to_annex_b(data: &[u8], nal_length_size: usize) -> Option<(Vec<u8>, bool)> {
+    let mut sync = false;
     let mut out = Vec::with_capacity(data.len() + 16);
     let mut rest = data;
     while !rest.is_empty() {
         let (len, tail) = (rest.get(..nal_length_size)?, rest.get(nal_length_size..)?);
         let n = len.iter().fold(0usize, |n, b| n << 8 | usize::from(*b));
         out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(tail.get(..n)?);
+        let nal = tail.get(..n)?;
+        sync |= nal.first().is_some_and(|b| b & 0x1f == 5);
+        out.extend_from_slice(nal);
         rest = &tail[n..];
     }
-    Some(out)
+    Some((out, sync))
 }
 
 fn rgba(yuv: &DecodedYUV<'_>) -> Rgba {
@@ -120,7 +118,8 @@ mod tests {
 
     #[test]
     fn length_prefixes_become_start_codes() {
-        assert_eq!(to_annex_b(&[0, 0, 0, 2, 9, 8, 0, 0, 0, 1, 7], 4), Some(vec![0, 0, 0, 1, 9, 8, 0, 0, 0, 1, 7]));
+        assert_eq!(to_annex_b(&[0, 0, 0, 2, 9, 8, 0, 0, 0, 1, 7], 4), Some((vec![0, 0, 0, 1, 9, 8, 0, 0, 0, 1, 7], false)));
+        assert!(to_annex_b(&[1, 0x65], 1).unwrap().1, "an IDR picture");
         assert_eq!(to_annex_b(&[0, 3, 1, 2], 2), None, "a NAL unit past the sample's end");
     }
 }

@@ -94,6 +94,12 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
+    /// Whether the GPU decodes: the system picks its media engine.
+    #[allow(clippy::unused_self)]
+    pub fn on_gpu(&self) -> bool {
+        true
+    }
+
     /// A session for the stream with these parameter sets, whose samples
     /// prefix NAL units with `nal_length_size`-byte lengths.
     pub fn new(sps: &[u8], pps: &[u8], nal_length_size: usize, timescale: u32) -> Result<Self, String> {

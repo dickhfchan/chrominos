@@ -97,8 +97,8 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 # Wayland presentation with videos on surfaces of their own (ADR-0081):
 # the versions winit already builds.
 wayland-client = { version = "0.31", features = ["system"] }
-wayland-protocols = { version = "0.32", features = ["client"] }
-rustix = { version = "1", features = ["fs"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+rustix = { version = "1", features = ["fs", "net"] }
 # The system clipboard, for the address bar and form fields (FR-UI-19).
 arboard = { version = "3", default-features = false }
 block2 = "0.6"
@@ -111,6 +111,8 @@ pollster = "1"
 symphonia-core = "0.5"
 symphonia-codec-aac = "0.5"
 cpal = "0.15"
+cc = "1"
+pkg-config = "0.3"
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
 
 [profile.dev.package."*"]

@@ -155,6 +155,12 @@ fn parse_url(s: &str) -> Result<Url, String> {
 }
 
 fn main() -> ExitCode {
+    // Started by the browser to decode video on the GPU (ADR-0082).
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|a| a == chrominos_engine::DECODER_ARGUMENT) {
+        chrominos_engine::decoder_process();
+        return ExitCode::SUCCESS;
+    }
     let cli = Cli::parse();
     if let Some(dir) = cache_dir() {
         chrominos_net::enable_disk_cache(&dir);

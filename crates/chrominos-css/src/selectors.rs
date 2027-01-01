@@ -196,6 +196,23 @@ pub enum AttrOp {
     Substring,
 }
 
+impl AttrOp {
+    /// Whether an attribute with the value `actual` passes the test.
+    fn holds(self, actual: &str, value: &str, case_insensitive: bool) -> bool {
+        let lowered = case_insensitive.then(|| (actual.to_ascii_lowercase(), value.to_ascii_lowercase()));
+        let (actual, value) = lowered.as_ref().map_or((actual, value), |(a, v)| (a.as_str(), v.as_str()));
+        match self {
+            Self::Exists => true,
+            Self::Equals => actual == value,
+            Self::Includes => actual.split_ascii_whitespace().any(|w| w == value),
+            Self::DashMatch => actual.strip_prefix(value).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
+            Self::Prefix => !value.is_empty() && actual.starts_with(value),
+            Self::Suffix => !value.is_empty() && actual.ends_with(value),
+            Self::Substring => !value.is_empty() && actual.contains(value),
+        }
+    }
+}
+
 /// Pseudo-classes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PseudoClass {
@@ -573,11 +590,11 @@ impl AncestorFilter {
 #[derive(Clone, Debug, Default)]
 pub struct ContextFeatures {
     /// Class names tested on an ancestor or sibling of the subject.
-    pub classes: std::collections::HashSet<String>,
+    pub classes: crate::hash::FastSet<String>,
     /// Ids tested there.
-    pub ids: std::collections::HashSet<String>,
+    pub ids: crate::hash::FastSet<String>,
     /// Attribute names (lower case) tested there.
-    pub attrs: std::collections::HashSet<String>,
+    pub attrs: crate::hash::FastSet<String>,
     /// A sibling combinator is used.
     pub siblings: bool,
     /// Something counts the siblings before an element (`:nth-child()`
@@ -597,29 +614,14 @@ pub struct ContextFeatures {
     /// subtree. `state_any` is for compounds with no id, class or type.
     pub state_any: u8,
     /// The states read on elements with an id.
-    pub state_ids: std::collections::HashMap<String, u8>,
+    pub state_ids: crate::hash::FastMap<String, u8>,
     /// The states read on elements with a class.
-    pub state_classes: std::collections::HashMap<String, u8>,
+    pub state_classes: crate::hash::FastMap<String, u8>,
     /// The states read on elements of a type.
-    pub state_types: std::collections::HashMap<String, u8>,
-    /// An element's place among its siblings (a sibling combinator,
-    /// `:first-child`, `:nth-child()`, …) is read on an ancestor or
-    /// sibling of some subject: `li:first-child a`, `.a + .b .c`. Without
-    /// it a change of place restyles the element alone, not its subtree
-    /// (`.item:not(:last-child)`, `.a + .b`).
-    pub place_in_context: bool,
-    /// On which elements it is read, by what else the compound asks of
-    /// them (as for the states): any element, or those with one of
-    /// these ids, classes, types or attributes.
-    pub place_any: bool,
-    /// See `place_any`.
-    pub place_ids: std::collections::HashSet<String>,
-    /// See `place_any`.
-    pub place_classes: std::collections::HashSet<String>,
-    /// See `place_any`.
-    pub place_types: std::collections::HashSet<String>,
-    /// See `place_any`: elements with one of these attributes.
-    pub place_attrs: std::collections::HashSet<String>,
+    pub state_types: crate::hash::FastMap<String, u8>,
+    /// The selectors that read an element's place among its siblings for
+    /// the style of elements below it.
+    pub places: PlaceFeatures,
     /// The [`state`] bits tested anywhere: a change of the others
     /// changes no style.
     pub dynamic: u8,
@@ -629,6 +631,125 @@ pub struct ContextFeatures {
     pub defined: bool,
     /// The `:has()` arguments tested, by the compound they are in.
     pub has: HasFeatures,
+}
+
+/// Where a set of rules reads an element's place among its siblings (a
+/// sibling combinator, `:first-child`, `:nth-child()`, …) on an ancestor
+/// of some subject: `li:first-child a`, `.a + .b .c`. Each test is the
+/// selector from that compound leftward. A selector reaches past an
+/// element, from one below it, only through these, so while they give
+/// what they gave, a change of place restyles the element alone and not
+/// its subtree: an item appended to a list disturbs at most the item that
+/// was last, where a rule asks for `:last-child`.
+#[derive(Clone, Debug, Default)]
+pub struct PlaceFeatures {
+    tests: Vec<Vec<(Combinator, Vec<SimpleSelector>)>>,
+    ids: crate::hash::FastMap<String, Vec<usize>>,
+    classes: crate::hash::FastMap<String, Vec<usize>>,
+    types: crate::hash::FastMap<String, Vec<usize>>,
+    attrs: crate::hash::FastMap<String, Vec<usize>>,
+    any: Vec<usize>,
+}
+
+impl PlaceFeatures {
+    /// Whether what `parts` gives depends on the place of the element its
+    /// first compound is tested on.
+    fn reads_place(parts: &[(Combinator, Vec<SimpleSelector>)]) -> bool {
+        matches!(parts.get(1), Some((Combinator::NextSibling | Combinator::SubsequentSibling, _)))
+            || parts.first().is_some_and(|(_, simple)| {
+                simple.iter().any(|s| match s {
+                    SimpleSelector::PseudoClass(
+                        PseudoClass::NthChild(..)
+                        | PseudoClass::NthLastChild(..)
+                        | PseudoClass::OnlyChild
+                        | PseudoClass::FirstOfType
+                        | PseudoClass::LastOfType
+                        | PseudoClass::NthOfType(..)
+                        | PseudoClass::NthLastOfType(..)
+                        | PseudoClass::OnlyOfType
+                        | PseudoClass::NthChildOf(..)
+                        | PseudoClass::NthLastChildOf(..),
+                    ) => true,
+                    SimpleSelector::PseudoClass(PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)) => {
+                        l.iter().any(|s| Self::reads_place(&s.parts))
+                    }
+                    _ => false,
+                })
+            })
+    }
+
+    /// Files the tests of a selector and of those in its lists. Its first
+    /// compound is the subject's (or, in a list, part of the compound
+    /// the list is in): its place is read for that element alone.
+    fn add(&mut self, parts: &[(Combinator, Vec<SimpleSelector>)]) {
+        for (i, (_, simple)) in parts.iter().enumerate() {
+            if i > 0 && Self::reads_place(&parts[i..]) {
+                self.file(&parts[i..]);
+            }
+            for s in simple {
+                if let SimpleSelector::PseudoClass(PseudoClass::Not(l) | PseudoClass::Is(l) | PseudoClass::Where(l)) = s {
+                    for s in l {
+                        self.add(&s.parts);
+                    }
+                }
+            }
+        }
+    }
+
+    fn file(&mut self, parts: &[(Combinator, Vec<SimpleSelector>)]) {
+        let at = match compound_key(&parts[0].1) {
+            BucketKey::Id(v) => self.ids.entry(v.to_owned()).or_default(),
+            BucketKey::Class(v) => self.classes.entry(v.to_owned()).or_default(),
+            BucketKey::Attribute(v) => self.attrs.entry(v.to_ascii_lowercase()).or_default(),
+            BucketKey::Type(v) => self.types.entry(v.to_ascii_lowercase()).or_default(),
+            BucketKey::Universal => &mut self.any,
+        };
+        // How the first compound joins the one before it does not matter.
+        let same = |t: &[(Combinator, Vec<SimpleSelector>)]| t[0].1 == parts[0].1 && t[1..] == parts[1..];
+        if !at.iter().any(|&i| same(&self.tests[i])) {
+            at.push(self.tests.len());
+            self.tests.push(parts.to_vec());
+        }
+    }
+
+    /// Calls `f` with the number of each test that could hold for `el` by
+    /// its id, classes, attributes (`attrs`: their names) and type, until
+    /// it returns true; whether it did.
+    fn find<'n, E: Element>(&self, el: E, mut attrs: impl Iterator<Item = &'n str>, mut f: impl FnMut(usize) -> bool) -> bool {
+        if self.tests.is_empty() {
+            return false;
+        }
+        let mut run = |l: &Vec<usize>| l.iter().any(|&i| f(i));
+        run(&self.any)
+            || (!self.types.is_empty()
+                && (self.types.get(el.local_name()).is_some_and(&mut run)
+                    || (el.local_name().bytes().any(|b| b.is_ascii_uppercase())
+                        && self.types.get(&el.local_name().to_ascii_lowercase()).is_some_and(&mut run))))
+            || (!self.ids.is_empty() && el.attr("id").and_then(|id| self.ids.get(id)).is_some_and(&mut run))
+            || (!self.classes.is_empty()
+                && el.attr("class").is_some_and(|c| c.split_ascii_whitespace().filter_map(|c| self.classes.get(c)).any(&mut run)))
+            || (!self.attrs.is_empty()
+                && attrs.any(|a| {
+                    self.attrs.get(a).is_some_and(&mut run)
+                        || (a.bytes().any(|b| b.is_ascii_uppercase()) && self.attrs.get(&a.to_ascii_lowercase()).is_some_and(&mut run))
+                }))
+    }
+
+    /// Whether the place of `el` may be read for the elements below it.
+    pub fn read_on<'n, E: Element>(&self, el: E, attrs: impl Iterator<Item = &'n str>) -> bool {
+        self.find(el, attrs, |_| true)
+    }
+
+    /// Calls `f` with the number of each test that holds for `el`. The
+    /// numbers are this set of rules' own.
+    pub fn holding<'n, E: Element>(&self, el: E, attrs: impl Iterator<Item = &'n str>, mut f: impl FnMut(usize)) {
+        self.find(el, attrs, |i| {
+            if match_from(&self.tests[i], 0, el, None) {
+                f(i);
+            }
+            false
+        });
+    }
 }
 
 /// The `:has()` arguments of a set of rules, filed by what else the
@@ -641,11 +762,123 @@ pub struct HasFeatures {
     /// one styled (an ancestor or sibling), and what else an element must
     /// match for the answer to matter (see [`has_gate`]).
     tests: Vec<(Arc<Vec<Selector>>, bool, Option<Gate>)>,
-    ids: std::collections::HashMap<String, Vec<usize>>,
-    classes: std::collections::HashMap<String, Vec<usize>>,
-    types: std::collections::HashMap<String, Vec<usize>>,
-    attrs: std::collections::HashMap<String, Vec<usize>>,
+    ids: crate::hash::FastMap<String, Vec<usize>>,
+    classes: crate::hash::FastMap<String, Vec<usize>>,
+    types: crate::hash::FastMap<String, Vec<usize>>,
+    attrs: crate::hash::FastMap<String, Vec<usize>>,
     any: Vec<usize>,
+    /// What the selectors with a `:has()` read on any element.
+    pub reads: HasReads,
+}
+
+/// The names the selectors with a `:has()` in them mention, in any of
+/// their compounds: an attribute they do not mention (most inline
+/// `style`s) changes none of their answers.
+#[derive(Clone, Debug, Default)]
+pub struct HasReads {
+    /// Something is read that the names do not tell: every attribute
+    /// counts.
+    pub all: bool,
+    /// Classes.
+    pub classes: crate::hash::FastSet<String>,
+    /// Ids.
+    pub ids: crate::hash::FastSet<String>,
+    /// Attributes read whole, lower-cased.
+    pub attrs: crate::hash::FastSet<String>,
+    /// The tests of the other attributes' values, by name: a `style` only
+    /// asked for `display: none` may change in all else.
+    tests: crate::hash::FastMap<String, Vec<(AttrOp, String, bool)>>,
+    /// The [`state`] bits.
+    pub states: u8,
+}
+
+impl HasReads {
+    /// Calls `f` with the number of each test of the attribute `name` that
+    /// its value passes; whether there is any test of it.
+    pub fn answers(&self, name: &str, value: &str, mut f: impl FnMut(usize)) -> bool {
+        let Some(tests) = self.tests.get(name) else { return false };
+        for (i, (op, want, ci)) in tests.iter().enumerate() {
+            if op.holds(value, want, *ci) {
+                f(i);
+            }
+        }
+        true
+    }
+
+    fn holds_has(s: &Selector) -> bool {
+        s.parts.iter().flat_map(|(_, c)| c).any(|s| match s {
+            SimpleSelector::PseudoClass(PseudoClass::Has(_)) => true,
+            SimpleSelector::PseudoClass(
+                PseudoClass::Not(l)
+                | PseudoClass::Is(l)
+                | PseudoClass::Where(l)
+                | PseudoClass::NthChildOf(_, _, l)
+                | PseudoClass::NthLastChildOf(_, _, l)
+                | PseudoClass::HostContext(l)
+                | PseudoClass::Host(Some(l)),
+            ) => l.iter().any(Self::holds_has),
+            _ => false,
+        }) || s.slotted.iter().any(Self::holds_has)
+    }
+
+    fn add(&mut self, s: &Selector) {
+        for s in s.parts.iter().flat_map(|(_, c)| c) {
+            match s {
+                // Every print has the element's type.
+                SimpleSelector::Universal | SimpleSelector::Type(_) => {}
+                SimpleSelector::Id(v) => {
+                    self.ids.insert(v.clone());
+                }
+                SimpleSelector::Class(v) => {
+                    self.classes.insert(v.clone());
+                }
+                SimpleSelector::Attribute { name, op, value, case_insensitive } => {
+                    let of = self.tests.entry(name.to_ascii_lowercase()).or_default();
+                    let test = (*op, value.clone(), *case_insensitive);
+                    if !of.contains(&test) {
+                        of.push(test);
+                    }
+                }
+                SimpleSelector::PseudoClass(p) => match p {
+                    PseudoClass::Not(l)
+                    | PseudoClass::Is(l)
+                    | PseudoClass::Where(l)
+                    | PseudoClass::NthChildOf(_, _, l)
+                    | PseudoClass::NthLastChildOf(_, _, l) => l.iter().for_each(|s| self.add(s)),
+                    PseudoClass::Has(l) => l.iter().for_each(|s| self.add(s)),
+                    PseudoClass::State(bit) => self.states |= bit,
+                    PseudoClass::Link => {
+                        self.attrs.insert("href".to_owned());
+                    }
+                    PseudoClass::Checked => self.attrs.extend(["checked", "selected", "type"].map(str::to_owned)),
+                    // Of the tree, which the prints follow, or of nothing.
+                    PseudoClass::Root
+                    | PseudoClass::Scope
+                    | PseudoClass::Empty
+                    | PseudoClass::NthChild(..)
+                    | PseudoClass::NthLastChild(..)
+                    | PseudoClass::FirstOfType
+                    | PseudoClass::LastOfType
+                    | PseudoClass::OnlyChild
+                    | PseudoClass::NthOfType(..)
+                    | PseudoClass::NthLastOfType(..)
+                    | PseudoClass::OnlyOfType
+                    | PseudoClass::HasAnchor
+                    | PseudoClass::Never => {}
+                    PseudoClass::Disabled
+                    | PseudoClass::Enabled
+                    | PseudoClass::PlaceholderShown
+                    | PseudoClass::Host(_)
+                    | PseudoClass::HostContext(_)
+                    | PseudoClass::Defined
+                    | PseudoClass::PopoverOpen => self.all = true,
+                },
+            }
+        }
+        for s in &s.slotted {
+            self.add(s);
+        }
+    }
 }
 
 impl HasFeatures {
@@ -778,50 +1011,6 @@ impl ContextFeatures {
         })
     }
 
-    /// Whether a compound reads its element's place among its siblings,
-    /// with its `:not()`, `:is()` and `:where()` lists.
-    fn reads_place(simple: &[SimpleSelector]) -> bool {
-        simple.iter().any(|s| match s {
-            SimpleSelector::PseudoClass(
-                PseudoClass::NthChild(..)
-                | PseudoClass::NthLastChild(..)
-                | PseudoClass::OnlyChild
-                | PseudoClass::FirstOfType
-                | PseudoClass::LastOfType
-                | PseudoClass::NthOfType(..)
-                | PseudoClass::NthLastOfType(..)
-                | PseudoClass::OnlyOfType
-                | PseudoClass::NthChildOf(..)
-                | PseudoClass::NthLastChildOf(..),
-            ) => true,
-            SimpleSelector::PseudoClass(PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list)) => {
-                list.iter().filter_map(|s| s.parts.first()).any(|(_, inner)| Self::reads_place(inner))
-            }
-            _ => false,
-        })
-    }
-
-    /// Notes that the place of the elements `simple` matches is read for
-    /// another element's style; `keyed`: every such element matches all
-    /// of `simple`.
-    fn place_read(&mut self, simple: &[SimpleSelector], keyed: bool) {
-        self.place_in_context = true;
-        let key = |want: fn(&SimpleSelector) -> Option<&String>| simple.iter().find_map(want).filter(|_| keyed);
-        if let Some(id) = key(|s| if let SimpleSelector::Id(v) = s { Some(v) } else { None }) {
-            self.place_ids.insert(id.clone());
-        } else if let Some(c) = key(|s| if let SimpleSelector::Class(v) = s { Some(v) } else { None }) {
-            self.place_classes.insert(c.clone());
-        } else if let Some(t) = key(|s| if let SimpleSelector::Type(v) = s { Some(v) } else { None }) {
-            self.place_types.insert(t.to_ascii_lowercase());
-            self.place_types.insert(t.clone());
-        } else if let Some(a) = key(|s| if let SimpleSelector::Attribute { name, .. } = s { Some(name) } else { None }) {
-            self.place_attrs.insert(a.to_ascii_lowercase());
-            self.place_attrs.insert(a.clone());
-        } else {
-            self.place_any = true;
-        }
-    }
-
     /// `nested`: the compound is the subject of a selector in a list of
     /// the compound above, which accounts for its states.
     ///
@@ -842,9 +1031,6 @@ impl ContextFeatures {
             } else {
                 self.state_any |= bits;
             }
-        }
-        if !own && !nested && Self::reads_place(simple) {
-            self.place_read(simple, true);
         }
         // An id, class or attribute tested on the styled element itself
         // (the subject, or the subject of a selector in one of its lists,
@@ -915,11 +1101,6 @@ impl ContextFeatures {
             self.compound(simple, subject && i == 0, nested && i == 0, own && i == 0);
             if i > 0 && matches!(combinator, Combinator::NextSibling | Combinator::SubsequentSibling) {
                 self.siblings = true;
-                // The sibling of something other than the styled element:
-                // in a list, of an element that need not match the rest.
-                if i > 1 || !own {
-                    self.place_read(&s.parts[i - 1].1, !(nested && i == 1));
-                }
             }
         }
         for inner in &s.slotted {
@@ -930,6 +1111,10 @@ impl ContextFeatures {
     /// Adds what `selector` reads around the element it matches.
     pub fn add(&mut self, selector: &Selector) {
         self.selector(selector, true, false, true);
+        self.places.add(&selector.parts);
+        if HasReads::holds_has(selector) {
+            self.has.reads.add(selector);
+        }
         for (i, (_, simple)) in selector.parts.iter().enumerate() {
             let gate = has_gate(&selector.parts[i..]);
             self.has_tests(simple, &[], i == 0, gate.as_ref());
@@ -1235,17 +1420,7 @@ fn match_simple<E: Element>(s: &SimpleSelector, el: E, anchor: Option<E>) -> boo
         SimpleSelector::Class(c) => el.has_class(c),
         SimpleSelector::Attribute { name, op, value, case_insensitive } => {
             let Some(actual) = el.attr(name) else { return false };
-            let lowered = case_insensitive.then(|| (actual.to_ascii_lowercase(), value.to_ascii_lowercase()));
-            let (actual, value) = lowered.as_ref().map_or((actual, value.as_str()), |(a, v)| (a.as_str(), v.as_str()));
-            match op {
-                AttrOp::Exists => true,
-                AttrOp::Equals => actual == value,
-                AttrOp::Includes => actual.split_ascii_whitespace().any(|w| w == value),
-                AttrOp::DashMatch => actual.strip_prefix(value).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')),
-                AttrOp::Prefix => !value.is_empty() && actual.starts_with(value),
-                AttrOp::Suffix => !value.is_empty() && actual.ends_with(value),
-                AttrOp::Substring => !value.is_empty() && actual.contains(value),
-            }
+            op.holds(actual, value, *case_insensitive)
         }
         SimpleSelector::PseudoClass(pc) => match pc {
             PseudoClass::Root => el.is_root(),

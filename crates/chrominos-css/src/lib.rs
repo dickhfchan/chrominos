@@ -20,6 +20,7 @@
 //! assert_eq!(sheet.rules.len(), 1);
 //! ```
 
+pub mod hash;
 pub mod background;
 pub mod calc;
 mod color_names;
@@ -42,5 +43,5 @@ pub use font_face::{FontFaceRule, FontFaceSource};
 pub use media::{MediaEnvironment, MediaQueryList};
 pub use parser::{CssRule, Keyframe, Keyframes, StyleRule, Stylesheet, parse_declaration_list};
 pub use properties::{Declaration, DeclaredValue, PropertyId, PropertyValue, Side};
-pub use selectors::{AncestorFilter, BucketKey, ContextFeatures, Element, Selector, Specificity};
+pub use selectors::{AncestorFilter, BucketKey, ContextFeatures, Element, HasReads, PlaceFeatures, Selector, Specificity};
 pub use values::{Color, Length, LengthPercentage, LengthPercentageAuto, Rgba};

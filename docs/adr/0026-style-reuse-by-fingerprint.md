@@ -85,6 +85,12 @@ began by dropping it, so a timer that reads one size laid the page out on
 every tick.
 
 ## Consequences
+* On a saved YouTube watch page with its comments (12,000 to 17,000
+  elements, 2013 Mac Pro), a comment added and a size read took 960 ms on
+  average and grew with every comment (1.5 s for the eighth); it takes
+  250 ms and hardly grows. An inline style changed and a size read went
+  from 146 ms to 86 ms: that remainder is the walk over the whole
+  document, here and in layout.
 * An unchanged Wikipedia article restyles in 1.6 ms instead of 37 ms; a
   script that changes one element's inline style and reads a size (the
   layout-thrash benchmark) spends 1.5 ms per read on a 1,000-element page.
@@ -114,6 +120,24 @@ every tick.
     sibling combinator whose right-hand side is not the subject. The
     parent's identity is checked separately (`CacheEntry::under`): a
     moved element has other ancestors.
+* Three more (2027-01-01), after YouTube's comments kept a core busy for
+  as long as they arrived, each one restyling all those before it:
+  * *Place by answer.* A rule that reads the place of an ancestor
+    (`.item:not(:last-child) b`, `.a + .b c`) reaches past that ancestor
+    only as the selector from its compound leftward holds or not.
+    `PlaceFeatures` files those selectors by their compound's key, and an
+    entry keeps which of them held (`place_answers`): an element whose
+    place changed keeps its subtree while they answer the same. An
+    appended item restyles itself and the item that was last, not every
+    item. This replaces `place_ids`, …, `place_any`, which are only asked
+    (`PlaceFeatures::read_on`) in the pass where the rules changed.
+  * *`:has()` by what it reads.* The fingerprint under which an element's
+    `:has()` answers are kept covers only the names, attribute tests and
+    states that selectors with a `:has()` mention (`HasReads`), not every
+    attribute: an inline `style` changing anywhere made each `:has()` be
+    tested again on all its ancestors and their siblings. The kept answers
+    are dropped when the rules change, as they lack the new rules'.
+  * The tables looked up for each element hash with `FastHasher`.
 * Anything new that a style can depend on must be added to a fingerprint or
   to the cache key, or the cache will serve stale styles. Two guards:
   `cached_passes_give_the_styles_of_full_passes` applies 1,600 random

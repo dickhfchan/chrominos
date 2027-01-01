@@ -16,6 +16,7 @@ use crate::computed::{
     VerticalAlign,
 };
 use crate::dom_adapter::DomElement;
+use chrominos_css::hash::FastMap;
 use chrominos_css::custom::{CustomValue, contains_var, custom_property_id, resolve_unparsed, substitute};
 use chrominos_css::properties::{Display, FontSize, FontWeight, LineHeight as SpecifiedLineHeight, Overflow, PropertyValue};
 use chrominos_css::selectors::PseudoElement;
@@ -42,13 +43,13 @@ pub struct StyleMap {
     styles: Vec<Option<Arc<ComputedStyle>>>,
     /// `::placeholder` styles of `<input>`/`<textarea>` elements that have
     /// a non-empty `placeholder` attribute.
-    placeholders: HashMap<NodeId, Arc<ComputedStyle>>,
+    placeholders: FastMap<NodeId, Arc<ComputedStyle>>,
     /// `::before` / `::after` boxes, keyed by element and `is_after`.
-    generated: HashMap<(NodeId, bool), Generated>,
+    generated: FastMap<(NodeId, bool), Generated>,
     /// Elements in `display: none` subtrees, styled only when
     /// [`StyleContext::undisplayed`] asks (`getComputedStyle` reads them;
     /// they generate no boxes, so layout never sees them).
-    undisplayed: HashMap<NodeId, Arc<ComputedStyle>>,
+    undisplayed: FastMap<NodeId, Arc<ComputedStyle>>,
     /// Whether any applicable rule is inside `@container`.
     container_queries: bool,
 }
@@ -291,7 +292,8 @@ pub struct StyleCache {
     key: Option<CacheKey>,
     /// The index of the document's rules, the same while the key is.
     index: Option<Arc<RuleIndex>>,
-    features: chrominos_css::ContextFeatures,
+    /// Shared: a pass reads them while it changes the cache.
+    features: Arc<chrominos_css::ContextFeatures>,
     /// By node index, boxed: a slot per node the document ever made
     /// costs a pointer, and only elements of the last pass hold an entry
     /// (the others are dropped every [`Self::SWEEP`] passes).
@@ -382,6 +384,9 @@ struct CacheEntry {
     shown_to_others: u64,
     /// Of its parent and its place among its siblings.
     place: u64,
+    /// Of what the rules that read its place give for the elements below
+    /// it ([`place_answers`]).
+    place_answers: u64,
     /// The element it is a child of: under another, other ancestors.
     under: Option<NodeId>,
     parent: Option<Arc<ComputedStyle>>,
@@ -486,6 +491,35 @@ fn own_print_with(
     f.map_or(h, |f| print_has(h, doc, node, el, f, indices, false, memo))
 }
 
+/// The fingerprint of what the selectors with a `:has()` read on an
+/// element: its type, its state and the names they mention.
+fn print_for_has(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, reads: &chrominos_css::HasReads) -> u64 {
+    // In quirks mode names are compared without case.
+    if reads.all || doc.quirks_mode {
+        return own_print(doc, node, el, None, &crate::SiblingIndices::default());
+    }
+    let mut h = fnv(FNV_SEED, el.local_name.as_bytes());
+    for a in &el.attributes {
+        let name = a.name.as_str();
+        if reads.attrs.contains(name) || name.bytes().any(|b| b.is_ascii_uppercase()) || (name == "id" && reads.ids.contains(a.value.as_str())) {
+            h = fnv(fnv(h, name.as_bytes()), a.value.as_bytes());
+            continue;
+        }
+        let mut answers = fnv(h, name.as_bytes());
+        if reads.answers(name, &a.value, |i| answers = fnv(answers, &i.to_le_bytes())) {
+            h = answers;
+        }
+        if name == "class" {
+            for c in a.value.split_ascii_whitespace().filter(|c| reads.classes.contains(*c)) {
+                h = fnv(h, c.as_bytes());
+            }
+        }
+    }
+    let dirty = doc.option_state(node).map_or(0, |(selected, dirty)| 1 + u8::from(selected) + 2 * u8::from(dirty));
+    let state = if reads.states == 0 { 0 } else { crate::dom_adapter::interaction_state(doc, node) & reads.states };
+    fnv(h, &[u8::from(is_empty_element(doc, node)), state, dirty])
+}
+
 /// Adds to `h` what the `:has()`s that can be tested on the element give:
 /// their answers depend on its descendants and later siblings.
 fn print_has(
@@ -539,7 +573,7 @@ struct HasPass {
 }
 
 impl HasPass {
-    fn new(doc: &Document, memo: Vec<Option<HasPrint>>, pass: u64) -> Self {
+    fn new(doc: &Document, reads: &chrominos_css::HasReads, memo: Vec<Option<HasPrint>>, pass: u64) -> Self {
         let mut kids = vec![FNV_SEED; doc.len()];
         let mut sub = vec![0u64; doc.len()];
         let order = doc.shadow_including_descendants(doc.root());
@@ -552,7 +586,7 @@ impl HasPass {
                 }
             }
             kids[n.index()] = k;
-            sub[n.index()] = fnv(own_print(doc, n, el, None, &crate::SiblingIndices::default()), &k.to_le_bytes());
+            sub[n.index()] = fnv(print_for_has(doc, n, el, reads), &k.to_le_bytes());
         }
         Self { kids, memo: std::cell::RefCell::new(memo), pass }
     }
@@ -630,6 +664,15 @@ fn print_for_others(
         }
     }
     print_has(h, doc, node, el, f, indices, true, memo)
+}
+
+/// Which of the selectors that read an element's place for the styles of
+/// those below it hold (see [`chrominos_css::PlaceFeatures`]).
+fn place_answers(doc: &Document, node: NodeId, el: &chrominos_dom::ElementData, f: &chrominos_css::ContextFeatures, indices: &crate::SiblingIndices) -> u64 {
+    let mut h = FNV_SEED;
+    let names = el.attributes.iter().map(|a| a.name.as_str());
+    f.places.holding(DomElement::new(doc, node).indexed(indices), names, |i| h = fnv(h, &i.to_le_bytes()));
+    h
 }
 
 /// For each of `kids` (the children of `parent`, in order) that is an
@@ -766,9 +809,9 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     let mut candidates: Vec<u32> = Vec::new();
     let mut map = StyleMap {
         styles: vec![None; doc.len()],
-        placeholders: HashMap::new(),
-        generated: HashMap::new(),
-        undisplayed: HashMap::new(),
+        placeholders: FastMap::default(),
+        generated: FastMap::default(),
+        undisplayed: FastMap::default(),
         container_queries: any_container_rule,
     };
     let Some(root) = doc.document_element() else { return map };
@@ -778,8 +821,11 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     // recomputed, the others kept.
     let mut changed_sheets: Vec<Arc<Stylesheet>> = Vec::new();
     let mut toggled: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Whether the last pass's [`place_answers`] are of the same rules.
+    let mut same_rules = true;
     if let (Some(c), Some(key)) = (cache.as_deref_mut(), key.take()) {
         if !c.key.as_ref().is_some_and(|k| k.same(&key)) {
+            same_rules = c.key.as_ref().is_some_and(|k| k.same_rules(&key));
             let mut features = chrominos_css::ContextFeatures::default();
             for (_, rule, _) in &scopes[0].rules {
                 for s in &rule.selectors {
@@ -789,6 +835,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             // A table's `cellpadding` and `border` reach its cells
             // (`legacy_hints`).
             features.attrs.extend(["cellpadding", "border"].map(str::to_owned));
+            let features = Arc::new(features);
             toggled = c.defined.symmetric_difference(&doc.defined_custom_elements).cloned().collect();
             // Kept only where `:defined` is read on the styled element
             // alone.
@@ -797,6 +844,10 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             match partial {
                 Some(sheets) => {
                     changed_sheets = sheets;
+                    // They lack the answers of the new sheets' `:has()`s.
+                    if !same_rules {
+                        c.has_prints.clear();
+                    }
                     (c.key, c.index, c.features) = (Some(key), index, features);
                 }
                 None => {
@@ -815,7 +866,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     let changed_index = (!changed_rules.is_empty()).then(|| RuleIndex::new(&changed_rules));
     let mut changed_candidates: Vec<u32> = Vec::new();
     let last_pass = cache.as_ref().map_or(0, |c| c.pass);
-    let features = cache.as_deref().map(|c| c.features.clone());
+    let features = cache.as_deref().map(|c| Arc::clone(&c.features));
     // Set when the root's font size changed: every `rem` with it.
     let mut all_stale = false;
     // Which tree a shadow tree's host is in, recorded on the way down.
@@ -848,7 +899,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
     }
     // The document does not change during the pass.
     let indices = crate::SiblingIndices::default();
-    let has_pass = cache.as_deref_mut().filter(|c| !c.features.has.is_empty()).map(|c| HasPass::new(doc, std::mem::take(&mut c.has_prints), last_pass + 1));
+    let has_pass = cache.as_deref_mut().filter(|c| !c.features.has.is_empty()).map(|c| HasPass::new(doc, &c.features.has.reads, std::mem::take(&mut c.has_prints), last_pass + 1));
     let has_pass = has_pass.as_ref();
     let mut filters: HashMap<NodeId, chrominos_css::AncestorFilter> = HashMap::new();
     let root_item = {
@@ -873,7 +924,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         // What the last pass kept for this element, and whether it holds.
         let animated = ctx.animated_visibility.and_then(|a| a.get(&node)).copied();
         let own = if cache.is_some() {
-            let own = own_print_with(doc, node, el, features.as_ref(), &indices, has_pass.map(|m| (m, match_clean)));
+            let own = own_print_with(doc, node, el, features.as_deref(), &indices, has_pass.map(|m| (m, match_clean)));
             animated.map_or(own, |v| fnv(own, format!("{v:?}").as_bytes()))
         } else {
             0
@@ -885,21 +936,24 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
         };
         let kept = cache.as_deref_mut().and_then(|c| c.entries[node.index()].take()).filter(|e| e.pass == last_pass && last_pass > 0);
         // A new place among the siblings is the element's own affair
-        // unless some selector reads an ancestor's place.
+        // unless some selector reads an ancestor's place, and then while
+        // it gives what it gave.
         let same_place = kept.as_ref().is_some_and(|e| e.place == place);
         let child_of = doc.node(node).parent();
-        let place_read = || {
-            features.as_ref().is_none_or(|f| {
-                f.place_in_context
-                    && (f.place_any
-                        || f.place_types.contains(el.local_name.as_str())
-                        || el.attr("id").is_some_and(|id| f.place_ids.contains(id))
-                        || el.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|c| f.place_classes.contains(c)))
-                        || (!f.place_attrs.is_empty() && el.attributes.iter().any(|a| f.place_attrs.contains(a.name.as_str()))))
-            })
+        let same_shown = kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.under == child_of);
+        let answers = match (&features, &kept) {
+            (None, _) => 0,
+            (Some(_), Some(e)) if match_clean && same_shown && same_place && same_rules => e.place_answers,
+            (Some(f), _) => place_answers(doc, node, el, f, &indices),
         };
-        let same_context =
-            kept.as_ref().is_some_and(|e| e.shown_to_others == shown_to_others && e.under == child_of) && (same_place || !place_read());
+        let same_context = same_shown
+            && (same_place
+                || if same_rules {
+                    kept.as_ref().is_some_and(|e| e.place_answers == answers)
+                } else {
+                    let names = el.attributes.iter().map(|a| a.name.as_str());
+                    features.as_ref().is_some_and(|f| !f.places.read_on(DomElement::new(doc, node).indexed(&indices), names))
+                });
         let kids_clean = clean && !all_stale && same_context;
         let kids_match_clean = match_clean && same_context;
         // Whether the element matches what it matched in the last pass:
@@ -930,7 +984,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (!e.reads_paint && parent_was.as_ref().is_some_and(|w| Arc::ptr_eq(a, w))),
                 _ => false,
             });
-        let features = features.as_ref();
+        let features = features.as_deref();
         // The flat-tree children, with their tree and slot.
         let own_shadow = if shadows { doc.shadow_root(node) } else { None };
         let children = |stack: &mut Vec<Item>, host_tree: &mut HashMap<NodeId, NodeId>, style: &Arc<ComputedStyle>, undisplayed: bool, was: Option<&Arc<ComputedStyle>>| {
@@ -989,6 +1043,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             }
             if let Some(c) = cache.as_deref_mut() {
                 e.pass = last_pass + 1;
+                e.place_answers = answers;
                 e.parent.clone_from(&parent_style);
                 c.entries[node.index()] = Some(e);
                 c.reused += 1;
@@ -1149,6 +1204,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
                     own,
                     shown_to_others,
                     place,
+                    place_answers: answers,
                     under: child_of,
                     parent: parent_style,
                     containers,
@@ -1174,6 +1230,7 @@ fn styles(doc: &Document, ctx: &StyleContext<'_>, mut cache: Option<&mut StyleCa
             own,
             shown_to_others,
             place,
+            place_answers: answers,
             under: child_of,
             parent: parent_style.clone(),
             containers,
@@ -3650,6 +3707,88 @@ mod tests {
         .then(|| "entries for nodes outside the tree".to_owned())
     }
 
+    /// An item appended to a list leaves the subtrees of the others as
+    /// they were, though rules read the items' places for what is in
+    /// them: only the one whose answers changed is styled again.
+    #[test]
+    fn a_change_of_place_restyles_subtrees_only_where_a_rule_answers_differently() {
+        let css = ".i:not(:last-child) b { color: red } .i:nth-child(1) b { top: 1px } .i + .i b { left: 2px } .i:nth-last-child(9) b { top: 3px }";
+        let sheets = [Arc::new(Stylesheet::parse(css))];
+        let ctx = StyleContext {
+            author_sheets: &sheets,
+            viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+            scripting: false,
+            undisplayed: false,
+            container_sizes: None,
+            animated_visibility: None,
+        };
+        let mut doc = Document::new();
+        let html = doc.create_element("html", Vec::new());
+        doc.append_child(doc.root(), html);
+        let add = |doc: &mut Document, before: Option<NodeId>| {
+            let item = doc.create_element("div", vec![chrominos_dom::Attribute::new("class", "i")]);
+            for _ in 0..10 {
+                let b = doc.create_element("b", Vec::new());
+                doc.append_child(item, b);
+            }
+            doc.insert_before(html, item, before);
+            item
+        };
+        let first = add(&mut doc, None);
+        for _ in 0..4 {
+            add(&mut doc, None);
+        }
+        let mut cache = StyleCache::default();
+        compute_styles_cached(&doc, &ctx, &mut cache);
+        for before in [None, Some(first)] {
+            add(&mut doc, before);
+            let cached = compute_styles_cached(&doc, &ctx, &mut cache);
+            assert_eq!(cached.first_difference(&doc, &compute_styles(&doc, &ctx)), None);
+            // The new item and the one whose answers changed, with what is
+            // in them, and the other items themselves.
+            assert!(cache.computed <= 2 * 11 + 5, "{} computed", cache.computed);
+        }
+    }
+
+    /// The `:has()` rules of a sheet added later are followed like the
+    /// first ones': the answers kept from before the sheet lack them.
+    #[test]
+    fn has_rules_of_an_added_sheet_are_followed() {
+        let first = Arc::new(Stylesheet::parse(".a:has(.x) b { color: red }"));
+        let added = Arc::new(Stylesheet::parse(".a:has(i) b { top: 1px }"));
+        let mut doc = Document::new();
+        let html = doc.create_element("html", Vec::new());
+        doc.append_child(doc.root(), html);
+        let class = |c: &str| vec![chrominos_dom::Attribute::new("class", c)];
+        let a = doc.create_element("div", class("a"));
+        doc.append_child(html, a);
+        // Inside another element, so that its own place never changes.
+        let inner = doc.create_element("p", Vec::new());
+        doc.append_child(a, inner);
+        let b = doc.create_element("b", Vec::new());
+        doc.append_child(inner, b);
+        let y = doc.create_element("i", Vec::new());
+        doc.append_child(a, y);
+        let mut cache = StyleCache::default();
+        let mut check = |doc: &Document, sheets: &[Arc<Stylesheet>]| {
+            let ctx = StyleContext {
+                author_sheets: sheets,
+                viewport: MediaEnvironment { width: 800.0, height: 600.0, print: false },
+                scripting: false,
+                undisplayed: false,
+                container_sizes: None,
+                animated_visibility: None,
+            };
+            let cached = compute_styles_cached(doc, &ctx, &mut cache);
+            assert_eq!(cached.first_difference(doc, &compute_styles(doc, &ctx)), None);
+        };
+        check(&doc, std::slice::from_ref(&first));
+        let both = [first, added];
+        check(&doc, &both);
+        doc.detach(y);
+        check(&doc, &both);
+    }
+
     /// A pass with the cache gives exactly the styles of a pass without,
     /// whatever changed in between: attributes, classes, the tree, text.
     #[test]
@@ -3673,6 +3812,7 @@ mod tests {
             .a:has(.b) { min-width: 1px } .c:has(> .d) .f { min-width: 2px } .b:has(+ .e) { min-width: 3px } .d:has(~ .a .q) + .f { min-width: 4px }
             div:not(:has(> :nth-child(3))) { min-height: 5px } [data-x]:has(input:checked) span { min-height: 6px } :is(.e:has(.f), .q) { min-height: 7px }
             li:has(:hover) { max-width: 91px } :has(> .big > .em) { max-width: 92px } .c:has(:empty) ~ p { max-width: 93px }
+            .d:has([style*='lime']) { max-width: 94px } div:has([data-x='2'] [class~='q']) .e { max-width: 95px } .b:has([style^='FONT' i] + .c) { max-width: 96px }
             .e:not(:hover) > .f { right: 5px } #one:nth-child(2) td { bottom: 6px } ul:only-child li { right: 7px } :not(.c ~ .d) > .big { bottom: 8px }";
         const PLAIN: &str = "
             html { font-size: 12px } .big { font-size: 2rem } .a .b { color: blue } .a > .c { margin-left: 3px }

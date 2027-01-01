@@ -1,0 +1,16 @@
+<!DOCTYPE html><title>relay</title><pre id=out></pre>
+<script>
+// A page, its frame, and a frame inside that: the middle one passes each
+// message on, inwards and back out. `?<origin>` serves the frames elsewhere.
+const out = document.getElementById('out');
+const origin = location.search.slice(1);
+const f = document.createElement('iframe');
+let n = 0;
+addEventListener('message', (e) => {
+  if (e.data !== 'ready') out.textContent += e.data + ' ' + e.isTrusted + ' ' + (e.source === f.contentWindow) + '\n';
+  if (n < 5) f.contentWindow.postMessage('ping ' + ++n, '*');
+  else document.title = 'done';
+});
+f.src = origin + '/relay-middle.html';
+document.body.append(f);
+</script>

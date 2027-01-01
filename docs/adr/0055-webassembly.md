@@ -46,6 +46,11 @@ The QuickJS backend (`CHROMINOS_JS_ENGINE=quickjs`) has no WebAssembly.
 
   They then compile the `arrayBuffer()`. Their messages are Chrome's
   ("Failed to execute 'compile' on 'WebAssembly': …").
+* **A `Module` in a message** (`postMessage` to a worker, a port or
+  another window) is shared: the message carries a number, and the
+  receiver takes V8's compiled module for it, on its own thread. At most
+  64 wait; the oldest goes when its receiver never came. Storing a module
+  in IndexedDB throws `DataCloneError`, as in Chrome.
 * The prelude's functions print as native code, as every platform
   function does (FR-JS-14), and their `length`s are Chrome's (1).
 

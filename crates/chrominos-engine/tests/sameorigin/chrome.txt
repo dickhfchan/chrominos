@@ -1,7 +1,8 @@
 onload /ref.html
 true,9,body,true,true,true,complete,ref
+events ping,true,true true
 true,2,1,2,,true
 inner load
 appended
 onload /dest.html
-msg /dest.html?a=1&b=two
+msg /dest.html?a=1&b=two true

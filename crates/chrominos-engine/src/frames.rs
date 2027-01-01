@@ -182,6 +182,12 @@ impl Page {
             if page.url().map(Url::origin) != Some(mine.clone()) {
                 continue;
             }
+            // Sandboxed without `allow-same-origin`, its origin is opaque
+            // (HTML §7.1.1).
+            let sandbox = self.document.node(node).as_element().and_then(|el| el.attr("sandbox"));
+            if sandbox.is_some_and(|s| !s.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin"))) {
+                continue;
+            }
             page.settle_scripts();
             let document = if keep_copy {
                 let copy = page.document.clone();
@@ -534,7 +540,10 @@ impl Page {
         for node in nodes {
             let Some(page) = self.frame_page(node) else { continue };
             let sender = page.origin();
-            let msgs = std::mem::take(&mut page.outbox);
+            // What the frame posted to its own frames is for it to route.
+            let (own, msgs): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut page.outbox).into_iter().partition(|m| matches!(m, chrominos_js::OutMessage::ToFrame { .. }));
+            page.outbox = own;
             for m in msgs {
                 match m {
                     chrominos_js::OutMessage::ToParent { data, target_origin } if origin_allows(&target_origin, self.url.as_ref()) => {

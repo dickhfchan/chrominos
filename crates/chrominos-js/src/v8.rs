@@ -251,7 +251,7 @@ impl ScriptEngine for V8 {
         *self.shared.host.borrow_mut() = Some(host);
         let installed = self.run(Instant::now() + Duration::from_secs(5), |scope| {
             let global = scope.get_current_context().global(scope);
-            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__lazyProperty", v8::Function::new(scope, lazy_property)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
+            for (name, function) in [("__host", v8::Function::new(scope, host_call)), ("__newRealm", v8::Function::new(scope, new_realm)), ("__lazyProperty", v8::Function::new(scope, lazy_property)), ("__realmRun", v8::Function::new(scope, realm_run)), ("__wasmShare", v8::Function::new(scope, wasm_share)), ("__wasmTake", v8::Function::new(scope, wasm_take)), ("__newHTMLDDA", v8::Function::new(scope, new_html_dda)), ("__newNamedProperties", v8::Function::new(scope, new_named_properties))] {
                 let (Some(key), Some(function)) = (v8::String::new(scope, name), function) else { return Err(ScriptError("out of memory".into())) };
                 global.set(scope, key.into(), function.into());
             }
@@ -513,6 +513,43 @@ fn realm_run(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArgumen
     let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None, false, false, false, None);
     if let Some(value) = v8::Script::compile(scope, code, Some(&origin)).and_then(|script| script.run(scope)) {
         rv.set(value);
+    }
+}
+
+/// Compiled WebAssembly modules on their way to another script thread,
+/// by the number their message carries (WebAssembly Web API §6: a module
+/// is serializable, and its copy shares the compiled code). Each message
+/// has one receiver, which takes its modules out; of those nobody took
+/// (the receiver ended first) the oldest go beyond [`MAX_WASM_SENT`].
+static WASM_SENT: std::sync::Mutex<(u32, std::collections::VecDeque<(u32, v8::CompiledWasmModule)>)> =
+    std::sync::Mutex::new((0, std::collections::VecDeque::new()));
+/// The most modules kept for receivers.
+const MAX_WASM_SENT: usize = 64;
+
+/// `__wasmShare(module)`: a number [`wasm_take`] gives the module for
+/// once, on any thread; undefined for anything else.
+fn wasm_share(_scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Ok(module) = v8::Local::<v8::WasmModuleObject>::try_from(args.get(0)) else { return };
+    let mut sent = WASM_SENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = sent.0.wrapping_add(1);
+    sent.0 = id;
+    sent.1.push_back((id, module.get_compiled_module()));
+    if sent.1.len() > MAX_WASM_SENT {
+        sent.1.pop_front();
+    }
+    rv.set_uint32(id);
+}
+
+/// `__wasmTake(number)`: the module shared under `number`, or undefined
+/// when it is gone.
+fn wasm_take(scope: &mut v8::PinScope<'_, '_>, args: v8::FunctionCallbackArguments<'_>, mut rv: v8::ReturnValue<'_>) {
+    let Some(id) = args.get(0).uint32_value(scope) else { return };
+    let taken = {
+        let mut sent = WASM_SENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sent.1.iter().position(|(n, _)| *n == id).and_then(|at| sent.1.remove(at))
+    };
+    if let Some(module) = taken.and_then(|(_, m)| v8::WasmModuleObject::from_compiled_module(scope, &m)) {
+        rv.set(module.into());
     }
 }
 

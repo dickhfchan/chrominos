@@ -1,0 +1,11 @@
+same new about:blank,complete,0,true,true,about:blank,true
+same loaded OWN/ref.html,complete,1,true,true,OWN/ref.html,true
+removed ,
+again new about:blank,complete,0,true,true,about:blank,true
+again loaded OWN/ref.html,complete,1,true,true,OWN/ref.html,true
+cross new about:blank,complete,0,true,true,about:blank,true
+cross loaded null,,,,,SecurityError,
+sandboxed new null,,,,,SecurityError,
+sandboxed loaded null,,,,,SecurityError,
+sandboxed same new about:blank,complete,0,true,true,about:blank,true
+sandboxed same loaded OWN/ref.html,complete,1,true,true,OWN/ref.html,true

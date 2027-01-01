@@ -1,0 +1,35 @@
+<!doctype html><body><script>
+// What a page sees of a frame before its document has loaded (HTML
+// §7.3.2.1: a new frame starts with an initial about:blank document).
+const log = [];
+const attempt = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+function state(name, f) {
+  const d = f.contentDocument, w = f.contentWindow;
+  log.push(name + ' ' + [d === null ? 'null' : d.URL, d && d.readyState, d && d.body && d.body.childNodes.length, d && d.defaultView === w, d && attempt(() => w.document === d),
+    attempt(() => w.location.href), d && f.contentDocument === d].join());
+}
+const other = location.search.slice(1);
+function add(name, src, sandbox) {
+  const f = document.createElement('iframe');
+  if (sandbox !== undefined) f.setAttribute('sandbox', sandbox);
+  f.src = src;
+  return new Promise((done) => {
+    f.onload = () => { state(name + ' loaded', f); f.onload = null; done(f); };
+    document.body.appendChild(f);
+    state(name + ' new', f);
+  });
+}
+(async () => {
+  const f = await add('same', '/ref.html');
+  const w = f.contentWindow;
+  f.remove();
+  log.push('removed ' + [f.contentDocument, f.contentWindow].join());
+  await new Promise((done) => setTimeout(done, 100));
+  await new Promise((done) => { f.onload = done; document.body.appendChild(f); state('again new', f); });
+  state('again loaded', f);
+  await add('cross', other + '/ref.html');
+  await add('sandboxed', '/ref.html', 'allow-scripts');
+  await add('sandboxed same', '/ref.html', 'allow-same-origin');
+  const o = document.createElement('pre'); o.id = 'out'; o.textContent = log.join('\n').replaceAll(location.origin, 'OWN'); document.body.append(o); document.title = 'done';
+})();
+</script></body>

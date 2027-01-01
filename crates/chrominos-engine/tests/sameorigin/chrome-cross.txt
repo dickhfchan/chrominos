@@ -1,2 +1,3 @@
 loc SecurityError null
-doc SecurityError
+doc SecurityError null
+listen SecurityError

@@ -133,6 +133,10 @@
   delete g.__newHTMLDDA;
   const newRealm = g.__newRealm;
   delete g.__newRealm;
+  const wasmShare = g.__wasmShare;
+  const wasmTake = g.__wasmTake;
+  delete g.__wasmShare;
+  delete g.__wasmTake;
   const realmRun = g.__realmRun; // V8 only: a classic script in a realm
   delete g.__realmRun;
   const newNamedProperties = g.__newNamedProperties; // V8 only (ADR-0063)
@@ -610,12 +614,21 @@
     if (ceDefs.size && nRoot(parent, true) instanceof Document) for (const n of inserted) ceConnected(n);
     slotChangeAfter(slotChangeBefore(parent, null));
     startImageLoads(inserted);
-    if (nRoot(parent, true) instanceof Document) blankFramesLoad(inserted);
+    if (!moving && nRoot(parent, true) instanceof Document) {
+      framesInserted(inserted);
+      blankFramesLoad(inserted);
+    }
     if (added && added.length) {
       moQueue('childList', parent, { addedNodes: added, previousSibling: sibling(added[0], -1, false), nextSibling: sibling(added[added.length - 1], 1, false) });
     }
     startLinkLoads(isFrag ? parent : child);
     return child;
+  }
+  // `moveBefore` (DOM §4.2.3 "move") keeps the frames in what it moves.
+  let moving = false;
+  function moveNode(parent, n, ref) {
+    moving = !!n && n.isConnected && parent.isConnected;
+    try { parent.insertBefore(n, ref); } finally { moving = false; }
   }
   // An `<iframe>` that loads no URL (no `src`, or `about:blank`) gets a
   // new about:blank window and its `load` event as it is connected,
@@ -4154,6 +4167,12 @@
   for (const l of ['unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'utf-8', 'utf8', 'x-unicode20utf8']) TEXT_LABELS[l] = 'utf-8';
   for (const l of ['unicodefffe', 'utf-16be']) TEXT_LABELS[l] = 'utf-16be';
   for (const l of ['csunicode', 'iso-10646-ucs-2', 'ucs-2', 'unicode', 'unicodefeff', 'utf-16', 'utf-16le']) TEXT_LABELS[l] = 'utf-16le';
+  for (const l of ['ansi_x3.4-1968', 'ascii', 'cp1252', 'cp819', 'csisolatin1', 'ibm819', 'iso-8859-1', 'iso-ir-100', 'iso8859-1', 'iso88591',
+    'iso_8859-1', 'iso_8859-1:1987', 'l1', 'latin1', 'us-ascii', 'windows-1252', 'x-cp1252']) TEXT_LABELS[l] = 'windows-1252';
+  // windows-1252's bytes 0x80 to 0x9F (Encoding, index windows-1252); every
+  // other byte is the code point of its value.
+  const WINDOWS_1252 = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178];
   class TextDecoder {
     constructor(label, options) {
       // Encoding §4.2: labels are trimmed of ASCII whitespace only.
@@ -4190,6 +4209,14 @@
         if (d.fatal) { d.bomSeen = false; throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid."); }
         emit(0xfffd);
       };
+      if (d.enc === 'windows-1252') { // one byte each, none an error, and no BOM
+        for (const c of b) {
+          units.push(c >= 0x80 && c <= 0x9f ? WINDOWS_1252[c - 0x80] : c);
+          if (units.length > 8000) flush();
+        }
+        flush();
+        return out;
+      }
       if (d.enc !== 'utf-8') {
         // The UTF-16 decoder (Encoding §14.2.1): code units from byte
         // pairs; a lone surrogate or a trailing odd byte is an error.
@@ -7768,6 +7795,18 @@
     }
     if (typeof Node !== 'undefined' && v instanceof Node) throw cloneError('A DOM node');
     if (v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) throw cloneError(Object.prototype.toString.call(v));
+    // A compiled WebAssembly module goes to another thread as it is
+    // (WebAssembly Web API §6), but not into storage.
+    const wasm = wasmShare && wasmShare(v);
+    if (wasm !== undefined) {
+      if (ports !== null && !ports.posting) {
+        wasmTake(wasm);
+        throw cloneError('A WebAssembly.Module');
+      }
+      const i = seen.size;
+      seen.set(v, i);
+      return { $: 'wm', i, v: wasm };
+    }
     const i = seen.size;
     seen.set(v, i);
     const rec = (x) => ser(x, seen, ports);
@@ -7800,6 +7839,11 @@
       case 'b': return BigInt(t.v);
       case 'r': return objs[t.i];
       case 'P': return t.o;
+      case 'wm': {
+        const m = wasmTake(t.v);
+        if (!m) throw cloneError('A WebAssembly.Module');
+        return put(m);
+      }
       case 'p': return ports[t.i];
       case 'a': { const a = put([]); t.v.forEach((x, k) => { a[k] = rec(x); }); return a; }
       case 'd': return put(new Date(t.v));
@@ -7861,6 +7905,13 @@
   }
   readonly(MessageEvent, ['data', 'origin', 'lastEventId', 'source', 'ports']);
   idl(MessageEvent);
+  // A `message` the browser fires is trusted (DOM §2.10), unlike one a
+  // script makes: claude.ai's artifact viewer drops untrusted ones.
+  function messageEvent(init) {
+    const e = new MessageEvent('message', init);
+    e[EV].trusted = true;
+    return e;
+  }
   // MessageChannel (HTML §9.5): two entangled ports in this window.
   class MessagePort extends EventTarget {
     constructor() {
@@ -7883,7 +7934,7 @@
       const q = this.__queue;
       this.__queue = [];
       for (const [data, ports] of q) {
-        addTimer(() => { if (!this.__closed) ET.dispatchEvent.call(this, new MessageEvent('message', { data, ports })); }, 0, [], false);
+        addTimer(() => { if (!this.__closed) ET.dispatchEvent.call(this, messageEvent({ data, ports })); }, 0, [], false);
       }
     }
     postMessage(data, transfer) {
@@ -7930,7 +7981,7 @@
         remotePorts.set(ch + ':0', o);
       }
       for (const [data] of p.__queue) {
-        try { H('portPost', ch, 0, JSON.stringify({ v: ser(data, new Map(), []), p: [] })); } catch (e) { /* held ports: dropped */ }
+        try { H('portPost', ch, 0, JSON.stringify({ v: ser(data, new Map(), Object.assign([], { posting: true })), p: [] })); } catch (e) { /* held ports: dropped */ }
       }
     }
     p.__queue = [];
@@ -7960,6 +8011,7 @@
   function encodeMessageNow(data, transfer) {
     const ports = transferredPorts(transfer);
     if (new Set(ports).size !== ports.length || ports.some((p) => p.__closed)) throw cloneError('A MessagePort');
+    ports.posting = true;
     const v = ser(data, new Map(), ports);
     return JSON.stringify({ v, p: ports.map(exportPort) });
   }
@@ -8044,8 +8096,7 @@
       ET.dispatchEvent.call(c, e2);
       return;
     }
-    const e = new MessageEvent('message', { data, origin });
-    e[EV].trusted = true;
+    const e = messageEvent({ data, origin });
     ET.dispatchEvent.call(c, e);
   }
   function transferredPorts(t) {
@@ -8069,6 +8120,12 @@
         throw domError('SecurityError', `Failed to set a named property '${String(k)}' on 'Location': Blocked a frame with origin "${location.origin}" from accessing a cross-origin frame.`);
       },
     });
+    // The window's document, or null where this page cannot read it.
+    const readable = () => {
+      if (kind !== 'frame') return null;
+      const d = H('frameDoc', id);
+      return d === null ? initialDocument(wrap(id)) : wrap(d);
+    };
     const w = {
       postMessage(data, targetOrigin, transfer) {
         if (targetOrigin && typeof targetOrigin === 'object') {
@@ -8092,13 +8149,15 @@
       // A same-origin frame's, when its document is lent (ADR-0080).
       get location() {
         const u = kind === 'frame' ? H('frameUrl', id) : null;
-        return u === null ? crossLocation : frameLocation(id, u);
+        if (u !== null) return frameLocation(id, u);
+        const initial = kind === 'frame' ? initialDocument(wrap(id)) : null;
+        return initial ? initial.location : crossLocation;
       },
       set location(v) { if (kind === 'frame') H('frameNavigate', id, String(v)); },
       get document() {
-        const d = kind === 'frame' ? H('frameDoc', id) : null;
-        if (d === null) throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.');
-        return wrap(d);
+        const d = readable();
+        if (!d) throw domError('SecurityError', 'Blocked a frame from accessing a cross-origin frame.');
+        return d;
       },
     };
     w.window = w.self = w;
@@ -8112,10 +8171,23 @@
     // `String`… from a blank iframe), here the page's own; across origins
     // anything outside the allow-list throws SecurityError, except the
     // names promise and spread checks probe (`then`).
+    const windowEvents = Object.assign(Object.create(null), {
+      addEventListener: (...a) => ET.addEventListener.apply(proxy, a),
+      removeEventListener: (...a) => ET.removeEventListener.apply(proxy, a),
+      dispatchEvent: (...a) => ET.dispatchEvent.apply(proxy, a),
+    });
     const proxy = new Proxy(w, {
+      // Null where the page cannot read the window (WindowProxy
+      // [[GetPrototypeOf]], HTML §7.2.3.1): claude.ai's artifact viewer
+      // asks this of its ancestors before it reads their `document`.
+      getPrototypeOf(t) { return readable() ? Reflect.getPrototypeOf(t) : null; },
       get(t, k, r) {
         if (typeof k !== 'string' || k in t || /^\d+$/.test(k)) return Reflect.get(t, k, r);
-        if (sameOriginWindow(kind, id)) return SHARED_GLOBALS.has(k) ? g[k] : undefined;
+        // A same-origin window is an event target. Listeners added here
+        // hear what this page dispatches on it, not the window's own
+        // events: those happen on the other page's script thread. claude.ai
+        // listens on its artifact frame's window before it shows the frame.
+        if (sameOriginWindow(kind, id)) return windowEvents[k] || (SHARED_GLOBALS.has(k) ? g[k] : undefined);
         if (k === 'then') return undefined;
         throw domError('SecurityError', `Failed to read a named property '${k}' from 'Window': Blocked a frame with origin "${location.origin}" from accessing a cross-origin frame.`);
       },
@@ -8155,8 +8227,8 @@
     if (kind === 'parent') return g.origin !== 'null' && H('parentOrigin') === g.origin;
     if (kind !== 'frame') return false;
     const el = wrap(id);
-    if (!el || !el.isConnected) return false;
-    if (aHas(el, 'srcdoc')) return true;
+    if (!el || !el.isConnected || sandboxedOrigin(el)) return false;
+    if (aHas(el, 'srcdoc') || initialDocument(el)) return true;
     const src = (aGet(el, 'src') || '').trim();
     if (src === '' || /^about:(blank|srcdoc)$/i.test(src)) return true;
     if (g.origin === 'null') return false;
@@ -8168,7 +8240,7 @@
     const copy = clone(data);
     const origin = location.origin;
     const ports = transferredPorts(transfer !== undefined ? transfer : targetOrigin);
-    addTimer(() => ET.dispatchEvent.call(g, new MessageEvent('message', { data: copy, origin, source: g, ports })), 0, [], false);
+    addTimer(() => ET.dispatchEvent.call(g, messageEvent({ data: copy, origin, source: g, ports })), 0, [], false);
   }
   // A blank frame (no `src`, or about:blank) is same-origin and its window
   // is reachable at once (HTML §7.3.1): a realm of its own, so its
@@ -8216,6 +8288,57 @@
     const el = [...document.getElementsByTagName('iframe')].find((f) => aGet(f, 'name') === name);
     if (el) navigatedFrames.add(el);
   }
+  // The location of a blank frame; setting it loads the URL in the frame.
+  function blankLocation(el) {
+    return {
+      protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
+      get href() { return 'about:blank'; },
+      set href(u) { aSet(el, 'src', String(u)); },
+      assign(u) { aSet(el, 'src', String(u)); },
+      replace(u) { aSet(el, 'src', String(u)); },
+      reload() {},
+      toString() { return 'about:blank'; },
+    };
+  }
+  // A frame starts with an about:blank document of its creator's origin,
+  // whatever its `src`, until that loads (HTML §7.3.2.1 "create a new
+  // browsing context"): a page tells a frame on its way from one that
+  // failed by it. claude.ai says an artifact could not load when its new
+  // frame has no document.
+  const loadedFrames = new WeakSet();
+  const initialDocuments = new WeakMap();
+  let framesLoaded = false; // whether any has, so that insertions look for them
+  function frameLoaded(el) {
+    framesLoaded = true;
+    loadedFrames.add(el);
+    initialDocuments.delete(el);
+  }
+  // A frame put in the document again loads again.
+  function framesInserted(nodes) {
+    if (!framesLoaded) return;
+    for (const n of nodes) {
+      if (nType(n) !== 1) continue;
+      loadedFrames.delete(n);
+      for (const f of list(H('qsa', nid(n), 'iframe'))) loadedFrames.delete(f);
+    }
+  }
+  // Whether a frame's `sandbox` gives it an opaque origin (HTML §7.1.1).
+  const sandboxedOrigin = (el) => aHas(el, 'sandbox') && !/(^|[\t\n\f\r ])allow-same-origin([\t\n\f\r ]|$)/i.test(aGet(el, 'sandbox'));
+  function initialDocument(el) {
+    if (!el || !el.isConnected || loadedFrames.has(el) || navigatedFrames.has(el) || aHas(el, 'srcdoc')) return null;
+    if (sandboxedOrigin(el)) return null;
+    let doc = initialDocuments.get(el);
+    if (doc) return doc;
+    doc = document.implementation.createHTMLDocument('');
+    for (const t of doc.querySelectorAll('title')) t.remove();
+    const loc = blankLocation(el);
+    for (const [k, v] of [['location', loc], ['URL', 'about:blank'], ['documentURI', 'about:blank'], ['readyState', 'complete']]) {
+      Object.defineProperty(doc, k, { get: () => v, set(u) { if (k === 'location') loc.href = u; }, configurable: true });
+    }
+    Object.defineProperty(doc, 'defaultView', { get: () => frameWindow(el), configurable: true });
+    initialDocuments.set(el, doc);
+    return doc;
+  }
   function blankWindow(el) {
     let w = blankWindows.get(el);
     if (w) return w;
@@ -8225,21 +8348,13 @@
     delete w[Symbol.toStringTag];
     const doc = document.implementation.createHTMLDocument('');
     for (const t of doc.querySelectorAll('title')) t.remove();
-    const loc = {
-      protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '', origin: 'null', ancestorOrigins: [],
-      get href() { return 'about:blank'; },
-      set href(u) { aSet(el, 'src', String(u)); },
-      assign(u) { aSet(el, 'src', String(u)); },
-      replace(u) { aSet(el, 'src', String(u)); },
-      reload() {},
-      toString() { return 'about:blank'; },
-    };
+    const loc = blankLocation(el);
     const own = {
       window: w, self: w, frames: w, parent: g, top: g.top, frameElement: el, document: doc, location: loc, length: 0, closed: false, opener: null,
       name: aGet(el, 'name') || '', event: undefined,
       postMessage(data) {
         const copy = clone(data);
-        addTimer(() => ET.dispatchEvent.call(w, new MessageEvent('message', { data: copy, origin: g.location.origin, source: g })), 0, [], false);
+        addTimer(() => ET.dispatchEvent.call(w, messageEvent({ data: copy, origin: g.location.origin, source: g })), 0, [], false);
       },
     };
     for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) own[k] = (...a) => ET[k].apply(w, a);
@@ -8269,7 +8384,7 @@
       if (!this.isConnected) return null;
       if (blankFrame(this)) return (blankWindow(this) || {}).document || null;
       const d = H('frameDoc', nid(this));
-      return d === null ? null : wrap(d);
+      return d === null ? initialDocument(this) : wrap(d);
     },
     configurable: true,
   });
@@ -8878,7 +8993,7 @@
             const bytes = bytesOfBin(ev[1]);
             data = st.binaryType === 'arraybuffer' ? bytes.buffer : new Blob([bytes]);
           }
-          ws.dispatchEvent(new MessageEvent('message', { data, origin: st.origin }));
+          ws.dispatchEvent(messageEvent({ data, origin: st.origin }));
           break;
         }
         case 'sent':
@@ -12614,7 +12729,7 @@
       try { m = decodeMessage(json); } catch (e) { return; }
       if (workerClosed) return;
       const source = kind === 'owner' ? null : kind === 'parent' ? parentWindow : kind === 'frame' ? frameSource(id) : remoteWindow(kind, id);
-      ET.dispatchEvent.call(g, new MessageEvent('message', { data: m.data, origin, source, ports: m.ports }));
+      ET.dispatchEvent.call(g, messageEvent({ data: m.data, origin, source, ports: m.ports }));
     },
     // From a worker this context started.
     __workerMessage(id, json) {
@@ -12622,7 +12737,7 @@
       if (!w) return;
       let m;
       try { m = decodeMessage(json); } catch (e) { return; }
-      ET.dispatchEvent.call(w, new MessageEvent('message', { data: m.data, ports: m.ports }));
+      ET.dispatchEvent.call(w, messageEvent({ data: m.data, ports: m.ports }));
     },
     __workerError(id, msg) {
       const w = workers.get(id);
@@ -12644,7 +12759,11 @@
     // A user submission of form `id` (submitter `sub` or null).
     __submit(id, sub) { submitSteps(wrap(id), sub === null ? null : wrap(sub)); },
     // Fires `load` / `error` on a script element after it ran or failed.
-    __scriptDone(id, ok) { wrap(id).dispatchEvent(new Event(ok ? 'load' : 'error')); },
+    __scriptDone(id, ok) {
+      const el = wrap(id);
+      if (ok && isA(el, 'iframe')) frameLoaded(el);
+      el.dispatchEvent(new Event(ok ? 'load' : 'error'));
+    },
     // A module script's evaluation promise (ADR-0068): its rejection is
     // reported as an uncaught error (HTML §8.1.4.2 "run a module script").
     __moduleRan() {
@@ -13141,7 +13260,7 @@
         getHTML: method(function getHTML() { return this.innerHTML; }),
         setHTMLUnsafe: method(function setHTMLUnsafe(html) { this.innerHTML = html; }),
         setHTML: method(function setHTML(html) { this.innerHTML = html; }),
-        moveBefore: method(function moveBefore(n, ref) { return this.insertBefore(n, ref); }),
+        moveBefore: method(function moveBefore(n, ref) { return moveNode(this, n, ref); }),
         scrollIntoViewIfNeeded: method(function scrollIntoViewIfNeeded() { this.scrollIntoView(); }),
         animate: method(function animate(keyframes, options) { return waAnimate(this, keyframes, options); }),
         getAnimations: method(function getAnimations(options) { return waAnimationsOf(this, !!(options && options.subtree)); }),
@@ -13254,7 +13373,7 @@
         clear: method(function clear() {}),
         getAnimations: method(function getAnimations() { return waAnimationsOf(null, true); }),
         timeline: accessor(function () { return waTimeline(); }),
-        moveBefore: method(function moveBefore(n, ref) { return this.insertBefore(n, ref); }),
+        moveBefore: method(function moveBefore(n, ref) { return moveNode(this, n, ref); }),
         caretRangeFromPoint: method(function caretRangeFromPoint(x, y) {
           const at = H('caretAt', Number(x), Number(y), null);
           const node = at && wrap(at[0]);

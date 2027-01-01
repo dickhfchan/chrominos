@@ -3,11 +3,17 @@ const log = [];
 const f = document.createElement('iframe');
 f.width = 300; f.height = 200;
 f.onload = () => {
-  let p; try { p = f.contentWindow.location.pathname; } catch (e) { log.push('loc ' + e.name + ' ' + f.contentDocument); let d; try { d = f.contentWindow.document; } catch (e2) { d = e2.name; } log.push('doc ' + d); finish(); return; }
+  let p; try { p = f.contentWindow.location.pathname; } catch (e) { log.push('loc ' + e.name + ' ' + f.contentDocument); let d; try { d = f.contentWindow.document; } catch (e2) { d = e2.name; } log.push('doc ' + d + ' ' + Object.getPrototypeOf(f.contentWindow)); try { f.contentWindow.addEventListener('ping', () => {}); log.push('listens'); } catch (e3) { log.push('listen ' + e3.name); } finish(); return; }
   log.push('onload ' + p);
   if (p !== '/ref.html') { landedThen(); return; }
   const w = f.contentWindow, n = w.document;
   log.push([f.contentDocument === n, n.nodeType, n.body.localName, n.defaultView === w, w.location.href.endsWith('/ref.html'), n.URL.endsWith('/ref.html'), n.readyState, n.title].join());
+  const heard = [], hear = (e) => heard.push(e.type, e.target === w, e.currentTarget === w);
+  w.addEventListener('ping', hear);
+  w.dispatchEvent(new Event('ping'));
+  w.removeEventListener('ping', hear);
+  w.dispatchEvent(new Event('ping'));
+  log.push('events ' + heard + ' ' + (Object.getPrototypeOf(w) !== null));
   n.body.innerHTML = '\n<form method="GET" id="theform"></form>\n';
   const form = n.getElementById('theform');
   form.action = '/dest.html';
@@ -21,7 +27,7 @@ f.onload = () => {
 };
 // The frame's message and its second load come in either order.
 let msg = null, landed = false;
-addEventListener('message', (e) => { msg = 'msg ' + e.data; if (landed) { log.push(msg); finish(); } });
+addEventListener('message', (e) => { msg = 'msg ' + e.data + ' ' + e.isTrusted; if (landed) { log.push(msg); finish(); } });
 const landedThen = () => { landed = true; if (msg) { log.push(msg); finish(); } };
 function finish() { const o = document.createElement('pre'); o.id = 'out'; o.textContent = log.join('\n'); document.body.append(o); document.title = 'done'; }
 f.src = (location.search.slice(1) || '') + '/ref.html';

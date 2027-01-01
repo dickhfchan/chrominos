@@ -52,8 +52,8 @@ fn serve(referers: Arc<Mutex<Vec<(String, String)>>>) -> u16 {
     port
 }
 
-fn run(query: &str, port: u16) -> String {
-    let url = Url::parse(&format!("http://127.0.0.1:{port}/parent.html{query}")).unwrap();
+fn run(page: &str, port: u16) -> String {
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/{page}")).unwrap();
     let mut p = Page::load(&url, Viewport::new(800, 600)).unwrap();
     let end = Instant::now() + Duration::from_secs(30);
     while p.title() != "done" && Instant::now() < end {
@@ -75,7 +75,7 @@ fn check(got: &str, chrome: &str) {
 fn a_page_builds_and_submits_a_form_in_a_same_origin_frame() {
     let referers = Arc::new(Mutex::new(Vec::new()));
     let port = serve(referers.clone());
-    check(&run("", port), "chrome.txt");
+    check(&run("parent.html", port), "chrome.txt");
     let dest = referers.lock().unwrap().iter().find(|(p, _)| p == "dest.html").map(|(_, r)| r.clone());
     assert_eq!(dest.as_deref(), Some(format!("http://127.0.0.1:{port}/ref.html").as_str()), "the frame's page is the form's referrer");
 }
@@ -83,5 +83,23 @@ fn a_page_builds_and_submits_a_form_in_a_same_origin_frame() {
 #[test]
 fn a_cross_origin_frame_stays_closed() {
     let port = serve(Arc::default());
-    check(&run(&format!("?http://localhost:{port}"), port), "chrome-cross.txt");
+    check(&run(&format!("parent.html?http://localhost:{port}"), port), "chrome-cross.txt");
+}
+
+/// claude.ai shows "Couldn't load this artifact" over a frame that has no
+/// document when it has just been added.
+#[test]
+fn a_loading_frame_has_an_initial_document() {
+    let port = serve(Arc::default());
+    check(&run(&format!("loading.html?http://localhost:{port}"), port), "chrome-loading.txt");
+}
+
+/// A frame's messages to a frame of its own reach it: the page collected
+/// them with the ones meant for itself and dropped them, and the
+/// spreadsheet inside claude.ai's artifact viewer never heard back.
+#[test]
+fn a_frame_posts_to_its_own_frames() {
+    let port = serve(Arc::default());
+    check(&run("relay.html", port), "chrome-relay.txt");
+    check(&run(&format!("relay.html?http://localhost:{port}"), port), "chrome-relay.txt");
 }

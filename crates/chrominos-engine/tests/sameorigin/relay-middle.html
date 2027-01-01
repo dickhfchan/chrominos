@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<script>
+addEventListener('message', (e) => {
+  const inner = document.querySelector('iframe').contentWindow;
+  if (e.source === parent) inner.postMessage(e.data + ' in', '*');
+  else parent.postMessage(e.data === 'ready' ? 'ready' : e.data + ' out', '*');
+});
+</script>
+<iframe src="relay-inner.html"></iframe>

@@ -1,0 +1,5 @@
+<!DOCTYPE html>
+<script>
+addEventListener('message', (e) => parent.postMessage(e.data + ' back', '*'));
+parent.postMessage('ready', '*');
+</script>

@@ -51,8 +51,21 @@ insertion.
 * An `<iframe>` that loads no URL (no `src`, or `about:blank`) gets a new
   window and `load` each time it is connected, before the insertion
   returns (HTML §4.8.5), as Chrome does. A detached one does not.
+* A frame that has not loaded yet has no document to lend. Its parent
+  sees the initial `about:blank` one (HTML §7.3.2.1), made in the page's
+  own realm, whatever the frame's `src`; only a sandboxed frame without
+  `allow-same-origin` shows none. What a page writes into it is not shown.
+* A same-origin frame's window is an event target for its parent: the
+  listeners hear what the parent dispatches there, not the frame's own
+  events.
+* A frame sandboxed without `allow-same-origin` has an opaque origin: its
+  document is not lent.
+* A window whose document the page cannot read has a `null` prototype
+  (HTML §7.2.3.1). That includes a frame's same-origin parent, whose
+  document is not lent down, so a page that asks first leaves it alone.
 
 ## Not done
+* A frame cannot read its same-origin parent's document; Chrome lets it.
 * A node cannot move between a lent document and the parent's
   (`adoptNode`, or appending one to the other). Neither the result nor
   the error matches Chrome.
@@ -62,9 +75,9 @@ insertion.
   lent document's nodes return nothing.
 * A frame's window other than `document` and `location` is still the
   proxy's: its globals are the page's built-ins (ADR-0022).
+* A frame taken out and put back by one task keeps its page; Chrome loads
+  it again.
 * `document.referrer` is `''` everywhere (the `Referer` header is sent).
-* A frame that is still loading has no document to lend; Chrome would
-  show its initial `about:blank` one.
 
 ## Consequences
 * A task costs a move of each same-origin frame's document, or a copy for

@@ -115,6 +115,13 @@ impl Page {
         self.media.video_frame(id)
     }
 
+    /// The page's players, for the window to take frames from as they come
+    /// due, whatever the page's thread is doing (ADR-0081).
+    #[must_use]
+    pub fn players(&self) -> chrominos_media::Media {
+        self.media.clone()
+    }
+
     /// Tells the players which videos the window shows through layers:
     /// their new frames then need no repaint (ADR-0034).
     pub fn set_video_layers(&self, ids: &[usize]) {

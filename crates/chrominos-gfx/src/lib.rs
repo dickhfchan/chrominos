@@ -1297,6 +1297,23 @@ pub struct VideoHole {
     pub clip: RectF,
 }
 
+impl VideoHole {
+    /// Joins `other` when it is a part of the same hole, drawn apart; says
+    /// whether it was. Parts drawn at other offsets may round an edge of
+    /// the frame to the next pixel: taken for two frames, only one part
+    /// would show the video.
+    pub fn join(&mut self, other: &Self) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() <= 1.01;
+        let (a, b) = (self.frame, other.frame);
+        let same = self.id == other.id && near(a.x, b.x) && near(a.y, b.y) && near(a.x + a.w, b.x + b.w) && near(a.y + a.h, b.y + b.h);
+        if same {
+            self.frame = a.union(&b);
+            self.clip = self.clip.union(&other.clip);
+        }
+        same
+    }
+}
+
 /// A filled path ([`Canvas::item_fill`]): device px.
 #[derive(Clone, Debug)]
 pub struct PathFill {
@@ -1473,12 +1490,7 @@ impl Canvas {
         // A partial redraw draws the video once per damaged rectangle, each
         // pass clipped to its rectangle: the hole's clip is what they
         // cleared together.
-        if let Some(h) = self.holes.iter_mut().find(|h| h.id == id && h.frame == frame) {
-            h.clip = h.clip.union(&clip);
-        } else {
-            self.holes.retain(|h| h.id != id);
-            self.holes.push(VideoHole { id, frame, clip });
-        }
+        self.add_video_hole(VideoHole { id, frame, clip });
         true
     }
 
@@ -2540,9 +2552,7 @@ impl Canvas {
     /// Records a video hole found elsewhere (in a part of the frame
     /// rasterised apart), joined with one for the same video.
     pub fn add_video_hole(&mut self, hole: VideoHole) {
-        if let Some(h) = self.holes.iter_mut().find(|h| h.id == hole.id && h.frame == hole.frame) {
-            h.clip = h.clip.union(&hole.clip);
-        } else {
+        if !self.holes.iter_mut().any(|h| h.join(&hole)) {
             self.holes.retain(|h| h.id != hole.id);
             self.holes.push(hole);
         }
@@ -2854,6 +2864,23 @@ mod svg_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seen on YouTube: the controls repainted over a video whose top edge
+    /// rounded to the next pixel there, and the video was cut to them.
+    #[test]
+    fn parts_of_a_hole_a_pixel_apart_are_one() {
+        let hole = |y: f32, clip| VideoHole { id: 7, frame: RectF::new(24.0, y, 1232.0, 693.0), clip };
+        let mut c = Canvas::new(1800, 1290).unwrap();
+        let (all, strip) = (RectF::new(0.0, 130.0, 1800.0, 1160.0), RectF::new(24.0, 894.0, 1232.0, 31.0));
+        c.add_video_hole(hole(231.0, all));
+        c.add_video_hole(hole(232.0, strip));
+        c.add_video_hole(hole(231.0, strip));
+        assert_eq!(c.take_video_holes(), vec![VideoHole { id: 7, frame: RectF::new(24.0, 231.0, 1232.0, 694.0), clip: all }]);
+        // One that moved is not joined with where it was.
+        c.add_video_hole(hole(231.0, all));
+        c.add_video_hole(hole(191.0, strip));
+        assert_eq!(c.take_video_holes(), vec![hole(191.0, strip)]);
+    }
 
     #[test]
     fn video_holes_clear_the_frame_and_join_the_clips_of_each_pass() {

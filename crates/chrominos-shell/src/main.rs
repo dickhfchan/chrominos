@@ -24,6 +24,11 @@ mod task_manager;
 mod frame;
 #[cfg(target_os = "macos")]
 mod present;
+#[cfg(target_os = "linux")]
+#[path = "present_wayland.rs"]
+mod present;
+#[cfg(target_os = "linux")]
+mod pacer;
 mod renderer;
 
 use chrominos_engine::{Page, Viewport};

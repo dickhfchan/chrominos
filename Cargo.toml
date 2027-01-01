@@ -94,6 +94,11 @@ objc2-image-io = "0.3"
 objc2 = "0.6"
 objc2-io-surface = "0.3"
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "CALayer", "CATransaction"] }
+# Wayland presentation with videos on surfaces of their own (ADR-0081):
+# the versions winit already builds.
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client"] }
+rustix = { version = "1", features = ["fs"] }
 # The system clipboard, for the address bar and form fields (FR-UI-19).
 arboard = { version = "3", default-features = false }
 block2 = "0.6"

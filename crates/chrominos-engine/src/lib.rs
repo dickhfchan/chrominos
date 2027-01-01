@@ -42,6 +42,7 @@ pub use chrominos_js::webui;
 pub use chrominos_js::{extension_api, extensions};
 /// A decoded video frame (ADR-0034).
 pub use chrominos_media::Frame as VideoFrame;
+pub use chrominos_media::Media as Players;
 pub use chrominos_net::{NavigationContext, fixup_url};
 pub use forms::{EditKey, PageAction};
 pub use script::set_interactive_loads;

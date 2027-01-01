@@ -71,6 +71,8 @@ pub struct PageView {
     pub embeds: Arc<EmbedSnapshot>,
     /// The frames its videos show now.
     pub videos: Frames,
+    /// Its players: a layer's frames are taken from them as they come due.
+    pub players: chrominos_engine::Players,
     /// Its icon, and its `<meta http-equiv=refresh>`.
     pub favicon_url: Option<Url>,
     pub meta_refresh: Option<(f32, Url)>,
@@ -90,6 +92,7 @@ impl PageView {
             list: page.shared_display_list(),
             embeds: Arc::new(page.painter().snapshot()),
             videos: page_videos(page),
+            players: page.players(),
             favicon_url: page.favicon_url(),
             meta_refresh: page.meta_refresh(),
             scroll_regions: page.scroll_regions(),

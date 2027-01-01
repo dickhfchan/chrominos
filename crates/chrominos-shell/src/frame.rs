@@ -456,7 +456,7 @@ impl Retained {
 
     /// Where videos show through the frame, for layers behind it.
     #[must_use]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only the macOS presenter layers videos.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))] // Where a presenter layers videos.
     pub fn video_holes(&self) -> &[VideoHole] {
         &self.holes
     }
@@ -577,6 +577,8 @@ impl Retained {
             let mut holes = k.canvas.take_video_holes();
             #[allow(clippy::cast_precision_loss)]
             let moved = shift as f32;
+            #[allow(clippy::cast_precision_loss)]
+            let page_px = RectF::new(0.0, (top * scale).round(), k.canvas.width() as f32, k.canvas.height() as f32 - (top * scale).round());
             for h in &k.holes {
                 if !still.contains(&h.id) {
                     continue;
@@ -584,12 +586,12 @@ impl Retained {
                 let mut h = *h;
                 h.frame.y -= moved;
                 h.clip.y -= moved;
+                // Not under the chrome, nor out of the window.
+                h.clip = h.clip.intersect(&page_px);
                 // Partly redrawn (a band the scroll uncovered): the hole is
                 // what was moved and what was drawn.
-                match holes.iter_mut().find(|n| n.id == h.id) {
-                    Some(n) if n.frame == h.frame => n.clip = n.clip.union(&h.clip),
-                    Some(_) => {}
-                    None => holes.push(h),
+                if !holes.iter_mut().any(|n| n.join(&h)) && !holes.iter().any(|n| n.id == h.id) {
+                    holes.push(h);
                 }
             }
             k.holes = holes;
@@ -761,6 +763,53 @@ mod tests {
         }
         assert_eq!(failures, 0, "scrolled frames equal frames drawn from scratch");
         assert!(partial >= 4, "small scrolls redraw only part of the frame ({partial} did)");
+    }
+
+    /// A player's controls repaint over its video while the page is
+    /// scrolled: the hole stays all of the video in view, as a frame drawn
+    /// from scratch has it, or the picture is cut to what was repainted.
+    #[test]
+    fn a_partial_repaint_keeps_the_whole_video_hole() {
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pages/assets/frames-320x240-high.mp4").canonicalize().unwrap();
+        let url = chrominos_net::Url::from_file_path(&clip).unwrap();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for top in ["40px", "40.33px", "41.5px", "40.67px"] {
+                let (w, h) = (600.0, 500.0);
+                let mut b = Browser::new(Viewport::new(600, 500 - BrowserUi::top_height() as u32));
+                let req = b.new_tab(chrominos_net::Url::parse("about:blank").unwrap());
+                let html = format!("<!doctype html><body style='margin:0'><div style='position:relative;margin:{top} 16px;width:500.33px;height:375.25px'><video src='{url}' style='width:100%;height:100%'></video><div id=c style='position:absolute;left:20px;bottom:10px;width:60px;height:20px;background:red'></div></div><div style='height:3000px'></div><script>addEventListener('click', () => {{ const c = document.getElementById('c'); c.style.background = c.style.background === 'blue' ? 'red' : 'blue'; }});</script>");
+                let page = Page::from_html(&html, Some(url.clone()), req.viewport);
+                assert!(b.complete(req.tab_id, req.nav_id, Ok(page), &req.url));
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while b.active_page().unwrap().view().videos.is_empty() && std::time::Instant::now() < end {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let ui = BrowserUi::default();
+                let mut kept = None;
+                Retained::compose(&mut kept, &b, &ui, w, h, scale, true).unwrap();
+                assert_eq!(kept.as_ref().unwrap().video_holes().len(), 1);
+                let mut partial = 0;
+                for dy in [0.0, 37.0, -20.0, 0.0, 101.0, -60.0] {
+                    b.scroll_by(dy);
+                    let host = b.active_page().unwrap();
+                    host.send(|p, _| p.pointer_down(300.0, 100.0));
+                    host.send(|p, _| p.pointer_up(300.0, 100.0));
+                    host.sync();
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    Retained::compose(&mut kept, &b, &ui, w, h, scale, true).unwrap();
+                    let k = kept.as_ref().unwrap();
+                    partial += usize::from(k.damage().is_some());
+                    let mut fresh = None;
+                    Retained::compose(&mut fresh, &b, &ui, w, h, scale, true).unwrap();
+                    let f = fresh.unwrap();
+                    let seen = |h: &VideoHole| h.frame.intersect(&h.clip);
+                    let close = |a: RectF, b: RectF| [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h].iter().all(|d| d.abs() <= 1.0);
+                    let (a, c) = (k.video_holes().iter().map(seen).collect::<Vec<_>>(), f.video_holes().iter().map(seen).collect::<Vec<_>>());
+                    assert!(a.len() == c.len() && a.iter().zip(&c).all(|(a, c)| close(*a, *c)), "{a:?}, from scratch {c:?}; scale {scale}, top {top}, scrolled by {dy}; damage {:?}", k.damage());
+                }
+                assert!(partial >= 3, "{partial} partial repaints");
+            }
+        }
     }
 
     /// Frame times with one raster thread and with all of them

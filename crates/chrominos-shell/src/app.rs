@@ -76,6 +76,9 @@ pub enum UserEvent {
     /// repaint.
     #[cfg(target_os = "macos")]
     VideoLayers(Vec<usize>),
+    /// A video shown through a layer has a new frame due (ADR-0081).
+    #[cfg(target_os = "linux")]
+    VideoFrame,
     /// A page's thread tells the browser something (ADR-0037).
     Page {
         /// Its host ([`PageHost::id`]).
@@ -139,14 +142,18 @@ struct WindowState {
     /// first (`None`: all of it), to bring a buffer of some age up to date.
     damage_history: Vec<Option<Vec<[u32; 4]>>>,
     /// macOS: frames go to the window's layer through IOSurface
-    /// (ADR-0032); softbuffer is what is left if that fails.
-    #[cfg(target_os = "macos")]
+    /// (ADR-0032); Linux: to the Wayland surface, videos behind it
+    /// (ADR-0081). softbuffer is what is left if that fails.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     presenter: Option<crate::present::Presenter>,
     /// macOS, with `CHROMINOS_GPU=1`: the compositor thread, which draws
     /// frames on the GPU and presents them (ADR-0036); it then holds the
     /// presenter.
     #[cfg(target_os = "macos")]
     compositor: Option<crate::compositor::Compositor>,
+    /// Says when the videos shown through layers have a frame due.
+    #[cfg(target_os = "linux")]
+    pacer: crate::pacer::Pacer,
     // Must outlive the surface.
     _context: softbuffer::Context<Rc<Window>>,
 }
@@ -437,6 +444,16 @@ impl App {
         self.refresh();
     }
 
+    /// Gives the videos shown through layers the frames due now.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn show_videos(&mut self) {
+        if let Some(state) = self.state.as_mut()
+            && let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref())
+        {
+            p.set_videos(&videos(&self.browser, f.video_holes()));
+        }
+    }
+
     fn refresh(&mut self) {
         let active = self.browser.active;
         if let Some(tab) = self.browser.tabs.get_mut(active) {
@@ -473,11 +490,11 @@ impl App {
         let scale = self.scale();
         let Some(state) = &mut self.state else { return };
         let started = std::time::Instant::now();
-        // Videos show through layers of their own where the window
-        // presents through IOSurface (ADR-0034).
-        #[cfg(target_os = "macos")]
+        // Videos show through layers of their own where the window has a
+        // presenter for them (ADR-0034, ADR-0081).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let video_holes = state.presenter.is_some();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let video_holes = false;
         // The compositor thread draws and shows it (ADR-0036).
         #[cfg(target_os = "macos")]
@@ -489,25 +506,35 @@ impl App {
         if frame::Retained::compose(&mut state.frame, &self.browser, &self.ui, w, h, scale, video_holes).is_err() {
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref()) {
             // Before the page: a hole never shows what is behind the
             // window.
             p.set_videos(&videos(&self.browser, f.video_holes()));
+            #[cfg(target_os = "linux")]
+            {
+                let ids: Vec<usize> = f.video_holes().iter().map(|h| h.id).collect();
+                let view = self.browser.active_page().map(crate::renderer::PageHost::view);
+                state.pacer.watch(view.filter(|_| !ids.is_empty()).map(|v| (v.players.clone(), ids)));
+            }
         }
         let Some(canvas) = state.frame.as_ref().map(frame::Retained::canvas) else { return };
         let (Some(pw), Some(ph)) = (NonZeroU32::new(canvas.width()), NonZeroU32::new(canvas.height())) else { return };
         let drawn = started.elapsed();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let shown = {
             let damage = state.frame.as_ref().and_then(frame::Retained::damage);
             let shown = state.presenter.as_mut().is_some_and(|p| p.present(canvas.data(), pw.get(), ph.get(), damage));
-            if !shown {
-                state.presenter = None;
+            if !shown && state.presenter.take().is_some() {
+                // This frame has holes where its videos are; the next has
+                // them drawn in.
+                state.frame = None;
+                state.window.request_redraw();
+                return;
             }
             shown
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let shown = false;
         let mut composed = started.elapsed();
         if !shown {
@@ -1027,14 +1054,12 @@ impl App {
             }
             PageEvent::VideoFrames(frames) => {
                 #[cfg(target_os = "macos")]
-                if let Some(state) = self.state.as_mut() {
-                    if let Some(c) = &state.compositor {
-                        c.videos(frames);
-                    } else if let (Some(p), Some(f)) = (state.presenter.as_mut(), state.frame.as_ref()) {
-                        p.set_videos(&videos(&self.browser, f.video_holes()));
-                    }
+                if let Some(c) = self.state.as_ref().and_then(|s| s.compositor.as_ref()) {
+                    c.videos(frames);
+                    return;
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                self.show_videos();
                 let _ = frames;
             }
             PageEvent::ScrollTo(_) => {}
@@ -2517,6 +2542,11 @@ impl ApplicationHandler<UserEvent> for App {
             use winit::platform::macos::WindowAttributesExtMacOS;
             attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
         };
+        // See-through where videos are behind the page (ADR-0081); what is
+        // opaque is said with each frame. Not on X11, where softbuffer
+        // shows frames without alpha.
+        #[cfg(target_os = "linux")]
+        let attrs = attrs.with_transparent(winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -2529,6 +2559,12 @@ impl ApplicationHandler<UserEvent> for App {
         let surface = softbuffer::Surface::new(&context, Rc::clone(&window)).expect("softbuffer surface");
         #[cfg(target_os = "macos")]
         let mut presenter = crate::present::Presenter::new(&window);
+        #[cfg(target_os = "linux")]
+        let presenter = crate::present::Presenter::new(&window);
+        #[cfg(target_os = "linux")]
+        if presenter.is_none() {
+            window.set_transparent(false);
+        }
         #[cfg(target_os = "macos")]
         let compositor = if presenter.is_some() && std::env::var("CHROMINOS_GPU").is_ok_and(|v| v != "0") {
             match chrominos_gpu::GpuRaster::new() {
@@ -2549,10 +2585,12 @@ impl ApplicationHandler<UserEvent> for App {
             surface,
             frame: None,
             damage_history: Vec::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             presenter,
             #[cfg(target_os = "macos")]
             compositor,
+            #[cfg(target_os = "linux")]
+            pacer: crate::pacer::Pacer::start(self.proxy.clone()),
             _context: context,
         });
         self.update_viewport();
@@ -2572,6 +2610,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             UserEvent::Page { host, event } => self.page_event(host, event),
+            #[cfg(target_os = "linux")]
+            UserEvent::VideoFrame => self.show_videos(),
             #[cfg(target_os = "macos")]
             UserEvent::VideoLayers(ids) => {
                 self.to_active_page(move |p, _| {
@@ -2824,20 +2864,22 @@ impl ApplicationHandler<UserEvent> for App {
 /// The videos of the active page the window shows through layers: where
 /// its last frame left holes for them, with the frames to show now.
 /// The page is told which they are, so their new frames need no repaint.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn videos(browser: &Browser, holes: &[chrominos_engine::VideoHole]) -> Vec<crate::present::Video> {
     let Some(page) = browser.active_page() else { return Vec::new() };
     let view = page.view();
     let out: Vec<crate::present::Video> = holes
         .iter()
         .filter_map(|h| {
+            // The frame due now: the page's thread may be behind.
             let (_, time, picture) = view.videos.iter().find(|f| f.0 == h.id)?;
+            let (time, picture) = view.players.video_frame(h.id).unwrap_or_else(|| (*time, std::sync::Arc::clone(picture)));
             Some(crate::present::Video {
                 id: h.id,
                 frame: [h.frame.x, h.frame.y, h.frame.w, h.frame.h],
                 clip: [h.clip.x, h.clip.y, h.clip.w, h.clip.h],
-                time: *time,
-                picture: std::sync::Arc::clone(picture),
+                time,
+                picture,
             })
         })
         .collect();

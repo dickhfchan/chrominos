@@ -37,6 +37,12 @@ objc2-io-surface.workspace = true
 objc2-quartz-core.workspace = true
 chrominos-gpu.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+rustix.workspace = true
+memmap2.workspace = true
+
 [[bin]]
 name = "chrominos"
 path = "src/main.rs"
